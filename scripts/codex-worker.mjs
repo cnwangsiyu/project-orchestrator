@@ -34,7 +34,7 @@ import {mcpStartupMonitor} from './lib/mcp-startup.mjs';
 //   codex-worker reply --thread ID [--question ID] "<text>"            (orchestrator: answer, or fall back to steer)
 //   codex-worker interrupt --thread ID [--turn ID]
 //   codex-worker status --thread ID
-//   codex-worker mine | watch [--owner SESSION_ID] [--debounce-sec N]                      (owner-scoped durable inbox; watch is a tracked background task)
+//   codex-worker mine | watch [--owner SESSION_ID] [--debounce-sec N] [--once]                      (continuous owner-scoped inbox; tracked background task)
 //   codex-worker retire --thread ID | retire --run RUN_ID [--owner SESSION_ID] [--reason TEXT]                  (retire an ended or unreachable tracked worker)
 //   codex-worker rules-push [--owner SESSION_ID | --all]                                  (check running workers' digest versions)
 //   codex-worker list   [--cwd DIR] [--search TEXT] [--limit N]
@@ -89,22 +89,24 @@ import { parseRouteArgs, routeFlag, rerouteWorker, REROUTE_EXIT, queueParkRelaun
 import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice, deferQueueChoice, settleQueueChoice, queueChoiceResult, linkQueueChoiceCutover, recoverQueueChoice, flushQueueChoiceEvents,
   queueSourceArgs, queueRouteContext, initialQueueSwitchDue, automaticQueueOption, queueOptionPlan, queueOptionDispatchable, queueChoiceSafety, QUEUE_NO_MOVEMENT_MIN } from './lib/queue-decision.mjs';
 import { readQueueCutover, readQueueCutoverTurn, stopQueueCutoverTurn, reconcileQueueCutovers } from './lib/queue-cutover.mjs';
+import { recordTerminalAttempt, recordCutoverTerminal } from './lib/attempt-reconciliation.mjs';
 import { queueHandoffDue,queueHasNotMoved,queueRemainingWait,queueRetryDelayMs } from './lib/queue-patience.mjs';
 import { queuePolicy, depletedLaunchWarning } from './lib/queue-stall-watch.mjs';
 import { sharedCliEnv, workerShellConfig, kitSuitePreamble, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, clearRequestBufferExceeded, recordRequestBufferSettlement, markOwnerInterrupt, ownerInterruptAt, recordTurnInterruptRequest, retirementHint, recordRetirementEvidence, claimWorkerHandoff, releaseWorkerHandoff, recordQueueHandoffRetry } from './lib/worker-launch.mjs';
 import { recordWorkerOutcome, reviewSeat, reviewInstructions } from './lib/worker-outcome.mjs';
+import { parseReviewVerdict } from './lib/review-contract.mjs';
 import { workerResultInstructions } from './lib/worker-result.mjs';
 import { quotaLimitMatch, quotaLimitRecord } from './lib/ttadk-quota-limit.mjs';
 import { availableTtadkModels, recordTtadkModelDenial, ttadkModelDenial } from './lib/ttadk-model-access.mjs';
 import { writeJson, replaceRegularFile, withLock } from './lib/shared-file.mjs';
-import { acquireQueueDispatch } from './lib/queue-dispatch.mjs';
+import { waitQueueDispatch, queueDispatchTaskDir } from './lib/queue-dispatch.mjs';
 import { settleLargeThread } from './lib/large-thread-settle.mjs';
 import { completedQueueItems } from './lib/queue-cutover.mjs';
 import { isIncoherentFinal } from './lib/worker-final-quality.mjs';
 import { completionKind } from './lib/worker-completion.mjs';
 import { claimTransportContinuation, markTransportContinuationStarting, saveTransportContinuation } from './lib/worker-launch.mjs';
 import { TRANSPORT_BACKOFF_MS, TRANSPORT_CONTINUE_MESSAGE, transportHealthBlock, transportQuotaBlock, transportSourceBlock, boundedTransportRead } from './lib/worker-transport-retry.mjs';
-import { sizeLimits, threadSize, freshThreadRoute } from './lib/worker-thread-size.mjs';
+import { sizeLimits, threadSize, freshThreadRoute, automaticHandoffBrief } from './lib/worker-thread-size.mjs';
 import { modelFamily, modelObservation, rolloutTurnModel } from './lib/worker-model.mjs';
 import { redactWorkerTurn, checkThreadIdle } from './lib/worker-redaction.mjs';
 import { captureMaskAudit, finishMaskAudit } from './lib/worker-mask-audit.mjs';
@@ -125,7 +127,7 @@ import { activePersonalProviderDenial, isUsageLimitExceeded, recordPersonalProvi
 import { readQuotaCache } from './lib/routing-observations.mjs';
 import { completionEvidence, classifyCompletion, completionLeases, continuationCommand, TRUNCATED_EXIT, isCompletedFinalItem } from './lib/worker-completion.mjs';
 import { appendWorkerAlert } from './lib/worker-events.mjs';
-import { disposeWorkerItem, readWorkerItems, workerItemLine } from './lib/worker-disposition.mjs';
+import { disposeWorkerItem, disposeWorkerTask, readWorkerItems, workerItemLine } from './lib/worker-disposition.mjs';
 import { reportInstruction } from './lib/worker-report.mjs';
 setEventObserver(requestBoardRefresh);
 // What a TRAE pause covers: one model family (route.mjs moves to the next family) or the whole account.
@@ -148,7 +150,7 @@ const commands = new Set(['hub', 'hub-reload', 'start', 'turn', 'wait', 'steer',
   'mine', 'watch', 'ack', 'dispose', 'retire', 'rules-push', 'list', 'quota', 'usage', 'reset-credits', 'reset-credit-use', 'accounts',
   'account-add', 'browser-setup', 'computer-use-setup', 'ttadk-setup', 'trae-setup', 'probe', 'note-failure',
   'proxy', 'search-proxy', 'browser-health','queue-choice']);
-const usage = `usage: codex-worker [--account NAME] <command> ...\ncommands: ${[...commands].join(' | ')}\nretire --thread ID | retire --run RUN_ID [--owner SESSION_ID] [--reason TEXT]; mine [--all]\ndispose <item-id> --owner <session-id> --as landed --sha <sha> | --as sent-back|cancelled|parked [--reason TEXT (required for parked)]\nBrowser start/turn: --browser-origins <comma list>; desktop: --computer-use-apps <bundle IDs>.\nClaude-in-Chrome: run node scripts/browser-identity.mjs serve --once on the target machine, give its URL/expected token in the brief, and prove the browser's machine in a new tab before task actions.\n`;
+const usage = `usage: codex-worker [--account NAME] <command> ...\ncommands: ${[...commands].join(' | ')}\nretire --thread ID | retire --run RUN_ID [--owner SESSION_ID] [--reason TEXT]; mine [--all]\ndispose <item-id> | --task NAME --project SLUG; use --owner <session-id> --as landed --sha <sha> | --as sent-back|cancelled|parked [--reason TEXT (required for parked)]\nBrowser start/turn: --browser-origins <comma list>; desktop: --computer-use-apps <bundle IDs>.\nClaude-in-Chrome: run node scripts/browser-identity.mjs serve --once on the target machine, give its URL/expected token in the brief, and prove the browser's machine in a new tab before task actions.\n`;
 // Help/usage errors must exit before tracker registration, account lookup, or hub access.
 if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') {
   process.stdout.write(usage + 'Oversized turns: --no-auto-handoff keeps the manual handoff; --force-large bypasses the size guard.\n');
@@ -171,7 +173,7 @@ const account = ai >= 0 ? argv.splice(ai, 2)[1] : ['note', 'ask'].includes(argv[
 // Parse and validate public launch identifiers before any tracker or hub access.
 const earlyOpts = {};
 for (let i = 1; i < argv.length; i++) if (argv[i].startsWith('--')) {
-  if (['--no-auto-continue', '--no-auto-handoff'].includes(argv[i])) { earlyOpts[argv[i].slice(2)] = true; continue; }
+  if (['--no-auto-continue', '--no-auto-handoff', '--once'].includes(argv[i])) { earlyOpts[argv[i].slice(2)] = true; continue; }
   const key = argv[i].slice(2);
   earlyOpts[key] = key === 'force-large' || key === 'needs-res' || key === 'background' || key === 'no-browser-preflight' || key === 'headless-playwright' || key === 'no-headless-playwright' || (key === 'require-model' && !['on', 'off'].includes(argv[i + 1]))
     || argv[i + 1] === undefined || argv[i + 1].startsWith('--') ? true : argv[++i];
@@ -305,7 +307,8 @@ try {
   earlyOpts.project ??= routeFlag(routeArgs, 'project') ?? seat.project ?? process.env.ORCHESTRATOR_PROJECT;
   tracker = ['start', 'turn', 'wait'].includes(argv[0]) ? lifecycle({ owner: earlyOpts.owner, followerCommand: account === 'cursor' ? 'cursor' : argv[0],
     project: earlyOpts.project ?? null, task: earlyOpts.task ?? earlyOpts.name ?? null,
-    name: earlyOpts.name ?? earlyOpts.thread ?? 'unnamed', thread: earlyOpts.thread ?? null,
+    name: earlyOpts.name ?? earlyOpts.thread ?? 'unnamed', thread: argv[0]==='turn' ? null : earlyOpts.thread ?? null,
+    pendingThread:argv[0]==='turn' ? earlyOpts.thread ?? null : null,
     account: account ?? 'main', model: earlyOpts.model ?? null, effort: earlyOpts.effort ?? null,
     mayRun: argv[0] === 'wait' && typeof earlyOpts.thread === 'string',
     outFile: typeof earlyOpts.out === 'string' ? path.resolve(earlyOpts.out) : null,
@@ -365,7 +368,7 @@ const recordOutcome = exit => {
       account: account ?? 'main', model: state.model, effort: state.effort, actualModel: state.actualModel,
       startedAt: followerStartedAt, command: argv[0], thread: state.thread, turn: outcomeTurn?.id ?? state.turn,
       exit, final: outcomeFinal, terminal: !!outcomeTurn, status: outcomeTurn?.status, error: outcomeTurn?.error,
-      cumulativeInput: outcomeInput, reportStatus: tracker.terminal()?.reportStatus, skip: outcomeSkip || state.signal });
+      cumulativeInput: outcomeInput, reportStatus: tracker.terminal()?.reportStatus, reportReview: tracker.terminal()?.reportReview, skip: outcomeSkip || state.signal });
   } catch (e) { process.stderr.write(`auto-outcome: NOT RECORDED: ${e.message}\n`); }
 };
 if (tracker) process.on('exit', recordOutcome);
@@ -406,7 +409,7 @@ for (let i = 0; i < rest.length; i++) {
   else if (rest[i] === '--force-large') opts['force-large'] = true;
   else if (rest[i] === '--needs-res') opts['needs-res'] = true;
   else if (rest[i] === '--background') opts.background = true;
-  else if (['--no-auto-continue', '--no-auto-handoff'].includes(rest[i])) opts[rest[i].slice(2)] = true;
+  else if (['--no-auto-continue', '--no-auto-handoff', '--once'].includes(rest[i])) opts[rest[i].slice(2)] = true;
   else if (rest[i] === '--require-model' && !['on', 'off'].includes(rest[i + 1])) opts['require-model'] = true;
   else if (rest[i].startsWith('--')) opts[rest[i].slice(2)] = rest[i + 1]?.startsWith('--') || rest[i + 1] === undefined ? true : rest[++i];
   else pos.push(rest[i]);
@@ -466,21 +469,24 @@ const originalBrief = args => {
 };
 const largeThreadHandoff = async (thread, { turn, workStarted, allow = true, beforeRoute } = {}) => {
   const args = parseRouteArgs(opts['route-args']);
-  if (!allow || cmd !== 'turn' || !text || !args || opts['no-auto-handoff'] || opts.background || routeFlag(args, 'background')
+  if (!allow || !['start','turn','wait'].includes(cmd) || !args || opts['no-auto-handoff'] || opts['no-auto-continue'] || opts.background || routeFlag(args, 'background')
     || (opts.role ?? 'primary') !== 'primary' || routeFlag(args, 'signing')) return 9;
   const depth = Number(opts['auto-reroute-depth'] ?? routeFlag(args, 'auto-reroute-depth') ?? 0);
   if (!Number.isInteger(depth) || depth < 0) die('--auto-reroute-depth takes a whole number >= 0');
   const source = account ?? 'main';
-  const brief = originalBrief(args);
+  let brief = originalBrief(args);
   await beforeRoute?.();
   const from = { vendor: 'codex', account: source, model: (opts.model ?? '').toLowerCase(), effort: opts.effort ?? null,
     threadId: thread, turnId: turn ?? null, workStarted: workStarted ?? true };
-  return rerouteWorker({ args, depth, from, reason: 'thread-too-large', prompt: text,
+  const prompt=text || (brief ? 'Read '+brief+' and follow it.' : 'Continue the original task.');
+  brief=await automaticHandoffBrief({taskDir:queueDispatchTaskDir({taskDir:opts['task-dir']??routeFlag(args,'task-dir'),cwd:opts.cwd,name:opts.name}),
+    cwd:opts.cwd,brief,out:opts.out,reportFile:opts['report-file'],name:opts.name,from,reason:'thread-too-large',prompt});
+  return rerouteWorker({ args, depth, from, reason: 'thread-too-large', prompt,
     opts: { ...opts, brief, name: opts.name ?? routeFlag(args, 'name'), owner: tracker?.sessionId ?? opts.owner },
     claim: () => claimWorkerHandoff(source, thread, null, opts),
     onHandoff: successor => {
       outcomeSkip = true;
-      tracker?.result('re-routed', { ...successor, reason:'thread-too-large', phase:'thread-size', finalLine: 'thread-too-large, successor thread=' + successor.successorThread });
+      tracker?.result('re-routed', { thread, ...successor, handoffBrief:brief, reason:'thread-too-large', phase:'thread-size', finalLine: 'thread-too-large, successor thread=' + successor.successorThread });
       tracker?.end(0);
     } });
 };
@@ -598,9 +604,15 @@ if (cmd === 'rules-push') {
       };
       signal(child, true, 'SIGTERM'); signal(target, false, 'SIGTERM');
       await Promise.all([waitGone(target, 750), waitGone(child, 750)]);
-      signal(child, true, 'SIGKILL'); signal(target, false, 'SIGKILL');
-      const gone = await Promise.all([waitGone(target, 1000), waitGone(child, 1000)]);
-      if (gone.includes(false)) die('retire refused: tracked process did not exit after bounded cleanup');
+      signal(child, true, 'SIGKILL');
+      // The child's exit wakes the follower to write its terminal event. Give
+      // it time to finish that transaction before escalating against it too.
+      const [followerGone, childGone] = await Promise.all([waitGone(target, 1000), waitGone(child, 1000)]);
+      if (!childGone) die('retire refused: tracked child did not exit after bounded cleanup');
+      if (!followerGone) {
+        signal(target, false, 'SIGKILL');
+        if (!await waitGone(target, 1000)) die('retire refused: tracked follower did not exit after bounded cleanup');
+      }
       const latest = [...workerRunStates(readEvents()).values()].map(state => state.row)
         .find(current => current.owner === owner && current.account === row.account && current.runId === row.runId);
       if ((latest ?? row).event !== 'retired') retireWorker(latest ?? row, opts.reason ?? 'finished exec follower terminated');
@@ -620,8 +632,10 @@ if (cmd === 'rules-push') {
   try { owner = resolveOwner(opts.owner); } catch (e) { die(e.message, e.exitCode ?? 2); }
   if (!validOwner(owner)) die(`${cmd} needs --owner <session-id> (or ORCHESTRATOR_OWNER)`);
   if (cmd === 'dispose') {
-    if (pos.length !== 1) usageError('dispose needs one item id; find it with codex-worker mine');
-    try { console.log(JSON.stringify(disposeWorkerItem(owner, pos[0], opts))); }
+    const bulk = opts.task !== undefined;
+    if (bulk ? pos.length || !opts.project : pos.length !== 1 || opts.project)
+      usageError('dispose needs one item id or --task NAME --project SLUG; find IDs with codex-worker mine');
+    try { console.log(JSON.stringify(bulk ? disposeWorkerTask(opts.project, opts.task, opts, { owner }) : disposeWorkerItem(owner, pos[0], opts))); }
     catch (error) { die(error.message); }
     process.exit(0);
   }
@@ -637,7 +651,7 @@ if (cmd === 'rules-push') {
         for (const line of lines) console.log(line);
       } catch { console.error('NOT DELIVERED worker rules (digest or tracking state unavailable)'); }
     };
-    try { process.exit(await watch(owner, undefined, { debounceSec, rulesPoll, cutoverPoll:async()=>{
+    try { process.exit(await watch(owner, undefined, { debounceSec, once:opts.once===true, rulesPoll, cutoverPoll:async()=>{
       await reconcileQueueCutovers(owner);
       flushQueueChoiceEvents(owner);
     } })); } catch (e) { die(e.message, 1); }
@@ -726,7 +740,7 @@ const projectWorkerInstructions = (digest) => [workerInstructions(digest, {
   project: opts.project ?? (ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'project')) ?? routedMetadata?.project,
 }), workerResultInstructions, kitSuitePreamble, reportHowTo].filter(Boolean).join('\n');
 const auditStart = (model=opts.model,sandbox=opts.sandbox,continued) => {
-  try {return auditLaunch({ name: opts.name??continued?.name, continuation:continued?.thread, project:opts.project??(ROUTE_ARGS&&routeFlag(ROUTE_ARGS,'project'))??undefined,
+  try {return auditLaunch({ name: opts.name??continued?.name, continuation:continued?.thread, reviewTransportRetry: continued?.transportRetry, project:opts.project??(ROUTE_ARGS&&routeFlag(ROUTE_ARGS,'project'))??undefined,
     account:account??'main',model,effort:opts.effort,sandbox,userOK:opts['user-ok'],role:opts.role,seat:routedMetadata,
     cwd:opts.cwd,taskDir:opts['task-dir'],routeArgs:ROUTE_ARGS,owner:opts.owner});}
   catch(e) {die(e.message,e.exitCode??1);}
@@ -791,13 +805,19 @@ let outBaseline;
 const outputStat = () => { try { const s = fs.lstatSync(path.resolve(opts.out)); return [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join(':'); } catch { return null; } };
 const markOutputStart = () => { if (opts.out) outBaseline = outputStat(); };
 const launchDecision = cmd === 'start' && account !== 'cursor' ? auditStart() : null;
-const claimTaskDispatch = (args,category=args?.[0]) => {
+const claimTaskDispatch = async (args,category=args?.[0]) => {
   let inherited;try { inherited=queueCutoverIdentity?.dispatchReceipt
     ??JSON.parse(process.env.WORKER_TASK_DISPATCH??'null'); } catch {}
-  const dispatch=acquireQueueDispatch({owner:opts.owner??tracker?.metadata().owner,project:opts.project??routeFlag(args??[],'project'),
+  const dispatch=await waitQueueDispatch({owner:opts.owner??tracker?.metadata().owner,project:opts.project??routeFlag(args??[],'project'),
     taskDir:opts['task-dir']??routeFlag(args??[],'task-dir'),cwd:opts.cwd,name:opts.name,
-    role:opts.role,category:category??args?.[0]},{inherited});
-  if(!dispatch)throw Error('task dispatch is already claimed; reconcile the existing cutover before a manual relaunch');
+    role:opts.role,category:category??args?.[0]},{inherited,print:line=>{
+      // A queued resume is a waiting process, not another follower of the live
+      // source turn. Keep interrupt/mine attached to the predecessor until exit.
+      if(line.startsWith('task dispatch is already claimed;'))tracker?.update({thread:null,
+        pendingThread:opts.thread??null,phase:'task-dispatch-wait'});
+      console.log(line);
+    }});
+  tracker?.update({thread:opts.thread??null,pendingThread:null,phase:'setup'});
   opts.queueDispatchReceipt=dispatch.receipt;
   process.env.WORKER_TASK_DISPATCH=JSON.stringify(dispatch.receipt);
   return dispatch;
@@ -846,14 +866,14 @@ if (account === 'cursor' && cmd !== 'note-failure') {
   auditStart(opts.model, opts.sandbox, previous ? { thread: opts.thread, name: previous.defaults.name } : undefined);
   const runId = tracker.metadata().runId;
   let claim, result;
+  try { process.once('exit',(await claimTaskDispatch(ROUTE_ARGS,category)).release); }
+  catch(error) { die(error.message,error.exitCode??7); }
   try {
     claim = claimCursor(profile, runId, opts.thread, [opts.log, opts.out]);
   } catch (error) {
     tracker.set({ settled: true });
     die(`Cursor admission unavailable: ${error.message}\nWORKER-RESULT: blocked-environment`, 1);
   }
-  try { process.once('exit',claimTaskDispatch(ROUTE_ARGS,category).release); }
-  catch(error) { claim.finish(false);die(error.message,7); }
   const paths = [opts.log, opts.out];
   const maskAudit = captureMaskAudit({ cwd: opts.cwd, paths, taskDirectory: path.dirname(opts.log) });
   try {
@@ -907,6 +927,7 @@ if (account === 'cursor' && cmd !== 'note-failure') {
   outcomeTurn = { id: runId, status: result.status, error: result.exit ? result.failure : null };
   tracker.result(result.status === 'completed' ? 'finished' : result.status, {
     settled: result.cleanupConfirmed, mayRun: !result.cleanupConfirmed, finalLine: result.final.split('\n')[0],
+    ...(result.status === 'completed' && reviewSeat({ category, role: opts.role, name: opts.name }) ? { reportReview: parseReviewVerdict(result.final) } : {}),
   });
   tracker.end(result.exit);
   recordOutcome(result.exit);
@@ -1540,6 +1561,14 @@ if (cmd === 'hub') {
   die(`hub did not become ready; see ${logPath}`, 1);
 }
 
+// Queue before opening the hub or starting the setup deadline. A predecessor
+// may still own this task; waiting must not submit a second turn or time out setup.
+let taskDispatch;
+if(['start','turn'].includes(cmd)) {
+  try {taskDispatch=await claimTaskDispatch(ROUTE_ARGS,routedMetadata?.category);}
+  catch(error){die(error.message,error.exitCode??2);}
+  process.once('exit',taskDispatch.release);
+}
 const ws = new WebSocket(hub);
 // Under heavy host load a healthy hub can take well over 5 s to answer a list (VAK W1201, load5 ~30): wait longer and say
 // whether the socket connected, so "slow" is not reported as "down".
@@ -1552,12 +1581,11 @@ const pending = new Map();
 const handlers = [];
 const browserStartup = mcpStartupMonitor();
 const cleanups = new Set();
-let taskDispatch;
 const ensureTaskDispatch = () => {
   if(taskDispatch)return;
-  taskDispatch=claimTaskDispatch(ROUTE_ARGS,routedMetadata?.category);
-  cleanups.add(taskDispatch.release);
+  throw Error('task dispatch was not acquired before hub setup');
 };
+if(taskDispatch)cleanups.add(taskDispatch.release);
 let exitCode = null;
 let activeTurn = null, attemptThreadId = null, workStarted = false, hopProgressRecorded = false, preserveQueueNotice = false;
 let streamCompletion = null;
@@ -1819,8 +1847,13 @@ const autoReroute = async (reason, queue = {}, policy = false, selection = null)
   try {
     const args = selection?.sourceArgs ?? ROUTE_ARGS;
     const companyDenial = ['ttadk-quota-exhausted', 'ttadk-model-expired'].includes(reason);
-    const brief = companyDenial ? originalBrief(args) : opts.brief;
+    let brief = companyDenial ? originalBrief(args) : opts.brief;
     const prompt = text || (brief ? 'Read ' + brief + ' and follow it.' : '');
+    if(reason==='ttadk-quota-exhausted')brief=await automaticHandoffBrief({
+      taskDir:queueDispatchTaskDir({taskDir:opts['task-dir']??routeFlag(args,'task-dir'),cwd:opts.cwd,name:opts.name}),
+      cwd:opts.cwd,brief,out:opts.out,reportFile:opts['report-file'],name:opts.name,from,reason,prompt});
+    if(reason==='ttadk-quota-exhausted')tracker?.set({handoffBrief:brief,
+      finalLine:`Automatic continuation after TTADK quota exhaustion; handoff brief: ${brief}. Successor uses the same task directory and workspace.`});
     const code = await rerouteWorker({ args, depth: REROUTE_DEPTH, from, sourceKind: PROF?.kind, reason, prompt,
       claim: (companyDenial || reason === MODEL_NOT_FOUND) && from.threadId
         ? () => claimWorkerHandoff(from.account, from.threadId, from.turnId, opts, reason) : undefined,
@@ -2139,6 +2172,8 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
     return;
   }
   recordModelEvidence(threadId, turn.id, completionKind(turn));
+  if(queueCutoverIdentity)recordCutoverTerminal(readQueueCutover(queueCutoverIdentity.owner,queueCutoverIdentity.id),
+    {account:account??'main',thread:threadId,turn:turn.id},turn.status);
   if (rejectedModel) console.error(`review-model-rejected: requested ${REQUESTED_MODEL ?? 'default'}, actual ${actualModel ?? 'unknown'}, delegated ${delegatedModels.map((row) => row.model).join(', ') || 'none'}`);
   console.log(`turn ${turn.status}${turn.error ? ' error=' + JSON.stringify(turn.error) : ''}`);
   const errorText = JSON.stringify(turn.error ?? '');
@@ -2210,7 +2245,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
   outcomeTurn = turn; outcomeFinal = final ?? '';
   printFinal(final);
   await redactEndedTurn(threadId);
-  if ((personalDenied || ttadkLimit || deniedModel) && ROUTE_ARGS && !BACKGROUND && !rejectedModel && !policyBlock) {
+  if ((personalDenied || ttadkLimit || deniedModel) && ROUTE_ARGS && !BACKGROUND && !opts['no-auto-continue'] && !rejectedModel && !policyBlock) {
     const current = await boundedTransportRead(() => call('thread/read', { threadId, includeTurns: true })).catch(() => null);
     if (current && !transportSourceBlock({ result: current, threadId, sourceTurn: turn.id })) {
       recordOutcome(1);
@@ -2259,7 +2294,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
       }
       if (!block) {
         const model = opts.model ?? actualModel;
-        auditStart(model,opts.sandbox,{thread:threadId,name:opts.name});
+        auditStart(model,opts.sandbox,{thread:threadId,name:opts.name,transportRetry:true});
         activeTurn = null; workStarted = false; workStartedAt = null; runningCommands.clear(); quietNoted = false;
         actualModel = actualModelSource = actualModelProvider = null; delegatedModels.length = 0;
         outcomeTurn = null; outcomeFinal = ''; outcomeInput = undefined; redactionPromise = null; done = false;
@@ -2310,6 +2345,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
   tracker?.result(ownerInterrupted ? 'owner-interrupted' : truncated ? 'truncated' : uncertain ? 'observed' : rejectedModel ? 'failed' : /^(?:\S+\s+)?(?:BLOCKED|QUESTION)\b/.test(final?.trim() ?? '') ? 'needs-user'
     : turn.status === 'completed' ? 'finished' : 'failed', { thread: threadId, turn: turn.id, status: turn.status, mayRun: false,
       ...(ownerInterrupted ? { interruptedAt } : {}),
+      ...(turn.status === 'completed' && reviewHowTo ? { reportReview: parseReviewVerdict(final) } : {}),
       ...(truncated ? { mayRun: !!observation.unconfirmed, settled: !observation.unconfirmed, leases: truncated.leases, continuation } : {}),
       reason: completion ? completion.reasons.join('; ') : rejectedModel ? 'review model rejected' : turn.status === 'completed' ? null : JSON.stringify(turn.error ?? turn.status),
       finalLine: [maskPasswordStyleValues(final?.split('\n').find((line) => line.trim()) ?? '').text,
@@ -2431,8 +2467,10 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     do {
       after=await readSourceTurn().catch(()=>null);
       const ended=deferredCompletion?.turn ?? after;
-      if (ended?.status==='interrupted' || ended?.status==='cancelled') return {turn:ended,
-        result:midTurn?'confirmed-interrupted':Array.isArray(ended.items)&&!turnHasWork(ended)&&!started()?'confirmed-interrupted-no-work':'interrupted-work-unconfirmed'};
+      if (ended?.status==='interrupted' || ended?.status==='cancelled') {
+        recordTerminalAttempt({account:account??'main',thread:threadId,turn:turnId},ended.status);
+        return {turn:ended,result:midTurn?'confirmed-interrupted':Array.isArray(ended.items)&&!turnHasWork(ended)&&!started()?'confirmed-interrupted-no-work':'interrupted-work-unconfirmed'};
+      }
       if (ended?.status==='failed') return {turn:ended,result:turnHasWork(ended)?'confirmed-failed':'confirmed-failed-no-work'};
       if (ended?.status==='completed') return {turn:ended};
       if (performance.now()<deadline) await new Promise(resolve=>setTimeout(resolve,200));
@@ -2541,8 +2579,14 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         const current=await readSourceTurn();
         const error=reconcile(current);
         if(error || itemRevision!==startRevision || busy(current)) throw Error(error??'source became active before interruption');
-        if (option.type==='switch' && !queueOptionDispatchable(queueOptionPlan(queueRouteContext(ownerRow,ownerLaunch),ownerRow,withQueueDrain(currentQueue(),Date.now()),option.candidateId,state.noticeId,state.choice.userOK,requireFloor)))
-          throw Object.assign(Error('selected option now requires approval or is unavailable; original queue retained'),{exitCode:8});
+        if (option.type === 'switch') {
+          const at = Date.now(), liveContext = queueRouteContext(ownerRow, ownerLaunch, at);
+          const liveQueue = withQueueDrain(currentQueue(), at);
+          if (automatic && option.lowPriorityImprovementRequired && automaticQueueOption(ownerRow, liveQueue, ownerLaunch, liveContext, state.noticeId, queuePolicy(at))?.id !== option.id)
+            throw Error('automatic replacement no longer improves on the live queue; original queue retained');
+          if (!queueOptionDispatchable(queueOptionPlan(liveContext, ownerRow, liveQueue, option.candidateId, state.noticeId, state.choice.userOK, requireFloor)))
+            throw Object.assign(Error('selected option now requires approval or is unavailable; original queue retained'),{exitCode:8});
+        }
         checkSuccessor.assertCurrent?.();
         const after=await interruptSource({midTurn,hasSuccessor:option.type==='switch'&&!midTurn,
           onSent:()=>{markInterrupting();cancelSent=true;},started:()=>itemRevision!==startRevision||!midTurn&&workStarted});
@@ -2694,7 +2738,9 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       // option via the legacy generic reroute.
       if (!STRONG_QUEUE || noticeCheck || ownerRow.owner && policy.queueAutoChoiceAfterNotices>0) return false;
     }
-    if(workStarted||BACKGROUND||PATIENCE_MIN==null||!ROUTE_ARGS||t<legacyRetryAt)return false;
+    // A scarce low-priority launch keeps its place unless the checked owner
+    // protocol finds a measurably better successor. The legacy path can't prove that.
+    if(opts.queueAlternative?.scarceLowPriority || workStarted||BACKGROUND||PATIENCE_MIN==null||!ROUTE_ARGS||t<legacyRetryAt)return false;
     // A saved strong launch can carry the patience hint from an older policy.
     const patienceMin = STRONG_QUEUE ? QUEUE_NO_WORK_DEADLINE_MIN : PATIENCE_MIN;
     const deadlineMin = STRONG_QUEUE ? patienceMin : Math.min(patienceMin, QUEUE_ALT_START_MIN ?? Infinity);
@@ -3117,6 +3163,19 @@ try {
     if (!validWorkerIdentifier(turnId)) die('interrupt requires a valid public turn ID');
     markOwnerInterrupt(account ?? 'main', opts.thread, turnId);
     await call('turn/interrupt', { threadId: opts.thread, turnId });
+    let stopped;
+    const deadline=performance.now()+4000;
+    do {
+      // Persisted history can lag a resumed turn. Use the same exact-turn
+      // tracker/hub reconciliation as status, steer and currentTurn.
+      const observed=await turnState(opts.thread);
+      stopped=observed.turn?.id===turnId ? observed.turn : observed.turns.find(t=>t.id===turnId);
+      if(['interrupted','cancelled','failed','completed'].includes(stopped?.status))break;
+      if(performance.now()<deadline)await new Promise(resolve=>setTimeout(resolve,200));
+    }while(performance.now()<deadline);
+    if(!['interrupted','cancelled','failed','completed'].includes(stopped?.status))
+      die(`interrupt sent for turn ${turnId}; terminal readback unconfirmed; attempt remains live`,3);
+    recordTerminalAttempt({account:account??'main',thread:opts.thread,turn:turnId},stopped.status);
     console.log(`interrupted turn ${turnId}`); finish(0);
   } else if (cmd === 'status') {
     if (!opts.thread) die('status needs --thread');

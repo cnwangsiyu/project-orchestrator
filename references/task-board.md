@@ -154,7 +154,12 @@ prompts for independent ready tasks, missing board fields and due user cards. Co
 these results before attempting delivery; an inbox acknowledgement or ordinary board edit does
 not clear them. Use `codex-worker mine --owner <session-id>` to find each item id, then record
 its outcome with `codex-worker dispose <item-id> --owner <session-id> --as landed --sha <sha>`
-or `--as sent-back|cancelled|parked` (include `--reason` for parked). Project resolution
+or `--as sent-back|cancelled|parked` (include `--reason` for parked). Abbreviated commit IDs
+resolve in the current checkout; pass a full SHA outside the commit's repository. To apply
+one decision to all of one owner's pending items for a task, replace the item ID with
+`--task NAME --project SLUG`. Successful kit landings close pending items for that project and
+task at the published commit. Answered asks and proven replacements close automatically;
+parallel results are not treated as replacements on task name alone. Project resolution
 uses explicit hook project/session metadata or `ORCHESTRATOR_PROJECT`, an exact project title or
 board directory match, or the owner's saved worker launches. A session without a project
 association can set `ORCHESTRATOR_PROJECT` in its own launch metadata or environment.
@@ -215,3 +220,19 @@ text or approval fingerprints. Leave the links and alias in place for historical
 worker launch receipts. The owning session updates its own `ORCHESTRATOR_PROJECT` separately.
 Re-run the same apply after an interruption; `--rollback` uses the journal and backups and
 refuses to overwrite files changed since migration. Rollback of the move retains the alias.
+
+## Ready transition evidence
+
+Board writes and refreshes record `readyObserved`, `readySince`, and the latest 32
+`readyTransitions` per task. Worker activity, typed blockers and unresolved dependencies
+remove readiness; a later ready transition starts a new clock. Notes do not reset it.
+Older boards begin the clock on their next observed write/refresh; unknown past ready time
+is not inferred from `updatedAt`. Continuation counts include ready task ages.
+
+Use `board.mjs set TASK --project PROJECT --ready-pool devbox-cn` (or
+`devbox-cn-light`, `mini2`, `local`, `local-light`, `local-build`) for compatible compute work.
+Continuation checks poll every five minutes; normal reminders keep their 25-minute cooldown.
+A task ready over 10 minutes with a nonstale capacity block at most five minutes old can
+receive an earlier reminder, within the two-per-hour bound. Unknown capacity or a task
+without a declared pool cannot support the free-capacity claim. Executors still perform
+claim admission. Device and user blockers remain on their own path.

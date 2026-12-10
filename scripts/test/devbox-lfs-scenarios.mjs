@@ -60,11 +60,58 @@ async function delivered(transfer) {
   if (transfer.extra) execFileSync('tar', ['-xf', transfer.extra, '-C', remote]);
   return remote;
 }
+async function concurrentSnapshots() {
+  const repo = path.join(temp, 'parallel-source'), module = path.join(temp, 'large-module');
+  for (const dir of [repo, module]) { fs.mkdirSync(dir); git(dir, 'init', '-q'); }
+  for (let i = 0; i < 4096; i++) fs.writeFileSync(path.join(module, `file-${i}.txt`), `fixture ${i}\n`);
+  git(module, 'add', '.'); git(module, 'commit', '-qm', 'large tracked tree');
+  git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', module, 'engine');
+  fs.writeFileSync(path.join(repo, 'source.txt'), 'initial\n');
+  git(repo, 'add', 'source.txt'); git(repo, 'commit', '-qm', 'parent fixture');
+  const worktrees = Array.from({ length: 12 }, (_, i) => {
+    const dir = path.join(temp, `parallel-${i}`);
+    git(repo, 'worktree', 'add', '-q', '--detach', dir, 'HEAD');
+    git(dir, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '-q');
+    fs.writeFileSync(path.join(dir, 'engine', 'file-42.txt'), 'unshipped edit\n');
+    if (i % 3 === 1) fs.writeFileSync(path.join(dir, 'source.txt'), 'tracked edit\n');
+    if (i % 3 === 2) fs.writeFileSync(path.join(dir, 'extra.txt'), 'untracked edit\n');
+    return fs.realpathSync(dir);
+  });
+  const trace = path.resolve(temp, 'snapshot-trace.jsonl');
+  const previous = process.env.GIT_TRACE2_EVENT;
+  process.env.GIT_TRACE2_EVENT = trace;
+  let results;
+  try {
+    results = await Promise.all(worktrees.map(dir => take(dir)));
+  } finally {
+    if (previous === undefined) delete process.env.GIT_TRACE2_EVENT;
+    else process.env.GIT_TRACE2_EVENT = previous;
+  }
+  const exact = await take(worktrees[0], 'HEAD');
+  for (const [i, result] of results.entries()) {
+    assert.equal(result.commit, exact.commit);
+    assert.equal(result.mode, i % 3 === 0 ? exact.mode : 'worktree');
+    assert.equal(Boolean(result.patchFile), i % 3 === 1);
+    assert.equal(Boolean(result.extra), i % 3 === 2);
+    if (result.patchFile) assert.match(fs.readFileSync(result.patchFile, 'utf8'), /\+tracked edit/);
+  }
+  const events = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(events.filter(e => e.event === 'start' && e.argv.includes('--binary')).length, 4,
+    'only snapshots with tracked edits invoke binary diff');
+  assert.ok(!events.some(e => e.event === 'child_start' && e.argv?.includes('status')),
+    'neither change detection, source scans nor patch generation runs submodule status');
+  console.log('PASS 12 concurrent clean/dirty worktree snapshots skip submodule scans and clean worktrees use HEAD');
+}
+
 try {
+  await concurrentSnapshots();
   const repo = fixture('hydrated');
   const config = fs.readFileSync(path.join(repo, '.git/config'));
   const index = fs.readFileSync(path.join(repo, '.git/index'));
   assert.equal(git(repo, 'diff', '--binary', 'HEAD'), '', 'baseline clean filter hides hydrated bytes');
+  const hydratedOnly = await take(repo);
+  assert.equal(hydratedOnly.mode, 'worktree');
+  assert.ok(hydratedOnly.patchFile, 'hydrated bytes are a transferable change even on a Git-clean worktree');
   fs.writeFileSync(path.join(repo, 'normal.txt'), 'edited\n');
   fs.writeFileSync(path.join(repo, 'new image.bin'), payload);
   const transfer = await take(repo);

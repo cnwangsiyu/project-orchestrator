@@ -1,5 +1,5 @@
 import { assessCandidates } from './assessment.mjs';
-import { normalCompanyOrder } from './company-service.mjs';
+import { queueQuotaDenial } from './company-service.mjs';
 import { evaluateCandidate, pReviewerSet } from './filters.mjs';
 import { enumerateCandidates, candidateParts } from './candidates.mjs';
 import { company, result, stable } from './common.mjs';
@@ -44,9 +44,8 @@ export function validatePlan(plan, snapshot, { proposed = null } = {}) {
       ...(seat === plan.primary ? { proposed } : {}) };
     let predicates = validateSeat(seat.task, snapshot, seat.candidate, qualification);
     const failures = predicates.filter(p => !p.ok);
-    if (failures.length && normalCompanyOrder(seat.task) && candidateParts(snapshot, seat.candidate).account.kind === 'trae'
-      && failures.every(p => p.ruleId === 'pAvailable' && ['QUOTA_HEADROOM', 'DAY_QUOTA_EXHAUSTED'].includes(p.reason?.code)
-        || p.ruleId === 'pTierFloor' && p.reason?.code === 'NORMAL_ASTRA_PRIORITY_REQUIRED')) {
+    if (failures.length && candidateParts(snapshot, seat.candidate).account.kind === 'trae' && failures.every(queueQuotaDenial)) {
+      // Recompute queue admission from the snapshot; don't trust a claimed scarcity flag on the plan.
       const assessed = assessCandidates(seat.task, snapshot, context);
       predicates = validateSeat(seat.task, snapshot, seat.candidate, { ...qualification,
         ...assessed.qualification, ...(seat === plan.primary ? { proposed } : {}) });

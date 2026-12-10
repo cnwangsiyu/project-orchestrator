@@ -198,7 +198,7 @@ try {
   const status = run('quota.mjs', ['--running']);
   assert.equal(status.status, 0, status.stderr);
   assert.match(status.stdout, /QUEUE-STALLED 13 min @244/);
-  const watcher = run('codex-worker.mjs', ['watch', '--owner', owner, '--debounce-sec', '0']);
+  const watcher = run('codex-worker.mjs', ['watch', '--once', '--owner', owner, '--debounce-sec', '0']);
   assert.equal(watcher.status, 0, watcher.stderr);
   assert.match(watcher.stdout, /^\[queue-stalled\].*notes \[queue-stalled\].*likely final report only — let it finish; do not interrupt/m);
   assert.ok(watcher.stdout.includes('likely final report only — let it finish; do not interrupt'));
@@ -224,7 +224,7 @@ try {
   assert.equal(repeat.noticeCount,2);assert.equal(repeat.wake,false);
   let stopped=false;
   const watcherRun=watch(coalesce.owner,async rows=>{printed.push(...rows);}, {
-    debounceSec:0,queueMonitor:{poll:async()=>[],retainProgress:()=>[]},quotaPoll:async()=>{},
+    debounceSec:0,once:true,queueMonitor:{poll:async()=>[],retainProgress:()=>[]},quotaPoll:async()=>{},
   }).then(()=>{stopped=true;});
   await new Promise(resolve=>setTimeout(resolve,350));
   const stoppedOnRepeat=stopped;
@@ -246,7 +246,7 @@ try {
   fs.mkdirSync(dir, { recursive: true });
   const metadata = { ...poolWait, started_at: Date.now() / 1000 - 601, heartbeat: Date.now() / 1000 };
   fs.writeFileSync(path.join(dir, 'info'), Object.entries(metadata).map(([key, value]) => key + '\t' + value + '\n').join(''));
-  const poolWatcher = run('codex-worker.mjs', ['watch', '--owner', owner, '--debounce-sec', '0']);
+  const poolWatcher = run('codex-worker.mjs', ['watch', '--once', '--owner', owner, '--debounce-sec', '0']);
   assert.equal(poolWatcher.status, 0, poolWatcher.stderr);
   assert.match(poolWatcher.stdout, /notes \[pool-stalled\].*fixture-s1 \(fixture\/queue-probe\).*fixture binding.*192\.0\.2\.2,192\.0\.2\.3/);
   assert.deepEqual(await poolMonitor()([row], [], now + min), [], 'persisted waiter episode suppresses repeat notifications');

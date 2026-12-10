@@ -18,7 +18,7 @@ const scripts = fileURLToPath(new URL('../', import.meta.url));
 const owner = '9850afbb-abcd-4aaa-8bbb-000000000001', other = '11111111-abcd-4aaa-8bbb-000000000001';
 const v1 = '2030-01-01.1', v2 = '2030-01-01.2';
 const clock = path.join(root, 'clock.mjs');
-fs.writeFileSync(clock, 'const timer = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...args) => timer(f, ms === 220 ? 5000 : ms === 20 ? 1000 : ms, ...args);');
+fs.writeFileSync(clock, 'process.env.HOOK_DEADLINE_MS = "5000"; const timer = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...args) => timer(f, ms === 20 ? 1000 : ms, ...args);');
 let dir, env;
 function setup(name, title = 'Fixture 主对话') {
   dir = path.join(root, name); fs.mkdirSync(dir);

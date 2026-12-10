@@ -58,6 +58,15 @@ const start = async f => {
     child.on('close', code => { children.delete(child); resolve({ code, stdout, stderr }); });
   });
   await until(() => rows(f.events).some(row => row.event === 'running' && row.turn === 'resumed-turn'), 'resumed follower');
+  // The running event precedes publication of its public context. Wait for
+  // both before the fixture compacts events or edits that context.
+  await until(() => {
+    try {
+      const context = JSON.parse(fs.readFileSync(path.join(f.dir, 'worker-context/fixture/existing-thread.json'), 'utf8'));
+      const running = rows(f.events).findLast(row => row.event === 'running' && row.turn === 'resumed-turn');
+      return context.turn === running.turn && context.runId === running.runId;
+    } catch { return false; }
+  }, 'resumed public context');
   return { child, done };
 };
 const status = f => {
@@ -133,6 +142,10 @@ try {
   const interrupted = fixture('interrupt'), interruptedFollower = await start(interrupted);
   const stop = cli(interrupted, 'interrupt'); assert.equal(stop.status, 0, stop.stderr);
   assert.equal(rows(interrupted.rpc).findLast(row => row.method === 'turn/interrupt').params.turnId, 'resumed-turn');
+  assert.deepEqual(JSON.parse(fs.readFileSync(interrupted.state,'utf8')).persisted.map(turn=>turn.id),['old-turn'],
+    'interrupt confirms the resumed follower even while persisted history still contains only the old turn');
+  const calls=rows(interrupted.rpc),sent=calls.findLastIndex(row=>row.method==='turn/interrupt');
+  assert.ok(calls.slice(sent+1).some(row=>row.method==='thread/read'),'interrupt reconciles terminal readback after sending the request');
   assert.equal((await interruptedFollower.done).code, 1);
   assert.equal(status(interrupted).last.status, 'interrupted');
   assert.ok(!cli(interrupted, 'mine').stdout.includes('resumed-worker\trunning'));

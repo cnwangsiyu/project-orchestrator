@@ -22,11 +22,14 @@ try {
   const out = path.join(tmp, 'plists');
   execFileSync(process.execPath, [path.join(root, 'render-hub-launchd.mjs'), '--out', out, '--home', tmp,
     '--node', process.execPath, '--skill', path.dirname(root)], { env: { ...process.env, HOME: tmp }, encoding: 'utf8' });
+  const expectedPlistPath = [...new Set([path.dirname(process.execPath), '/opt/homebrew/bin', '/opt/homebrew/sbin',
+    '/usr/local/bin', '/usr/bin', '/bin', path.join(tmp, '.local/bin')])].join(':');
   for (const account of ['ttadk', 'trae', 'main', 'b']) {
     const file = path.join(out, `dev.project-orchestrator.hub.${account}.plist`);
     const text = fs.readFileSync(file, 'utf8');
     assert.ok(text.includes('<key>KeepAlive</key><true/>'));
     assert.ok(text.includes(`<string>--account</string><string>${account}</string><string>hub</string><string>--foreground</string>`));
+    assert.ok(text.includes(`<key>PATH</key><string>${expectedPlistPath}</string>`));
     assert.ok(!/__[A-Z_]+__/.test(text));
     if (process.platform === 'darwin') execFileSync('plutil', ['-lint', file]);
   }
@@ -44,12 +47,17 @@ try {
   const altFile = path.join(registeredOut, 'dev.project-orchestrator.hub.alt.plist');
   const altText = fs.readFileSync(altFile, 'utf8');
   assert.ok(altText.includes('<string>--account</string><string>alt</string>'));
+  assert.ok(altText.includes(`<key>PATH</key><string>${expectedPlistPath}</string>`));
   assert.ok(altText.includes('hub.alt</string>')); assert.ok(altText.includes('/alt.err.log'));
   assert.ok(!/hub\.main|<string>main<\/string>|\/main\./.test(altText));
   if (process.platform === 'darwin') execFileSync('plutil', ['-lint', altFile]);
   const explicitOut = path.join(tmp, 'explicit-plists');
   render(explicitOut, ['--accounts', 'b,alt,b']);
   assert.deepEqual(fs.readdirSync(explicitOut).sort(), ['alt', 'b'].map((a) => `dev.project-orchestrator.hub.${a}.plist`));
+  const brewNodeOut = path.join(tmp, 'brew-node-plists');
+  render(brewNodeOut, ['--accounts', 'main', '--node', '/opt/homebrew/bin/node']);
+  const brewNodeText = fs.readFileSync(path.join(brewNodeOut, 'dev.project-orchestrator.hub.main.plist'), 'utf8');
+  assert.ok(brewNodeText.includes(`<key>PATH</key><string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:${tmp}/.local/bin</string>`));
   fs.writeFileSync(registry, '{}');
   const emptyOut = path.join(tmp, 'empty-plists'); render(emptyOut); assert.deepEqual(fs.readdirSync(emptyOut), []);
   console.log('ok   registered alt account renders from generic template; explicit accounts override registry, duplicates collapse, empty registry stays empty');
@@ -68,10 +76,11 @@ try {
   fs.writeFileSync(worker, `import fs from 'node:fs';
 if(process.env.PROBE_HANG){setInterval(()=>{},1000);}else process.exit(fs.existsSync(process.env.HUB_MARKER)?0:1);`);
   const fakeHub = `#!/usr/bin/env node
-const fs=require('fs');fs.appendFileSync(process.env.STARTS,JSON.stringify({bin:process.argv[1],args:process.argv.slice(2),pid:process.pid,codexHome:process.env.CODEX_HOME??null,noAutoUpgrade:process.env.BYTEDCLI_NO_AUTO_UPGRADE})+'\\n');
+const fs=require('fs');fs.appendFileSync(process.env.STARTS,JSON.stringify({bin:process.argv[1],args:process.argv.slice(2),pid:process.pid,codexHome:process.env.CODEX_HOME??null,path:process.env.PATH,marker:process.env.FIXTURE_MARKER,noAutoUpgrade:process.env.BYTEDCLI_NO_AUTO_UPGRADE})+'\\n');
 if(process.env.HUB_FAIL)process.exit(1);
 if(process.env.HUB_PORT){require('net').createServer().listen(Number(process.env.HUB_PORT),'127.0.0.1');}
 fs.writeFileSync(process.env.HUB_MARKER,String(process.pid));
+if(process.env.DETACHED_FIXTURE)process.exit(0);
 process.on('SIGTERM',()=>{if(process.env.HUB_TERM_IGNORE)return;fs.rmSync(process.env.HUB_MARKER,{force:true});process.exit(0);});
 if(process.env.HUB_DIE_MS)setTimeout(()=>{fs.rmSync(process.env.HUB_MARKER,{force:true});process.exit(1);},Number(process.env.HUB_DIE_MS));setInterval(()=>{},1000);`;
   for (const name of ['codex', 'traex']) fs.writeFileSync(path.join(bin, name), fakeHub, { mode: 0o755 });
@@ -84,7 +93,7 @@ process.on('SIGTERM',()=>server.close(()=>process.exit(0)));`);
   fs.writeFileSync(driver, `import {runHubForeground} from ${JSON.stringify(path.join(root, 'lib/hub-foreground.mjs'))};
 const code=await runHubForeground({account:process.env.ACCOUNT,profile:JSON.parse(process.env.PROFILE||'{}'),hub:'ws://127.0.0.1:1',
 script:${JSON.stringify(worker)},home:process.env.HOME,interval:30,...JSON.parse(process.env.OPTIONS||'{}')});process.exit(code);`);
-  const env = { ...process.env, HOME: tmp, PATH: `${bin}:${process.env.PATH}`, HUB_MARKER: marker, STARTS: starts,
+  const env = { ...process.env, HOME: tmp, PATH: `${bin}:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/opt/homebrew/bin`, HUB_MARKER: marker, STARTS: starts, FIXTURE_MARKER: 'keep-me',
     PROXY_PID: proxyPid, CODEX_HOME: path.join(tmp, 'account-home') };
   const reset = () => { for (const file of [marker, starts, proxyPid]) fs.rmSync(file, { force: true }); };
   const start = (account, profile = {}, overrides = {}, options = {}) => {
@@ -110,10 +119,31 @@ script:${JSON.stringify(worker)},home:process.env.HOME,interval:30,...JSON.parse
     while (!observed() && run.child.exitCode === null && run.child.signalCode === null && Date.now() < deadline) await tick(20);
     assert.ok(observed(), `supervisor did not report ${text}: ${run.error()}`);
   };
+  const checkAppServerPath = ({ path: observed, marker: preserved }) => {
+    const paths = [path.dirname(process.execPath), path.join(root, 'hooks/shims'), bin, '/opt/homebrew/bin', '/opt/homebrew/sbin', '/usr/bin', '/bin'];
+    assert.equal(observed, [...new Set(paths)].join(':'));
+    assert.equal(preserved, 'keep-me');
+  };
+  const recordedStart = () => JSON.parse(fs.readFileSync(starts, 'utf8').trim());
+  const preload = path.join(tmp, 'detached.mjs');
+  fs.writeFileSync(preload, `import fs from 'node:fs';
+    globalThis.WebSocket = class { constructor(){setImmediate(()=>this.onerror?.());} close(){} };
+    globalThis.fetch = async () => ({ ok: fs.existsSync(process.env.HUB_MARKER) });`);
+  fs.mkdirSync(env.CODEX_HOME);
+  const accounts = path.join(tmp, 'detached-accounts.json');
+  fs.writeFileSync(accounts, JSON.stringify({ main: { home: env.CODEX_HOME, hub: 'ws://127.0.0.1:1' } }));
+  const detached = spawnSync(process.execPath, [path.join(root, 'codex-worker.mjs'), '--account', 'main', 'hub'], {
+    env: { ...env, RULES_SHARED: tmp, CODEX_ACCOUNTS: accounts, DETACHED_FIXTURE: '1', NODE_OPTIONS: `--import=${preload}` },
+    encoding: 'utf8', timeout: 15000 });
+  assert.equal(detached.status, 0, detached.stderr + detached.stdout);
+  checkAppServerPath(recordedStart());
+  console.log('ok   detached hub launch seeds Homebrew PATH in the app-server child');
+
   reset();
   let run = start('main');
   await waitLog('main', false, 0, 'launchd hub supervisor: main', run);
   assert.equal(JSON.parse(fs.readFileSync(starts, 'utf8').trim()).noAutoUpgrade, '1');
+  checkAppServerPath(recordedStart());
   const hubPid = Number(fs.readFileSync(marker, 'utf8'));
   const runtime = readHubRuntime(tmp, 'main');
   assert.equal(runtime.pid, run.child.pid); assert.equal(runtime.childPid, hubPid);
@@ -137,6 +167,7 @@ script:${JSON.stringify(worker)},home:process.env.HOME,interval:30,...JSON.parse
   reset(); run = start('trae', { kind: 'trae', bin: path.join(bin, 'traex') }, { BYTEDCLI_NO_AUTO_UPGRADE: '0' }); await waitFile(marker, run);
   assert.equal(JSON.parse(fs.readFileSync(starts, 'utf8').trim()).noAutoUpgrade, '1');
   const details = JSON.parse(fs.readFileSync(starts, 'utf8').trim());
+  checkAppServerPath(details);
   assert.equal(details.codexHome, null); assert.ok(details.bin.endsWith('/traex'));
   process.kill(Number(fs.readFileSync(marker)), 'SIGKILL'); assert.equal((await run.exited)[0], 1);
   console.log('ok   TRAE uses its own binary/home; hub death exits nonzero for launchd KeepAlive');
@@ -145,6 +176,7 @@ script:${JSON.stringify(worker)},home:process.env.HOME,interval:30,...JSON.parse
   const server = net.createServer(); server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const port = server.address().port; await new Promise((r) => server.close(r));
   run = start('ttadk', { kind: 'ttadk', searchPort: port, home: env.CODEX_HOME }); await waitFile(proxyPid, run); await waitFile(marker, run);
+  checkAppServerPath(recordedStart());
   const proxyArgs = JSON.parse(fs.readFileSync(proxyPid + '.args', 'utf8'));
   assert.equal(proxyArgs[proxyArgs.indexOf('--log') + 1], path.join(env.CODEX_HOME, 'search-proxy.log'));
   const ownedHub = Number(fs.readFileSync(marker)), ownedProxy = Number(fs.readFileSync(proxyPid));

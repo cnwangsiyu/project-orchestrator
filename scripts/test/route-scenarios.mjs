@@ -13,7 +13,10 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { routeFixture, parseRouteJSON } from './helpers/route-fixture.mjs';
 import { loadDigest } from '../lib/global-rules.mjs';
+import { clockArgs, DAYTIME, setFixtureClock } from './fixtures/fixture-clock.mjs';
 
+setFixtureClock(DAYTIME);
+const clock = clockArgs(DAYTIME);
 const ROUTE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'route.mjs');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'route-test-'));
 // Legacy route expectations predate the standing personal-fallback policy; personal-fallback-scenarios covers it.
@@ -286,12 +289,14 @@ const run = (sc, args0, overrides = {}) => {
   const cache = path.join(tmp, 'q.json');
   fs.writeFileSync(cache, JSON.stringify({ checkedAt: now, claude: S[sc].claude, codexAccounts: S[sc].codex, errors: {}, history: S[sc].history ?? {} }));
   const category=args.find(v=>['review','review-high','second-opinion'].includes(v));
+  if (category) args.push('--review-scope', 'fixture-feature');
   if(!args.includes('--review-class')) {
     const cls=args.includes('release')?'A':category&&!args.includes('--defensive')&&(args.includes('--security')||args.includes('--adversarial'))?'D':category==='review-high'?'B':null;
     if(cls)args.push('--review-class',cls,'--review-reason','synthetic classified review basis');
+    else if (category) args.push('--user-requested-review', 'fixture:user-review');
   }
   const env = { ...process.env, RULES_SHARED: tmp, QUOTA_CACHE: cache, CODEX_ACCOUNTS: path.join(tmp, 'none.json'), ROUTE_LOG: '0', ROUTE_NOW: String(now), ROUTE_LOG_FILE: path.join(tmp, 'empty-route-history.jsonl'), QUOTA_LOG: '0', TRAE_PROBE: '0', ROUTE_RR: path.join(tmp, 'rr.txt'), QUOTA_LOG_FILE: path.join(tmp, 'empty-company-history'), PLAYWRIGHT_EXTENSION_TOKEN_FILE: absentPlaywrightToken, ...overrides };
-  return routeFixture(ROUTE,[...args,'--artifact-ref','fixture-artifact','--json'],{env,dir:tmp,approve:overrides.TEST_APPROVE===true||args0.includes('--user-ok')});
+  return routeFixture(ROUTE,[...args,'--artifact-ref','fixture-artifact','--json'],{env:{...env,NODE_OPTIONS:[env.NODE_OPTIONS,...clock].filter(Boolean).join(' ')},dir:tmp,approve:overrides.TEST_APPROVE===true||args0.includes('--user-ok')});
 };
 {
   const deniedHome = path.join(tmp, 'model-denied');
@@ -324,7 +329,7 @@ const run = (sc, args0, overrides = {}) => {
   const env = { RULES_SHARED: shared, ROUTE_REQUEST_ID: 'window-fixture' };
   const noWindow = { ...env, RULES_SHARED: tmp };
   const until = now + 10 * h, ref = 'standing:personal-priority-fixture';
-  const policy = (...args) => JSON.parse(execFileSync(process.execPath, [path.join(path.dirname(ROUTE), 'personal-priority.mjs'), ...args], {
+  const policy = (...args) => JSON.parse(execFileSync(process.execPath, [...clock, path.join(path.dirname(ROUTE), 'personal-priority.mjs'), ...args], {
     env: { ...process.env, ...env }, encoding: 'utf8',
   }));
   const read = (args, overrides = env) => JSON.parse(run('priority', [...args, '--dry'], overrides));
@@ -1318,16 +1323,16 @@ for (const [sc, args] of ERRORS) {
     // User 2026-12-07: “算服务不了” for depleted Sol with a long queue; use priority 5.6 next.
     ['quotaBoth', ['implement'], 'gpt-5.6-sol'],
     ['quotaBoth', ['implement', '--failures', '4'], undefined], // Availability fallbacks do not become retry rungs.
-    ['quotaBoth', ['implement-hard'], undefined], // both hard buckets depleted: keep a hard model, never demote to 5.6/DeepSeek
+    // Low-priority capacity keeps the hard floor, even without a confirmed ETA.
+    ['quotaBoth', ['implement-hard'], ['gpt-6.1-sol', 'gpt-6-astra']],
     ['quotaBoth', ['lookup'], 'deepseek-v4.1-flash'],
     ['quotaBoth', ['extract'], 'deepseek-v4.1-flash'],
     ['quotaBoth', ['draft'], 'deepseek-v4.1-flash'],
-    ['quotaBoth', ['lookup', '--stakes', 'high'], undefined], // Both hard-tier buckets are exhausted.
-    // Missing ETA does not clear either provider depletion flag.
-    ['quotaHardUnknown', ['implement-hard'], undefined],
-    ['quotaHardUnknown', ['lookup', '--stakes', 'high'], undefined],
-    ['quotaBoth', ['implement-hard', '--exclude-model', 'gpt-6-astra'], undefined],
-    ['quotaBoth', ['implement-hard', '--exclude-model', 'gpt-6.1-sol'], undefined],
+    ['quotaBoth', ['lookup', '--stakes', 'high'], ['gpt-6.1-sol', 'gpt-6-astra']],
+    ['quotaHardUnknown', ['implement-hard'], ['gpt-6.1-sol', 'gpt-6-astra']],
+    ['quotaHardUnknown', ['lookup', '--stakes', 'high'], ['gpt-6.1-sol', 'gpt-6-astra']],
+    ['quotaBoth', ['implement-hard', '--exclude-model', 'gpt-6-astra'], ['gpt-6.1-sol']],
+    ['quotaBoth', ['implement-hard', '--exclude-model', 'gpt-6.1-sol'], ['gpt-6-astra']],
     // Retain the escalation floor when the required Sol bucket is depleted.
     // Owner 2026-12-07: a qualified NORMAL queue preserves the Sol escalation floor instead of deferring.
     ['quotaBoth', ['lookup', '--failures', '1'], 'gpt-6.1-sol'],
@@ -1352,8 +1357,13 @@ for (const [sc, args] of ERRORS) {
     // Owner 2026-12-07: capacity-only modern Sol remains the first queue rung when no granted alternative exists.
     ['quotaExpiredFallback', ['implement'], 'gpt-6.1-sol'], // The fallback bucket has passed its reset.
   ]) {
-    // Exercise company reset timing with all personal alternatives explicitly excluded.
-    const r = route(sc, want === undefined ? [...args,'--exclude-account','main,b,claude'] : args);
+    const scarce = Array.isArray(want);
+    const r = route(sc, want === undefined || scarce ? [...args,'--exclude-account','main,b,claude'] : args);
+    if (scarce) {
+      cases.push([r.kind, 'launch', sc], [r.pick?.account, 'trae', sc], [want.includes(r.pick?.model), true, sc],
+        [r.deferUntil, null, sc], [r.needsUserOK.length, 0, sc]);
+      continue;
+    }
     if (want === undefined) {
       cases.push([r.kind, 'defer', sc], [r.pick, null, sc], [r.deferUntil > now, true, sc]);
     }
@@ -1431,7 +1441,7 @@ for (const [sc, args] of ERRORS) {
       'gpt-6-astra': { used: 100, limit: 100, remaining: 0, depleted: true, resetsAt: now + 6 * h } }, weekly: null } });
   const lanes = (sol, astra) => ({ 'gpt-6.1-sol': { t: now, state: 'queued', ...sol },
     'gpt-6-astra': { t: now, state: 'queued', ...astra } });
-  // Hopeless queue (≈0.5 positions/min) and TTADK resets in 40 min: an explicit scheduled dispatch.
+  // Both TRAE queues are slow. Keep the faster qualified queue rather than waiting for TTADK to reset.
   S.etaDefer = { claude: cl(10, 120), codex: [acc('main', 20, 120), ttOut(40),
     laneTr('defer', lanes({ position: 500, drainPerMin: 0.5 }, { position: 600, drainPerMin: 0.5 }),
       { 'gpt-6.1-sol': { percent: 130, t: now }, 'gpt-6-astra': { percent: 130, t: now } })] };
@@ -1454,8 +1464,9 @@ for (const [sc, args] of ERRORS) {
   const queuedEta = (workMin, requests) => laneEta({ workMin, requests, bucketDepleted: true, position: 100, drainPerMin: 2 });
   const lightQ = queuedEta(5, 10), hardQ = queuedEta(90, 120);
   const checks = [
-    ['defer to earliest reset', defer.deferUntil, now + 40 * 60000],
-    ['no command while deferred', defer.pick, null],
+    ['slow qualified low-priority queue avoids reset defer', defer.deferUntil, null],
+    ['shorter low-priority queue picks Sol', defer.pick?.model, 'gpt-6.1-sol'],
+    ['queue uses the 20-minute evidence check', defer.queuePatienceMin, 20],
     ['progressing picks Sol', progress.pick?.model, 'gpt-6.1-sol'],
     ['progressing no defer', progress.deferred, null],
     ['progressing turn uses threshold admission', progress.why.some((s) => /TRAE .* admission:/.test(s)), true],
@@ -1510,7 +1521,7 @@ for (const [sc, args] of ERRORS) {
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, QUOTA_CACHE: cache, CODEX_ACCOUNTS: profiles,
     ROUTE_LOG_FILE: path.join(tmp, 'empty-route-log'), QUOTA_LOG_FILE: history, ROUTE_LOG: '0', QUOTA_LOG: '0', TRAE_PROBE: '0' };
   const review = path.join(path.dirname(ROUTE), 'review-data.mjs');
-  const q = parseRouteJSON(execFileSync(process.execPath, [review, '--hours', '24', '--json'], { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] })).quota;
+  const q = parseRouteJSON(execFileSync(process.execPath, [...clock, review, '--hours', '24', '--json'], { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] })).quota;
   const reset = (who) => q.resets.find((r) => r.who === who);
   const cases = [
     [q.resets.length, 4], [reset('claude')?.kind, 'natural reset'], [reset('claude')?.unused, 1],
@@ -1915,8 +1926,9 @@ for (const [sc, args] of ERRORS) {
     const depleted=Object.fromEntries([SOL,ASTRA,SOL56,GPT55,TERRA56].map(id=>[id,bucket(true)]));
     const allGPTs=[SOL,ASTRA,SOL56,GPT55,TERRA56];
     const unmeasured = r(['lookup'],{models:[SOL],daily:depleted});
-    assert.ok(gated(unmeasured));
-    assert.equal(unmeasured.pick.account,'main');
+    assert.equal(unmeasured.kind, 'launch');
+    assert.equal(unmeasured.pick.account, 'trae');
+    assert.deepEqual(unmeasured.needsUserOK, []);
     for(const args of [['image-gen'],['claude-tools'],['second-opinion','--against','codex'],['review-high','--author','codex']])
       assert.equal(gated(r(args,{models:[SOL]})),!['image-gen','claude-tools','review-high'].includes(args[0]),`personal consent/standing exception: ${args[0]}`);
     assert.equal(r(['computer-use']).blocked,true);

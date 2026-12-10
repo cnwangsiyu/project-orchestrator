@@ -43,10 +43,10 @@ const assistant = (content, fields = {}, stop_reason = 'end_turn') => ({
 try {
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.mkdirSync(shared);
-  const invoke = (rows, fields = {}) => {
+  const invoke = (rows, fields = {}, { imports = [], env = {} } = {}) => {
     fs.writeFileSync(transcript, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
-    const result = spawnSync(process.execPath, [script], {
-      timeout: 1500, encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: config, RULES_SHARED: shared },
+    const result = spawnSync(process.execPath, [...imports.flatMap(file => ['--import', file]), script], {
+      timeout: 5000, encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: config, RULES_SHARED: shared, ...env },
       input: JSON.stringify({ session_id: session, transcript_path: transcript,
         hook_event_name: 'Stop', session_title: '测试主对话', ...fields }),
     });
@@ -57,6 +57,16 @@ try {
   const good = assistant([text(chinese)], { uuid: 'good' });
   const bad = assistant([text(english)], { uuid: 'bad' });
   assert.equal(invoke([bad]).decision, 'block');
+  const slowInput = path.join(tmp, 'slow-input.mjs');
+  fs.writeFileSync(slowInput, `const iterator = process.stdin[Symbol.asyncIterator].bind(process.stdin);
+process.stdin[Symbol.asyncIterator] = async function* () {
+  await new Promise(resolve => setTimeout(resolve, 300));
+  yield* iterator();
+};`);
+  assert.equal(invoke([bad], {}, { imports: [slowInput], env: { HOOK_DEADLINE_MS: '' } }).decision, 'block',
+    'the language check still runs after 300 ms of hook work');
+  assert.equal(invoke([bad], {}, { imports: [slowInput], env: { HOOK_DEADLINE_MS: '25' } }), null,
+    'genuine overruns still fail open');
   for (const rows of [
     [good], [assistant([text(mixed)])], [assistant([text('')])],
     [assistant([text(`~~~\n${english}\n~~~`)])],

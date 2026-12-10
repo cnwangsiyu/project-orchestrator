@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { rulesShared } from './global-rules.mjs';
+import { hookDeadlineMs } from './hook-deadline.mjs';
 import { ownerKey, validOwner } from './worker-events.mjs';
 
 export const heartbeatFile = (sessionId, shared = rulesShared()) => {
@@ -26,8 +27,8 @@ export function lastSuccessfulHeartbeat(heartbeat, sessionId) {
 }
 
 export async function writeHookHeartbeat(sessionId, event, startedAt) {
-  // A slow filesystem must not use up the inbox hook's existing 220 ms deadline.
-  const budget = Math.min(20, startedAt + 220 - Date.now());
+  // Keep each filesystem write small and inside the inbox hook's remaining budget.
+  const budget = Math.min(20, startedAt + hookDeadlineMs('inbox') - Date.now());
   if (budget <= 0) return;
   const file = heartbeatFile(sessionId);
   const tmp = `${file}.${randomUUID()}.tmp`;
@@ -37,7 +38,8 @@ export async function writeHookHeartbeat(sessionId, event, startedAt) {
     const prior = event === 'Input' ? await readHookHeartbeat(sessionId) : null;
     if (expired) return;
     const entry = JSON.stringify({ sessionId, event, at: new Date().toISOString(),
-      ...(event === 'Input' && { identityVerified: false, lastSuccessAt: lastSuccessfulHeartbeat(prior, sessionId) }) });
+      ...(event === 'Input' && { identityVerified: false, lastSuccessAt: lastSuccessfulHeartbeat(prior, sessionId),
+         lastSuccessEvent: prior?.sessionId === sessionId ? prior.event === 'Input' ? prior.lastSuccessEvent : prior.event : undefined }) });
     try {
       await fs.writeFile(tmp, entry, { flag: 'wx', mode: 0o600 });
       if (!expired) await fs.rename(tmp, file);

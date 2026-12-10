@@ -20,6 +20,12 @@ export const processIdentity = (pid, { exec = execFileSync } = {}) => {
   try { return readProcessIdentity(pid, exec); } catch { return null; }
 };
 
+// A signal-zero probe succeeds for zombies, although they cannot finish a write.
+export const processIsZombie = (pid, { exec = execFileSync } = {}) => {
+  if (!validPid(pid)) return false;
+  try { return readProcessIdentity(pid, exec) === null; } catch { return false; }
+};
+
 export const sameProcessIdentity = (record, probe = processIdentity) => {
   if (!record || !validPid(record.pid) || typeof record.started !== 'string' || typeof record.name !== 'string') return false;
   const current = probe(record.pid);

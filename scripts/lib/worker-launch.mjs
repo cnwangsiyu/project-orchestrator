@@ -8,10 +8,11 @@ import { rulesShared } from './global-rules.mjs';
 import { settings as toolGuardSettings } from './tool-guard-state.mjs';
 import { withLock, writeJson } from './shared-file.mjs';
 import { canonicalPath } from './launch-paths.mjs';
+import { withHomebrewPath } from './homebrew-path.mjs';
 
 const shimDir = fileURLToPath(new URL('../hooks/shims', import.meta.url));
 export const sharedCliEnv = Object.freeze({ BYTEDCLI_NO_AUTO_UPGRADE: '1',
-  PATH: [shimDir, ...(process.env.PATH ?? '/usr/bin:/bin').split(path.delimiter).filter(entry => entry !== shimDir)].join(path.delimiter) });
+  PATH: [shimDir, ...withHomebrewPath(process.env.PATH).split(path.delimiter).filter(entry => entry !== shimDir)].join(path.delimiter) });
 // macOS path_helper moves /usr/bin before the shims in login shells. Preserve
 // the launcher's initialized PATH for worker tools, not for interactive users.
 export function workerShellConfig() {

@@ -39,9 +39,10 @@ try {
   const expires = receipts[0].until;
   assert.equal(expires - receipts[0].t, MODEL_COOLDOWN_MS);
   const pick = { account: 'c', model: sol, effort: 'medium' };
-  fs.appendFileSync(log, ['rejected-review', 'started-review'].map(routeId => JSON.stringify({
-    kind: 'route', t: receipts[0].t, routeId, project: 'fixture', name: routeId, category: 'review', executable: true, pick,
-  })).join('\n') + '\n');
+  fs.appendFileSync(log, ['rejected-review', 'started-review', 'planned-review'].flatMap(routeId => {
+    const route = { kind: 'route', t: receipts[0].t, routeId, project: 'fixture', name: routeId, category: 'review', reviewScope: 'fixture-feature', executable: true, pick };
+    return [route, ...(routeId === 'planned-review' ? [] : [{ ...route, kind: 'launch', ...pick, role: 'primary' }])];
+  }).map(row => JSON.stringify(row)).join('\n') + '\n');
   recordModelNotFound({ account: 'c', model: sol, now: receipts[0].t, shared, log,
     source: { routeId: 'rejected-review', role: 'primary' } });
   function routeAt(at) {

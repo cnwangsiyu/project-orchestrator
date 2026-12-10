@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { reviewArgs, reviewFlags, fixtureScope } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 // Synthetic catalogs and public status fixtures only; no provider calls or launches.
@@ -10,13 +11,12 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createTaskSpec, createSnapshot, routePure, renderPlan, validatePlan, enumerateCandidates } from '../lib/pipeline/index.mjs';
 import { pScopedApproval } from '../lib/pipeline/filters.mjs';
 import { mandatoryClaudeApprovalRef, mandatoryClaudeDecision } from '../lib/pipeline/policy.mjs';
-import { projectReviewPolicy } from '../lib/review-policy-data.mjs';
 import { routeFixture } from './helpers/route-fixture.mjs';
 
 const now = 1800000000000, SOL = 'gpt-6.1-sol', FLASH = 'deepseek-v4.1-flash';
 const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
 const task = (flags = {}, category = 'review') => createTaskSpec({ taskId: 'mandatory-review', requestId: 'fixture',
-  project: 'fixture', category, flags: Object.fromEntries(Object.entries({ name: 'mandatory-review', ...flags }).filter(([, v]) => v !== undefined)) });
+  project: 'fixture', category, flags: reviewFlags(category, Object.fromEntries(Object.entries({ name: 'mandatory-review', ...flags }).filter(([, v]) => v !== undefined))) });
 const required = (extra = {}, category = 'review') => task({ 'review-class': 'B', 'review-reason': 'fixture class basis', author: 'codex', ...extra }, category);
 const fixture = () => {
   const accounts = [['trae', 'trae', [SOL, FLASH]], ['ttadk', 'ttadk', [SOL, 'kimi-k3']],
@@ -130,12 +130,10 @@ const priorFloor = route(createTaskSpec({ ...required(), previousAttempts: [{ id
 assert.notEqual(priorFloor.pick?.approvalRef, mandatoryClaudeApprovalRef);
 assert.ok(priorFloor.plan.rejected.some(p => p.reason?.code === 'RETRY_BELOW_ACTUAL_FLOOR'));
 const capped = fixture();
-capped.reviewHistory = ['mandatory-review-R', 'mandatory-review-R2'].map(name => ({ name, category: 'review', project: 'fixture', t: now - 1000 }));
+capped.reviewHistory = ['mandatory-review-R', 'mandatory-review-R2'].map(name => ({ name, category: 'review', project: 'fixture', reviewScope: fixtureScope, t: now - 1000 }));
 const blocked = route(required(), capped);
 assert.equal(blocked.kind, 'blocked'); assert.equal(blocked.plan.reasons[0].code, 'REVIEW_ROUND_CAP');
-for (const [project, target] of [['video-agent', 10], ['vesdk-mainline', 20], ['webview', 20]])
-  assert.equal(projectReviewPolicy(project).reviewTargetPct, target);
-console.log('PASS unavailable/denied Claude fallback reason, prior floor, two-round cap and share targets');
+console.log('PASS unavailable/denied Claude fallback reason, prior floor and feature-scoped two-round cap');
 
 // Whitelist the child environment like 9dc1bba; no caller registry, overrides or loader.
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mandatory-claude-review-'));
@@ -155,14 +153,14 @@ try {
     PERSONAL_FALLBACK_FILE: fallback, ROUTE_NOW: String(now), ROUTE_LOG: '0', QUOTA_LOG: '0', TRAE_PROBE: '0',
     ROUTE_LOG_FILE: path.join(tmp, 'routes.jsonl'), ORCHESTRATOR_OWNER: '' };
   const script = new URL('../route.mjs', import.meta.url).pathname;
-  const run = args => JSON.parse(execFileSync(process.execPath, [script, ...args, '--json'], { env, encoding: 'utf8', timeout: 15000 }));
+  const run = args => JSON.parse(execFileSync(process.execPath, [script, ...reviewArgs(args), '--json'], { env, encoding: 'utf8', timeout: 15000 }));
   const args = ['review', '--review-class', 'B', '--review-reason', 'x', '--author', 'codex'];
   checkClaude(run(args));
   assert.equal(run(['review', '--author', 'codex']).pick.model, FLASH);
   assert.notEqual(run(['review', '--review-class', 'B', '--review-reason', 'x', '--author', 'claude']).pick.vendor, 'claude');
   const missingReason = spawnSync(process.execPath, [script, 'review', '--review-class', 'B', '--author', 'claude'], { env, encoding: 'utf8' });
   assert.equal(missingReason.status, 2); assert.match(missingReason.stderr, /review-reason/);
-  const approved = JSON.parse(routeFixture(script, ['review', '--author', 'codex', '--exclude-model', FLASH, '--json'],
+  const approved = JSON.parse(routeFixture(script, reviewArgs(['review', '--author', 'codex', '--exclude-model', FLASH, '--json']),
     { env, dir: tmp, approve: true, timeout: 15000 }));
   assert.equal(approved.pick.launcher, run(args).pick.launcher);
   assert.match(approved.pick.command, /launch-claude-worker\.mjs/);

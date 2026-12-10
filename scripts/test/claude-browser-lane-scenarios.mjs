@@ -11,7 +11,9 @@ import { routeFixture } from './helpers/route-fixture.mjs';
 import { parseTaskSpec, deriveReview } from '../lib/pipeline/index.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-browser-lane-'));
-const script = new URL('../route.mjs', import.meta.url).pathname, now = Date.now();
+// Test both sides of 23:00 in Los Angeles without aging the browser probes.
+const night = Date.parse('2026-12-10T07:00:00Z');
+const script = new URL('../route.mjs', import.meta.url).pathname, now = night - 1;
 const accounts = path.join(tmp, 'accounts.json'), quota = path.join(tmp, 'quota.json');
 const env = { ...process.env, HOME: tmp, RULES_SHARED: tmp, CODEX_ACCOUNTS: accounts, QUOTA_CACHE: quota,
   ROUTE_NOW: String(now), ROUTE_REQUEST_ID: 'claude-browser-lane', ROUTE_LOG: '0', ROUTE_LOG_FILE: path.join(tmp, 'routes.jsonl') };
@@ -62,10 +64,10 @@ try {
   ] };
   fs.writeFileSync(accounts, JSON.stringify(Object.fromEntries(miniCache.codexAccounts.map(a => [a.name,
     { kind: a.kind, home: tmp, browser: a.browser, models: a.models }]))));
-  const miniRoute = (approve, extra = []) => {
+  const miniRoute = (approve, extra = [], at = now) => {
     fs.writeFileSync(quota, JSON.stringify(miniCache));
     return JSON.parse(routeFixture(script, ['browser', '--browser-origins', sites, ...extra, '--json'],
-      { env, dir: tmp, approve, timeout: 10000 }));
+      { env: { ...env, ROUTE_NOW: String(at) }, dir: tmp, approve, timeout: 10000 }));
   };
   const miniProposal = miniRoute(false);
   assert.equal(miniProposal.pick.vendor, 'claude', 'a reset card must not hide the available Claude channel');
@@ -73,6 +75,17 @@ try {
   assert.equal(miniProposal.pick.command, null, 'real personal quota is never inferred from runtime availability');
   assert.deepEqual(miniProposal.plan.gates.map(g => g.kind), ['personal-quota']);
   assert.ok(miniProposal.plan.rejected.some(p => p.reason?.code === 'RESET_REDEMPTION_OK_REQUIRED'));
+  assert.ok(miniProposal.plan.rejected.some(p => p.reason?.code === 'RESET_REDEMPTION_OK_REQUIRED'
+    && p.gate?.kind === 'reset-redemption' && p.gate.state === 'needsOK'));
+  const nightProposal = miniRoute(false, [], night);
+  assert.equal(nightProposal.pick.vendor, 'claude');
+  assert.equal(nightProposal.blocked, true);
+  assert.equal(nightProposal.pick.command, null);
+  assert.deepEqual(nightProposal.plan.gates.map(g => g.kind), ['personal-quota']);
+  const nightReset = nightProposal.plan.rejected.filter(p => p.reason?.code === 'RESET_REDEMPTION_OK_REQUIRED');
+  assert.ok(nightReset.length > 0);
+  assert.ok(nightReset.every(p => !p.gate), 'night mode explains the denial without proposing a reset card');
+  assert.equal(nightProposal.redeemFirst, null);
   for (const extra of [[], ['--exclude-account', 'ttadk,main,b']]) {
     const approved = miniRoute(true, extra); check(approved, 'sonnet', 'medium');
     assert.equal(value(approved.pick.routeArgs, '--browser-origins'), sites);

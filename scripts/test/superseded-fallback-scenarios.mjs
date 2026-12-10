@@ -117,16 +117,12 @@ try {
       }
       main.transport = false;
       raw.lanes = raw.lanes.filter(l => l.accountId !== 'trae' || l.modelId !== terra);
-      const deferred = run(raw, spec);
-      if (category === 'build-run') {
-        // Owner 2026-12-07: an otherwise qualified NORMAL depleted queue beats an eight-hour reset defer.
-        assert.equal(deferred.kind, 'launch');
-        assert.equal(deferred.primary.candidate.modelId, latest);
-        assert.equal(deferred.primary.candidate.accountId, 'trae');
-      } else {
-        assert.equal(deferred.kind, 'defer');
-        assert.equal(deferred.deferUntil, reset);
-      }
+      const queued = run(raw, spec);
+      // No better qualified lane can start; keep working through company low priority.
+      assert.equal(queued.kind, 'launch');
+      assert.equal(queued.primary.candidate.modelId, latest);
+      assert.equal(queued.primary.candidate.accountId, 'trae');
+      assert.equal(queued.primary.estimate.scarceLowPriority, true);
       assert.equal(run(raw, task({ category, project, impact, flags: { ...flags, 'allow-low-priority-queue': true } })).primary.candidate.accountId, 'trae');
     }
     for (const condition of ['unknown', 'expired', 'expired-partial', 'sibling']) {

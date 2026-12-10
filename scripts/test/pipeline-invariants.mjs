@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { reviewArgs, reviewFlags } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 // Synthetic metadata only. No providers, sessions, signing, locks or devices.
@@ -34,7 +35,7 @@ function fixture(spec = [['company-a', 'ttadk', [SOL]], ['company-b', 'trae', [S
     approvals: [], health: [], resources: { held: false, ownedReturned: true }, dependencies: [], etaHistory: [] };
 }
 const task = (category = 'analysis', extra = {}) => createTaskSpec({ taskId: 'task-1', requestId: 'request-1', project: 'fixture', owner: 'fixture-owner',
-  category, ...(['browser', 'ui-browser', 'computer-use'].includes(category) ? { sandboxCeiling: 'danger-full-access' } : {}), ...(['implement', 'implement-hard', 'debug', 'science'].includes(category) ? { impact: 'service' } : {}), ...extra });
+  category, ...(['browser', 'ui-browser', 'computer-use'].includes(category) ? { sandboxCeiling: 'danger-full-access' } : {}), ...(['implement', 'implement-hard', 'debug', 'science'].includes(category) ? { impact: 'service' } : {}), ...extra, flags: reviewFlags(category, extra.flags) });
 const run = (t, raw) => routePure(t, createSnapshot(raw));
 const candidate = (s, accountId = s.accounts[0].id, modelId = s.accounts[0].catalog.value[0], effort = 'high') => enumerateCandidates(task(), s).candidates.find((c) => c.accountId === accountId && c.modelId === modelId && c.effort === effort);
 const hasCode = (p, code) => (p.reasons ?? []).some((r) => r.code === code) || p.rejected.some((r) => r.reason?.code === code);
@@ -233,7 +234,7 @@ test('V14 adversarial excludes every GPT; ordinary policy code stays ordinary', 
 test('V15 required release review preserves content, scopes and exclusions', () => {
   const p = run(task('implement', { impact:'release', flags: { security: true,'review-class':'A','review-reason':'external irreversible release' }, allowedOrigins: ['https://example.test'] }), fixture([['a', 'ttadk', [SOL]]]));
   assert.equal(p.kind, 'launch'); assert.equal(p.followups.length, 1); assert.ok(p.followups[0].contentLabels.includes('adversarial'));
-  assert.deepEqual(p.followups[0].allowedOrigins, p.task.allowedOrigins); assert.ok(p.gates.some((g) => g.phase === 'preaction'));
+  assert.deepEqual(p.followups[0].allowedOrigins, p.task.allowedOrigins); assert.ok(p.gates.some((g) => g.kind === 'artifact-review' && g.phase === 'acceptance'));
 });
 test('real CLI uses the same immutable pipeline and never launches a blocked proposal', () => {
   const tmp=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'pipeline-cli-'));
@@ -241,7 +242,7 @@ test('real CLI uses the same immutable pipeline and never launches a blocked pro
     const file=path.join(tmp,'snapshot.json'), route=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../route.mjs');
     const env={...process.env,HOME:tmp,RULES_SHARED:tmp,CODEX_ACCOUNTS:path.join(tmp,'registry.json'),QUOTA_CACHE:path.join(tmp,'cache.json'),
       ROUTE_LOG:'0',ROUTE_LOG_FILE:path.join(tmp,'routes.jsonl'),QUOTA_LOG_FILE:path.join(tmp,'quota.jsonl'),ROUTE_NOW:String(NOW),ROUTE_REQUEST_ID:'cli-1',ROUTE_SNAPSHOT_FILE:file};
-    const cli=(args,raw)=>{fs.writeFileSync(file,JSON.stringify(raw));return JSON.parse(execFileSync(process.execPath,[route,...args,'--dry','--json'],{env,encoding:'utf8',maxBuffer:8<<20}));};
+    const cli=(args,raw)=>{fs.writeFileSync(file,JSON.stringify(raw));return JSON.parse(execFileSync(process.execPath,[route,...reviewArgs(args),'--dry','--json'],{env,encoding:'utf8',maxBuffer:8<<20}));};
     for(const args of [['analysis'],['debug','--impact','service'],['lookup'],['research'],['review']]) {
       const raw=fixture(),o=cli(args,raw),p=routePure(o.plan.task,createSnapshot(raw));
       assert.equal(o.plan.planHash,p.planHash);assert.equal(o.kind,'launch');assert.ok(o.pick.command);assert.ok(o.why.length);

@@ -91,11 +91,11 @@ try {
   assert.equal(recorded.reviews.rolling24h.byProject.p.yield.blocking,1);
   const meta=fs.readFileSync(routeLog,'utf8').trim().split('\n').map(JSON.parse).at(-1);assert.equal(meta.kind,'outcome');assert.ok(!Object.hasOwn(meta,'result'),'metadata-only result preserves accepted outcome');
   const targets=JSON.parse(fs.readFileSync(path.join(scripts,'../references/project-risk-profiles.json'),'utf8'));
-  assert.equal(targets['video-agent'].reviewTargetPct,10);assert.equal(targets['vesdk-mainline'].reviewTargetPct,20);
-  assert.equal(recorded.reviews.rolling24h.targetPct,null,'aggregate target is observational');
+  assert.ok(Object.values(targets).every(profile => !Object.hasOwn(profile, 'reviewTargetPct')));
+  assert.ok(!Object.hasOwn(recorded.reviews.rolling24h, 'targetPct'), 'aggregate share is observational');
   fs.appendFileSync(routeLog,['evelyns-world','acq','autotrader'].map(project=>JSON.stringify(row(5,project,'private-feature','implement'))).join('\n')+'\n');
   recorded=JSON.parse(execFileSync(process.execPath,[review,'--hours','24','--json'],{env,encoding:'utf8'}));
-  for(const project of ['evelyns-world','acq','autotrader']) {const p=recorded.reviews.rolling24h.byProject[project];assert.equal(p.targetPct,null);assert.equal(p.overBudget,null);assert.equal(p.targetExcluded,true);assert.deepEqual(recorded.reviews.rolling24h.noReviewProjects[project],{dispatches:1,reviews:0});}
+  for(const project of ['evelyns-world','acq','autotrader']) {const p=recorded.reviews.rolling24h.byProject[project];assert.deepEqual([p.dispatches, p.reviews], [1, 0]);assert.ok(!Object.hasOwn(p, 'targetPct'));}
   console.log('PASS explicit outcome yield/correction precedence and per-project targets');
   const windows = json.quota.traeReconciliation.windows;
   const byModel = (model) => windows.find((w) => w.model === model);
@@ -107,8 +107,8 @@ try {
   console.log('PASS TRAE reset-window units, token pricing, ratio, coverage and UNKNOWN gaps');
 
   const text = execFileSync(process.execPath, [review, '--hours', '24'], { env, encoding: 'utf8' });
-  assert.match(text, /## review budget/); assert.match(text, /traeReconciliation/);
-  console.log('PASS review-data text and JSON expose review budget and reconciliation');
+  assert.match(text, /## reviews/); assert.match(text, /traeReconciliation/);
+  console.log('PASS review-data text and JSON expose observational review metrics and reconciliation');
 
   const old = { kind: 'outcome', project: 'p', name: 'old-finished', t: now - 30 * h, result: 'rework', cause: 'spec', rounds: 2, first: pick };
   const recent = { kind: 'outcome', project: 'p', name: 'non-code', t: now - h, result: 'rework', cause: 'infra', rounds: 2, first: pick };

@@ -8,6 +8,7 @@ import { processAlive, sameProcessIdentity } from './process-identity.mjs';
 import { hubRPC } from './hub-state.mjs';
 import { workerHub } from './worker-running.mjs';
 import { savedLaunch, ownerInterruptAt, turnInterruptRequest, recordTurnInterruptRequest } from './worker-launch.mjs';
+import { recordTerminalAttempt, recordCutoverTerminal } from './attempt-reconciliation.mjs';
 import { shellQuote } from './pipeline/presentation.mjs';
 import { maskLogText } from './nightly-audit.mjs';
 import { fileURLToPath } from 'node:url';
@@ -87,7 +88,10 @@ const stopNoWork = async target => {
   recordTurnInterruptRequest(target.account,target.thread,target.turn,{kind:'reconcile-stop',at:Date.now()});
   await hubRPC(workerHub(target),'turn/interrupt',{threadId:target.thread,turnId:target.turn},3000).catch(()=>{});
   for (let i=0;i<3;i++) {
-    if (['interrupted','cancelled'].includes((await read(target))?.status)) return true;
+    const stopped=await read(target);
+    if (['interrupted','cancelled'].includes(stopped?.status)) {
+      recordTerminalAttempt(target,stopped.status);return true;
+    }
     await delay(250);
   }
   return false;
@@ -105,7 +109,7 @@ export const alertQueueCutover = (record, reason) => appendWorkerAlert({
 export async function stopQueueCutoverTurn(target,{readTurn=read,interrupt,interruptRequest}={}) {
   if (!safeTarget(target)) return null;
   const before=await readTurn(target).catch(()=>null);
-  if (ended(before)) return before;
+  if (ended(before)) {recordTerminalAttempt(target,before.status);return before;}
   if (!live(before)) return null;
   recordTurnInterruptRequest(target.account,target.thread,target.turn,interruptRequest??{kind:'cutover-stop',at:Date.now()});
   if (target.account==='claude') {
@@ -123,7 +127,7 @@ export async function stopQueueCutoverTurn(target,{readTurn=read,interrupt,inter
   const deadline=performance.now()+4000;
   do {
     const turn=await readTurn(target).catch(()=>null);
-    if (ended(turn)) return turn;
+    if (ended(turn)) {recordTerminalAttempt(target,turn.status);return turn;}
     await delay(200);
   } while(performance.now()<deadline);
   return null;
@@ -226,6 +230,7 @@ const recoveryCommand = (record,target) => {
 export async function publishRecoveredTurn(record,role) {
   const target=record[role],turn=await read(target);
   if(!turn)return null;
+  if(role==='successor'&&ended(turn))recordCutoverTerminal(record,target,turn.status);
   let current;try{current=workerContext(target.account,target.thread,true);}catch{}
   const metadata=current?.owner===record.owner&&(!current.turn||current.turn===target.turn)?current:record[role+'Worker']??{};
   const row={...metadata,...target,owner:record.owner,name:record.name,project:record.project,

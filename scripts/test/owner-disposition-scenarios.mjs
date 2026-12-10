@@ -4,9 +4,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { appendEvent, appendTalkback, answerQuestion, deliver, lifecycle, readEvents } from '../lib/worker-events.mjs';
-import { readWorkerItems } from '../lib/worker-disposition.mjs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { appendEvent, appendTalkback, answerQuestion, compactWorkerEvents, deliver, lifecycle, readEvents } from '../lib/worker-events.mjs';
+import { recordWorkerItem, readWorkerItems } from '../lib/worker-disposition.mjs';
 import { nudgeContinuation, readContinuation, continuationCounts } from '../lib/continuation.mjs';
 import { boardFile, readBoard, setTask } from '../lib/task-board.mjs';
 
@@ -25,17 +25,19 @@ try {
   const old = (await readWorkerItems({ owner }))[0];
   const replay = appendEvent({ ...meta, turn: 'turn-1', runId: 'reattached', event: 'finished', name: 'replayed-result' });
   assert.equal(replay.dispositionId, old.id);
-  appendEvent({ ...meta, turn: 'turn-2', event: 'needs-user', name: 'newer-result' });
-  const question = appendTalkback(meta, { type: 'question', id: 'question-1', text: 'Proceed?', timeoutMin: 20, expiresAt: clock() + 20_000 });
+  appendEvent({ ...meta, task: 'T2', turn: 'turn-2', event: 'needs-user', name: 'newer-result' });
+  const question = appendTalkback({ ...meta, runId: 'asking-worker' }, { type: 'question', id: 'question-1', text: 'Proceed?', timeoutMin: 20, expiresAt: clock() + 20_000 });
   appendTalkback(meta, { type: 'question', id: question.questionId });
   assert.throws(() => deliver(owner, () => { throw Error('output interrupted'); }), /output interrupted/);
   deliver(owner, () => {});
-  answerQuestion({ ...meta, questionId: question.questionId, text: 'Proceed' });
+  compactWorkerEvents();
+  assert.equal(answerQuestion({ ...meta, questionId: question.questionId, text: 'Proceed' })?.text, 'Proceed',
+    'delivered active asks remain answerable after normal event rotation');
   setTask(project, task, { state: 'done' });
 
   const pending = await readWorkerItems({ owner });
-  assert.deepEqual(pending.map(row => row.event), ['finished', 'needs-user', 'question']);
-  assert.equal(continuationCounts(await readContinuation(project)).resultsUnprocessed, 3);
+  assert.deepEqual(pending.map(row => row.event), ['finished', 'needs-user']);
+  assert.equal(continuationCounts(await readContinuation(project)).resultsUnprocessed, 2);
   const reminder = await nudgeContinuation(null, clock(), { owner });
   assert.match(reminder, /aged-result .*\(>2h\)/);
   assert.ok(reminder.indexOf('aged-result') < reminder.indexOf('newer-result'));
@@ -46,12 +48,34 @@ try {
   assert.doesNotMatch(listing.stdout, /replayed-result/);
   assert.equal(run('codex-worker', 'dispose', old.id, '--owner', 'other', '--as', 'cancelled').status, 2);
   assert.notEqual(run('codex-worker', 'dispose', old.id, '--owner', owner, '--as', 'parked').status, 0);
-  const dispose = () => run('codex-worker', 'dispose', old.id, '--owner', owner, '--as', 'landed', '--sha', 'abc1234');
-  assert.equal(dispose().status, 0);
+  const commit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const dispose = () => run('codex-worker', 'dispose', old.id, '--owner', owner, '--as', 'landed', '--sha', commit.slice(0, 8));
+  assert.match(run('codex-worker', 'dispose', old.id, '--owner', owner, '--as', 'landed', '--sha', 'not-a-commit').stderr, /Git commit ID/);
+  const disposed = dispose();
+  assert.equal(disposed.status, 0, disposed.stderr);
+  assert.equal(JSON.parse(disposed.stdout).disposition.sha, commit);
   assert.equal(dispose().status, 0, 'repeat of the same explicit decision is idempotent');
   appendEvent({ ...meta, turn: 'turn-1', event: 'finished', name: 'late-follow' });
-  assert.equal((await readWorkerItems({ owner })).length, 2, 'replay never reopens a disposed item');
-  assert.equal(readEvents().filter(row => row.event === 'running').length, 1, 'delivery and disposition do not dispatch');
+  assert.equal((await readWorkerItems({ owner })).length, 1, 'replay never reopens a disposed item');
+  assert.ok(readEvents().filter(row => row.event === 'running').length <= 1, 'delivery and disposition do not dispatch');
+
+  const base = { ...meta, task: 'retry', name: 'retry', t: 100 };
+  const provisional = recordWorkerItem({ ...base, event: 'failed', runId: 'pre-thread', thread: null });
+  const failed = recordWorkerItem({ ...base, event: 'failed', runId: 'first', t: 101 });
+  const peer = recordWorkerItem({ ...base, event: 'finished', name: 'parallel-seat', thread: 'peer', runId: 'peer', t: 102 });
+  const retry = recordWorkerItem({ ...base, event: 'finished', thread: 'relaunched', runId: 'retry', startedAt: 103, t: 104 });
+  const q1 = recordWorkerItem({ ...base, event: 'question', thread: 'relaunched', questionId: 'one', t: 105 });
+  const q2 = recordWorkerItem({ ...base, event: 'question', thread: 'relaunched', questionId: 'two', t: 106 });
+  const rows = new Map((await readWorkerItems({ owner, includeDisposed: true })).map(row => [row.id, row]));
+  assert.equal(rows.get(provisional).disposition.as, 'superseded');
+  assert.equal(rows.get(failed).disposition.by, retry);
+  assert.equal(rows.get(q1).disposition.by, q2);
+  assert.equal(rows.get(peer).disposition, undefined, 'parallel results are independent');
+  const otherOwner = recordWorkerItem({ ...base, owner: 'different', event: 'finished', runId: 'other-owner' });
+  const bulk = run('codex-worker', 'dispose', '--owner', owner, '--project', project, '--task', 'retry', '--as', 'parked', '--reason', 'later');
+  assert.equal(bulk.status, 0, bulk.stderr);
+  assert.deepEqual(JSON.parse(bulk.stdout).map(row => row.id), [peer, retry, q2]);
+  assert.equal((await readWorkerItems({ owner: 'different' }))[0].id, otherOwner);
 
   for (const state of ['blocked', 'review', 'parked']) {
     const rejection = run('board', 'set', task, '--project', project, '--state', state, '--blocker', 'free text');
@@ -68,5 +92,5 @@ try {
   assert.deepEqual(JSON.parse(lint.stdout), [{ project, task, state: 'blocked' }]);
   setTask(project, task, { blocker: 'resource:available test device' });
   assert.equal(run('board', 'lint', '--project', project).status, 0);
-  console.log('PASS worker disposition survives missed delivery, board edits, replay, and talkback answers; typed blocker lint is non-blocking');
+  console.log('PASS worker disposition survives missed delivery, board edits and replay, and reconciles answered and superseded items; typed blocker lint is non-blocking');
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }

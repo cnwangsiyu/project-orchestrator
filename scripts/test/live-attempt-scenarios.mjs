@@ -38,6 +38,18 @@ try {
   const unavailable=structuredClone(raw);unavailable.accounts.forEach(a=>a.transport=false);
   assert.notEqual(routePure(task(),createSnapshot(unavailable)).trigger,'attempt-reconciliation','do not hide additional hard refusals');
   assert.equal(routePure(task({...attempt,state:'completed'}),createSnapshot(raw)).kind,'launch');
+  const source={...attempt,t:now-60000};
+  const successor={...attempt,id:'successor',thread:'successor-thread',turn:'successor-turn',state:'completed',t:now,
+    supersedes:{account:'trae',thread:source.thread,turn:source.turn}};
+  const afterCutover=prior=>createTaskSpec({...task(),previousAttempts:prior});
+  assert.equal(routePure(afterCutover([successor,source]),createSnapshot(raw)).kind,'launch','terminal linked successor supersedes source regardless of record ordering');
+  for(const change of [{supersedes:null},{state:'running'},{taskId:'other-task'},{role:'second'},
+    {t:now-120000},{supersedes:{...successor.supersedes,turn:'another-turn'}},
+    {supersedes:{...successor.supersedes,account:'peer'}}])
+    assert.equal(routePure(afterCutover([source,{...successor,...change}]),createSnapshot(raw)).trigger,'attempt-reconciliation',
+      'unrelated, older or live successor leaves the source blocked');
+  assert.equal(routePure(afterCutover([source,successor,{...source,id:'continuation',turn:'new-turn',t:now}]),createSnapshot(raw)).trigger,
+    'attempt-reconciliation','a new turn on the superseded source thread remains live');
   fs.writeFileSync(path.join(tmp,'accounts.json'),JSON.stringify({trae:{kind:'trae',home:tmp,hub:'ws://127.0.0.1:1'}}));
   fs.writeFileSync(path.join(tmp,'snapshot.json'),JSON.stringify(raw));
   fs.writeFileSync(path.join(tmp,'attempts.json'),JSON.stringify([attempt]));

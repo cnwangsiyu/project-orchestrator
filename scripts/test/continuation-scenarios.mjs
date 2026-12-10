@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { CONTINUATION_POLL_MS as POLL, continuationCounts, continuationIssues, nudgeContinuation, readContinuation,
+import { CONTINUATION_POLL_MS as POLL, CONTINUATION_NUDGE_MS as NUDGE, continuationCounts, continuationIssues, nudgeContinuation, readContinuation,
   waitForContinuation } from '../lib/continuation.mjs';
 import { typedBlocker } from '../lib/board-blocker.mjs';
 import { readBoard, setTask, mutateBoard, refreshBoard } from '../lib/task-board.mjs';
@@ -44,8 +44,10 @@ assert.deepEqual(issues([
   task('queued', { next: '' }), task('manual', { state: 'review' }), task('free-text', { state: 'blocked', blocker: 'previous step' }),
   task('running', active), task('unmet', { deps: ['missing'] }), task('device', { blocker: 'device:iphone11' }),
   task('external', { blocker: 'external:QA approval' }),
-]).filter(row => row.ready).map(row => row.task), ['queued', 'manual', 'free-text']);
-assert.equal(issues([task('incomplete', { ...active, state: 'running', next: '' })])[0].incomplete, true);
+]).filter(row => row.ready).map(row => row.task), ['queued']);
+assert.deepEqual(issues([task('incomplete', { ...active, state: 'running', next: '' })]), []);
+assert.equal(issues([task('unlinked', { state: 'running' })])[0].reconcileRunning, true);
+assert.equal(issues([task('review-needed', { state: 'review' })])[0].review, true);
 assert.deepEqual(issues([task('parked', { state: 'parked', note: 'deferred by owner', blocker: 'external:deferred by owner' })]), []);
 assert.equal(issues([task('parked', { state: 'parked' })])[0].parkedReasonMissing, true);
 
@@ -123,9 +125,9 @@ try {
   const concurrent = await Promise.all([nudgeContinuation(project, now), nudgeContinuation(project, now)]);
   assert.equal(concurrent.filter(Boolean).length, 1, 'simultaneous stop and idle checks coalesce');
   assert.match(concurrent.find(Boolean), /ready.*start it now/);
-  assert.equal(await nudgeContinuation(project, now + POLL - 1), '');
-  assert.match(await nudgeContinuation(project, now + POLL), /start it now/);
-  assert.equal(await nudgeContinuation(project, now + 2 * POLL), '', 'two per rolling hour');
+  assert.equal(await nudgeContinuation(project, now + NUDGE - 1), '');
+  assert.match(await nudgeContinuation(project, now + NUDGE), /start it now/);
+  assert.equal(await nudgeContinuation(project, now + 2 * NUDGE), '', 'two per rolling hour');
   assert.match(await nudgeContinuation(project, now + HOUR), /start it now/);
   assert.equal(continuationCounts(await readContinuation(project, { now: now + HOUR })).nudgedWithoutProgress, 3);
   const escalations = path.join(process.env.RULES_SHARED, 'board/continuation-escalations.jsonl');
@@ -177,10 +179,13 @@ try {
   setTask('hook', 'dispatch', { next: 'start testing' }, now);
   // Keep the behavioral check independent of host load, like the inbox fixtures.
   const preload = path.join(scratch, 'relax-deadline.mjs');
-  await fs.writeFile(preload, 'const timer = globalThis.setTimeout; globalThis.setTimeout = (fn, ms, ...args) => timer(fn, ms === 220 ? 10000 : ms, ...args);');
+  await fs.writeFile(preload, `process.env.HOOK_DEADLINE_MS = '10000';
+const abortTimeout = AbortSignal.timeout.bind(AbortSignal);
+AbortSignal.timeout = ms => abortTimeout(ms === 40 && process.env.FIXTURE_REAL_BOARD_BUDGET !== '1' ? 1000 : ms);`);
   const hook = (input, extraPreload) => spawnSync(process.execPath, [`--import=${preload}`,
     ...(extraPreload ? [`--import=${extraPreload}`] : []), fileURLToPath(new URL('../worker-inbox-hook.mjs', import.meta.url))],
-    { encoding: 'utf8', timeout: 15000, input: JSON.stringify({ hook_event_name: 'Stop', session_id: 'continuation-suite', session_title: 'hook 主对话', ...input }) });
+    { env: { ...process.env, FIXTURE_REAL_BOARD_BUDGET: extraPreload ? '1' : '0' }, encoding: 'utf8', timeout: 15000,
+      input: JSON.stringify({ hook_event_name: 'Stop', session_id: 'continuation-suite', session_title: 'hook 主对话', ...input }) });
   assert.equal(hook({ agent_id: 'worker' }).status, 0);
   assert.equal(hook({ stop_hook_active: true }).status, 0, 'do not re-block a follow-up Stop');
   const foreground = hook({});

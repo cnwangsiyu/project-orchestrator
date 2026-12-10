@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseTaskSpec, routePure, renderPlan, createSnapshot } from './lib/pipeline/index.mjs';
+import { parseTaskSpec, createTaskSpec, routePure, renderPlan, createSnapshot } from './lib/pipeline/index.mjs';
 import { WORKER_NOTES } from './lib/fixed-worker-notes.mjs';
 import { CURSOR_CATEGORIES, needsGitWrite, CURSOR_GIT_WRITE_UNAVAILABLE } from './lib/cursor-lane.mjs';
 import { companyDevice } from './lib/pipeline/common.mjs';
@@ -11,16 +11,19 @@ import { reportCompanyLoginToolProblems } from './lib/company-login-monitor.mjs'
 import { withLock } from './lib/shared-file.mjs';
 import { acquireDispatchRoute, taskContext } from './lib/route-data.mjs';
 import { loadDigest } from './lib/global-rules.mjs';
+import { featureReviewPasses, REVIEW_CATEGORIES, reviewRetrySource } from './lib/review-policy-data.mjs';
+import { readReviewReport, reviewBriefHash, reviewLaunchProblem } from './lib/review-contract.mjs';
 import { launcherIdentity, validOwner } from './lib/worker-events.mjs';
 import { taskLaunchPaths } from './lib/launch-paths.mjs';
 import { validateResTaskDir } from './lib/worker-launch.mjs';
 import { approvalMismatchHints, mismatchHintText } from './lib/approval-diagnostics.mjs';
 import { candidateAudit } from './lib/route-audit.mjs';
-import { launchContract, validateTaskContract, assertBriefTuple, assertArtifactContract } from './lib/launch-contract.mjs';
+import { launchContract, validateTaskContract, assertBriefTuple, assertArtifactContract, readBriefContract, contractError } from './lib/launch-contract.mjs';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 if (process.argv.includes('--help') || process.argv.includes('-h') || process.argv[2] === 'help') {
   console.log('usage: route.mjs <category> [options]\n--needs-steering: use a steerable worker for tasks that need mid-turn input.\n--allow-low-priority-queue: allow an exhausted provider queue when no qualified alternative can start.\nbrowser | ui-browser: --browser-origins <comma list of hosts or HTTP(S) origins> (required; --origins is an alias)\nbrowser: --browser-kind page|poll (default page; poll only reads status on a timer). Re-run after a tool failure with --exclude-account; use the full printed Claude launch, never pick its model by hand. See the browser row in references/model-evidence.md.\ncomputer-use: --computer-use-apps <comma list of bundle IDs> (--apps is an alias)\nBrowser origins and desktop apps are carried into the worker launch and --route-args. Never infer sites from a brief.\nClaude-in-Chrome: run node scripts/browser-identity.mjs serve --once on the target machine and give the URL/expected token in the brief; prove the machine in a new tab before task actions.\nUse --table for categories and references/worker-operations.md for task flags.');
+  console.log('Independent review: --review-class A|B|C|D --review-reason REASON (or --user-requested-review REF), --review-scope FEATURE and --artifact-ref ACCEPTED_BUILD. See references/review-rubric.md for the brief fields.');
   process.exit(0);
 }
 if (process.argv[2] === 'void') {
@@ -35,7 +38,7 @@ if (process.argv[2] === 'void') {
   console.log(`voided ${routeId}`); process.exit(0);
 }
 try {
-  const task = parseTaskSpec(process.argv.slice(2), taskContext());
+  let task = parseTaskSpec(process.argv.slice(2), taskContext());
   if (task.kind === 'table') {
     const table = task.categories.map(category => ({ category, engine: 'candidate-pipeline', note: ['implement','implement-hard','debug','science'].includes(category)?WORKER_NOTES.routeImpact:WORKER_NOTES.routeTuple }));
     for (const row of table) {
@@ -49,6 +52,17 @@ try {
     if (['browser', 'ui-browser'].includes(task.category) && !task.flags['browser-origins'] && !task.flags.origins)
       throw Object.assign(Error(`usage: route.mjs ${task.category} --browser-origins <comma list> [options]; name the allowed sites explicitly`), { code: 'BROWSER_ORIGINS_REQUIRED', exitCode: 2 });
     if (task.flags.owner !== undefined && !validOwner(task.flags.owner)) throw Error('--owner needs a public session ID');
+    const reviewRun = REVIEW_CATEGORIES.includes(task.category);
+    let reviewHash;
+    if (task.flags['task-dir']) {
+      const { text } = readBriefContract(task.taskDir);
+      if (reviewRun) {
+        reviewHash = reviewBriefHash(text);
+        task = createTaskSpec({ ...task, briefHash: reviewHash });
+      }
+      const problem = reviewLaunchProblem(task, text, readReviewReport(task.taskDir));
+      if (problem) throw contractError(problem.code, problem.text);
+    }
     const owner = launcherIdentity(task.flags.owner).sessionId;
     const context = await acquireDispatchRoute({...task,owner:owner??'UNKNOWN'}, {root});
     // Acquire providers before taking the short account-selection lock. The
@@ -64,6 +78,13 @@ try {
         fs.writeFileSync(rr,String((counter+1)%Number.MAX_SAFE_INTEGER));
       return selected;
     });
+    const reviewHistory = context.snapshot.reviewHistory;
+    const retry = reviewRun ? reviewRetrySource(plan.task, reviewHistory) : null;
+    if (reviewRun && task.flags['task-dir'] && plan.kind === 'launch' && !retry) {
+      const { text } = readBriefContract(task.taskDir);
+      const problem = reviewLaunchProblem(task, text, '', { priorPasses: featureReviewPasses(reviewHistory, plan.task, context.now).length });
+      if (problem) throw contractError(problem.code, problem.text);
+    }
     const launchPaths = Object.fromEntries([plan.primary ?? plan.primaryProposal, ...plan.reviewers, ...(plan.reviewerProposals ?? [])]
       .filter(s => s?.task.flags['task-dir']).map(s => [s.role, taskLaunchPaths(s.task.taskDir, s.role, s.task.needsRes)]));
     const view = renderPlan(plan, {...context, launchPaths, owner, digest: loadDigest()});
@@ -95,7 +116,7 @@ try {
         pick:tuple(out.pick),second:tuple(out.secondOpinion),secondExecutable:!!out.secondOpinion?.command,why:out.why,needsOK:out.needsUserOK,tell:out.tellUser,
         personalApproved:out.executable&&!!out.pick&&!out.pick.company,approvalRef:out.pick?.approvalRef??task.flags['user-ok']??null,
         astraApprovalRef:out.pick?.astraApprovalRef??null,
-        reviewClass:plan.task.reviewClass,reviewReason:plan.task.reviewReason,reviewScope:plan.task.reviewScope,reviewOverride:task.flags['review-override']??null,reviewRequired:task.flags['review-required']??null,profileOverride:task.flags['profile-override']??null,
+        reviewClass:plan.task.reviewClass,reviewReason:plan.task.reviewReason,reviewScope:plan.task.reviewScope,userRequestedReview:plan.task.userRequestedReview,artifactRevision:plan.task.artifactRevision,reviewBriefHash:reviewHash,reviewResumeOf:retry?.auditId,reviewOverride:task.flags['review-override']??null,reviewRequired:task.flags['review-required']??null,profileOverride:task.flags['profile-override']??null,
         company:out.pick?.company?out.pick.account:null,owner:owner??null,quota:out.quotaSummary,balance:out.balance,
         workEstimateMin: plan.primary?.estimate.workMin ?? null,
         candidates:candidateAudit(plan,context.snapshot)};

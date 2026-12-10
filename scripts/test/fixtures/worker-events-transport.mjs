@@ -68,7 +68,9 @@ globalThis.WebSocket = class {
     }
     if (m.method === 'thread/resume') this.threadConfig = m.params.config;
     if (config.lostAtTurnStart && m.method === 'turn/start') { setImmediate(() => this.onclose?.()); return; }
-    const turn = { id: config.turn ?? 'turn-fixture', status: config.status ?? 'inProgress', items: config.items ?? [] };
+    if (m.method === 'turn/interrupt' && !config.ignoreInterrupt) this.interrupted=m.params;
+    const turn = { id: this.interrupted?.turnId ?? config.turn ?? 'turn-fixture',
+      status: this.interrupted ? 'interrupted' : config.status ?? 'inProgress', items: config.items ?? [] };
     const result = m.method === 'thread/start' ? { thread: { id: config.thread ?? 'thread-fixture' } }
       : m.method === 'turn/start' ? { turn } : m.method === 'thread/read' ? { thread: { name: 'fixture', turns: [turn] } } : {};
     setImmediate(() => {

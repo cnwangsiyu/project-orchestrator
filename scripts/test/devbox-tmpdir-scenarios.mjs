@@ -127,7 +127,7 @@ with patch.object(os,'open',side_effect=replaced_open):
   const rendered = spawnSync('python3', ['-c', `import ast,json,pathlib,sys,os,shlex
 d=json.loads(sys.argv[1]); ctl=pathlib.Path(d['control'])
 tree=ast.parse(sys.stdin.read())
-helper=[n for n in tree.body if isinstance(n,(ast.Import,ast.ImportFrom,ast.FunctionDef))]
+helper=[n for n in tree.body if isinstance(n,(ast.Import,ast.ImportFrom,ast.FunctionDef)) or isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id.startswith('RSS_') for t in n.targets)]
 exec(compile(ast.Module(body=helper,type_ignores=[]),'helpers','exec'))
 launch=next(n for n in tree.body if isinstance(n,ast.Try) and any(isinstance(x,ast.Expr) and isinstance(x.value,ast.Call) and isinstance(x.value.func,ast.Name) and x.value.func.id=='stop_group' for x in n.finalbody))
 assignments=[]
@@ -152,10 +152,10 @@ print(json.dumps({'shell':shell,'tmpdir':d['env']['TMPDIR']}))`, JSON.stringify(
   const normalExit = spawnSync('python3', ['-B', '-c', `import ast,json,pathlib,sys,os
 d=json.loads(sys.argv[1]); ctl=pathlib.Path(d['control']); run_id=ctl.name
 tree=ast.parse(sys.stdin.read())
-helpers=[n for n in tree.body if isinstance(n,(ast.Import,ast.ImportFrom,ast.FunctionDef))]
+helpers=[n for n in tree.body if isinstance(n,(ast.Import,ast.ImportFrom,ast.FunctionDef)) or isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id.startswith('RSS_') for t in n.targets)]
 exec(compile(ast.Module(body=helpers,type_ignores=[]),'helpers','exec'))
 launch=next(n for n in tree.body if isinstance(n,ast.Try) and any(isinstance(x,ast.Expr) and isinstance(x.value,ast.Call) and isinstance(x.value.func,ast.Name) and x.value.func.id=='stop_group' for x in n.finalbody))
-proc=None; result=0; command_start=None
+proc=None; result=0; command_start=None; peak_rss=0
 adopted=lambda: []; reap=lambda: None
 exec(compile(ast.Module(body=launch.finalbody,type_ignores=[]),'supervisor-finally','exec'))
 assert json.loads((ctl/'done.json').read_text())['exit']==0

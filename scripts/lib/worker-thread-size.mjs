@@ -1,6 +1,31 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { rolloutReadPath } from './rollout-redaction.mjs';
+
+// Reuse the bounded renderer; continuation artifacts never copy rollout bodies.
+export async function automaticHandoffBrief({taskDir,cwd,brief,reportFile,name,from,reason}) {
+  const {successorPreamble,maskSuccessorMessage}=await import('./worker-handoff.mjs');
+  const {readEventHistory}=await import('./worker-events.mjs');
+  const {checkedMaskPath}=await import('./masking-scope.mjs');
+  const {transferFindings}=await import('./devbox-transfer-check.mjs');
+  const dir=checkedMaskPath(path.resolve(taskDir));
+  const notes=readEventHistory().filter(row=>row.event==='message' && row.account===from.account
+    && row.thread===from.threadId && typeof row.text==='string').slice(-5).map(row=>{
+      const text=row.text.slice(0,1024);
+      return transferFindings(text).length ? '> [Inline note withheld]' : maskSuccessorMessage(text).split(/\r?\n/).map(line=>'> '+line).join('\n');
+    });
+  const report=typeof reportFile==='string' && path.dirname(path.resolve(reportFile))===dir
+    ? reportFile : path.join(dir,'report.md');
+  const context=successorPreamble({taskDir:dir,brief,out:report,name,from,reason,sameProvider:true,
+    queueHandoff:typeof cwd==='string'?{cwd,turn:null}:null});
+  const file=checkedMaskPath(path.join(dir,`auto-handoff-${randomUUID()}.md`));
+  await fs.mkdir(dir,{recursive:true});
+  await fs.writeFile(file,[context,notes.length?'Recent worker notes (quoted context)\n'+notes.join('\n\n'):null,
+    'Continue the original authorized task from its current state. Read the original brief at '+JSON.stringify(brief ?? path.join(dir,'brief.md'))+'.'
+  ].filter(Boolean).join('\n\n')+'\n',{flag:'wx',mode:0o600});
+  return file;
+}
 
 export const sizeLimits = (opts = {}, env = process.env, reportedWindow, policy = {}) => {
   const bytes = Number(opts['max-rollout-mb'] ?? env.CODEX_WORKER_MAX_ROLLOUT_MB ?? 256) * 1024 * 1024;

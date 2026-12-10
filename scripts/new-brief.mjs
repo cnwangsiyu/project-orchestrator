@@ -22,7 +22,7 @@ export function renderBrief(kind, task, text = fs.readFileSync(source, 'utf8')) 
   const isKit = kind === 'kit-change', isDevice = kind === 'device', isReview = kind === 'review';
   const scope = isKit ? '- Work only in the named task worktree.\n- [Allowed paths and non-goals.]'
     : isDevice ? '- [Exact registered device, approved app, path, lease owner and baseline.]\n- [Preconditions, expected readbacks and precise cleanup.]'
-    : isReview ? '- Review the pinned artifact read-only; workspace-write is only for test-generated files if permitted.\n- [Artifact SHA, requirements, and acceptance checks.]'
+    : isReview ? '- Review the pinned artifact read-only; workspace-write is only for test-generated files if permitted.\n- Review scope: [stable feature key]\n- Accepted artifact: [same value as --artifact-ref]\n- Acceptance: [PASS only after verification on the real target]\n- Acceptance target: [device, PPE or test runner]\n- Acceptance steps: [exact business steps and expected readback]\n- Acceptance evidence: [receipt or named output]\n- Shipped path: [real production path]\n- Load path: [how the host loads it]\n- [For code, add Feature base and First accepted source as full Git commits; for a re-check, add Blocking findings to re-check.]'
     : '- Read-only.\n- [Questions, permitted sources, and evidence to collect.]';
   const verification = isKit ? `- ${get('kit-suite')}\n- [List suite registry names or describe the changed-file gate.]`
     : isReview ? `- If this review permits kit fixtures: ${get('kit-suite')}\n- [List allowed checks, or state no test execution.]`

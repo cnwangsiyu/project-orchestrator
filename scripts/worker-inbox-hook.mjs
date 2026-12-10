@@ -18,17 +18,19 @@ import { nudgeContinuation } from './lib/continuation.mjs';
 import { isLegacyCompanyOutageWake } from './lib/company-login.mjs';
 import { deliverCompanyLoginOutages } from './lib/company-login-delivery.mjs';
 import { pushWorkerRules } from './lib/worker-rules-push.mjs';
+import { hookDeadlineMs } from './lib/hook-deadline.mjs';
 
 process.on('uncaughtException', () => process.exit(0));
 process.on('unhandledRejection', () => process.exit(0));
 // Bound work inside the process; the settings timeout also covers cold process startup.
 const startedAt = Date.now();
-const deadlineAt = startedAt + 220;
+const budget = hookDeadlineMs('inbox');
+const deadlineAt = startedAt + budget;
 const timeout = async () => {
   await Promise.race([cleanupRulesDelivery(), new Promise(resolve => setTimeout(resolve, 40))]);
   process.exit(0);
 };
-const deadline = setTimeout(timeout, 220);
+const deadline = setTimeout(timeout, budget);
 try {
   let inputStamp;
   const input = await readHookInput(process.stdin, owner => {
@@ -42,7 +44,7 @@ try {
     await inputStamp;
     process.exit(0);
   }
-  const archived = await readHookSession(input.session_id, { beforeHistory: inputStamp });
+  const archived = await readHookSession(input.session_id, { budgetMs: 80, beforeHistory: inputStamp });
   if (!archived || !await orchestrator(input, archived)) {
     await inputStamp;
     process.exit(0);
@@ -66,7 +68,7 @@ try {
   // A continuation never blocks or acknowledges again. Remember the registry so the next Stop can recognise a reported exit.
   if (!start && input.stop_hook_active === true) {
     await stopBackgroundState(owner, input.background_tasks, snapshot, { ancestryDeadline: Math.min(Date.now() + 20, deadlineAt - 100), partial: !scanned.complete });
-    await stampSuccess();
+    if (scanned.complete) await stampSuccess();
     process.exit(0);
   }
   if (start && process.env.CLAUDE_ENV_FILE) {
@@ -179,9 +181,19 @@ try {
     const reason = `arm the watcher: run ${JSON.stringify(process.execPath)} ${JSON.stringify(script)} watch --owner ${owner} as a background task (run_in_background), never detach with &. Coverage required for ${workers}. ${running.length} worker(s) may still be running; reconcile with codex-worker mine --owner ${owner}. (${why})`;
     await output(reason);
   };
-  if (useRules) await withRulesDelivery(input, seen, {}, deliveryAction);
-  else await deliveryAction(null);
-  if (!deliveryFailed) await stampSuccess();
+  // Only a completed inbox pass counts, even if a rules-version commit fails
+  // later. Never stamp on a partial scan, a stalled output or a failed ack.
+  let attempted = false;
+  const deliver = async rules => {
+    attempted = true;
+    await deliveryAction(rules);
+    if (scanned.complete && !deliveryFailed) await stampSuccess();
+  };
+  if (useRules) {
+    try { await withRulesDelivery(input, seen, {}, deliver); }
+    catch (error) { if (attempted) throw error; }
+  }
+  if (!attempted) await deliver(null);
 } catch {} finally {
   // Let a completed hook exit naturally, while keeping the deadline armed if
   // an abandoned heartbeat filesystem request is still holding the event loop.

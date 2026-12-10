@@ -1,3 +1,4 @@
+import { isNightMode } from '../night-mode.mjs';
 import { readProjectAliases } from '../project-aliases.mjs';
 import { taskConstraintHash } from './taskspec.mjs';
 import {mandatoryReview} from '../review-policy-data.mjs';
@@ -9,7 +10,7 @@ import { modelPreference, policyEffort, claudeBrowserPolicy, tierApprovalRef, ti
   QUEUE_NO_WORK_DEADLINE_MIN } from './policy.mjs';
 import { estimateCandidate } from './estimate.mjs';
 import { standingPersonalFallback, hardPersonalXhighFallback } from './personal-fallback.mjs';
-import { companyRowCanServe, normalCompanyCanServe } from './company-service.mjs';
+import { companyRowCanServe, normalCompanyCanServe, lowPriorityLane } from './company-service.mjs';
 import { standingPersonalPriority, windowIncludes, exclusiveCodexTask } from './personal-priority.mjs';
 import { liveAttempts, liveAttemptText } from './live-attempt.mjs';
 import { unavailableDayQuota, previousReleaseFallback, independentReleasePool } from './release-fallback.mjs';
@@ -103,8 +104,10 @@ export function pAvailable(t, s, c, context = {}) {
   // and undocumented weekly semantics affect uncertainty, not account admission.
   const card = known(a.budget)?.redemption;
   if (known(a.providerDenied) === true && a.kind === 'chatgpt' && card?.cardId && !t.flags['no-redeem']) {
-    const approval = matchingApproval(t, s, c, 'reset-redemption');
     const code = 'RESET_REDEMPTION_OK_REQUIRED';
+    if (isNightMode(s.decisionAt)) return deny('pAvailable', code,
+      `Reset card due on ${a.id}; user approval is required, but reset cards are not proposed in night mode.`, c);
+    const approval = matchingApproval(t, s, c, 'reset-redemption');
     const text = approval ? `Reset-card approval ${approval.userDecisionRef} on ${a.id}; redeem the approved card separately and refresh quota before launch.`
       : `Reset card due on ${a.id}: ask the user (card). If unanswered, do not redeem. Refresh quota after approved redemption.`;
     const gate = approvalGate(t, c, 'reset-redemption', code, text);
@@ -123,7 +126,7 @@ export function pAvailable(t, s, c, context = {}) {
         `A HARD Astra queue can switch to company Sol only with a confirmed start within ${QUEUE_NO_WORK_DEADLINE_MIN} minutes.`, c);
   }
   const exhausted = unavailableDayQuota(a, l, s);
-  if (exhausted && a.kind === 'trae' && context.normalQueueFallbackIds?.includes(c.id))
+  if (exhausted && a.kind === 'trae' && (context.normalQueueFallbackIds?.includes(c.id) || context.scarceLowPriorityIds?.includes(c.id)))
     return { ...pass('pAvailable'), normalQueueFallback: true };
   if (exhausted && !(a.kind === 'trae' && t.flags['allow-low-priority-queue']))
     return deny('pAvailable', exhausted.code ?? 'DAY_QUOTA_EXHAUSTED',
@@ -157,7 +160,7 @@ export function pCapabilities(t, s, c) {
   return pass('pCapabilities');
 }
 export function pTierFloor(t, s, c, context = {}) {
-  const account = candidateParts(s,c).account;
+  const { account, lane } = candidateParts(s,c);
   const rung = policyModel(c.modelId);
   const browser = claudeBrowserPolicy(t);
   if (c.family === 'claude' && browser) {
@@ -176,7 +179,7 @@ export function pTierFloor(t, s, c, context = {}) {
     && t.queueOwnerChoice.decisionId && account.kind === 'trae' && t.queueOwnerChoice.allowLowerFloor && !releaseFallback;
   const normalAstra = rung === 'astra' && t.tier === 'normal' && account.kind === 'trae';
   if (normalAstra && t.category !== 'image-read' && !explicitEscalation) {
-    if (!estimateCandidate(t, s, c).balance?.admission?.highPriority && !context.normalQueueFallbackIds?.includes(c.id))
+    if (!estimateCandidate(t, s, c).balance?.admission?.highPriority && !context.normalQueueFallbackIds?.includes(c.id) && !context.scarceLowPriorityIds?.includes(c.id))
       return deny('pTierFloor', 'NORMAL_ASTRA_PRIORITY_REQUIRED', 'C-20261204-astra-normal requires high-priority TRAE Astra quota.', c);
     const solRows = context.companyRows?.length ? context.companyRows : enumerateCandidates(t, s).candidates
       .filter(candidate => company(candidateParts(s, candidate).account) && ['sol', 'gpt-5.6-sol'].includes(policyModel(candidate.modelId)))
@@ -193,6 +196,8 @@ export function pTierFloor(t, s, c, context = {}) {
     'gpt-5.6-luna', 'kimi-k3', 'deepseek-v4.1-flash', 'gemini-3.1-pro-preview', 'seed-evolving', 'opus', 'sonnet', 'haiku', 'fable'].includes(rung))
     return deny('pTierFloor', 'TIER_QUALITY_FLOOR', 'Model has no established category qualification.', c);
   if (!modelPreference(t,account,s).includes(rung)&&!explicitEscalation&&!ownerDowngrade&&!queueSol) return deny('pTierFloor','CATEGORY_MODEL_FIT','Model is outside the category/account policy list.',c);
+  if (t.tier === 'hard' && ['sol', 'gpt-5.6-sol'].includes(rung) && lowPriorityLane(account, lane, s.decisionAt)
+    && effortIndex(c.effort) < effortIndex('xhigh')) return deny('pTierFloor', 'TIER_EFFORT_FLOOR', 'HARD low-priority Sol requires xhigh or higher.', c);
   if (effortIndex(c.effort) < effortIndex(policyEffort(t, c, account,s))) return deny('pTierFloor', 'TIER_EFFORT_FLOOR', 'Effort is below the category/model floor.', c);
   return pass('pTierFloor');
 }
@@ -256,12 +261,15 @@ export function pPreviousFloor(t, s, c, context = {}) {
     }
     // A confirmed no-work queue handoff is capacity evidence, not a quality attempt.
     if (noWorkQueueHandoff(a)) continue;
-    // Category-qualified company recovery may step back from a personal model
-    // that was merely executed/completed, while genuine quality rejection and
-    // every company actual tuple still retain their established floor.
-    if (t.infraRetry && company(candidateParts(s,c).account)
-      && ['chatgpt','claude'].includes(s.accounts.find(account => account.id === a.actual?.accountId)?.kind)
-      && !rejectedQualityAttempt(a)) continue;
+    if (t.infraRetry && company(candidateParts(s,c).account)) {
+      const source = s.accounts.find(account => account.id === a.actual.accountId);
+      // A failed company lane is capacity evidence. Preserve HARD, useful-work
+      // queue continuations, and any earlier actual quality floor independently.
+      if (t.tier !== 'hard' && company(source) && a.state === 'failed' && a.failureKind === 'infra'
+        && !a.qualityFailure && !a.assumed) continue;
+      // A merely executed/completed personal turn is not a quality rejection.
+      if (['chatgpt','claude'].includes(source?.kind) && !rejectedQualityAttempt(a)) continue;
+    }
     if (releaseFallback && a.actual.accountId === c.accountId && modelId(a.actual.modelId) === releaseFallback.newest
       && !rejectedQualityAttempt(a) && !['quality', 'spec', 'process'].includes(a.failureKind)
       && a.cancellationEvidenceId && (a.state === 'cancelled-no-work' && a.usefulWork === false
@@ -355,6 +363,8 @@ export function pScopedApproval(t, s, c, context = {}) {
   if (isAstra(c.modelId) && a?.kind==='chatgpt' && !personalFallback?.astraApprovalRef) requirements.push(['astra','PERSONAL_ASTRA_OK_REQUIRED',`use ${c.modelId} on personal account ${a.id}?`]);
   if (c.effort === 'max' && !company(a)) requirements.push(['max-effort', 'MAX_EFFORT_OK_REQUIRED', 'Max effort on a personal account requires its own scoped approval.']);
   if (c.modelId === 'fable') requirements.push(['fable', 'FABLE_OK_REQUIRED', 'Fable requires a separate scoped decision.']);
+  if (t.requirements.resetRedemption && isNightMode(s.decisionAt))
+    return deny('pScopedApproval', 'NIGHT_PERSONAL_TOP_UP', 'Personal quota top-ups are not proposed in night mode.', c);
   if (t.requirements.resetRedemption) requirements.push(['reset-redemption', 'RESET_REDEMPTION_OK_REQUIRED', 'Ask the user (card): each reset redemption needs unused scoped approval.']);
   const missing = requirements.filter(([action, , , bypass]) => !matchingApproval(t, s, c, action, bypass));
   if (missing.length) {

@@ -1,3 +1,4 @@
+import { reviewArgs, fixtureReviewBrief } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
@@ -42,7 +43,8 @@ try {
   assert.equal(cli.status, 0, cli.stderr);
   assert.equal(JSON.parse(cli.stdout).pick.sandbox, 'danger-full-access');
   console.log('PASS W1445 needs-cli determines effective full access independently of impact');
-  const reviewer = route(['review', '--needs-git-write', '--project', 'fixture', '--name', 'review-worktree', '--cwd', cwd, '--task-dir', taskDir, '--owner', owner]);
+  fs.appendFileSync(path.join(taskDir, 'brief.md'), `\n${fixtureReviewBrief}\n`);
+  const reviewer = route(reviewArgs(['review', '--needs-git-write', '--project', 'fixture', '--name', 'review-worktree', '--cwd', cwd, '--task-dir', taskDir, '--owner', owner]));
   assert.equal(reviewer.status, 0, reviewer.stderr);
   assert.equal(JSON.parse(reviewer.stdout).pick.sandbox, 'danger-full-access');
 

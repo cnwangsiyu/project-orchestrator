@@ -16,6 +16,7 @@ import { validRulesSession } from './lib/rules-delivery.mjs';
 import { lockWakeRequest, readWakeRequest, wakeRequestFile } from './lib/session-health-paths.mjs';
 import { acquireLock, writeJson } from './lib/shared-file.mjs';
 import { appendWorkerAlert, readInboxAsync, workerContext } from './lib/worker-events.mjs';
+import { readWorkerItems } from './lib/worker-disposition.mjs';
 import { continuationProject } from './lib/continuation-context.mjs';
 
 const MINUTE = 60_000;
@@ -111,6 +112,14 @@ async function jobActivity(job, claudeDir, state, now) {
 
 const priority = row => ['finished', 'failed', 'needs-user', 'incomplete-report', 'question'].includes(row.event)
   || row.event === 'message' && ['risk', 'scope'].includes(row.kind);
+async function overdueInbox(session, now, inbox) {
+  inbox ??= await readInboxAsync(session);
+  const pending = inbox.pending.filter(row => priority(row) && now - row.t > OVERDUE);
+  if (!pending.length) return pending;
+  const closed = new Set((await readWorkerItems({ owner: session, includeDisposed: true }))
+    .filter(row => row.disposition).map(row => row.id));
+  return pending.filter(row => !closed.has(row.dispositionId) && (row.event !== 'question' || row.expiresAt == null || row.expiresAt > now));
+}
 const workerName = row => row.name || row.thread || row.runId || 'unknown worker';
 const logAction = (file, row) => fs.appendFile(file, JSON.stringify(row) + '\n', { mode: 0o600, flush: true });
 
@@ -166,18 +175,21 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
       const started = time(agent.startedAt ?? state.createdAt);
       const heartbeatBaseline = lastHeartbeat ?? Math.max(Number.isFinite(started) ? started : 0, monitoringSince);
       const hooksDead = lastEnd - heartbeatBaseline > DEAD;
-      const overdue = inbox.pending.filter(row => priority(row) && now - row.t > OVERDUE);
+      const overdue = await overdueInbox(sessionId, now, inbox);
       const overdueResults = overdue.filter(row => row.event !== 'message' && row.event !== 'question');
       const oldestOverdueResultAt = overdueResults.reduce((oldest, row) => Math.min(oldest, row.t), Infinity);
       const workers = [...new Set(overdue.map(workerName))];
       const before = previous.get(sessionId), attempt = lastAttempts.get(sessionId);
       const attemptAt = time(attempt?.at);
       let confirmedRecoveryAt = before?.confirmedRecoveryAt ?? null;
-      if (heartbeat?.event === 'Stop' && lastHeartbeat >= attemptAt) confirmedRecoveryAt = attempt.at;
-      const recoveryPending = Boolean(attempt && confirmedRecoveryAt !== attempt.at);
+      if ((heartbeat?.event === 'Stop' || heartbeat?.lastSuccessEvent === 'Stop') && lastHeartbeat >= attemptAt) confirmedRecoveryAt = attempt.at;
       const result = lastResults.get(sessionId);
-      const manualRespawn = recoveryPending && result?.at === attempt.at && result.outcome === WORKSPACE_NOT_TRUSTED;
       const needsRecovery = hooksDead || overdue.length > 0;
+      // A failed respawn is not a pending turn. Once the original issue clears,
+      // its historical failure (including workspace trust) is no longer actionable.
+      const failed = result?.at === attempt?.at && result?.outcome && result.outcome !== 'requested';
+      const recoveryPending = Boolean(attempt && confirmedRecoveryAt !== attempt.at && (!failed || needsRecovery));
+      const manualRespawn = recoveryPending && result?.at === attempt.at && result.outcome === WORKSPACE_NOT_TRUSTED;
       const unresolvedSince = needsRecovery || recoveryPending ? before?.unresolvedSince ?? at : null;
       let project = null;
       // Project metadata enriches the board without affecting recovery decisions.
@@ -192,7 +204,8 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
       const row = { id, sessionId, title: title.trim(), project, lastActivity: iso(lastActivity), hookAlertKey,
         lastHeartbeat: iso(lastHeartbeat), hooksDead, hooksDeadSince: hooksDead ? iso(heartbeatBaseline) : null,
         overdue: overdue.length, overdueResults: overdueResults.length, oldestOverdueResultAt: iso(oldestOverdueResultAt),
-        overdueWorkers: workers, busy: !idle(agent, state), unresolvedSince,
+        overdueWorkers: workers, attentionAction: hooksDead ? '检查主对话 Stop / SessionStart Hook 和工作区信任'
+          : overdue.length ? `运行 codex-worker mine --owner ${sessionId}，优先处理列出的消息` : null, busy: !idle(agent, state), unresolvedSince,
         needsAttention: manualRespawn || Boolean(unresolvedSince && now - time(unresolvedSince) >= ESCALATE),
         manualRespawnReason: manualRespawn ? manualRespawnReason(id) : null,
         recoveryPending, recoveryWorkers: recoveryPending ? attempt.workers ?? [] : [],
@@ -215,8 +228,7 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
           continue;
         }
         // A Stop listener may have delivered the notices while the scan was running.
-        const pending = overdue.length ? (await readInboxAsync(sessionId)).pending
-          .filter(event => priority(event) && now - event.t > OVERDUE) : [];
+        const pending = overdue.length ? await overdueInbox(sessionId, now) : [];
         if (!hooksDead && !pending.length) continue;
         // Journal before the side effect so an interrupted run cannot restart twice inside the cooldown.
         action = { at: iso(clock()), sessionId, id, title: row.title, hooksDead,

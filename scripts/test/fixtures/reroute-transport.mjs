@@ -95,10 +95,15 @@ globalThis.WebSocket = class {
         const work=()=>{this.working=true;this.onmessage?.({data:JSON.stringify({method:'item/started',params:{threadId,turnId:'turn',item:{id:'race-tool',type:'commandExecution',status:'inProgress'}}})});};
         if(this.sourceInterrupts===1) {
           if(config.manualRelaunchAtMs)setTimeout(()=>{
-            const args=process.argv.slice(1),log=args.indexOf('--log'),out=args.indexOf('--out');
-            if(log>=0)args[log+1]+='.manual';if(out>=0)args[out+1]+='.manual';
-            const probe=spawn(process.execPath,[...process.execArgv,...args],{stdio:['ignore','pipe','pipe'],env:{...process.env,
-              WORKER_TASK_DISPATCH:'',WORKER_QUEUE_SUCCESSOR:'',REROUTE_FIXTURE:JSON.stringify({...config,source:'manual-probe',quiet:false,complete:true,manualRelaunchAtMs:null})}});
+            // This episode checks immediate contention; launcher FIFO behavior has separate coverage.
+            const dispatch=JSON.parse(process.env.WORKER_TASK_DISPATCH);
+            const scope=JSON.parse(fs.readFileSync(dispatch.file,'utf8')).scope;
+            const module=new URL('../../lib/queue-dispatch.mjs',import.meta.url).href;
+            const script=`import {acquireQueueDispatch} from ${JSON.stringify(module)};
+const claim=acquireQueueDispatch(JSON.parse(process.env.QUEUE_DISPATCH_PROBE_SCOPE));
+if(claim){claim.release();process.exitCode=0;}else{console.error('task dispatch is already claimed');process.exitCode=2;}`;
+            const probe=spawn(process.execPath,['--input-type=module','-e',script],{stdio:['ignore','pipe','pipe'],env:{...process.env,
+              WORKER_TASK_DISPATCH:'',WORKER_QUEUE_SUCCESSOR:'',QUEUE_DISPATCH_PROBE_SCOPE:JSON.stringify(scope)}});
             let stderr='';probe.stderr.on('data',chunk=>{stderr+=chunk;});probe.stdout.resume();
             probe.on('close',status=>fs.appendFileSync(config.rpc,JSON.stringify({method:'fixture/manual-relaunch',pid:probe.pid,status,stderr})+'\n'));
             process.once('exit',()=>{if(probe.exitCode===null)probe.kill('SIGTERM');});
@@ -108,14 +113,16 @@ globalThis.WebSocket = class {
             if(config.virtualLateMs) {const realNow=Date.now;Date.now=()=>realNow()+config.virtualLateMs-config.sourceWorkInterruptDelayMs;}
             if(config.lateGuard==='owner')markOwnerInterrupt(account,threadId,'turn');
             if(config.lateGuard==='foreign')recordTurnInterruptRequest(account,threadId,'turn',{kind:'foreign-fixture',at:Date.now()});
+            if(config.rejectRecoveryLane) {
+              const snapshot=JSON.parse(fs.readFileSync(process.env.ROUTE_SNAPSHOT_FILE));
+              // Refuse every fresh replacement, including low-priority models on the source account.
+              snapshot.lanes.forEach(lane=>{lane.selectable=false;});
+              fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(snapshot));
+            }
             if(config.lateInterruptRecovery)saveFixtureTurn(threadId,{...readFixtureTurn(threadId),id:'turn',status:this.sourceTerminalStatus??'interrupted'});
             if(config.lateGuard)this.onmessage?.({data:JSON.stringify({method:'turn/completed',params:{threadId,turnId:'turn',
               turn:{...readFixtureTurn(threadId),id:'turn',status:'interrupted'}}})});
-            if(config.rejectRecoveryLane) {
-              const snapshot=JSON.parse(fs.readFileSync(process.env.ROUTE_SNAPSHOT_FILE));
-              snapshot.lanes.filter(lane=>lane.accountId!==account).forEach(lane=>{lane.selectable=false;});
-              fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(snapshot));
-            }
+
           },config.sourceWorkInterruptDelayMs);}
         } else if(config.overlap) {
           // Start work only after the follower retries the unconfirmed interrupt.

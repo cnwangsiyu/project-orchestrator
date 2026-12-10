@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { reviewArgs, fixtureReviewBrief } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 // User, 2026-11-13: explicit Claude Bypass/Remote Control and >=2-day SSO notice.
@@ -91,7 +92,8 @@ try {
     codexAccounts: [main, { ...ttadk, ssoExpiresAt: now + left * h }], errors: {}, history: {} });
   const route = (args) => {
     fs.writeFileSync(cache, JSON.stringify(data()));
-    return parseRouteJSON(routeFixture(path.join(root, 'route.mjs'), [...args,
+    if (args[0] === 'review') fs.writeFileSync(path.join(tmp, 'brief.md'), fixtureReviewBrief);
+    return parseRouteJSON(routeFixture(path.join(root, 'route.mjs'), [...reviewArgs(args),
       '--cwd', tmp, '--task-dir', tmp, '--name', 'fixture', '--dry', '--json'], { env, dir:tmp, approve:true }));
   };
   const claudeLaunch = (pick) => {
@@ -150,7 +152,7 @@ try {
 
   for (const project of ['evelyns-world', 'acq', 'autotrader']) {
     const notes = route(['implement', '--project', project, '--impact', 'service']).allNotes.join('\n');
-    assert.match(notes, /project profile no-review/);
+    assert.match(notes, /accept the business scenario on the real target/);
     assert.doesNotMatch(notes, /landing gate:/, 'BC-45 omits absent landing gate');
     assert.match(notes, /keep --out separate from any file the worker is asked to write/);
     assert.match(notes, /codex-worker ask.*Answer promptly with codex-worker reply/);
@@ -161,7 +163,7 @@ try {
     assert.match(route(args).allNotes.join('\n'),/dependencies and build tools.*without.*(?:card|ask|question)/i);
   }
   assert.match(digest.worker,/dependencies and build tools.*without a card or question/i);
-  assert.match(digest.text,/Mandatory review is ONLY explicit/);
+  assert.match(digest.text,/Independent review is only for explicitly classified/);
   const buildNote = route(['build-run']).allNotes.find((n) => n.startsWith('build brief:'));
   assert.match(buildNote, /ONE-process wrapper around res take-build\/wait-build\/return-build.*res v1\.5/);
   assert.match(buildNote, /holding neither resource while waiting for the other/);

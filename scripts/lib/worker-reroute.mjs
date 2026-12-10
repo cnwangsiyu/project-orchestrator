@@ -1,6 +1,9 @@
 import { readProjectAliases } from './project-aliases.mjs';
+import { reviewInstructions } from './worker-outcome.mjs';
+import { reportInstruction } from './worker-report.mjs';
 import { configuredPersonalAccounts } from './personal-accounts.mjs';
 import { claudeWorkspacePreamble, savedLaunch } from './worker-launch.mjs';
+import { recordCutoverTerminal } from './attempt-reconciliation.mjs';
 import { alertQueueCutover, writeQueueCutover, readQueueCutover, readQueueCutoverTurn, readQueueCutoverTurns, stopQueueCutoverTurn, resolveQueueOverlap, reportQueueOverlap, reportQueueLateInterrupt, armQueueSourceInterrupt, completedQueueItems, queueLateInterruptRefusal, publishRecoveredTurn } from './queue-cutover.mjs';
 import { acquireQueueDispatch, queueDispatchTaskDir, verifyQueueDispatch } from './queue-dispatch.mjs';
 import { processIdentity } from './process-identity.mjs';
@@ -318,6 +321,9 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
       fs.mkdirSync(path.dirname(rulesLog()),{recursive:true});
       fs.appendFileSync(rulesLog(),JSON.stringify({kind:'route',t:Date.now(),name:opts.name,project:routeFlag(args,'project'),
         category:route.category,pick:route.pick,second:route.secondOpinion,approvalRef:route.pick?.approvalRef??null,
+        ...(route.reviewResumeOf && { reviewResumeOf: route.reviewResumeOf, reviewBriefHash: route.plan.task.briefHash,
+          reviewScope: route.plan.task.reviewScope, reviewClass: route.plan.task.reviewClass, reviewReason: route.plan.task.reviewReason,
+          userRequestedReview: route.plan.task.userRequestedReview, artifactRevision: route.plan.task.artifactRevision }),
         routeId:route.routeId,ownerDecision:selection.noticeId,decidedBy:selection.decidedBy,owner:selection.owner,
         candidates:route.candidateAudit ?? []})+'\n');
     }
@@ -339,6 +345,13 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   if (route.deferred || route.deferUntil || !route.pick) {
     state.status = 'deferred'; state.exitCode = REROUTE_EXIT.deferred; persist();
     console.log(`reroute-needs-user: deferred; ${JSON.stringify(route)}`); return REROUTE_EXIT.deferred;
+  }
+  // A legacy controller has no checked comparison with the live queue. Do
+  // not replace it with a scarce queue just because the excluded route can launch.
+  if (cutover && reason === 'queue-too-slow' && !selection && !opts.queueRecoveryPick && route.queueAlternative?.scarceLowPriority) {
+    state.status = 'waiting-queue-evidence'; state.exitCode = REROUTE_EXIT.stopped; persist();
+    console.log('reroute-retained: low-priority replacement has no verified start improvement; retain the existing queue');
+    return REROUTE_EXIT.stopped;
   }
   const pick = route.pick;
   const picks = [pick, route.secondOpinion].filter(Boolean);
@@ -412,6 +425,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     console.log(`rerouted: ${from.model}@${from.account} (${summary}) → ${to.model}@${to.account}`);
   };
   const transaction = cutover ? {id:randomUUID(),owner:selection?.owner??opts.owner, name:opts.name,project:routeFlag(args,'project'),
+    category:route.category,role:route.plan?.task?.role??'primary',t:Date.now(),
     pid:process.pid,controller:processIdentity(process.pid),sourceFirst,noticeId:selection?.noticeId??null,cwd:opts.cwd??route.plan?.task?.cwd,
     source:{account:from.account,thread:from.threadId,turn:from.turnId},sourceWorker:predecessor??null,successor:null} : null;
   if(transaction)state.queueCutoverId=transaction.id;
@@ -599,19 +613,21 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const handover = [preamble ?? laneSummary, message].filter(Boolean).join('\n\n');
   const announcePreamble = () => { if (preamble) console.log('reroute-handoff: added successor preamble'); };
   if(selection&&pick.vendor==='claude') {
-    const metadata={name:opts.name,model:pick.model,effort:pick.effort,project:routeFlag(args,'project'),owner:selection.owner,thread:randomUUID()};
     const workspace = route.plan.task.cwd ?? opts.cwd;
     const review = /^(?:review(?:-high)?|second-opinion)$/.test(route.category);
+    const reportFile = review ? path.join(taskDir, 'report.md') : null;
+    const metadata={name:opts.name,model:pick.model,effort:pick.effort,project:routeFlag(args,'project'),owner:selection.owner,thread:randomUUID(),
+      ...(reportFile && { reportFile }) };
     const claudeArgs=[JSON.stringify(metadata),'claude','--bg','--remote-control',
       '--permission-mode','bypassPermissions','-n',opts.name,'--model',pick.model,'--effort',pick.effort];
-    const workspacePrompt = claudeWorkspacePreamble(workspace, review);
+    const workspacePrompt = [claudeWorkspacePreamble(workspace, review), ...(review ? [reportInstruction(reportFile), reviewInstructions] : [])].join('\n\n');
     const cwd=taskDir;
     if(transaction)transaction.relaunchCommand=[...routeCommand,'--json'].map(shellQuote).join(' ')+'\n'
       +`cd ${shellQuote(cwd)} && `+['env',`RULES_SHARED=${rulesShared()}`,process.execPath,path.join(scripts,'launch-claude-worker.mjs'),
         JSON.stringify({...metadata,thread:randomUUID()}),...claudeArgs.slice(1),`${workspacePrompt}\n\n${handover}`].map(shellQuote).join(' ');
     state.recovery.claudeArgs=[...claudeArgs, `${workspacePrompt}\n\n${message}`];state.recovery.cwd=cwd;persist();
     const audit=await runNode(path.join(scripts,'launch-audit.mjs'),['--name',opts.name,'--project',metadata.project,
-      '--vendor','claude','--account',to.account,'--model',pick.model,'--effort',pick.effort,'--user-ok',pick.approvalRef]);
+      '--vendor','claude','--account',to.account,'--model',pick.model,'--effort',pick.effort,'--user-ok',pick.approvalRef, '--cwd', workspace, '--task-dir', taskDir]);
     if(audit.code!==0){state.status='launch-failed';state.exitCode=audit.code;persist();return audit.code;}
     announcePreamble();
     const launched=await runNode(path.join(scripts,'launch-claude-worker.mjs'),[...claudeArgs, `${workspacePrompt}\n\n${handover}`],{cwd,onMessage});
@@ -666,6 +682,11 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
       }}).catch(failedLaunch)
     : await runNode(workerScript,[...childArgs,...input],{onSpawn:selection?.onApplied,onMessage});
   if(result.recovered&&!result.collectedCompletedSuccessor)return result.code;
+  if(transaction) {
+    const recorded=readQueueCutover(transaction.owner,transaction.id);
+    const terminal=await (opts.readQueueCutoverTurn??readQueueCutoverTurn)(transaction.successor).catch(()=>null);
+    if(terminal)recordCutoverTerminal(recorded,transaction.successor,terminal.status);
+  }
   state.status = 'finished'; state.exitCode = result.code; persist();
   if (result.code === 0 && route.secondOpinion) {
     // Required company second opinions stay separate, read-only, and never restart the primary task.

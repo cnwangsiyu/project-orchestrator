@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { reviewArgs } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 // Difficulty policy against synthetic catalogs, quota and pauses only; never contact a provider.
@@ -63,8 +64,8 @@ const run = (args, { models = ids, daily = depleted, company = false, companySpe
   const cache = path.join(tmp, 'quota.json');
   fs.writeFileSync(cache, JSON.stringify({ checkedAt: now, claude: [{ ...window, used: claudeUsed, label: 'week (all models)' }],
     codexAccounts: [personal, ...(company ? [ttadk] : []), trae], errors: {}, history: {} }));
-  return parseRouteJSON(execFileSync(process.execPath, [path.join(root, 'route.mjs'), ...a, '--mode', 'default', '--json'], {
-    encoding: 'utf8', env: { ...fixtureEnv, QUOTA_CACHE: cache, ROUTE_NOW: String(now),
+  return parseRouteJSON(execFileSync(process.execPath, [path.join(root, 'route.mjs'), ...reviewArgs(a), '--mode', 'default', '--json'], {
+    encoding: 'utf8', timeout: 10000, env: { ...fixtureEnv, QUOTA_CACHE: cache, ROUTE_NOW: String(now),
       ROUTE_LOG_FILE: path.join(tmp, 'empty-route-history.jsonl'), QUOTA_LOG_FILE: history },
   }));
 };
@@ -256,9 +257,9 @@ try {
   // names skipped depleted candidates. Secondary substitution and explicit Astra quality rungs stay pinned.
   const skip = run(['debug', '--exclude-model', SOL], { daily: { ...active, [ASTRA]: bucket(true) } });
   assert.equal(skip.tier, 'hard');
-  assert.equal(skip.kind,'blocked'); assert.equal(skip.pick.account,'main');
-  assert.ok(personalGate(skip)); assert.equal(skip.pick.command,null);
-  assert.ok(skip.plan.rejected.some(r=>r.reason?.text.includes('day quota exhausted')));
+  assert.equal(skip.kind,'launch');
+  assert.deepEqual([skip.pick.account, skip.pick.model], ['trae', ASTRA]);
+  assert.deepEqual(skip.needsUserOK, []); assert.ok(skip.pick.command);
   const normalSkip = run(['analysis', '--exclude-model', SOL], { daily: { ...active, [SOL56]: bucket(true) } });
   assert.deepEqual([normalSkip.pick.account, normalSkip.pick.model], ['trae', ASTRA]);
   assert.ok(normalSkip.why.length>0);

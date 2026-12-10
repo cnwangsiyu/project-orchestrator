@@ -1,5 +1,4 @@
 {
-  "reviewTargetPct": { "default": 10, "video-agent": 10, "vesdk-mainline": 20 },
   "unroutedMax": 3,
   "mismatchesMax": 5,
   "missingPersonalApprovalMax": 0,

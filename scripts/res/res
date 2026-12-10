@@ -3334,6 +3334,17 @@ try:
         global reservation_written
         owner = dict(slot=id, **{key: hold[key] for key in ('by', 'pid', 'host', 'start')})
         entries = [entry for entry in entries if len(entry) < 5 or entry[4]['slot'] != id]
+        # Runtime ceilings borrow spare memory; only cost is reserved. Freeze
+        # the admission sample and grant so later load cannot inflate the guard.
+        value = sample(box, current)
+        settings = dynamic.get(box, {})
+        if value and settings:
+            recent = [entry for entry in entries if current-entry[0] < 300 or len(entry)==5 and entry[4]['slot'] in dynamic_ids]
+            amounts = tuple(sum(entry[i] if len(entry)>i else 0 for entry in recent) for i in (1, 2, 3))
+            _, available, _ = basis(root, box, value, amounts, current, reservation_leases(recent))
+            hold.update(memory_available_gib=str(value['memAvailableGiB']),
+                        memory_grant_gib=str(max(0, available-settings['MIN_AVAIL_GIB'])))
+            publish(os.path.join(locks, id+'.d'), hold)
         write_reservations(box, entries + [[current, *cost, owner]])
         reservation_written = True
     def finish_claim(id, hold):
@@ -3425,9 +3436,9 @@ try:
             reason = 'stale-or-missing-metrics' if settings else 'disabled'
             return ('closed-' if only_dynamic else 'static-') + reason, detail, entries, cost
         if box in host_rows:
-            ceiling = int(settings['MAX_CLAIMS']) or max(1, int(value['cores'] / min(settings['HEAVY_CORES'], settings['LIGHT_CORES'])))
+            ceiling = int(settings['MAX_CLAIMS'])
             occupied = sum(os.path.isdir(os.path.join(locks, slot + '.d')) for slot, member in remote.items() if member[1] == box and not slot.startswith('devbox-host-') and slot not in ignored)
-            if occupied + claim_count > ceiling:
+            if ceiling and occupied + claim_count > ceiling:
                 if observed is not None: observed.update(occupied=occupied,maxClaims=ceiling)
                 return 'max-claims', detail + ' max_claims=' + str(ceiling), entries, cost
         limit = value['cores'] * settings['LOAD_PER_CORE']
@@ -3477,7 +3488,7 @@ try:
                 recent = [entry for entry in entries if current-entry[0] < 300 or len(entry)==5 and entry[4]['slot'] in dynamic_ids]
                 cpu=sum(entry[1] for entry in recent); mem=sum(entry[2] for entry in recent)
                 disk=sum(entry[3] for entry in entries if len(entry)>=4)
-                maximum=int(settings['MAX_CLAIMS']) or max(1,int(value['cores']/min(settings['HEAVY_CORES'],settings['LIGHT_CORES'])))
+                maximum=int(settings['MAX_CLAIMS']) or math.inf
                 held=sum(os.path.isdir(os.path.join(locks,id+'.d')) for id,member in remote.items() if member[1]==box and not id.startswith('devbox-host-'))
                 charged, available, _ = basis(root,box,value,(cpu,mem,disk),current,reservation_leases(recent))
                 count=max(0,min(math.floor((value['cores']*settings['LOAD_PER_CORE']-charged)/cost[0]),
@@ -3680,7 +3691,7 @@ try:
                     free = any(not os.path.isdir(os.path.join(locks,slot+'.d')) for slot in dynamic_ids if dynamic_ids[slot] == box and remote[slot][0] == 'open')
                     why = reason if not gate_open(reason) or free else 'claims-full'
                     total = sum(os.path.isdir(os.path.join(locks, slot+'.d')) for slot, member in remote.items() if member[1] == box and not slot.startswith('devbox-host-'))
-                    ceiling = int(settings['MAX_CLAIMS']) or (max(1,int(measured['cores']/min(settings['HEAVY_CORES'],settings['LIGHT_CORES']))) if measured else '?')
+                    ceiling = int(settings['MAX_CLAIMS']) or 'unlimited'
                     print('  %s admitted=%d shared_claims=%d max_claims=%s gate=%s reason=%s %s' % (kind.lower(), admitted,total,ceiling,'OPEN' if gate_open(reason) and free else 'CLOSED',why,detail))
                     continue
                 print('  %s admitted=%d/%d gate=%s reason=%s %s' % (
@@ -4008,6 +4019,8 @@ try:
                 # A deliberate warm-slot wait competes only for that workspace
                 # while it is held. Once free it again has normal host FIFO.
                 warm_wait = value.get('warm_wait_slot')
+                if warm_wait in remote and remote[warm_wait][1] != box:
+                    continue # A cached-host waiter does not reserve unrelated hosts.
                 if (warm_wait and warm_wait != id and warm_wait in remote
                         and os.path.isdir(os.path.join(locks, warm_wait + '.d'))):
                     continue
@@ -4182,6 +4195,17 @@ try:
                 preferred_hosts = ready_hosts & warm_hosts or ready_hosts
                 options = [row for row in options if row['host'] in preferred_hosts and (row['ready'] or row['warm'])]
         choice = min(options, key=lambda row: (row['totalSec'], rank(row['slot'])), default=None)
+        ready_options = [row for row in options if row['ready']]
+        if choice and not choice['ready'] and (choice['warm'] or choice['cachedSeed']) and ready_options:
+            # Cache affinity cannot wait indefinitely behind a host admission gate.
+            # Hard host closures spill immediately; other warm waits get 30 seconds.
+            since = float(own.get('affinity_blocked_since', current))
+            own['affinity_blocked_since'] = str(since)
+            if choice['gate'] == 'max-claims' or choice['gate'].startswith(('closed-', 'io-')) or current - since >= 30:
+                choice = min(ready_options, key=lambda row: (row['totalSec'], rank(row['slot'])))
+                # Keep the expired bound through a FIFO/claim retry.
+        else:
+            own.pop('affinity_blocked_since', None)
         chosen = choice['slot'] if choice else ''
         own['input_allowed_slots'] = chosen
         own['warm_wait_slot'] = chosen if choice and (choice['warm'] or choice['cachedSeed']) and not choice['ready'] else ''

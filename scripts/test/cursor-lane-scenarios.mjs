@@ -1,3 +1,4 @@
+import { reviewArgs, fixtureReviewBrief } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
@@ -28,9 +29,10 @@ const cached = accounts => {
   write('quota.json', { checkedAt: now, claude: [], codexAccounts: accounts.map(row => ({ ...row, seenAt: now })) });
 };
 const route = (category, name, extra = [], dry = true) => {
-  const r = call('route.mjs', [category, '--name', name, '--project', 'cursor-fixture', '--cwd', task, '--task-dir', task,
+  if (category === 'review') fs.writeFileSync(path.join(task, 'brief.md'), fixtureReviewBrief);
+  const r = call('route.mjs', reviewArgs([category, '--name', name, '--project', 'cursor-fixture', '--cwd', task, '--task-dir', task,
     ...(category.startsWith('implement') ? ['--impact', 'throwaway'] : []),
-    ...(!extra.includes('--sandbox') ? ['--sandbox', 'workspace-write'] : []), ...extra, ...(dry ? ['--dry'] : []), '--json']);
+    ...(!extra.includes('--sandbox') ? ['--sandbox', 'workspace-write'] : []), ...extra, ...(dry ? ['--dry'] : []), '--json']));
   assert.equal(r.status, 0, r.stderr);
   return parseRouteJSON(r.stdout);
 };
@@ -76,7 +78,7 @@ else success(resume ? 'resumed ' + resume : 'fixture result');
 fs.writeFileSync(bin, fake, { mode: 0o700 });
 write('cursor-worker/lane.json', { concurrency: 1, cooldownMinutes: 15 });
 
-let running;
+let running, competing;
 try {
   cached([]);
   assert.equal(route('lookup', 'light').pick.model, 'gpt-6.1-terra');
@@ -155,10 +157,21 @@ try {
   for (let i = 0; i < 100 && !fs.existsSync(file('sub.pid')); i++) await delay(25);
   assert.ok(fs.existsSync(file('sub.pid')), 'fake worker started its child');
   assert.notEqual(route('lookup', 'capacity').pick?.account, 'cursor');
-  assert.match(cursor(resume, 'competing resume').stderr, /concurrency limit/);
+  competing=spawn(process.execPath,[path.join(here,'../codex-worker.mjs'),...resume,'competing resume'],
+    {env,cwd:task,stdio:['ignore','pipe','pipe']});
+  let competingOutput='',competingError='';
+  competing.stdout.on('data',data=>{competingOutput+=data;});
+  competing.stderr.on('data',data=>{competingError+=data;});
+  const competingExit=new Promise(resolve=>competing.once('close',resolve));
+  for(let i=0;i<160&&!competingOutput.includes('queued position=1');i++)await delay(25);
+  assert.match(competingOutput,/task dispatch is already claimed; queued position=1/);
+  assert.ok(events().some(row=>row.pid===competing.pid&&row.phase==='task-dispatch-wait'
+    &&row.thread===null&&row.pendingThread===completed.thread),'queued resume does not shadow the active Cursor follower');
   const stopped = call('codex-worker.mjs', ['--account', 'cursor', 'interrupt', '--owner', owner, '--thread', completed.thread]);
   assert.equal(stopped.status, 0, stopped.stderr);
   assert.equal(await exit, 143);
+  assert.equal(await competingExit,0,competingError);
+  competing=null;
   assert.ok(events().some(row => row.event === 'cancelled' && row.thread === completed.thread));
   running = null;
 
@@ -195,6 +208,7 @@ try {
   assert.ok(events().some(row => row.account === 'ttadk' && row.event === 'finished'));
   console.log('PASS Cursor lane routing, events, resume, failure, login stop, capacity, group cancellation and quota reroute');
 } finally {
+  if(competing)competing.kill('SIGTERM');
   running?.kill('SIGTERM');
   fs.rmSync(task, { recursive: true, force: true });
 }

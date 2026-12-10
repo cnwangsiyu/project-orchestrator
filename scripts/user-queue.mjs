@@ -40,7 +40,7 @@ export async function main(argv = process.argv.slice(2)) {
     }
     return;
   }
-  if (['add', 'card'].includes(cmd) && isNightMode()) throw Error(nightCardDenial);
+  if (['add', 'card'].includes(cmd) && isNightMode()) throw Error(nightCardDenial());
   if (cmd === 'add') {
     if (id) throw Error('add takes no id');
     console.log(addQuestion({ project: opts.project, question: opts.question, options: opts.option, recommended: opts.recommended,

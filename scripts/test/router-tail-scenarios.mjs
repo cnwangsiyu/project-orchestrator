@@ -100,7 +100,7 @@ try {
   assert.equal(deliver(owner,()=>{throw Error('duplicate delivery');}).length,0);
   const syncAlias=record('01234567','finished','sync-alias');deliver('01234567',()=>{});assert.ok(readAck(owner).delivered[syncAlias.id]);
   const asyncAlias=record('01234567','finished','async-alias');assert.ok((await readInboxAsync('01234567')).pending.some(r=>r.id===asyncAlias.id));await deliverAsync('01234567',async()=>{});assert.ok(readAck(owner).delivered[asyncAlias.id]);
-  const watcher=spawn(process.execPath,[path.join(root,'scripts/codex-worker.mjs'),'watch','--owner','01234567'],{env:{...env,ORCHESTRATOR_OWNER:owner},stdio:['ignore','pipe','pipe']});
+  const watcher=spawn(process.execPath,[path.join(root,'scripts/codex-worker.mjs'),'watch','--owner','01234567','--once'],{env:{...env,ORCHESTRATOR_OWNER:owner},stdio:['ignore','pipe','pipe']});
   let watchOutput='';watcher.stdout.on('data',b=>watchOutput+=b);const stopped=new Promise(resolve=>watcher.on('exit',resolve));
   try {const deadline=Date.now()+4000;while(!hasWatcher(owner)){if(Date.now()>deadline)throw Error('prefix watch did not arm');await new Promise(r=>setTimeout(r,25));}
     const watchAlias=record('01234567','finished','watch-alias');assert.equal(await stopped,0);assert.match(watchOutput,/watch-alias/);assert.ok(readAck(owner).delivered[watchAlias.id]);

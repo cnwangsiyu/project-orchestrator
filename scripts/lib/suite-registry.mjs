@@ -26,7 +26,14 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // Complete isolated run: 305.920 seconds; six minutes leaves 54 seconds
       // of measured overhead margin without changing any route assertion.
       ...(f === 'route-scenarios.mjs' ? { timeout: 360_000 } : {}),
+      // The tier matrix makes hundreds of serial CLI probes (263 seconds on
+      // the fast sweep host). Keep every oracle and allow host CPU variation;
+      // its individual fixture CLI calls retain a 10-second deadline.
+      ...(f === 'tier-routing-scenarios.mjs' ? { timeout: 600_000 } : {}),
     }));
+  const devbox = suites.find(suite => suite.name === 'devbox-run-scenarios.mjs');
+  if (devbox) suites.push({ ...devbox, name: 'devbox-run-scenarios.mjs:concurrency', targeted: true,
+    overrides: { DEVBOX_TEST_CASE: 'concurrency' } });
   const queue = suites.find(suite => suite.name === 'queue-decision-scenarios.mjs');
   if (queue) suites.push({ ...queue, name: `${queue.name}:contracts`, args: [...queue.args, '--contracts-only'], targeted: true });
   for (let batch = 1; queue && batch <= 4; batch++) suites.push({ ...queue,

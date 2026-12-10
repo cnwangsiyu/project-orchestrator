@@ -1,14 +1,13 @@
 #!/usr/bin/env node
 import { readProjectAliases } from '../lib/project-aliases.mjs';
 import { isMain } from '../lib/is-main.mjs';
-import { randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { defaultBoardData, makeQuotaSource, makeSources, pools, projects, sanitize, ticket } from './sources.mjs';
+import { archiveSnapshot, atomic, pruneHistory } from './history.mjs';
+import { makeRouteFeed } from './route-feed.mjs';
 import { finishedNotExited } from '../lib/finished-not-exited.mjs';
 import { projectForTitle } from '../lib/continuation-context.mjs';
 import { isNightMode } from '../lib/night-mode.mjs';
@@ -189,6 +188,7 @@ function classify(issues) {
 }
 
 const continuationReasons = {
+  readyIdleWithCapacity: count => `${count} 个任务就绪超过 10 分钟且有空闲容量`,
   readyNotStarted: count => `${count} 个就绪任务未启动`,
   resultsUnprocessed: count => `${count} 个结果未处理`,
   waitingUserUncarded: count => `${count} 个待用户确认事项未发卡`,
@@ -311,7 +311,7 @@ function derive(blocks, now) {
   const cards = Array.isArray(cardData) ? cardData : cardData.open ?? [];
   const releases = get('releases');
   const events = [...get('activity'), ...(cardData.timeline ?? []), ...(releases.releaseEvents ?? []),
-    ...quotaEvents(get('quotaHistory'), quota, now)].filter((row) => row.at && now - Date.parse(row.at) <= 12 * HOUR)
+    ...quotaEvents(get('quotaHistory'), blocks.quota?.stale ? {} : quota, now)].filter((row) => row.at && now - Date.parse(row.at) <= 12 * HOUR)
     .sort((a, b) => b.at.localeCompare(a.at)).filter((row, index, all) => index === all.findIndex((other) =>
       other.at === row.at && other.project === row.project && other.text === row.text)).slice(0, 40);
   const continuation = get('continuation');
@@ -321,47 +321,12 @@ function derive(blocks, now) {
     continuation, ...health, releases, events };
 }
 
-async function atomic(file, content) {
-  const temp = `${file}.${randomUUID()}.tmp`;
-  try {
-    await fs.writeFile(temp, content, { flag: 'wx', mode: 0o600 });
-    await fs.rename(temp, file);
-  } finally { await fs.rm(temp, { force: true }); }
-}
-
-async function pruneHistory(dir, now) {
-  const cutoff = new Date(now - 2 * DAY).toISOString();
-  const today = cutoff.slice(0, 10);
-  for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
-    if (!entry.isFile() || !/^\d{4}-\d{2}-\d{2}\.ndjson$/.test(entry.name)) continue;
-    const file = path.join(dir, entry.name);
-    const day = entry.name.slice(0, 10);
-    if (day < today) await fs.unlink(file);
-    else if (day === today) {
-      // Stream the boundary day instead of loading a whole busy day into RAM.
-      const temp = `${file}.${randomUUID()}.tmp`;
-      const handle = await fs.open(temp, 'wx', 0o600);
-      const input = createReadStream(file);
-      const lines = createInterface({ input, crlfDelay: Infinity });
-      try {
-        for await (const line of lines) {
-          // Collector always writes `at` first and in UTC ISO form.
-          const at = /^\{"at":"([\dT:.Z-]+)"/.exec(line)?.[1];
-          if (at && at >= cutoff) await handle.writeFile(`${line}\n`);
-        }
-        await handle.close();
-        await fs.rename(temp, file);
-      } finally { lines.close(); input.destroy(); await handle.close(); await fs.rm(temp, { force: true }); }
-    }
-  }
-}
-
 export async function collect({ data = defaultBoardData, now = Date.now(), timeout = 10_000, command, shared, home,
-  labels, sampleFile, sourcePaths, quotaSource, prune = true } = {}) {
+  labels, sampleFile, sourcePaths, quotaSource, routeFeed, prune = true } = {}) {
   const at = new Date(now).toISOString();
   labels ??= JSON.parse(await fs.readFile(hostMap, 'utf8'));
   const before = await readPrevious(data);
-  const sources = makeSources({ data, shared, home, command, labels, now, sampleFile, sourcePaths, quotaSource });
+  const sources = makeSources({ data, shared, home, command, labels, now, sampleFile, sourcePaths, quotaSource, routeFeed });
   const fetch = (id, workers) => block(id, sources[id], before.blocks?.[id], at, timeout, workers);
   const independent = Object.keys(sources).filter((id) => !['routes', 'notes'].includes(id) && !id.startsWith('tasks:'));
   const pending = Object.fromEntries(independent.map((id) => [id, fetch(id)]));
@@ -375,10 +340,8 @@ export async function collect({ data = defaultBoardData, now = Date.now(), timeo
   const snapshot = { at, version: 1, projectTabs, ...derive(blocks, now), blocks };
   await fs.mkdir(data, { mode: 0o700, recursive: true });
   const history = path.join(data, 'history');
-  await fs.mkdir(history, { mode: 0o700, recursive: true });
-  const line = `${JSON.stringify(snapshot)}\n`;
-  await atomic(path.join(data, 'snapshot.json'), line);
-  await fs.appendFile(path.join(history, `${at.slice(0, 10)}.ndjson`), line, { mode: 0o600 });
+  snapshot.archived = await archiveSnapshot(history, snapshot, before.archived);
+  await atomic(path.join(data, 'snapshot.json'), `${JSON.stringify(snapshot)}\n`);
   if (prune) await pruneHistory(history, now);
   return snapshot;
 }
@@ -387,13 +350,13 @@ async function main() {
   const { values } = parseArgs({ options: { data: { type: 'string' }, loop: { type: 'string' } } });
   const interval = values.loop === undefined ? 0 : Number(values.loop) * 1000;
   if (values.loop !== undefined && (!Number.isFinite(interval) || interval < 1000)) throw new Error('invalid interval');
-  const quotaSource = makeQuotaSource();
+  const quotaSource = makeQuotaSource(), routeFeed = makeRouteFeed();
   let prunedAt = -Infinity;
   do {
     const started = Date.now();
     const prune = started - prunedAt >= HOUR;
     try {
-      await collect({ data: values.data, now: started, prune, quotaSource });
+      await collect({ data: values.data, now: started, prune, quotaSource, routeFeed });
       if (prune) prunedAt = started;
     } catch {
       console.error('board collector: could not publish snapshot or maintain history');

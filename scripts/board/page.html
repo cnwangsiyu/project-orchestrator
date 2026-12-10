@@ -369,6 +369,7 @@ function renderSessionHealth(rows) {
     return el('div', `session ${level}`,
       el('b', '', row.title), ' · ', el('span', 'health-label', healthLabels[level] ?? '健康状态未知'),
       reasons.length ? el('div', '', reasons.join(' · ')) : null,
+      row.attentionAction && reasons.length ? el('div', '', row.attentionAction) : null,
       workers.length ? el('div', '', workers.join('、')) : null);
   });
 }
@@ -397,7 +398,8 @@ function renderContinuation(rows) {
     const label = Object.hasOwn(projects, row.project) ? projects[row.project] : row.project;
     if (row.unavailable) return el('p', 'notice', label, ' · 任务板数据不可用');
     const counts = `待启动 ${row.readyNotStarted} · 结果待处理 ${row.resultsUnprocessed} · 待发卡 ${row.waitingUserUncarded} · 提醒 ${row.nudgedWithoutProgress} 次未推进`;
-    return el('p', '', label, ' · ', counts);
+    const actions = (row.actions ?? []).map(({ task, action }) => el('li', '', `${task} — ${action}`));
+    return el('div', '', el('p', '', label, ' · ', counts), ...(actions.length ? [el('ul', '', ...actions)] : []));
   });
   return list ? [el('b', '', '待处置的工作结果（最早在前）'), list,
     el('small', '', '用 codex-worker mine --owner <session-id> 查询处置编号。'), ...summaries] : summaries;

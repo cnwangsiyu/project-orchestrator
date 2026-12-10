@@ -11,6 +11,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { balanceFactors, modelLoad, ttadkBurn } from '../lib/company-load.mjs';
 import { noteFailure } from '../lib/trae-health.mjs';
+import { reviewArgs } from './helpers/review-intent.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const evidence = JSON.parse(fs.readFileSync(new URL('./fixtures/balance-evidence.json', import.meta.url), 'utf8'));
@@ -168,7 +169,8 @@ try {
     const args = [row.category, '--stakes', row.stakes, '--failures', String(row.failures)];
     if (row.impact) args.push('--impact', row.impact);
     if (row.security) args.push('--security');
-    const r = run(args, { t, daily: b.remainingShare === null && !b.bucketFree && !b.load ? null : daily,
+    // Hold review eligibility constant when comparing historical lane choices.
+    const r = run(reviewArgs(args), { t, daily: b.remainingShare === null && !b.bucketFree && !b.load ? null : daily,
       loads, ttShare: b.ttadkRemainingShare, burn: b.burn, projected: b.burn?.beforeReset === true,
       queue: b.queue ? { [b.family]: b.queue } : {} });
     if (r.pick.account === 'ttadk') ttadkRows.push(row.row);
@@ -176,10 +178,11 @@ try {
     if (r.pick.account !== row.account) changed++;
     if (r.pick.account === 'trae') assert.ok(!daily[r.pick.model]?.depleted || r.balance.freeNow || r.queuePatienceMin !== null, `row ${row.row} must prove free capacity or bound queue patience`);
   }
-  assert.deepEqual(ttadkRows, [18,20,21,22,25,26,27,28,30,33,34,35,37,39,40,42,43,48,50,51,53,55,56,59]);
+  // Row 20 is an explicitly requested review-high, no longer downgraded to optional review.
+  assert.deepEqual(ttadkRows, [18,21,22,25,26,27,28,30,33,34,35,37,39,40,42,43,48,50,51,53,55,56,59]);
   assert.deepEqual(before, { ttadk: 49, trae: 11, main: 2 });
-  assert.deepEqual(replay, { ttadk: 24, trae: 15 });
-  assert.deepEqual(after, { ttadk: 36, trae: 24, main: 2 }); assert.equal(changed, 13);
+  assert.deepEqual(replay, { ttadk: 23, trae: 16 });
+  assert.deepEqual(after, { ttadk: 35, trae: 25, main: 2 }); assert.equal(changed, 14);
   console.log(`PASS reconstructed evidence: 39 replayed rows -> ${replay.ttadk} TTADK / ${replay.trae} TRAE; 23 rows without snapshots retained; total ${after.ttadk} TTADK / ${after.trae} TRAE / ${after.main} personal; ${changed} transfers`);
   console.log('PASS queue and load thresholds, tier walking, quota freshness, tool scope, rejection logs and burn boundaries');
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }

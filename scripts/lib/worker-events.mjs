@@ -6,7 +6,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { rulesShared } from './global-rules.mjs';
 import { writeJson } from './shared-file.mjs';
 import { currentQueueNotice } from './worker-queue.mjs';
-import { processIdentity } from './process-identity.mjs';
+import { processIdentity, processIsZombie } from './process-identity.mjs';
 import { recordWorkerItem } from './worker-disposition.mjs';
 import { classifyWorkerReport } from './worker-report.mjs';
 
@@ -134,7 +134,7 @@ export const resolveOwner = (override, env = process.env) => {
   error.exitCode = 2; throw error;
 };
 
-const withEventLock = (fn, wait = true) => {
+const withEventLock = (fn, wait = true, stoppedPid) => {
   const lock = `${eventFile()}.lock`, marker = path.join(lock, 'writer.json'), reap = `${lock}.reap`;
   const until = Date.now() + 10000;
   fs.mkdirSync(path.dirname(eventFile()), { recursive: true });
@@ -150,7 +150,10 @@ const withEventLock = (fn, wait = true) => {
       try { if (Date.now() - fs.statSync(reap).mtimeMs > 30000) fs.rmdirSync(reap); } catch {}
       fs.mkdirSync(reap); reaping = true;
       let writer; try { writer = JSON.parse(readText(marker)); } catch {}
-      if ((Number.isInteger(writer?.pid) && writer.pid > 0 && !live(writer.pid))
+      // The retire caller may itself be waiting for a terminated follower
+      // whose parent has not reaped it. Require a positive zombie observation.
+      if ((Number.isInteger(writer?.pid) && writer.pid > 0 &&
+        (!live(writer.pid) || writer.pid === stoppedPid && processIsZombie(writer.pid)))
         || ((!Number.isInteger(writer?.pid) || writer.pid <= 0) && Date.now() - fs.statSync(lock).mtimeMs > 30000)) {
         try { fs.unlinkSync(marker); } catch {} fs.rmdirSync(lock);
       }
@@ -308,7 +311,8 @@ const compactLocked = (state, now = Date.now()) => {
       const receipts = file ? readReceipts(owner) : [];
       for (const row of rows.filter((row) => row.owner === owner && notification(row) && acknowledged(row, ack)))
         row.ackAt ??= ack.delivered[row.id]?.t ?? receipts.findLast((r) => row.seq >= r.from && row.seq <= r.through)?.t;
-      for (const row of [...snapshot.pending, ...snapshot.running.filter((row) => !row.stale || row.t >= now - RETENTION_MS)]) keep.add(row.id);
+      // A delivered ask still needs to be answerable until its deadline.
+      for (const row of [...snapshot.pending, ...snapshot.questions, ...snapshot.running.filter((row) => !row.stale || row.t >= now - RETENTION_MS)]) keep.add(row.id);
       if (file) {
         const next = nextAck(ack, []);
         for (const row of rows.filter((row) => row.owner === owner && notification(row))) {
@@ -361,7 +365,7 @@ export const retireWorker = (row, reason) => withEventLock(() => {
   if (!latest || latest.id !== row.id || latest.owner !== row.owner) throw Error('retire refused: worker state changed; retry');
   if (latest.event === 'retired') return latest;
   return appendLocked({ ...row, event: 'retired', settled: true, mayRun: false, reason, finalLine: '', status: 'retired' });
-});
+}, true, processWorker(row) ? row.pid : undefined);
 
 const publicPair = (account, thread) => {
   if (![account, thread].every(validOwner)) throw Error('invalid public account/thread identifier');
@@ -482,6 +486,7 @@ export const hookEventLine = row => row.event === 'owner-interrupted' ? ownerInt
   : ['queue-stalled','queue-waiting'].includes(row.kind) && row.choiceCommand
   ? `[${row.kind}] ${clean(row.summary, Math.max(0, 480 - row.choiceCommand.length))}\n${row.choiceCommand}`
   : talkback(row) ? eventLine(row)
+  : row.reportReview?.notice ? `worker ${clean(row.name ?? row.thread)}: ${clean(row.reportReview.notice)}; ${readResultInstruction(row)} (${eventIdentity(row)})`
   : row.event === 'incomplete-report' ? `worker ${clean(row.name ?? row.thread)}: ${clean(row.finalLine)} (${eventIdentity(row)})`
   : row.event === 'truncated' ? `${eventLine({ ...row, outFile: '' }, '')}: read the recorded output and act`
   : row.event === 'failed' ? `worker ${clean(row.name ?? row.thread ?? '-', 120).trim()} failed: ${row.reason === 'incoherent-final' ? 'incoherent-final; ' : ''}${readResultInstruction(row)} (${eventIdentity(row)})`
@@ -717,7 +722,7 @@ const createQuestionReminders = (owner, print) => {
 };
 
 export const watch = async (owner, print = (rows) => new Promise((resolve, reject) =>
-  process.stdout.write(rows.map((row) => eventLine(row)).join('\n') + '\n', (error) => error ? reject(error) : resolve())), { debounceSec = 45, queueMonitor, cutoverPoll, rulesPoll, quotaPoll } = {}) => {
+  process.stdout.write(rows.map((row) => eventLine(row)).join('\n') + '\n', (error) => error ? reject(error) : resolve())), { debounceSec = 45, once = false, queueMonitor, cutoverPoll, rulesPoll, quotaPoll } = {}) => {
   if (!Number.isFinite(debounceSec) || debounceSec < 0) throw Error('--debounce-sec takes a nonnegative finite number');
   if(shortOwner(owner)) owner=eventOwner(owner,readEvents());
   if (!validOwner(owner)) throw Error('watch needs --owner <session-id> (or ORCHESTRATOR_OWNER)');
@@ -790,15 +795,16 @@ export const watch = async (owner, print = (rows) => new Promise((resolve, rejec
             try { await print(rows); delivered ||= rows.some(waking); } catch (e) { printError = e; throw e; }
           }, Number.MAX_SAFE_INTEGER, { rows: own }); }
           catch { if (printError) throw printError; /* Retry an unavailable acknowledgement transaction. */ }
-          if (delivered) return 0;
+          if (delivered && once) return 0;
           flushAt = undefined;
         }
       }
-      if (await remindQuestions(snapshot.questions, ack)) return 0;
+      if (await remindQuestions(snapshot.questions, ack) && once) return 0;
       if (flushAt === undefined && !snapshot.questions.length && waitingRuns.size
         && !snapshot.running.some((row) => !row.stale && waitingRuns.has(row.runId))) {
         await print([{ name: owner, event: 'workers-no-longer-running', finalLine: 'observed completion or stale/dead follower; reconcile with mine' }]);
-        return 0;
+        if (once) return 0;
+        waitingRuns.clear();
       }
       tail.prune(ack, queueMonitor.retainProgress);
       await new Promise((resolve) => setTimeout(resolve, Math.max(1, Math.min(150, flushAt === undefined ? 150 : flushAt - Date.now()))));
@@ -840,7 +846,7 @@ export const lifecycle = (metadata, { staged = false } = {}) => {
     end: (code) => { if (ended) return; ended = true;
       terminalRecord = emit(result ?? (code === 0 ? 'finished' : code === 4 ? 'stalled' : code === 8 || code === 9 ? 'needs-user' : 'failed'),
         { exit: code, mayRun: !state.settled && (mayRun || !!state.mayRun || code === 4) });
-      if (terminalRecord?.event === 'incomplete-report') process.stderr.write(`${terminalRecord.finalLine}\n`);
+      if (terminalRecord?.event === 'incomplete-report' || terminalRecord?.reportReview?.notice) process.stderr.write(`${terminalRecord.finalLine}\n`);
     },
     signal: (signal) => { result = 'follower-ended'; mayRun = !!state.thread; Object.assign(state, { signal }); },
     warning: () => {

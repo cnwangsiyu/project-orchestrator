@@ -234,7 +234,8 @@ PIDs keep the watcher block. The reason names each uncovered worker and every wo
 Acknowledgement write failure or contention is silent and never falls through to a watcher block.
 It shares the digest hook's orchestrator detection and delivers pending global-rule changes in the same block reason; successful output records the seen-version acknowledgement in `_shared/rules-seen.json`.
 SessionStart delivers the same inbox as additionalContext and restores the public owner bridge.
-Async disk operations have a 220 ms internal fail-open deadline; cold Node startup is outside that budget and
+Async disk operations have a 1500 ms internal fail-open deadline, shared with the heartbeat writer through
+`scripts/lib/hook-deadline.mjs` and overridable for fixtures with `HOOK_DEADLINE_MS`. Cold Node startup is outside that budget and
 is covered by the settings timeout, not a guaranteed sub-300 ms wall time. A valid root `session_id` received while
 stdin is still streaming records an `Input` activity heartbeat with `identityVerified: false` before any rules-history I/O.
 This conveys no worker/orchestrator identity decision, including for retired or unrecognized sessions. A complete,
@@ -242,7 +243,7 @@ valid payload records `Stop` or `SessionStart` only after actual-history and wor
 confirms recovery after a respawn attempt. Exceeding 1 MiB retains the activity heartbeat but cannot deliver or acknowledge results.
 Recognition uses a bounded 4 KiB per-session index of the actual history, tied to the history file's generation,
 and rechecks the source at least every 30 seconds. Archived retired titles are checked even when an input supplies
-a different title. Old heartbeat files never establish identity. Recognition waits at most 20 ms; rules delivery
+a different title. Old heartbeat files never establish identity. The inbox waits at most 80 ms for this recognition read; rules delivery
 history reads get 15 ms, ancestry probes share 20 ms, and worker-rule network probes cannot extend the deadline.
 Pending inbox results take priority over worker-rule pushes; the tracked watcher retries pushes, and the hook names
 the explicit `codex-worker rules-push --owner <id>` retry when a push is deferred.

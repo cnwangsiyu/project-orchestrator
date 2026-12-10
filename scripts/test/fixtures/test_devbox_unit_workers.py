@@ -144,7 +144,9 @@ with patch.dict(workers.os.environ, env), patch.object(workers.shutil, 'which', 
     first = workers.run_unit(data, "a file's.test", 0)
     second = workers.run_unit(data, 'other.test', 1)
 for args in calls:
-    assert '--property=CPUQuota=75.0%' in args
+    assert '--property=CPUWeight=75' in args
+    assert not any(arg.startswith('--property=CPUQuota=') for arg in args)
+    assert args[args.index(workers.CHECK_SCOPE)+2] == '75'
     assert '--property=MemoryMax=536870912' in args
     assert '--property=MemorySwapMax=0' in args
     assert '--unshare-all' in args
@@ -158,6 +160,51 @@ assert calls[0][calls[0].index('--bind')+1] != calls[1][calls[1].index('--bind')
 assert first['workspace'] != second['workspace']
 assert first['limits'] == 'cgroup'
 assert all(not Path(args[args.index('--bind')+1]).exists() for args in calls)
+
+# Fractional reservations scale sharing priority without capping CPU usage.
+for cpu, weight in [(0.001, 1), (0.75, 75), (1, 100), (6, 600), (128, 10000)]:
+    assert workers.cpu_weight(cpu) == weight
+
+# Execute the actual preflight against a synthetic delegated cgroup. An
+# unlimited cpu.max is valid; only weight and memory controllers are required.
+cgroup = root/'cgroup-fixture'
+cgroup.mkdir()
+(cgroup/'cpu.max').write_text('max 100000')
+(cgroup/'cpu.weight').write_text('75')
+(cgroup/'memory.max').write_text('536870912')
+(cgroup/'memory.swap.max').write_text('0')
+scope = 'fixture.scope'
+real_path = type(root)
+def scope_path(name):
+    if name == '/proc/self/cgroup':
+        return SimpleNamespace(read_text=lambda: '0::/'+scope)
+    if name == '/sys/fs/cgroup':
+        return real_path(root)
+    return real_path(name)
+
+def check_scope(accepted):
+    with patch.object(workers.pathlib, 'Path', side_effect=scope_path), \
+            patch.object(workers.os, 'execv') as execute, \
+            patch.object(workers.sys, 'argv', ['check', scope, '75', '536870912', '/bin/true']):
+        try:
+            exec(workers.CHECK_SCOPE, {})
+        except SystemExit:
+            assert not accepted
+            execute.assert_not_called()
+        else:
+            assert accepted
+            execute.assert_called_once_with('/bin/true', ['/bin/true'])
+
+cgroup.rename(root/scope)
+cgroup = root/scope
+check_scope(True)
+(cgroup/'cpu.max').unlink()
+check_scope(True)
+for name, value in [('cpu.weight', '100'), ('memory.max', '536870913'), ('memory.swap.max', '1')]:
+    original = (cgroup/name).read_text()
+    (cgroup/name).write_text(value)
+    check_scope(False)
+    (cgroup/name).write_text(original)
 
 # A versioned runner installation takes precedence over PATH. A missing or
 # privileged installation falls back to the normal executable lookup.
@@ -178,9 +225,10 @@ with patch.object(workers.shutil, 'which', side_effect=lambda name: '/fixture/'+
     assert workers.worker_capabilities(data) is None
     assert data['limits'] == 'soft'
     assert data['bwrap'] == str(pinned)
-    assert len(set(data['affinities'])) == 2
+    assert data['affinities'] == ['3,5,9,11'] * data['workers']
     assert probe.call_args_list[1].args[0][0] == '/fixture/systemd-run'
     assert probe.call_args.args[0][:4] == ['/fixture/nice', '-n', '5', '/fixture/taskset']
+    assert probe.call_args.args[0][4:6] == ['-c', '3,5,9,11']
 with patch.object(workers, 'probe', return_value=False):
     assert workers.worker_capabilities(data) == 'bubblewrap-probe-failed'
 with patch.object(workers, 'probe', return_value=True), \
@@ -189,13 +237,14 @@ with patch.object(workers, 'probe', return_value=True), \
     assert workers.worker_capabilities(data) is None
     assert data['limits'] == 'cgroup'
 
-data.update(limits='soft', softAffinity='5')
+data.update(limits='soft', softAffinity=data['affinities'][0])
 with patch.dict(workers.os.environ, env), \
         patch.object(workers, 'run_soft', return_value=(-9, {'resourceFailure': 'memory'})) as run_soft:
     failed = workers.run_unit(data, 'large.test', 0)
-assert run_soft.call_args.args[0][:7] == ['/fixture/nice', '-n', '5', '/fixture/taskset', '-c', '5', str(pinned)]
+assert run_soft.call_args.args[0][:7] == ['/fixture/nice', '-n', '5', '/fixture/taskset', '-c', '3,5,9,11', str(pinned)]
+assert run_soft.call_args.args[1] == 536870912
 assert failed['exit'] == 137 and failed['limits'] == 'soft'
-assert failed['resourceFailure'] == 'memory' and failed['cpuAffinity'] == '5'
+assert failed['resourceFailure'] == 'memory' and failed['cpuAffinity'] == '3,5,9,11'
 
 # Verify the tree sum includes children started by other threads and skips
 # stale child entries, including an already-reused PID in another tree.
@@ -230,3 +279,23 @@ with patch.object(workers.subprocess, 'Popen') as popen, \
 assert code == -9 and metrics['resourceFailure'] == 'memory' and metrics['peakRssBytes'] == 140
 assert metrics['cpuCores'] == 0.5/7
 kill.assert_called_once_with(process.pid, workers.signal.SIGKILL)
+
+# The same RSS above the old observation budget is allowed under a generous
+# runtime ceiling. A continuous runaway above that ceiling still terminates.
+for rss, expected, ceiling in [(120, 0, 150), (180, -9, 150)]:
+    process = SimpleNamespace(pid=123, returncode=None)
+    with patch.object(workers.subprocess, 'Popen') as popen, \
+            patch.object(workers.os, 'wait4', side_effect=[(0, 0, None)]*(3 if expected else 4)+[(123, 9 if expected else 0, usage)]), \
+            patch.object(workers.os, 'kill') as kill, \
+            patch.object(workers.time, 'monotonic', side_effect=range(6)), \
+            patch.object(workers.time, 'sleep'), \
+            patch.object(workers, 'process_tree_usage', return_value=(rss, 0.1)):
+        popen.return_value.__enter__.return_value = process
+        code, metrics = workers.run_soft(['/fixture/bwrap'], ceiling, grace_seconds=2)
+    assert code == expected
+    if expected:
+        kill.assert_called_once_with(process.pid, workers.signal.SIGKILL)
+        assert metrics['resourceFailure'] == 'memory'
+    else:
+        kill.assert_not_called()
+        assert 'resourceFailure' not in metrics

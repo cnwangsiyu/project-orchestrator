@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { reviewArgs } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 // Public observations captured on the live machine. No credentials or provider calls.
@@ -26,7 +27,7 @@ const cli = (args, raw=startable, approve=false) => {
       lane.lowQueue = {position:lane.position.value,drainPerMin:lane.drainPerMin.value};
   }
   fs.writeFileSync(file, JSON.stringify(input));
-  return parseRouteJSON(execFileSync(process.execPath,[route,...args,'--dry','--json'],{env,encoding:'utf8',maxBuffer:16<<20}));
+  return parseRouteJSON(execFileSync(process.execPath,[route,...reviewArgs(args),'--dry','--json'],{env,encoding:'utf8',maxBuffer:16<<20}));
 };
 // The CLI controls below exercise independent capabilities and gates on a startable lane.
 const startable = structuredClone(captured);
@@ -34,7 +35,9 @@ for (const lane of startable.lanes.filter(l=>l.accountId==='trae' && l.mode==='l
 const copy=()=>structuredClone(startable);
 try {
   const original = cli(['implement-hard','--impact','service'],captured);
-  assert.equal(original.pick?.account,'main','the captured depleted hard lane has no confirmed short start');
+  assert.equal(original.kind,'launch');
+  assert.equal(original.pick?.account,'trae','unconfirmed low-priority company capacity beats an unapproved personal seat');
+  assert.deepEqual(original.needsUserOK, []);
   assert.ok(original.balance.candidates.some(b=>b.admission.startUnconfirmed));
   const quality=parseRouteJSON(fs.readFileSync(new URL('./fixtures/quality-first-2026-11-15.json',import.meta.url),'utf8'));
   for(const args of [['analysis'],['research'],['implement','--impact','service'],['docs'],['review']]) {
@@ -208,7 +211,7 @@ try {
   assert.equal(cli(['analysis'],stale).pick.account,'trae','one stale account cannot defer healthy company work');
   const budget=copy();budget.reviewHistory=Array.from({length:10},(_,i)=>({t:captured.decisionAt-1000,project:'fixture',name:`work-${i}`,category:i<2?'review':'implement'}));
   const review=cli(['review','--project','fixture'],budget);assert.ok(review.pick.command);
-  assert.match(review.tellUser.join('\n'),/over review budget — prefer accepting on tests/);
+  assert.doesNotMatch(review.tellUser.join('\n'), /review budget|project target/);
   const owned=path.join(tmp,'named-task');fs.mkdirSync(owned);
   fs.writeFileSync(path.join(owned,'launch.json'),JSON.stringify({id:'owned-astra',taskId:'named-task',project:'fixture',category:'debug',role:'primary',state:'failed',actualStatus:'KNOWN',actual:{model:'gpt-6-astra',effort:'xhigh',account:'trae'}}));
   fs.writeFileSync(env.ROUTE_LOG_FILE,JSON.stringify({t:captured.decisionAt-1000,kind:'route',name:'named-task',project:'fixture',pick:{model:'gpt-6.1-sol',effort:'high',account:'trae'}})+'\n');

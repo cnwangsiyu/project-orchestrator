@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { fixtureScope, fixtureArtifact, fixtureReviewBrief } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 // All launchers use an in-memory fixture transport and isolated homes/ledgers; no real hubs.
@@ -23,12 +24,20 @@ const fixture = (name, category = 'implement', role = 'primary') => {
   const log = path.join(dir, 'routes.jsonl'), rpc = path.join(dir, 'rpc.jsonl'), profiles = path.join(dir, 'profiles.json');
   const pick = { vendor: 'codex', account: 'fixture', company: true, model: 'gpt-6.1-sol', effort: 'high', sandbox: 'read-only' };
   fs.writeFileSync(profiles, JSON.stringify({ fixture: { kind: 'trae', home, hub: 'ws://127.0.0.1:1' } }));
-  fs.writeFileSync(log, JSON.stringify({ kind: 'route', t: Date.now() - 120000, project: 'p', name, category, pick }) + '\n');
+  const review = ['review', 'review-high', 'second-opinion'].includes(category) || role === 'second';
+  const routeId = `route:${name}`;
+  const reviewMeta = { reviewScope: fixtureScope, userRequestedReview: 'synthetic:user-review', artifactRevision: fixtureArtifact };
+  if (review) fs.writeFileSync(path.join(dir, 'brief.md'), fixtureReviewBrief);
+  const route = { kind: 'route', t: Date.now() - 120000, project: 'p', name, category, pick, routeId,
+    ...(review ? { ...reviewMeta, launchContract: { taskDir: dir } } : {}) };
+  const launch = role === 'second' ? [{ ...route, kind: 'launch', reviewRun: true }] : [];
+  if (role === 'second') Object.assign(route, { category: 'review', second: pick });
+  fs.writeFileSync(log, [route, ...launch].map(row => JSON.stringify(row)).join('\n') + '\n');
   for (const [cmd, output] of [['codex', '{"models":[]}'], ['claude', 'fixture']])
     fs.writeFileSync(path.join(bin, cmd), `#!/bin/sh\nprintf '%s\\n' '${output}'\n`, { mode: 0o755 });
   const cache = path.join(dir, 'cache.json');
   fs.writeFileSync(cache, JSON.stringify({ checkedAt: Date.now(), claude: null, codexAccounts: [], errors: {}, history: {} }));
-  const seat = { project: 'p', name, category, role, ...pick };
+  const seat = { project: 'p', name, category, role, routeId, ...pick };
   const env = { ...process.env, HOME: home, RULES_SHARED: dir, CODEX_HOME: home, CODEX_HUB: 'ws://127.0.0.1:1',
     CODEX_ACCOUNTS: profiles, ROUTE_LOG_FILE: log, QUOTA_CACHE: cache, QUOTA_LOG_FILE: path.join(dir, 'empty-quota'),
     RESOURCE_LOG_FILE: path.join(dir, 'empty-resources'), RULES_LEDGER_ROOT: path.join(dir, 'empty-ledgers'),
@@ -103,11 +112,15 @@ try {
   });
   check('review marker injection covers primary, adversarial and second seats plus continuations', () => {
     for (const [i, category, role] of [[1, 'review', 'primary'], [2, 'review-high', 'primary'], [3, 'adversarial', 'primary'], [4, 'implement', 'second'], [5, 'second-opinion', 'primary']]) {
-      const f = fixture(`marker-${i}`, category, role); assert.equal(f.run('start', { final: 'DONE\nREVIEW-RESULT: blocking' }).status, 0);
+      const f = fixture(`marker-${i}`, category, role);
+      const started = f.run('start', { final: 'DONE\n### P1: Total stale\nScenario: Reopen checkout after adding an item.\nEvidence: cart.ts:10 skips total refresh.\nREVIEW-RESULT: blocking' });
+      assert.equal(started.status, 0, `${category}/${role}: ${started.stderr}`);
       assert.equal(f.outcomes()[0].reviewResult, 'blocking'); assert.equal(f.outcomes()[0].reviewRun, true);
       for (const call of rows(f.rpc).filter(c => ['thread/start', 'thread/resume'].includes(c.method)))
         assert.match(call.params.developerInstructions, /exactly one line REVIEW-RESULT: blocking or REVIEW-RESULT: none/);
-      assert.equal(f.run('turn', { turn: 'turn-2', final: 'DONE\nREVIEW-RESULT: none' }).status, 0);
+      if (role === 'second') continue; // A second-seat retry is an owner replan, not another review turn.
+      const continued = f.run('turn', { turn: 'turn-2', final: 'DONE\nREVIEW-RESULT: none' }, ['--name', `marker-${i}`]);
+      assert.equal(continued.status, 0, `${category}: ${continued.stderr}`);
       assert.equal(f.outcomes().at(-1).reviewResult, 'none');
     }
   });
@@ -118,7 +131,7 @@ try {
       assert.equal(parseReviewResult(text), null);
     const f = fixture('missing-marker', 'review'); f.run('start', { final: 'DONE no P0/P1 findings' });
     assert.equal(f.outcomes()[0].reviewResult, null);
-    const blocked = fixture('blocking-verdict', 'review'); blocked.run('start', { final: 'BLOCKED: fix P1\nREVIEW-RESULT: blocking' });
+    const blocked = fixture('blocking-verdict', 'review'); blocked.run('start', { final: 'BLOCKED: fix P1\n### P1: Total stale\nScenario: Reopen checkout after adding an item.\nEvidence: cart.ts:10 skips total refresh.\nREVIEW-RESULT: blocking' });
     assert.equal(blocked.outcomes()[0].reviewResult, 'blocking'); assert.ok(!Object.hasOwn(blocked.outcomes()[0], 'result'));
   });
   check('manual CLI results and metadata override newer auto records in both readers', () => {

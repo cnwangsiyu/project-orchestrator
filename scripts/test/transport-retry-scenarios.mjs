@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { fixtureScope, fixtureArtifact, fixtureReviewBrief } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
@@ -54,13 +55,17 @@ const follower = (label, config = {}, extra = []) => {
   fs.writeFileSync(profiles,JSON.stringify({fixture:{kind:'trae',home,hub:'ws://127.0.0.1:1'}}));
   const category = config.review ? 'review' : 'implement';
   const pick = {vendor:'codex',account:'fixture',model:'gpt-6.1-sol',effort:'high',sandbox:'read-only'};
-  fs.writeFileSync(log,JSON.stringify({kind:'route',t:now,project:'p',name:label,category,pick})+'\n');
+  const routeId = `route:${label}`;
+  if (config.review) fs.writeFileSync(path.join(dir, 'brief.md'), fixtureReviewBrief);
+  fs.writeFileSync(log, JSON.stringify({ kind: 'route', t: now, project: 'p', name: label, category, pick, routeId,
+    ...(config.review ? { reviewScope: fixtureScope, userRequestedReview: 'fixture:user-review', artifactRevision: fixtureArtifact,
+      launchContract: { taskDir: dir } } : {}) }) + '\n');
   const env = {...process.env,HOME:home,CODEX_HOME:home,CODEX_ACCOUNTS:profiles,CODEX_HUB:'ws://127.0.0.1:1',
     RULES_SHARED:dir,ROUTE_LOG_FILE:log,QUOTA_CACHE:path.join(dir,'cache.json'),QUOTA_LOG_FILE:path.join(dir,'empty-quota'),
     PATH:`${bin}:${process.env.PATH}`,NODE_OPTIONS:'',ORCHESTRATOR_OWNER:'',CLAUDE_SESSION_ID:'',CLAUDE_JOB_DIR:'',CLAUDECODE:'',
     TRAE_PROBE:'0',QUOTA_LOG:'0',TRAE_SESSIONS_DIR:path.join(dir,'empty-sessions'),
     TRANSPORT_RETRY_FIXTURE:JSON.stringify({rpc,errors:[errors[0]],...config})};
-  const seat = {project:'p',name:label,category,role:'primary',...pick};
+  const seat = {project:'p',name:label,category,role:'primary',routeId,...pick};
   const run = (command = 'start', override = {}) => {
     const args = ['--account','fixture',command,...(command === 'start' ? ['--cwd',dir] : ['--thread','transport-thread']),
       '--sandbox','read-only','--name',label,'--project','p','--model','gpt-6.1-sol','--effort','high',

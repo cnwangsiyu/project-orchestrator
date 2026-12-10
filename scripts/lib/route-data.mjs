@@ -3,7 +3,8 @@
 import { readProjectAliases } from './project-aliases.mjs';
 import { accountRegistryPath, personalAccountIds, readAccountRegistry } from './personal-accounts.mjs';
 import fs from 'node:fs';
-import { activeModelCooldowns, MODEL_NOT_FOUND } from './model-availability.mjs';
+import { reviewLaunchHistory } from './review-policy-data.mjs';
+import { activeModelCooldowns } from './model-availability.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -32,6 +33,7 @@ import { routePure } from './pipeline/index.mjs';
 import { dayExhaustion } from './pipeline/low-priority-start.mjs';
 import { modelPreference, policyEffort, traeStrongDecision, QUEUE_NO_WORK_DEADLINE_MIN, traeStrongSource } from './pipeline/policy.mjs';
 import { readQueue } from './worker-queue.mjs';
+import { committedCutovers, cutoverTerminalReceipt, sameAttemptTurn, terminalAttemptStates } from './attempt-reconciliation.mjs';
 import { readLeases } from './resource-data.mjs';
 import { publishPersonalQuota, readRoutingObservations, saveRoutingObservations } from './routing-observations.mjs';
 import { canonicalPathOptions, canonicalPath } from './launch-paths.mjs';
@@ -232,6 +234,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   const noWorkCancellation = result => ['confirmed-interrupted-no-work','confirmed-failed-no-work'].includes(result);
   const terminalReceipts = [];
   for (const r of rows.filter(scopedReceipt)) {
+    if (r.kind === 'attempt-terminal' && terminalAttemptStates.has(r.state)) terminalReceipts.push(r);
     if (r.kind === 'queue-cancellation' && noWorkCancellation(r.cancellationResult))
       terminalReceipts.push({...r,state:'cancelled-no-work'});
     if (r.kind === 'reroute' && r.from?.threadId && r.from?.turnId
@@ -244,10 +247,18 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       && r.from.workStarted === false && r.cancellationEvidenceId?.startsWith('cancelled-no-work:'))
       terminalReceipts.push({...r,account:r.from.account,thread:r.from.threadId,turn:r.from.turnId,state:'cancelled-no-work'});
   }
-  for (const r of lines(path.join(shared,'worker-events.jsonl')).filter(scopedReceipt)) {
+  const workerReceipts=lines(path.join(shared,'worker-events.jsonl')).filter(scopedReceipt);
+  for (const r of workerReceipts) {
     if (r.event === 'retired' || r.event === 'owner-interrupted' && r.status === 'interrupted'
       || r.event === 'running' && r.status === 'interrupted')
       terminalReceipts.push({...r,state:'interrupted'});
+  }
+  for(const cutover of committedCutovers(shared,parsed.owner).filter(r=>scopedReceipt({...r,t:r.t??0}))) {
+    const target=cutover.successor;
+    const ended=[...rows.filter(scopedReceipt),...workerReceipts].findLast(r=>sameAttemptTurn(r,target)
+      && terminalAttemptStates.has(r.state??r.status) && r.mayRun!==true && r.t>=(cutover.t??0));
+    const receipt=ended&&cutoverTerminalReceipt(cutover,target,ended.state??ended.status,ended.t);
+    if(receipt)terminalReceipts.push(receipt);
   }
   const addActual = (actual, extra = {}) => {
     if (!actual) return;
@@ -266,7 +277,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     const receipt = terminalReceipts.findLast(row => row.thread && row.turn && row.thread === r.thread && row.turn === r.turn
       && row.account === (r.account ?? r.actual?.accountId) && row.t >= (r.t ?? 0));
     if (receipt && ['starting','queued','running','cancel-pending','UNKNOWN'].includes(r.state))
-      r = {...r,state:receipt.state,usefulWork:receipt.state === 'cancelled-no-work' ? false : r.usefulWork};
+      r = {...r,state:receipt.state,...(receipt.supersededBy?{supersededBy:receipt.supersededBy}:{}),usefulWork:receipt.state === 'cancelled-no-work' ? false : r.usefulWork};
     if (receipt?.state === 'cancelled-no-work' && r.state === 'cancelled-no-work' && r.usefulWork === false
       && (receipt.kind === 'queue-cancellation' || receipt.reason === 'queue-too-slow'))
       r = {...r,failureKind:'infra',rerouteReason:'queue-too-slow',
@@ -282,7 +293,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     else if (outcome?.result) r = {...r, result:outcome.result, ...(outcome.cause ? {cause:outcome.cause} : {})};
     if (outcome?.correction && outcome.result !== 'pass' && ['quality','spec','process'].includes(outcome.failureKind))
       r = {...r, failureKind:outcome.failureKind, qualityFailure:true};
-    const terminal=['failed','completed','cancelled-no-work','interrupted','cancelled','succeeded'].includes(r.state);
+    const terminal=terminalAttemptStates.has(r.state);
     if ((!terminal && !['starting','queued','running','cancel-pending','UNKNOWN'].includes(r.state))
       || (r.kind && !['attempt','launch','launch-model'].includes(r.kind)) || r.accepted===false) return;
     if(terminal && r.actualStatus!=='KNOWN') {
@@ -652,12 +663,6 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     health.push({ accountId: row.accountId, modelId: row.modelId, generation: String(row.at),
       restricted: true, until: row.until, recovery: 'not-due', evidence: globalStamp(true, now) });
   }
-  // A route decision that was never launched can be voided by appending {kind:'void',routeId,reason} (route.mjs void).
-  const voidedRoutes=new Set(rows.filter((r)=>r.kind==='void'&&typeof r.routeId==='string').map((r)=>r.routeId));
-  // A rejected review seat never started and does not spend a review round.
-  const reviewSeatId = (routeId, role, account, model) => JSON.stringify([routeId, role, account, modelId(model)]);
-  const rejectedSeats = new Set(rows.filter(r => r.kind === MODEL_NOT_FOUND && r.routeId)
-    .map(r => reviewSeatId(r.routeId, r.role, r.account, r.model)));
   const currentSolModels = [...models.keys()].filter(id => policyModel(id) === 'sol');
   const snapshot = createSnapshot({ schemaVersion:VERSION, collectedFrom, collectedThrough:now, decisionAt:now, accounts:normalized, models:[...models.values()], lanes, health,
     qualityRelations:['gpt-6-luna','gpt-6.1-terra','gpt-5.6-terra','gpt-5.5','gpt-5.6-sol'].flatMap((from)=>['low','medium','high','xhigh','max'].flatMap((e,i,efforts)=>
@@ -670,13 +675,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       perTurnPerMin: env.ROUTE_QUOTA_BURN_PER_TURN_MIN?.trim() ? Number(env.ROUTE_QUOTA_BURN_PER_TURN_MIN) : priorityQuotaPolicy.perTurnPerMin,
       safetyFactor: env.ROUTE_QUOTA_SAFETY_FACTOR?.trim() ? Number(env.ROUTE_QUOTA_SAFETY_FACTOR) : priorityQuotaPolicy.safetyFactor,
     },
-    reviewHistory:rows.filter((r)=>
-      !voidedRoutes.has(r.routeId)&&(r.kind==='route'||!r.kind)&&r.pick&&r.executable!==false&&!r.deferred&&(r.executable===true||!r.needsOK?.length))
-      .flatMap(r => [
-        ...(!rejectedSeats.has(reviewSeatId(r.routeId, r.role ?? 'primary', r.pick.account, r.pick.model)) ? [r] : []),
-        ...(r.second && r.secondExecutable !== false && !rejectedSeats.has(reviewSeatId(r.routeId, 'second', r.second.account, r.second.model))
-          ? [{ ...r, category: 'second-opinion', role: 'second' }] : []),
-      ]),
+    reviewHistory: reviewLaunchHistory(rows),
     outcomes:outcomes.map((r)=>({...r,modelId:r.actual?.[0]?.model??r.first?.model})), runUsage: [...runUsage.values()],
     transportFailures: rows.filter(r => r.kind === 'outcome' && transportOutcome(r)),
     etaHistory:outcomes.filter(r=>r.result==='pass').map((r)=>({attemptId:`${r.name}-${r.t}`,category:r.category,modelId:r.actual?.[0]?.model??r.first?.model,

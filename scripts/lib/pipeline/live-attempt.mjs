@@ -1,5 +1,13 @@
-export const liveAttempts = task => task.previousAttempts.filter(a => a.taskId === task.taskId && (a.role ?? 'primary') === task.role
-  && ['starting', 'queued', 'running', 'cancel-pending', 'UNKNOWN'].includes(a.state));
+const terminal = new Set(['completed','succeeded','failed','interrupted','cancelled','cancelled-no-work','superseded','transport-failed']);
+const account = a => a?.account ?? a?.accountId ?? a?.actual?.accountId;
+const matches = (a,b) => !!a?.thread && !!a?.turn && !!account(a)
+  && a.thread === b?.thread && a.turn === b?.turn && account(a) === account(b);
+export const liveAttempts = task => {
+  const prior=task.previousAttempts.filter(a=>a.taskId===task.taskId && (a.role??'primary')===task.role);
+  return prior.filter(a=>['starting','queued','running','cancel-pending','UNKNOWN'].includes(a.state)
+    && !prior.some(next=>terminal.has(next.state) && matches(a,next.supersedes)
+      && Number.isFinite(a.t) && Number.isFinite(next.t) && next.t>a.t));
+};
 
 export function liveAttemptText(task, now) {
   const attempts = liveAttempts(task).map(a => {

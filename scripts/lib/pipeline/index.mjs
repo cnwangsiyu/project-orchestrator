@@ -5,7 +5,7 @@ import { candidateParts } from './candidates.mjs';
 import { needsReviewer, pReviewerSet } from './filters.mjs';
 import { estimateCandidate } from './estimate.mjs';
 import { unavailableDayQuota } from './release-fallback.mjs';
-import { orderCandidates, orderDispatch, prefersPersonalCodex } from './choose.mjs';
+import { orderCandidates, orderDispatch } from './choose.mjs';
 import { makePlan } from './plan.mjs';
 import { validatePlan } from './validate.mjs';
 import { reviewDecision, reviewAfterWrite } from './review-policy.mjs';
@@ -25,7 +25,7 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
   const task = createTaskSpec({ ...taskSpec, projectProfiles:stateSnapshot?.projectProfiles, previousAttempts });
   const snapshot = isNormalizedSnapshot(stateSnapshot) ? freeze(clone(stateSnapshot)) : createSnapshot(stateSnapshot);
   const reviewBlock = reviewDecision(task, snapshot);
-  if (reviewBlock && reviewBlock.code !== 'REVIEW_BUDGET_WARNING') return makePlan('blocked', task, snapshot, { reasons: [reviewBlock], suggestions: [], gates: [{ id: reviewBlock.code,
+  if (reviewBlock) return makePlan('blocked', task, snapshot, { reasons: [reviewBlock], suggestions: [], gates: [{ id: reviewBlock.code,
     kind: 'review-decision', phase: 'prelaunch', state: 'needsOK', scope: null, reason: reviewBlock, evidenceIds: [] }] });
   const assessment = assess(task, snapshot);
   const rejected = assessment.rows.flatMap((r) => r.predicates.filter((p) => !p.ok));
@@ -69,7 +69,8 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
     return unavailableDayQuota(account, lane, snapshot, { estimate: row.estimate });
   };
   const rankedNow = orderDispatch(task, snapshot, complete);
-  const optedQueue = task.flags['allow-low-priority-queue'] && rankedNow.winner && depleted(rankedNow.winner);
+  const optedQueue = rankedNow.winner && (rankedNow.winner.estimate.scarceLowPriority
+    || task.flags['allow-low-priority-queue'] && depleted(rankedNow.winner));
   const startable = rankedNow.winner && (!rankedNow.winner.estimate.stalled || optedQueue);
   // Only explicit quota denial may project recovery. All other hard predicates
   // must pass now; retries, background and resource-bound dispatch never wait.
@@ -84,7 +85,7 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
   const ordered = startable ? rankedNow : orderCandidates(task,snapshot,resetRows);
   const trace = { candidates: assessment.rows.map((r) => ({ candidate: r.candidate, predicates: r.predicates, estimate: r.estimate })),
     ordering: ordered.rows.map((r) => ({ candidateId: r.candidate.id, terms: r.orderingTerms })), comparator: ordered.terms, diagnostics };
-  const fields = { warnings: reviewBlock?.code === 'REVIEW_BUDGET_WARNING' ? [reviewBlock] : [], rejected: dedupe([...rejected, ...reviewerRejections]), trace };
+  const fields = { warnings: [], rejected: dedupe([...rejected, ...reviewerRejections]), trace };
   const reconciliation = assessment.rows.find(r => r.predicates.some(p => p.reason?.code === 'ATTEMPT_RECONCILIATION_REQUIRED')
     && r.predicates.every(p => p.ok || ['ATTEMPT_RECONCILIATION_REQUIRED','PREVIOUS_ATTEMPT_UNKNOWN'].includes(p.reason?.code)));
   if (reconciliation) return makePlan('defer', task, snapshot, { ...fields, deferUntil: null, trigger: 'attempt-reconciliation',
@@ -152,18 +153,6 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
       trigger: 'hub-draining', reason: next.reason, timerOwner: task.owner });
   }
   const winner = rankedNow.winner;
-  // Preserve the personal-device reset-card proposal when the default Codex
-  // accounts are spent. A fresh decision and quota refresh precede any launch.
-  if(!companyDevice(snapshot)&&prefersPersonalCodex(task)&&winner
-    && candidateParts(snapshot,winner.candidate).account.kind==='claude') {
-    const cards=assessment.rows.filter(r=>candidateParts(snapshot,r.candidate).account.kind==='chatgpt'
-      && r.predicates.filter(p=>!p.ok).length===1
-      && r.predicates.some(p=>!p.ok&&p.reason.code==='RESET_REDEMPTION_OK_REQUIRED'));
-    const card=orderCandidates(task,snapshot,cards).winner;
-    if(card) return makePlan('blocked',task,snapshot,{...fields,primaryProposal:proposal(task,card),gates:gatesOf([card]),
-      suggestions:cards.map(r=>r.candidate),reasons:card.predicates.filter(p=>!p.ok).map(p=>({...p.reason,
-        text:`${card.candidate.modelId} ${card.candidate.effort} on ${card.candidate.accountId}: ${p.reason.text}`}))});
-  }
   if(winner && (!optedQueue && winner.estimate.stalled || winner.reviewers.some(s=>s.estimate.stalled))) return makePlan('defer', task, snapshot, {
     ...fields, deferUntil:null, trigger:'lane-progress', reason:reason('choose','ETA_STALLED','The qualified lane/reviewer set is STALLED in fresh telemetry; wait for progress and replan before launching.',
       [winner.candidate.id,...winner.reviewers.filter(s=>s.estimate.stalled).map(s=>s.candidate.id)]),
@@ -180,8 +169,8 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
     const followups = [], gates = [...gatesOf([winner]), ...winner.reviewerGates];
     if (reviewAfterWrite(task, snapshot, winner.candidate)) {
       followups.push(deriveReview(task, { role: 'followup', artifactRevision: task.artifactRevision }));
-      gates.push({ id: `review:${task.taskId}`, kind: 'artifact-review', phase: ['A','C'].includes(task.reviewClass)||task.flags.signing?'preaction':'acceptance', state: 'wait', scope: null,
-        reason: reason('pReviewerSet', 'ARTIFACT_REVIEW_REQUIRED', 'After completion, pin the artifact and actual author; replan the inherited review task before acceptance.', [task.taskId]), evidenceIds: [] });
+      gates.push({ id: `review:${task.taskId}`, kind: 'artifact-review', phase: 'acceptance', state: 'wait', scope: null,
+        reason: reason('pReviewerSet', 'ARTIFACT_REVIEW_REQUIRED', 'After business-scenario acceptance on the real target, pin the accepted artifact and actual author; route the independent review before landing or irreversible action.', [task.taskId]), evidenceIds: [] });
     }
     if (task.deviceId) gates.push({ id: `device:${task.taskId}`, kind: 'device-lease', phase: 'preaction', state: 'wait', scope: null,
       reason: reason('pDevice', 'DEVICE_LEASE_REQUIRED', 'Acquire the bounded device lease after the first response; destructive actions require backup and scoped authorization.', [task.deviceId]), evidenceIds: [] });

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { reviewArgs, fixtureReviewBrief } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 // BC-29/30/31: public synthetic metadata, no provider/session/credential access.
@@ -11,7 +12,8 @@ import {execFileSync} from 'node:child_process';
 if (!process.env.PERSONAL_FALLBACK_FILE) { const f = (await import('node:path')).join((await import('node:os')).tmpdir(), `pf-off-${process.pid}.json`); (await import('node:fs')).writeFileSync(f, '{"enabled":false}'); process.env.PERSONAL_FALLBACK_FILE = f; }
 const route=new URL('../route.mjs',import.meta.url).pathname;
 const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'route-fix2-'));
-const now=1800000000000,h=3600000,SOL='gpt-6.1-sol',ASTRA='gpt-6-astra';
+// Reset-redemption cases verify the daytime gate.
+const now=Date.parse('2027-01-15T20:00:00Z'),h=3600000,SOL='gpt-6.1-sol',ASTRA='gpt-6-astra';
 const env={...process.env,HOME:tmp,RULES_SHARED:tmp,ROUTE_NOW:String(now),ROUTE_REQUEST_ID:'fix2',
   CODEX_ACCOUNTS:path.join(tmp,'accounts.json'),QUOTA_CACHE:path.join(tmp,'quota.json'),
   ROUTE_RR:path.join(tmp,'rotation'),ROUTE_LOG_FILE:path.join(tmp,'route.jsonl'),QUOTA_LOG_FILE:path.join(tmp,'quota-log.jsonl')};
@@ -26,7 +28,7 @@ const cli=(args,raw=base,dry=true)=>{
   if(['implement','implement-hard','debug','science'].includes(args[0])&&!args.includes('--impact')) args=[...args,'--impact','service'];
   fs.writeFileSync(env.QUOTA_CACHE,JSON.stringify(raw));
   fs.writeFileSync(env.CODEX_ACCOUNTS,JSON.stringify(Object.fromEntries(raw.codexAccounts.map(a=>[a.name,{kind:a.name==='alt'?undefined:a.kind,home:a.home,browser:a.browser,desktop:a.desktop}]))));
-  return JSON.parse(execFileSync(process.execPath,[route,...args,...(dry?['--dry']:[]),'--json'],{env,encoding:'utf8',maxBuffer:16<<20}));
+  return JSON.parse(execFileSync(process.execPath,[route,...reviewArgs(args),...(dry?['--dry']:[]),'--json'],{env,encoding:'utf8',maxBuffer:16<<20}));
 };
 const checkFit=o=>{
   for(const seat of [o.plan.primary,o.plan.primaryProposal,...o.plan.reviewers].filter(Boolean)) {
@@ -35,7 +37,7 @@ const checkFit=o=>{
   }
 };
 try {
-  for(const category of ['implement','implement-hard','review-high','research','analysis','draft','build-run','browser','image-gen','claude-tools']) {
+  for(const category of ['implement','implement-hard','review','research','analysis','draft','build-run','browser','image-gen','claude-tools']) {
     const o=cli([category,'--impact','service']);
     assert.equal(o.kind,'launch',`${category}: ${o.why}`);assert.ok(o.pick.command,category);
     assert.equal(o.needsUserOK.length,0,category);checkFit(o);
@@ -44,7 +46,7 @@ try {
     if(o.pick.vendor==='codex') assert.match(o.why.join('\n'),new RegExp(`no company account on this device: personal ChatGPT account ${o.pick.account} is the default lane`));
     if(category==='browser') assert.ok(base.codexAccounts.find(a=>a.name===o.pick.account).browser);
     if(category==='draft') assert.equal(o.pick.model,'gpt-6.1-terra');
-    if(category==='review-high') {assert.equal(o.category,'review');assert.equal(o.secondOpinion,null,'unclassified review is ordinary');}
+    if (category === 'review') assert.equal(o.secondOpinion, null, 'explicit user-requested review without a class has one seat');
     console.log(`PASS no-company ${category}: ${o.pick.model} ${o.pick.effort} @${o.pick.account??'claude'}`);
   }
   fs.writeFileSync(env.ROUTE_RR,'0');
@@ -146,6 +148,7 @@ try {
   const explicit=cli(['review-high',...nameArgs,'--actual',`codex:${ASTRA}:xhigh@main`]);
   assert.equal(explicit.plan.task.previousAttempts[0].actual.modelId,ASTRA,'explicit actual applies even without failures');
   const owned=path.join(tmp,'task');fs.mkdirSync(owned);
+  fs.writeFileSync(path.join(owned, 'brief.md'), fixtureReviewBrief);
   fs.writeFileSync(path.join(owned,'launch.json'),JSON.stringify({...launched,category:'analysis'}));
   assert.equal(cli(['review-high',...nameArgs,'--task-dir',owned,'--failures','1']).plan.task.previousAttempts[0].id,'assumed-first-rung');
   fs.writeFileSync(path.join(owned,'launch.json'),JSON.stringify(launched));

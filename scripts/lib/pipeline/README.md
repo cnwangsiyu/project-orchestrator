@@ -9,7 +9,7 @@ The pipeline enumerates every declared account/model/lane/effort tuple, applies
 named admission predicates, estimates completion using `lib/eta.mjs`, ranks
 qualified candidates, constructs required reviewer seats, and validates the
 whole plan. `policy.mjs` owns category qualification and preferences;
-`review-policy.mjs` owns review rounds, optional review budget and project profiles.
+`review-policy.mjs` owns review eligibility and feature-scoped round limits.
 
 The pure API returns an immutable LaunchPlan, BlockedPlan or DeferPlan. All time
 comes from the snapshot. `ROUTE_NOW` and `ROUTE_REQUEST_ID` support reproducible
@@ -59,14 +59,13 @@ Browser order is observed free TRAE Playwright Extension, TTADK, browser-ready p
 (ask), then Claude in Chrome (ask). Desktop order is TTADK then browser-ready
 personal ChatGPT (ask on company devices); ordinary Claude always asks.
 No TRAE or Claude desktop path. Capability intersection
-and target scopes remain mandatory. Optional review budget excess adds
-"over review budget — prefer accepting on tests" and never blocks dispatch.
+and target scopes remain mandatory. Independent review requires explicit intent and a stable feature scope.
 
 `renderPlan(plan, context)` produces the established pick/secondOpinion,
 needsUserOK/tellUser/why/notes, ETA, defer and queue fields, including tracked
 launches and owner-scoped worker watches. `renderPlan(plan)` exposes the pure
 plan envelope for validation tests. Preaction resource gates and post-write
-acceptance reviews remain obligations of the owning orchestrator. Mandatory review uses only explicit --review-class A–D and --review-reason; class A release reaches external users and cannot be rolled back within hours. Local data reads/writes are not release; irreversible data operations use C. At most two rounds per scope; per-project targets and no-review/default settings come from project-risk-profiles.json.
+acceptance reviews remain obligations of the owning orchestrator after real-target acceptance. Dispatch review only with explicit --review-class A–D and --review-reason or --user-requested-review REF. Class A release reaches external users and cannot be rolled back within hours; irreversible data operations use C. At most two rounds per feature scope unless explicitly requested by the user.
 
 The acquisition adapter refreshes stale/missing/negative account status through
 normal authenticated read-only commands. Successful hub usage is transport
@@ -136,6 +135,9 @@ Active overdue turns reserve at least one remaining minute, prorated to reset.
 validation. In a NORMAL dead end, otherwise qualified TRAE rows blocked only
 by headroom or bucket depletion can launch as fallback queues in ladder order.
 The same decision controls queue choices; it is recomputed from the snapshot
-and cannot be supplied through a route flag. Granted personal alternatives and
-any serving company lane prevent this exception. Observed stalls, provider/login
-blocks, restrictions, capabilities, resources and actual floors remain gates.
+and cannot be supplied through a route flag. A serving company lane prevents
+the fallback. A fresh depleted-bucket probe that actually queued without a
+measured drain qualifies even ahead of granted personal quota; it has an
+unknown wait, not a confirmed short wait. Other fallback queues still require
+that no granted alternative can start. Measured stalls, provider/login blocks,
+restrictions, capabilities, resources and actual quality floors remain gates.

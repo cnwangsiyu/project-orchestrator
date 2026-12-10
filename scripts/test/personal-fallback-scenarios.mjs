@@ -17,7 +17,8 @@ import { VERSION } from '../lib/pipeline/common.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'personal-fallback-'));
 // Historical standing fallback; the broader 2026-12-03 rule has its own suite.
-const NOW = Date.parse('2026-12-02T12:00:00Z'), SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6.2-astra';
+// The separate reset-redemption gate below is a daytime decision.
+const NOW = Date.parse('2026-12-02T20:00:00Z'), SOL = 'gpt-6.1-sol', ASTRA = 'gpt-6.2-astra';
 const clock = path.join(tmp, 'clock.mjs');
 fs.writeFileSync(clock, `Date.now = () => ${NOW};\n`);
 const policy = JSON.parse(fs.readFileSync(path.join(root, 'references/personal-fallback.json'), 'utf8'));

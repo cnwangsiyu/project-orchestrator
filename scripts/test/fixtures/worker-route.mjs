@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { isRouteDecision } from '../../lib/global-rules.mjs';
+import { isRouteDecision, nameMatches } from '../../lib/global-rules.mjs';
 
 // Call only from mock transports or fixture setup. The real audit remains active.
 export function seedFixtureWorkerRoute(args=process.argv.slice(2), env=process.env) {
@@ -14,6 +14,10 @@ export function seedFixtureWorkerRoute(args=process.argv.slice(2), env=process.e
   let rows=[];
   try {rows=fs.readFileSync(log,'utf8').split('\n').filter(Boolean).map(JSON.parse);} catch(error) {if(error.code!=='ENOENT')throw error;}
   const seat=flag('routed-seat')?JSON.parse(flag('routed-seat')):undefined;
+  // A separately named second seat already has an audited parent route. Do
+  // not synthesize a newer route that strips its accepted artifact and scope.
+  if (flag('role') === 'second' && seat?.routeId && rows.some(row => isRouteDecision(row)
+    && row.routeId === seat.routeId && row.second && nameMatches(name, row, project))) return;
   const prior=rows.filter(row=>isRouteDecision(row)&&row.name===name&&row.t<=now&&row.t>=now-86400000
     &&(!seat?.routeId||row.routeId===seat.routeId)).sort((a,b)=>b.t-a.t)[0];
   const account=flag('account')||'main';

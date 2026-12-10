@@ -267,7 +267,7 @@ try {
   assert.deepEqual(await once(hook, 'close'), [0, null]);
   const { reason } = JSON.parse(hookOutput);
   assert.match(reason, /UNCONFIRMED worker rules \(deferred to watcher/,
-    'pending results take priority over network rules pushes inside the 220ms hook');
+    'pending results take priority over network rules pushes inside the bounded inbox hook');
   assert.match(reason, new RegExp(`rules-push --owner ${owner}`));
   const deferredPush = await cli(['rules-push', '--owner', owner]);
   assert.equal(deferredPush.code, 1, 'unsupported Claude steering remains a reported partial delivery');

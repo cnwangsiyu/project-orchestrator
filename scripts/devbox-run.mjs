@@ -10,6 +10,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 import { privateKeyBlockStream } from './lib/private-key-blocks.mjs';
+import { projectCommandUnits } from './lib/project-command-units.mjs';
+import { runState } from './lib/devbox-run-state.mjs';
 import { attemptTiming, timingLine } from './lib/devbox-phase-timing.mjs';
 import { redactLogFile } from './lib/log-redaction.mjs';
 import { prepareRunOutput, worktreeFor, assertMaskTarget } from './lib/masking-scope.mjs';
@@ -26,6 +28,7 @@ import { runTmpdirPython } from './lib/devbox-tmpdir.mjs';
 import { vakInstallPython } from './lib/devbox-vak-install.mjs';
 import { slotScopePython, slotHygienePython } from './lib/devbox-slot-hygiene.mjs';
 import { gcTreeId, treeGitRetentionPython, treeSettings, treePreference, treeScript } from './lib/devbox-trees.mjs';
+import { withHomebrewEnv, withHomebrewPath } from './lib/homebrew-path.mjs';
 
 const script = fs.realpathSync(fileURLToPath(import.meta.url)), here = path.dirname(script);
 const GiB = 1024 ** 3;
@@ -47,7 +50,7 @@ const bundledRes = path.join(here, 'res/res');
 const resOverride = process.env.RES_COMMAND;
 const resolvedOverride = () => {
   if (!resOverride || resOverride === path.join(sharedDir(), 'res')) return bundledRes;
-  const file = resOverride.includes(path.sep) ? resOverride : (process.env.PATH || '').split(path.delimiter)
+  const file = resOverride.includes(path.sep) ? resOverride : withHomebrewPath(process.env.PATH).split(path.delimiter)
     .map(dir => path.resolve(dir, resOverride)).find(candidate => fs.existsSync(candidate));
   try {
     const resolved = fs.realpathSync(file);
@@ -61,9 +64,9 @@ export function parseArgs(args) {
   const opts = { ref: 'HEAD', pool: 'devbox-cn', shards: 1, timeout: 120, fetchTimeout: 15, artifactTimeout: 120, artifactFetch: 'all', artifactStreams: 1, retainHours: 24, artifacts: [], env: {}, days: 7, need: [], excludeSlot: [], excludeHost: [], inputs: [], allowLfsPointers: false };
   if (args[0] === 'gc') { opts.gc = true; args = args.slice(1); }
   if (args[0] === 'prewarm') { opts.prewarm = true; opts.ref = 'main'; opts.task = 'prewarm'; args = args.slice(1); }
-  const names = new Map(['project', 'task', 'repo', 'ref', 'pool', 'shards', 'workers', 'target-seconds', 'out', 'timeout', 'queue-timeout', 'wait-idle', 'prefer-host', 'watch-pid', 'affinity', 'host', 'days', 'units-file', 'serial-units-file', 'command', 'parent-slot', 'parent-by', 'handoff-file', 'fetch-timeout', 'artifact-timeout', 'artifact-fetch', 'artifact-streams', 'retain-hours', 'exclude-reason', 'prefer-slot', 'warm-cost', 'inputs', 'cores', 'mem-gib', 'disk-gib'].map(n => [`--${n}`, n.replace(/-([a-z])/g, (_, c) => c.toUpperCase())]));
+  const names = new Map(['project', 'task', 'repo', 'ref', 'pool', 'shards', 'workers', 'target-seconds', 'out', 'timeout', 'queue-timeout', 'wait-idle', 'prefer-host', 'watch-pid', 'affinity', 'host', 'days', 'units-file', 'commands-file', 'serial-units-file', 'command', 'parent-slot', 'parent-by', 'handoff-file', 'fetch-timeout', 'artifact-timeout', 'artifact-fetch', 'artifact-streams', 'retain-hours', 'exclude-reason', 'prefer-slot', 'warm-cost', 'inputs', 'cores', 'mem-gib', 'disk-gib'].map(n => [`--${n}`, n.replace(/-([a-z])/g, (_, c) => c.toUpperCase())]));
   for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
+    const arg = args[i] === '--memory' ? '--mem-gib' : args[i];
     if (arg === '--') { if (opts.command) throw Error('provide only one command'); opts.command = args.slice(i + 1).join(' '); break; }
     if (arg === '--help' || arg === '-h') return { help: true };
     if (arg === '--worker-trees') { opts.workerTrees = true; continue; }
@@ -98,6 +101,11 @@ export function parseArgs(args) {
       if (!Array.isArray(values)) throw Error('--inputs needs an input array');
       opts.inputs.push(...values);
     } else opts[names.get(arg)] = value;
+  }
+  if (opts.commandsFile) {
+    if (opts.command || opts.unitsFile || opts.prewarm || opts.serialUnitsFile || opts.parentSlot) throw Error('--commands-file conflicts with a command, source unit list or parent/prewarm run');
+    const planned = projectCommandUnits(fs.readFileSync(opts.commandsFile, 'utf8'));
+    opts.command = planned.command; opts.commandUnits = planned.units; opts.projectCommands = planned.receipts;
   }
   if (opts.excludeReason !== undefined && (!opts.excludeReason.trim() || /[\t\r\n]/.test(opts.excludeReason))) throw Error('invalid --exclude-reason');
   opts.days = Number(opts.days);
@@ -190,7 +198,7 @@ function registryRows(dir, { includeLegacyRoots = false } = {}) {
       }
     }
     const result = spawnSync(bundledRes, ['devbox-registry'], {
-      env: { ...process.env, RULES_SHARED: dir, RES_DIR: dir }, encoding: 'utf8', timeout: 30000, maxBuffer: 8 * 2 ** 20 });
+      env: withHomebrewEnv({ ...process.env, RULES_SHARED: dir, RES_DIR: dir }), encoding: 'utf8', timeout: 30000, maxBuffer: 8 * 2 ** 20 });
     if (result.status !== 0) throw Error('dynamic devbox catalog failed: ' + (result.stderr || result.error?.message || result.status));
     return JSON.parse(result.stdout).filter(row => {
       if (row.kind !== 'remote' || typeof row.slot !== 'string' || nonLinux.has(row.host)) return false;
@@ -218,7 +226,7 @@ export function dynamicShardCapacity(rows, opts) {
   const weights = ['cores', 'memGib', 'diskGib'].flatMap(name=>opts[name]===undefined?[]:
     ['--'+name.replace(/[A-Z]/g,c=>'-'+c.toLowerCase()),String(opts[name])]);
   const result=spawnSync(bundledRes, ['pool-capacity',opts.pool,...weights],
-    {env:{...process.env,RES_DIR:sharedDir()},encoding:'utf8',timeout:30000});
+    {env:withHomebrewEnv({...process.env,RES_DIR:sharedDir()}),encoding:'utf8',timeout:30000});
   if(result.status!==0) throw Error('dynamic capacity query failed: '+result.stderr);
   const capacity=JSON.parse(result.stdout);
   for(const host of hosts) count+=capacity[host]?.claims || 0;
@@ -239,7 +247,7 @@ export const devboxLeaseRows = () => registryRows(sharedDir(), { includeLegacyRo
 
 export function resolveSlot(dir, slot) {
   const result = spawnSync(bundledRes, ['slot-host', slot], {
-    env: { ...process.env, RES_DIR: dir, RULES_SHARED: dir }, encoding: 'utf8', timeout: 30000,
+    env: withHomebrewEnv({ ...process.env, RES_DIR: dir, RULES_SHARED: dir }), encoding: 'utf8', timeout: 30000,
   });
   if (result.status !== 0) throw Error('devbox lease resolution failed: ' + (result.stderr || result.error?.message || result.status));
   const row = JSON.parse(result.stdout);
@@ -312,6 +320,13 @@ export function cpuBudget(dir, host, hostCores) {
 export function cpuEnvironment(cpus) {
   return { DEVBOX_CPUS: String(cpus), MAKEFLAGS: `-j${cpus}`, CMAKE_BUILD_PARALLEL_LEVEL: String(cpus),
     NODE_TEST_WORKERS: String(cpus), VITEST_MAX_THREADS: String(cpus), JEST_WORKERS: String(cpus), npm_config_jobs: String(cpus) };
+}
+
+export function generousMemoryBytes(requested, fields) {
+  const available = Number(fields?.memory_available_gib), grant = Number(fields?.memory_grant_gib);
+  if (!Number.isFinite(available) || !Number.isFinite(grant)) return requested;
+  if (grant * 2 ** 30 + 1 < requested) throw Error('runtime memory request exceeds admission grant');
+  return Math.min(Math.floor(grant * 2 ** 30), Math.max(requested, Math.floor(available * 2 ** 30 / 4)));
 }
 
 export function parseUnits(text) {
@@ -437,7 +452,8 @@ function ownChild(child) {
 export function execute(file, args, { input, inputFile, outputFile, outputScope, appendOutput = false, onBytes, onStderrLine, onStdoutLine, onOutput, timeout = 60000, killGrace = 30000, state, abortSignal, cancellable = true, rawCapture = !onOutput && !outputFile, interceptStderr, interceptStdout, env = process.env, strictOutput = true, deferOutputEnd = false } = {}) {
   if (outputFile) assertMaskTarget(outputFile, { scope: outputScope });
   return new Promise(resolve => {
-    const child = spawn(file, args, { stdio: ['pipe', 'pipe', 'pipe'], env });
+    // Mini2 uses this too. Normalize the local child env, not the remote payload.
+    const child = spawn(file, args, { stdio: ['pipe', 'pipe', 'pipe'], env: withHomebrewEnv(env) });
     let stdout = '', stderr = '', stdoutBytes = 0, stdinBytes = 0, timedOut = false, spawnError, sinkFailed = false;
     const sink = outputFile ? fs.createWriteStream(outputFile, { mode: 0o600, flags: fs.constants.O_WRONLY | fs.constants.O_CREAT
       | fs.constants.O_NOFOLLOW | (appendOutput ? fs.constants.O_APPEND : fs.constants.O_TRUNC) }) : null;
@@ -466,7 +482,8 @@ export function execute(file, args, { input, inputFile, outputFile, outputScope,
     child.stdin.on('error', () => {});
     child.stdout.on('data', chunk => {
       stdoutBytes += chunk.length;
-      onBytes?.(chunk.length);
+      const duration = onBytes?.(chunk.length);
+      if (Number.isFinite(duration) && duration > 0) resetTimeout(duration);
       if (sink) { if (!sinkFailed && !sink.write(chunk)) child.stdout.pause(); }
       else if (rawCapture) {
         stdout += rawDecoder.write(chunk);
@@ -1223,7 +1240,7 @@ sys.exit(subprocess.run(['git','apply','--index','--binary','--whitespace=nowarn
 `,
   // The SSH-owned supervisor is a Linux subreaper OUTSIDE the command group.
   // It continuously reaps adopted children and owns cancellation/start arbitration.
-  run: pythonHeader + retentionPython + runDataCleanupPython + runTmpdirPython + vakInstallPython + `import ctypes, subprocess, shlex, shutil
+  run: unitWorkerCode + retentionPython + runDataCleanupPython + runTmpdirPython + vakInstallPython + `import ctypes, subprocess, shlex, shutil
 if d.get('root'):
     disk=os.statvfs(d['root'])
     if disk.f_bavail*disk.f_frsize<53*1073741824:
@@ -1272,6 +1289,7 @@ if d.get('stream') and not cancelled and not (ctl/'cancel').exists():
     try: save('data-cleanup.json',data_cleanup)
     except Exception: print('devbox-run: data cleanup receipt warning',file=sys.stderr,flush=True)
 proc=None; leader_start=None; result=1; command_start=None
+memory_over_since=None; peak_rss=0
 def adopted():
     ids=pathlib.Path('/proc/'+str(os.getpid())+'/task/'+str(os.getpid())+'/children').read_text().split()
     return [int(pid) for pid in ids if not proc or int(pid)!=proc.pid]
@@ -1306,7 +1324,12 @@ try:
         exports='; '.join('export '+key+'='+shlex.quote(value) for key,value in d['env'].items())
         parallel=('export GRADLE_OPTS="'+'\u0024{GRADLE_OPTS:+\u0024GRADLE_OPTS }-Dorg.gradle.workers.max='+str(d['cpus'])+'"') if d.get('cpus') else ''
         shell=bootstrap+'\\n'+exports+'\\n'+parallel+'\\n'+d['command']
-        proc=subprocess.Popen([shutil.which('bash'),'-lc',shell], start_new_session=True, cwd=d['workspace'], env={**os.environ,**d['env']}, stdin=subprocess.DEVNULL)
+        argv=[shutil.which('bash'),'-lc',shell]
+        if d.get('memoryBytes') and shutil.which('systemd-run'):
+            scope='devbox-'+ctl.name+'.scope'
+            if probe(scope_command(scope+'-probe.scope',d.get('cpus',1),d['memoryBytes'])+['/bin/true']):
+                argv=scope_command(scope,d.get('cpus',1),d['memoryBytes'])+argv
+        proc=subprocess.Popen(argv, start_new_session=True, cwd=d['workspace'], env={**os.environ,**d['env']}, stdin=subprocess.DEVNULL)
         command_start=time.monotonic(); deadline=command_start+d['seconds']
         leader_start=stat(proc.pid)[19]
         save('group.json',{'pid':proc.pid,'start':leader_start,'workspace':d['workspace'],'slot':d['slot']})
@@ -1317,6 +1340,15 @@ try:
                 result=status.si_status if status.si_code==os.CLD_EXITED else 128+status.si_status
                 break
             if cancelled or (ctl/'cancel').exists(): result=143; break
+            if d.get('memoryBytes'):
+                rss, _ = process_tree_usage(proc.pid)
+                peak_rss=max(peak_rss,rss)
+                now=time.monotonic()
+                if rss<=d['memoryBytes']: memory_over_since=None
+                elif memory_over_since is None: memory_over_since=now
+                elif now-memory_over_since>=RSS_GRACE_SECONDS:
+                    print('devbox-run: lease memory guard exceeded',file=sys.stderr,flush=True)
+                    result=137; break
             if time.monotonic()>=deadline: result=124; break
             time.sleep(.05)
 finally:
@@ -1334,7 +1366,7 @@ finally:
         try: cleanup_run_tmpdir(ctl)
         except Exception as error:
             print('devbox-run: TMPDIR cleanup refused: '+str(error),file=sys.stderr,flush=True); result=70
-    save('done.json',{'gone':gone,'exit':result if gone else 70,'commandDurationSec':time.monotonic()-command_start if command_start is not None else 0})
+    save('done.json',{'gone':gone,'exit':result if gone else 70,'peakRssBytes':peak_rss,'commandDurationSec':time.monotonic()-command_start if command_start is not None else 0})
 sys.exit(result if gone else 70)
 `,
   'dead-slot': pythonHeader + `import re, subprocess
@@ -2028,7 +2060,7 @@ function worktreeLfsEnv(env, mode) {
   if (mode !== 'worktree') return env;
   // Command-scoped settings also reach the source scanners' Git subprocesses.
   // Preserve other filters and any inherited command-scoped configuration.
-  const scoped = { ...env };
+  const scoped = { ...env, GIT_OPTIONAL_LOCKS: '0' };
   const rawCount = scoped.GIT_CONFIG_COUNT;
   let count = rawCount === undefined ? 0 : Number(rawCount);
   if ((rawCount !== undefined && !/^\d+$/.test(rawCount)) || !Number.isSafeInteger(count + 3) || count < 0) throw Error('invalid GIT_CONFIG_COUNT');
@@ -2122,13 +2154,25 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   opts.refFamily = branch;
   opts.affinity = opts.affinity ? `${storeKey}+${branch}+${opts.affinity}` : `${storeKey}+${branch}`;
   let files = (await git(['ls-tree', '-rz', '--name-only', commit])).split('\0').filter(Boolean);
-  let untracked = [];
+  let mode = opts.ref, untracked = [], changed = [];
+  // --submodules ships the selected commit's pins separately. Otherwise retain
+  // gitlink changes, but do not ask Git to run status inside submodules.
+  const diffOptions = [opts.submodules ? '--ignore-submodules=all' : '--ignore-submodules=dirty',
+    '--submodule=short', '--no-ext-diff', '--no-textconv'];
   if (opts.ref === 'worktree') {
-    untracked = (await git(['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean)
+    const worktreeGit = (args, label) => execute('git', ['-C', opts.repo, ...args], { state, env: gitEnv })
+      .then(result => checked(result, label));
+    untracked = (await worktreeGit(['ls-files', '--others', '--exclude-standard', '-z'], 'worktree untracked discovery')).split('\0').filter(Boolean)
       // macOS AppleDouble/.DS_Store files are Finder metadata, never sources (BC-117).
       .filter(file => !/(?:^|\/)(?:\._[^/]*|\.DS_Store)$/.test(file));
     if (untracked.some(name => name.endsWith('/'))) throw Error('nested untracked repositories cannot be archived');
-    files.push(...untracked, ...(await git(['diff', '--name-only', '-z', 'HEAD'])).split('\0').filter(Boolean));
+    changed = (await worktreeGit(['diff', '--name-only', '-z', ...diffOptions, commit], 'worktree change detection')).split('\0').filter(Boolean);
+    if (!changed.length && !untracked.length) {
+      // Still scan staged blobs if unstaged edits restore the HEAD contents.
+      const staged = await worktreeGit(['diff', '--cached', '--name-only', '-z', '--ignore-submodules=dirty', commit], 'worktree staged change detection');
+      if (!staged) mode = 'HEAD';
+    }
+    files.push(...untracked, ...changed);
   }
   files = [...new Set(files)];
   if (files.some(name => sensitiveFile.test(name))) throw Error('snapshot contains credential-related paths; use a source-only ref/worktree');
@@ -2136,10 +2180,10 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   if (!squash && (await git(['rev-list', '--full-history', '--max-count=1', commit, '--', ...privateHistoryPaths])).trim())
     throw Error('bundle history contains credential-related paths; use a source-only history');
   const { id: transferId, normalized: scanOrigin } = await checkoutIdentity(opts.repo, state);
-  await scanTransfer({ sourceRepo: opts.repo, commit, mode: opts.ref, scanId: transferId, scanOrigin, mini2Source: opts.mini2Source },
+  await scanTransfer({ sourceRepo: opts.repo, commit, mode, scanId: transferId, scanOrigin, mini2Source: opts.mini2Source },
     'snapshot', [], state, gitEnv);
   const checker = path.join(here, 'lib/devbox-source-check.py');
-  const checkerArgs = [checker, opts.repo, commit, opts.ref];
+  const checkerArgs = [checker, opts.repo, commit, mode];
   if (opts.mini2Source) checkerArgs.push('--mini2-source');
   if (squash) checkerArgs.push('--tree-only');
   const verdict = await execute('python3', checkerArgs, { state, timeout: 300000, env: gitEnv });
@@ -2173,14 +2217,19 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   const exportCommit = squash ? await squashSnapshotCommit(exportRepo, commit, tree, state, 'devbox-run') : commit;
   checked(await execute('git', ['--git-dir', exportRepo, 'update-ref', 'refs/heads/export', exportCommit], { state }), 'bundle export ref');
   let patchFile, extra;
-  if (opts.ref === 'worktree') {
+  if (changed.length) {
     patchFile = path.join(temp, 'worktree.patch');
-    checked(await execute('git', ['-C', opts.repo, 'diff', '--binary', ...(opts.submodules ? ['--ignore-submodules=all'] : []), '--no-ext-diff', '--no-textconv', 'HEAD'], { outputFile: patchFile, state, env: gitEnv }), 'worktree diff');
-    if (untracked.length) {
-      const list = path.join(temp, 'untracked.list'); fs.writeFileSync(list, `${untracked.join('\0')}\0`);
-      extra = path.join(temp, 'untracked.tar');
-      checked(await execute('tar', ['-C', opts.repo, '--null', '-T', list, '-cf', extra], { state, timeout: 300000, env: { ...process.env, COPYFILE_DISABLE: '1' } }), 'untracked archive');
-    }
+    // Large hydrated LFS files can take time to compress before emitting bytes.
+    // Bound idle time rather than the total duration of a progressing patch.
+    const idleMs = 300000;
+    const result = await execute('git', ['-C', opts.repo, 'diff', '--binary', ...diffOptions, commit],
+      { outputFile: patchFile, state, env: gitEnv, timeout: idleMs, onBytes: () => idleMs });
+    checked(result, result.timedOut ? 'worktree binary diff stalled (no patch output for 5 minutes)' : 'worktree binary diff');
+  }
+  if (untracked.length) {
+    const list = path.join(temp, 'untracked.list'); fs.writeFileSync(list, `${untracked.join('\0')}\0`);
+    extra = path.join(temp, 'untracked.tar');
+    checked(await execute('tar', ['-C', opts.repo, '--null', '-T', list, '-cf', extra], { state, timeout: 300000, env: { ...process.env, COPYFILE_DISABLE: '1' } }), 'untracked archive');
   }
   const modules = [];
   if (opts.submodules) {
@@ -2223,7 +2272,7 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   }
   return { commit: exportCommit, ...(squash ? { sourceCommit: commit, snapshotCommit: exportCommit } : {}),
     anchors, storeKey, modules, untracked, files: [...transferFiles], exportRepo, patchFile, extra, temp,
-    sourceRepo: opts.repo, mode: opts.ref, scanId: transferId, scanOrigin, scanAlternates, mini2Source: opts.mini2Source,
+    sourceRepo: opts.repo, mode, scanId: transferId, scanOrigin, scanAlternates, mini2Source: opts.mini2Source,
     allowLfsPointers: Boolean(opts.allowLfsPointers), lfsPointers: lfs };
 }
 
@@ -2244,7 +2293,7 @@ function bundleDiagnostics(snapshot, args) {
     } catch (error) { if (error.code !== 'ENOENT') alternates.push({ file, error: error.code }); }
   }
   inspect(alternateFile);
-  const gitPath = (process.env.PATH || '').split(path.delimiter).map(dir => path.join(dir, 'git')).find(file => {
+  const gitPath = withHomebrewPath(process.env.PATH).split(path.delimiter).map(dir => path.join(dir, 'git')).find(file => {
     try { fs.accessSync(file, fs.constants.X_OK); return true; } catch { return false; }
   });
   return { command: ['git', '--git-dir', snapshot.exportRepo, ...args], gitPath: gitPath || 'unresolved',
@@ -3059,6 +3108,12 @@ async function shard(opts) {
   const remaining = () => budgets.remaining();
   const stateFile = path.join(opts.out, `shard-${opts.shard}-state.json`);
   const resEvents = [];
+  const liveState = runState(fields => {
+    try { writeJSON(stateFile, { shard: opts.shard, ...fields, reportedSlot: state.reportedSlot || fields.slot || null, resEvents }); }
+    catch { state.stop(74); }
+  });
+  liveState.phase('slotWaitAdmission');
+  const stateHeartbeat = setInterval(() => liveState.heartbeat(), 15000);
   const runRes = (args, cleanup = false, abortSignal) => executeRes(args, {
     state, abortSignal, cancellable: !cleanup, timeout: cleanup ? 30000 : remaining(), rawCapture: true,
     interceptStdout: line => {
@@ -3077,7 +3132,7 @@ async function shard(opts) {
       if (resEvents.length > 500) resEvents.splice(10, 1);
       emit(`[${time}] [shard ${opts.shard}] res ${args[0]} ${stream}: ${message}\n`);
       try {
-        writeJSON(stateFile, { shard: opts.shard, updatedAt: time, status: cleanup ? 'returning' : 'acquiring', reportedSlot: state.reportedSlot || null, resEvents });
+        liveState.heartbeat();
       } catch { state.stop(74); }
     },
   });
@@ -3097,7 +3152,9 @@ async function shard(opts) {
       opts.deadline = budgets.queue();
       const attempt = { slot: assigned?.slot || null, host: null, exit: 1, durationSec: 0, log, returned: false };
       const attemptStart = Date.now(); let row, data, acquiredAt, prepared = false, launched = false, clean = true, ownsParentSlot = false;
-      const phases = attemptTiming(); state.currentAttemptTiming = phases;
+      liveState.update({ admittedAt: null, commandStartedAt: null, slot: assigned?.slot || null });
+      liveState.phase('slotWaitAdmission');
+      const phases = attemptTiming(undefined, phase => liveState.phase(phase)); state.currentAttemptTiming = phases;
       attempt.phaseTimings = phases.data;
       for (const input of opts.inputs) phases.addInput(input.name, 'verifySec', 0);
       attempts.push(attempt); state.currentAttempt=attempt;
@@ -3315,6 +3372,8 @@ async function shard(opts) {
         }
         attempt.host = row.host;
         acquiredAt = Date.now();
+        attempt.admittedAt = new Date(acquiredAt).toISOString();
+        liveState.admitted(row.slot);
         phases.phase('sourceTransferIn');
         attempt.missingInputs=attempt.inputPlan?.slots[row.slot]?.missing || [];
         attempt.declaredInputKeys=Object.fromEntries(opts.inputs.map(input=>[input.name,inputKey(input)]));
@@ -3434,6 +3493,8 @@ async function shard(opts) {
         const ownsClaim = hold?.fields.by === by && hold.fields.pid === String(holdPid);
         const claimCores = ownsClaim ? Number(hold.fields.claim_cores) : 0;
         const claimMemoryBytes = ownsClaim ? Math.floor(Number(hold.fields.claim_mem) * GiB) : 0;
+        const memoryBytes = generousMemoryBytes(claimMemoryBytes, ownsClaim ? hold.fields : {});
+        attempt.memoryBytes = memoryBytes;
         let budget;
         let serialReason = opts.unitSerialReason;
         if (opts.unitWorkers) {
@@ -3450,10 +3511,11 @@ async function shard(opts) {
           control: data.control, command, units: opts.units, execution: attempt.unitExecution,
         }) : command;
         if (budget) {
-          const { workers, cpu, memory } = budget;
-          attempt.workerBudget = { workers, cpuQuota: cpu, memoryBytes: memory };
+          const { workers, cpu, memory: reservedMemoryBytes } = budget;
+          const memory = generousMemoryBytes(reservedMemoryBytes, ownsClaim ? hold.fields : {});
+          attempt.workerBudget = { workers, cpuQuota: cpu, reservedMemoryBytes, memoryBytes: memory };
           job = remoteCommand('unit-workers', unitWorkersScript, {
-            ...budget, control: data.control, workspace, command, units: opts.units,
+            ...budget, memory, control: data.control, workspace, command, units: opts.units,
             toolchains: `${root}/shared/toolchains`, inputMap, env: opts.env, isolated: Boolean(opts.workerTrees),
             untracked: [...opts.snapshot.untracked, ...opts.snapshot.modules.flatMap(mod =>
               mod.untracked.map(file => path.posix.join(mod.parent, mod.relative, file)))],
@@ -3463,13 +3525,17 @@ async function shard(opts) {
         launched = true;
         const caches = { GRADLE_USER_HOME: `${root}/shared/gradle`, npm_config_cache: `${root}/shared/npm`, PNPM_STORE_DIR: `${root}/shared/pnpm`, CCACHE_DIR: `${root}/shared/ccache`, CCACHE_MAXSIZE: '20G', PIP_CACHE_DIR: `${root}/shared/pip`, DEVBOX_TOOLCHAINS: `${root}/shared/toolchains` };
         const commandStart = Date.now();
+        liveState.update({ status: 'launching' });
         const commandMarker = `DEVBOX_COMMAND_STARTED_${path.posix.basename(data.control)}`;
-        const result = await ssh(row, 'run', { ...data, stream: true, command: job, commandMarker, cpus: attempt.cpus, validateVakInstall: opts.validateVakInstall, env: { ...caches, ...opts.env, ...cpuEnvironment(attempt.cpus), DEVBOX_RUN_RECEIPT: `${workspace}/.devbox-run.json`, ...(inputMap?{DEVBOX_INPUTS_FILE:inputMap,DEVBOX_INPUTS_DIR:`${root}/inputs`}:{}) }, seconds: opts.timeout * 60 }, {
+        const result = await ssh(row, 'run', { ...data, memoryBytes, stream: true, command: job, commandMarker, cpus: attempt.cpus, validateVakInstall: opts.validateVakInstall, env: { ...caches, ...opts.env, ...cpuEnvironment(attempt.cpus), DEVBOX_MEMORY_BYTES: String(memoryBytes), DEVBOX_RUN_RECEIPT: `${workspace}/.devbox-run.json`, ...(inputMap?{DEVBOX_INPUTS_FILE:inputMap,DEVBOX_INPUTS_DIR:`${root}/inputs`}:{}) }, seconds: opts.timeout * 60 }, {
           state, timeout: remaining(), onOutput: emit, deferOutputEnd: true,
           onStdoutLine: line => {
             if (line !== commandMarker || attempt.commandStarted) return;
             if (!budgets.command()) return;
             attempt.commandStarted = true;
+            attempt.commandStartedAt = new Date().toISOString();
+            attempt.admissionToCommandSec = (Date.now() - acquiredAt) / 1000;
+            liveState.started();
             attempt.commandBudgetSec = opts.timeout * 60;
             phases.phase('remoteCommand');
             return opts.timeout * 60000 + 15000;
@@ -3760,13 +3826,16 @@ async function shard(opts) {
     let exit = state.cancel || (flaky && !opts.allowFlaky ? firstFailure : result?.exit ?? 1);
     const outcome = state.cancel ? commandOutcome(exit, budgets.expiredBudget, undefined, Boolean(last?.commandExit !== undefined)) : commandOutcome(exit, result?.expiredBudget, undefined, Boolean(result?.commandExit !== undefined));
     if (!state.cancel && exit !== 0 && last?.outcome === 'success') outcome.outcome = 'runner-failed';
-    try { writeJSON(stateFile, { shard: opts.shard, updatedAt: new Date().toISOString(), status: 'complete', slot: last?.slot || null, exit, outcome: outcome.outcome, resEvents }); }
+    try { liveState.update({ status: 'complete', slot: last?.slot || null, exit, outcome: outcome.outcome }); }
     catch { state.stop(74); exit = state.cancel; }
+    // A state publication error is caught by the publisher to preserve cleanup.
+    // It must still invalidate a command that otherwise succeeded.
+    if (!exit && state.cancel) { exit = state.cancel; outcome.outcome = 'runner-failed'; }
     return { shard: opts.shard, slot: last?.slot || null, host: last?.host || null, exit, outcome: outcome.outcome, ...(outcome.expiredBudget ? { expiredBudget: outcome.expiredBudget } : {}), flaky, stateFile, resEvents, ...(last?.skipped ? { skipped: true } : {}),
       ...(last?.sshDropRecovered ? { sshDropRecovered: true } : {}), ...(last?.reason ? { reason: last.reason } : {}),
       ...(opts.units ? { units: opts.units } : {}), ...(softExclusionsDropped ? { softExclusionsDropped } : {}), durationSec: (Date.now() - started) / 1000, log, attempts };
   } finally {
-    budgets.finish(); clearInterval(parentWatch); fs.closeSync(fd);
+    budgets.finish(); clearInterval(stateHeartbeat); clearInterval(parentWatch); fs.closeSync(fd);
     await closeControlConnections(state);
     try {
       const result = redactLogFile(log, { force: true, scope: opts.maskScope });
@@ -3934,7 +4003,7 @@ async function takeReadback(row, state, deadline, limit) {
 
 export function readbackReservedDisk(row) {
   const result = spawnSync(bundledRes, ['reserved-disk', row.slot], {
-    env: { ...process.env, RES_DIR: sharedDir(), RULES_SHARED: sharedDir() }, encoding: 'utf8', timeout: 30000,
+    env: withHomebrewEnv({ ...process.env, RES_DIR: sharedDir(), RULES_SHARED: sharedDir() }), encoding: 'utf8', timeout: 30000,
   });
   if (result.status !== 0) throw Error('readback reservation query failed: ' + (result.stderr || result.error?.message || result.status));
   const value = JSON.parse(result.stdout).reservedGiB;
@@ -4361,7 +4430,7 @@ async function main(args) {
   const opts = parseArgs(args);
   if (opts.help) {
     console.log('Artifacts: --artifact-fetch all|manifest (default all); --artifact-timeout MIN (size-scaled connection cap, default 120); --artifact-streams 1..4 (default 1); --retain-hours HOURS (default 24, max 72); --retain-on-fail; fetch-artifact --manifest FILE --name NAME --out FILE [--timeout MIN]; list-retained [--host IP]; retire-artifacts --receipt UUID [--host IP]');
-    console.log('Usage: devbox-run.mjs [--project P] --task T --repo PATH [--ref COMMIT|HEAD|worktree] [--pool devbox-cn|devbox-cn-light] [--shards N|auto] [--units-file PATH] [--workers N] [--serial] [--serial-units-file PATH] [--target-seconds N] [--worker-trees] [--artifact GLOB]... [--fetch-timeout MIN] [--artifact-timeout MIN] [--out DIR] [--timeout MIN] [--queue-timeout MIN|auto] [--env K=V]... [--rerun-on-fail] [--allow-flaky] [--affinity KEY] [--cores N] [--mem-gib GiB] [--disk-gib GiB] [--prefer-host IP] [--prefer-slot ID] [--need CAP]... [--exclude-slot IDS] [--exclude-host IPS] [--exclude-reason TEXT] [--submodules] [--watch-pid PID] [--input MANIFEST]... [--inputs JSON] [--warm-cost DURATION] -- COMMAND\n       devbox-run.mjs prewarm --project P --repo PATH [--ref main] [--command COMMAND] [--wait-idle MIN] [--need CAP]... [--input MANIFEST]...\n       devbox-run.mjs gc [--host IP] [--days N]\n       devbox-run.mjs stop --out DIR --run-id UUID\nCOMMAND supports {shard}, {shards} and {units}. --timeout bounds the remote command (default 120 min). --queue-timeout bounds cumulative queue/upload/input preparation (default max(timeout, 30) min); cleanup and artifact readback follow. See references/devbox-run.md.');
+    console.log('Usage: devbox-run.mjs [--project P] --task T --repo PATH [--ref COMMIT|HEAD|worktree] [--pool devbox-cn|devbox-cn-light] [--shards N|auto] [--units-file PATH | --commands-file JSON] [--workers N] [--serial] [--serial-units-file PATH] [--target-seconds N] [--worker-trees] [--artifact GLOB]... [--fetch-timeout MIN] [--artifact-timeout MIN] [--out DIR] [--timeout MIN] [--queue-timeout MIN|auto] [--env K=V]... [--rerun-on-fail] [--allow-flaky] [--affinity KEY] [--cores N] [--mem-gib GiB | --memory GiB] [--disk-gib GiB] [--prefer-host IP] [--prefer-slot ID] [--need CAP]... [--exclude-slot IDS] [--exclude-host IPS] [--exclude-reason TEXT] [--submodules] [--watch-pid PID] [--input MANIFEST]... [--inputs JSON] [--warm-cost DURATION] [-- COMMAND]\n       devbox-run.mjs prewarm --project P --repo PATH [--ref main] [--command COMMAND] [--wait-idle MIN] [--need CAP]... [--input MANIFEST]...\n       devbox-run.mjs gc [--host IP] [--days N]\n       devbox-run.mjs stop --out DIR --run-id UUID\nCOMMAND supports {shard}, {shards} and {units}. --timeout bounds the remote command (default 120 min). --queue-timeout bounds cumulative queue/upload/input preparation (default max(timeout, 30) min); cleanup and artifact readback follow. See references/devbox-run.md.');
     return 0;
   }
   if (opts.gc) {
@@ -4412,9 +4481,10 @@ async function main(args) {
       const budget = opts.preparationBudget;
       console.log(`Preparation budget: --queue-timeout ${opts.queueTimeout} min; archive ${budget.archiveBytes} bytes; ${budget.rateSource} rate ${Number(budget.MBps.toPrecision(3))} MB/s; estimate ${Math.ceil(budget.estimateSec)}s x ${budget.headroomFactor} + ${budget.preparationSec}s preparation; floor 20 min`);
     }
-    if (opts.unitsFile) opts.units = parseUnits(fs.readFileSync(opts.unitsFile, 'utf8'));
+    if (opts.commandUnits) opts.units = opts.commandUnits;
+    else if (opts.unitsFile) opts.units = parseUnits(fs.readFileSync(opts.unitsFile, 'utf8'));
     else if (opts.command.includes('{units}')) opts.units = parseUnits(discoverUnits(opts.snapshot.files).join('\n'));
-    if (opts.units?.some(unit => !opts.snapshot.files.includes(unit))) throw Error('unit is absent from the source snapshot');
+    if (!opts.commandUnits && opts.units?.some(unit => !opts.snapshot.files.includes(unit))) throw Error('unit is absent from the source snapshot');
     if (opts.workers && !opts.units) throw Error('--workers needs at least one validated unit');
     if (opts.serialUnitsFile) {
       opts.serialUnits = parseUnits(fs.readFileSync(opts.serialUnitsFile, 'utf8'));
@@ -4502,7 +4572,7 @@ async function main(args) {
         group.toSorted((a, b) => (history[b]?.durationSec || 0) - (history[a]?.durationSec || 0)));
     }
     const shards = await Promise.all(Array.from({ length: opts.shards }, (_, index) => new Promise(resolve => {
-      const child = fork(script, ['--internal-shard'], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+      const child = fork(script, ['--internal-shard'], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'], env: withHomebrewEnv() });
       const signalChild = ownChild(child); workers.add(signalChild); let result;
       child.stdout.pipe(process.stdout); child.stderr.pipe(process.stderr);
       child.on('message', message => { result = message; });
@@ -4536,6 +4606,7 @@ async function main(args) {
       submoduleLfsPointers: opts.snapshot.modules.filter(mod => mod.lfsPointers?.count).map(mod => ({ path: path.posix.join(mod.parent, mod.relative), commit: mod.commit, pointers: mod.lfsPointers })),
       ...(opts.snapshot.snapshotCommit ? { sourceCommit: opts.snapshot.sourceCommit, snapshotCommit: opts.snapshot.snapshotCommit } : {}),
       commandHash: createHash('sha256').update(opts.command).digest('hex'),
+      ...(opts.projectCommands ? { projectCommands: opts.projectCommands } : {}),
       time: new Date().toISOString(), exit, outcome: warming?.outcome || (exit === 0 ? 'success' : shards.find(item => item.exit === exit)?.outcome || commandOutcome(exit).outcome), commandTimeoutMin: opts.timeout, queueTimeoutMin: opts.queueTimeout, ...(opts.preparationBudget ? { preparationBudget: opts.preparationBudget } : {}), mode: opts.prewarm ? 'prewarm' : 'run', requestedShards, shardPlan: plan, shards,
       ...(warming ? { prewarm:warming.receipt, message:warming.message } : {}) };
     try { await recordTimings(opts.snapshot.storeKey, commandKey, shards); }

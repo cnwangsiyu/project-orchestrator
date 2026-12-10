@@ -220,6 +220,8 @@ The owner build cannot fall below the original version/build (for a legacy loan,
 
 ## Observation paths and timings
 
+Standalone iOS logs run for up to 7200 seconds within the lease and overlap warm bound WDA reads. The 60-second limit applies to `launch --out` console attachment.
+
 For iOS, discover a session on the registered runner with `res device wda-status ID --reuse-only`. This only reads runner identity/session settings over a serial-selected USB forward. It does not start XCTest, create a session, change settings, or leave a host daemon behind. Use `reusableSession.session` and `reusableSession.bundle` from its receipt. The regular `wda-status` can also return those fields when it used a runner that was already running; a runner started by that command is stopped and its receipt has no reusable session.
 
 In separate terminals under the **same holder, project, task and current lease**, start a capture and run either screenshot line at the desired point in the capture window. Use a new output path each time:

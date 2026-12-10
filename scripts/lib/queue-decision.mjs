@@ -11,6 +11,9 @@ import { appendEvent, appendWorkerAlert, workerContext } from './worker-events.m
 import { queuePolicy } from './queue-stall-watch.mjs';
 import { QUEUE_NO_MOVEMENT_MIN, queueHasNotMoved, queueHandoffDue, queueRemainingWait, queueRetryDelayMs } from './queue-patience.mjs';
 import { acquireRoute } from './route-data.mjs';
+import { readBriefContract } from './launch-contract.mjs';
+import { reviewBriefHash } from './review-contract.mjs';
+import { REVIEW_CATEGORIES, reviewRetrySource } from './review-policy-data.mjs';
 import { parseTaskSpec, createTaskSpec, routePure, renderPlan, enumerateCandidates, validatePlan } from './pipeline/index.mjs';
 import { dayExhaustion } from './pipeline/low-priority-start.mjs';
 import { orderCandidates } from './pipeline/choose.mjs';
@@ -19,7 +22,7 @@ import { previousReleaseFallback, releaseUnavailable } from './pipeline/release-
 import { candidateParts } from './pipeline/candidates.mjs';
 import { companyDowngrade, normalTierOverflow, traeStrongDecision, strongQueueSource,
   QUEUE_NO_WORK_DEADLINE_MIN } from './pipeline/policy.mjs';
-import { companyRowCanServe, normalCompanyOrder, normalCompanyCanServe, normalQueueFallbackCandidates } from './pipeline/company-service.mjs';
+import { companyRowCanServe, normalCompanyOrder, normalCompanyCanServe, normalQueueFallbackCandidates, lowPriorityLane, measuredLowStart } from './pipeline/company-service.mjs';
 import { candidateAudit } from './route-audit.mjs';
 import { company, known, isAstra, newestRelease, policyModel } from './pipeline/common.mjs';
 import { flagArgs } from './route-args.mjs';
@@ -55,7 +58,7 @@ function capacitySkipReason(estimate) {
     return `predicted start ${Math.round(estimate.startDelayMin * 10) / 10} min exceeds ${QUEUE_NO_WORK_DEADLINE_MIN} min`;
   if (admission?.loadExceeded)
     return `load ${admission.loadPercent}% exceeds ${admission.loadThresholdPercent}% without a fresh model probe on a low-priority lane`;
-  if (admission?.startUnconfirmed) return `start cannot be confirmed within ${QUEUE_NO_WORK_DEADLINE_MIN} min`;
+  if (admission?.startUnconfirmed && !estimate.boundedProbeQueue) return `start cannot be confirmed within ${QUEUE_NO_WORK_DEADLINE_MIN} min`;
   return null;
 }
 export function queueChoiceSafety(turn, queue, {runningTools = 0, reporting = false, workStarted = false} = {}) {
@@ -93,7 +96,7 @@ export function queueSourceArgs(row, launch) {
   // decision, plus the worker's persisted restrictions and paths.
   const flags = { project, name: defaults.name ?? row.name, impact: decision?.impact ?? (['implement','implement-hard','debug','science'].includes(category) ? 'service' : undefined),
     stakes: decision?.stakes ?? (seat?.tier === 'hard' ? 'high' : undefined), env: decision?.env, failures: decision?.failures,
-    'failure-kind': decision?.failureKind, 'review-class': decision?.reviewClass, 'review-reason': decision?.reviewReason, 'review-scope': decision?.reviewScope,
+    'failure-kind': decision?.failureKind, 'review-class': decision?.reviewClass, 'review-reason': decision?.reviewReason, 'review-scope': decision?.reviewScope, 'user-requested-review': decision?.userRequestedReview, 'artifact-ref': decision?.artifactRevision,
     'needs-git-write': seat?.needsGitWrite === true,
     'exclude-account': decision?.excluded?.join(',') || undefined,
     'exclude-lane': decision?.excludedLanes?.join(',') || undefined,
@@ -117,7 +120,9 @@ export function queueRouteContext(row, launch, now = Date.now()) {
   // Preserve genuine retry history when acquiring the forecast. The queue
   // plan adds the current turn separately with its interruption evidence.
   const historyArgs = setRouteFlag(args, 'actual', routeFlag(source.args, 'actual'));
-  const parsed = parseTaskSpec(historyArgs,{taskId:row.name??row.task,requestId:`queue-${key(row)}`,sandboxCeiling:'danger-full-access'});
+  const taskDir = routeFlag(historyArgs, 'task-dir');
+  const briefHash = REVIEW_CATEGORIES.includes(historyArgs[0]) && taskDir ? reviewBriefHash(readBriefContract(taskDir).text) : undefined;
+  const parsed = parseTaskSpec(historyArgs,{taskId:row.name??row.task,requestId:`queue-${key(row)}`,sandboxCeiling:'danger-full-access',briefHash});
   const context = acquireRoute(parsed,{root,now});
   return {...context,args,source,effort,depth};
 }
@@ -175,12 +180,14 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
     personalFallback:r.predicates.find(p=>p.ruleId==='pScopedApproval')?.personalFallback??null};
   const reviewGates=base.gates.filter(g=>['independent-review','review-decision'].includes(g.kind));
   const cannotServe = normalCompanyOrder(task) && company(account) && !normalCompanyCanServe(task, snapshot, r)
-    && !normalQueueFallbackCandidates(task, snapshot, base.trace?.candidates ?? []).includes(c.id);
+    && !r.estimate.scarceLowPriority && !normalQueueFallbackCandidates(task, snapshot, base.trace?.candidates ?? []).includes(c.id);
   const blocked = failed.length || cannotServe || requireFloor && (belowTier || r.estimate.stalled);
   const plan=makePlan(blocked?'blocked':'launch',task,snapshot,{trace:base.trace,rejected:base.rejected,
     ...(blocked?{primaryProposal:seat,reasons:failed.map(p=>p.reason)}:{primary:seat}),
     reviewers:base.reviewers,gates:[...gates,...reviewGates]});
   const view=renderPlan(plan,{...context,snapshot,owner:row.owner,digest:loadDigest()});
+  const resumedReview = REVIEW_CATEGORIES.includes(task.category) ? reviewRetrySource(task, snapshot.reviewHistory) : null;
+  if (resumedReview) view.reviewResumeOf = resumedReview.auditId;
   const validation=validatePlan(plan,snapshot);
   if (plan.kind==='launch'&&!validation.ok) return {...view,blocked:true,needsUserOK:['Selected option fails current scope/review checks.'],validation};
   return {...view, belowTier, candidateAudit:candidateAudit(plan,snapshot)};
@@ -192,6 +199,10 @@ export const queueOptionDispatchable = (route, {allowApproval = false} = {}) => 
 
 export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteContext(row,launch,now),decisionId='queue-preview',policy=context.snapshot.personalFallback) {
   const eligibleRows=[], automaticRows=[], options=[], diagnostics=[], groups=new Map(), healthyCurrent=new Set();
+  const sourceAccount = context.snapshot.accounts.find(a => a.id === row.account);
+  const sourceLane = context.snapshot.lanes.find(l => l.accountId === row.account && l.modelId === row.model);
+  const sourceLow = launch?.defaults?.queueAlternative?.scarceLowPriority === true
+    || lowPriorityLane(sourceAccount, sourceLane, context.now);
   const candidates = context.depth >= 2 ? [] : enumerateCandidates(context.task,context.snapshot).candidates;
   const switchDue = initialQueueSwitchDue(row, queue, context);
   const executable = queueOptionDispatchable;
@@ -222,13 +233,15 @@ export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteC
       ? `${lane.mode}; high-priority ${admission?.highPriority?'yes':'no'}; load ${admission?.loadPercent??'unknown'}${admission?.loadPercent==null?'':'%'}; queue estimate ${admission?.observedStall?'observed stall':admission?.queueEstimateMin==null?'unknown':`${Math.round(admission.queueEstimateMin*10)/10} min`}; threshold ${admission?.threshold??'unknown'}; quota ${usage?`${usage.used}/${usage.limit}`:'unknown/depleted'}`
       : company(account)?`company quota ${account.fallbackUnavailable?'exhausted/restricted':'available'}`
       : `${route.pick?.approvalRef??'scoped personal approval required'}; personal quota cost; reset deadline ${budget?.deadline??'?'}h`;
-    const automaticEligible = policy?.enabled && switchDue && strict
-      && !account.fallbackUnavailable && companyRowCanServe(context.snapshot, r)
-      && route.pick?.workerArgs && (!route.secondOpinion || route.secondOpinion.company);
+    const lowPair = sourceLow && lowPriorityLane(account, lane, context.now);
+    const serves = companyRowCanServe(context.snapshot, r) || r.estimate.boundedProbeQueue;
+    const improvesQueue = lowPair && betterLowPriorityStart(queue, r.estimate, context.now);
+    const automaticEligible = policy?.enabled && switchDue && strict && !account.fallbackUnavailable
+      && (serves || improvesQueue) && route.pick?.workerArgs && (!route.secondOpinion || route.secondOpinion.company);
     if (strict) {
       const eligible = {...r,ok:true};
       eligibleRows.push(eligible);
-      if (automaticEligible) automaticRows.push(eligible);
+      if (automaticEligible) automaticRows.push({ ...eligible, lowPair, serves, improvesQueue });
     }
     const rung = policyModel(c.modelId);
     if (company(account) && ['astra','sol'].includes(rung) && c.modelId === newestRelease(known(account.catalog) ?? [], rung)
@@ -245,8 +258,16 @@ export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteC
   }
   const ranked = new Map();
   const rankingTask = eligibleRows.length ? groups.values().find(g => g.strict).route.plan.task : context.task;
-  const autoWinner = orderCandidates(rankingTask,context.snapshot,automaticRows).winner;
-  if (autoWinner) options.find(o => o.candidateId === autoWinner.candidate.id).automaticDefault = true;
+  const scarce = sourceLow && automaticRows.every(r => r.lowPair);
+  const improved = automaticRows.filter(r => r.improvesQueue);
+  const fastest = Math.min(...improved.map(r => measuredLowStart(r.estimate)));
+  const autoWinner = orderCandidates(rankingTask, context.snapshot, scarce
+    ? improved.filter(r => measuredLowStart(r.estimate) === fastest) : automaticRows.filter(r => r.serves)).winner;
+  if (autoWinner) {
+    const option = options.find(o => o.candidateId === autoWinner.candidate.id);
+    option.automaticDefault = true;
+    if (scarce) option.lowPriorityImprovementRequired = true;
+  }
   let remaining = eligibleRows;
   while (remaining.length) {
     const {winner}=orderCandidates(rankingTask,context.snapshot,remaining);
@@ -272,6 +293,16 @@ export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteC
     expectedStartDelayMin:null,quotaNote:'cancel confirmed queued turn; no replacement quota cost',needsUserApproval:false,context:'same thread can resume later'});
   Object.defineProperty(options,'diagnostics',{value:context.depth>=2?[{eligible:false,reasons:['REROUTE_HOP_LIMIT']}]:diagnostics.length?diagnostics:[{eligible:false,reasons:['NO_CATALOG_ALTERNATIVE']}]});
   return options;
+}
+
+// A model-wide fresh start can be evidence when the current turn's remaining
+// wait is unknown; a second unmeasured queue or a tied estimate never is.
+export function betterLowPriorityStart(queue, estimate, now) {
+  const elapsed = (now - queue.since) / 60_000, start = measuredLowStart(estimate);
+  if (elapsed < QUEUE_NO_WORK_DEADLINE_MIN || !Number.isFinite(start)) return false;
+  const remaining = queueRemainingWait(queue, now);
+  return remaining === null ? estimate.basis === 'observed-start' && start < elapsed || estimate.basis === 'ready' && start === 0
+    : start < remaining;
 }
 
 export function automaticQueueOption(row,queue,launch,context,noticeId,policy) {

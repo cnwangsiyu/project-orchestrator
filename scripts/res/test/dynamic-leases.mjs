@@ -31,6 +31,16 @@ const release = (id, by) => { const r=run('return',id,'--by',by); assert.equal(r
 try {
   sample();
   const capacity=run('pool-capacity','devbox-cn-light');assert.equal(capacity.status,0,capacity.stderr);assert.equal(JSON.parse(capacity.stdout)[host].claims,64);
+  sample({cores:4});
+  const fractionalCapacity=run('pool-capacity','devbox-cn-light','--cores','0.25','--mem-gib','1','--disk-gib','0');
+  assert.equal(fractionalCapacity.status,0,fractionalCapacity.stderr);
+  assert.equal(JSON.parse(fractionalCapacity.stdout)[host].claims,16,'no implicit default-core claim count cap');
+  const fractional=[];
+  for(let i=0;i<6;i++) {
+    const result=wait('fractional-'+i,'devbox-cn-light',['--cores','0.25','--mem-gib','1','--disk-gib','0']);
+    assert.equal(result.status,0,result.stderr);fractional.push(slot(result));
+  }
+  fractional.forEach((id,i)=>release(id,'fractional-'+i));sample();
   const concurrent = Array.from({length:12}, (_,i)=>new Promise(resolve=> {
     const child=start(source,['wait-pool','devbox-cn-light',...args('small-'+i),'--timeout','1'],{env});
     let stdout='',stderr='';child.stdout.on('data',x=>stdout+=x);child.stderr.on('data',x=>stderr+=x);

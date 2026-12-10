@@ -9,7 +9,11 @@ import { fileURLToPath } from 'node:url';
 import { configuredPersonalAccounts } from '../lib/personal-accounts.mjs';
 import { readHubDiagnostics } from '../lib/hub-state.mjs';
 import { parseQuota } from '../board/sources.mjs';
+import { clockArgs, DAYTIME, realTime, setFixtureClock } from './fixtures/fixture-clock.mjs';
 
+const startedAt = realTime();
+setFixtureClock(DAYTIME, startedAt);
+const clock = clockArgs(DAYTIME, startedAt);
 const scripts = fileURLToPath(new URL('../', import.meta.url));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'personal-accounts-'));
 const registry = path.join(tmp, 'codex-accounts.json'), cache = path.join(tmp, 'quota.json');
@@ -23,7 +27,7 @@ const profile = a => ({ home: a.home, hub: 'ws://127.0.0.1:1', plan: 'team' });
 const env = { ...process.env, HOME: tmp, RULES_SHARED: tmp, CODEX_ACCOUNTS: registry, QUOTA_CACHE: cache, ROUTE_APPROVAL_FILE: approvals,
   ROUTE_LOG_FILE: path.join(tmp, 'route.log'), ROUTE_NOW: String(now), ROUTE_SNAPSHOT_FILE: '', TRAE_PROBE: '0',
   ORCHESTRATOR_OWNER: '', NODE_OPTIONS: '', CLAUDE_JOB_DIR: '', MAIN_DENIAL_FIXTURE: JSON.stringify({ rpc }) };
-const status = (args, bootstrap = []) => spawnSync(process.execPath, [...bootstrap, ...args], { cwd: tmp, encoding: 'utf8', env, timeout: 10000 });
+const status = (args, bootstrap = []) => spawnSync(process.execPath, [...clock, ...bootstrap, ...args], { cwd: tmp, encoding: 'utf8', env, timeout: 10000 });
 const call = args => {
   const r = status(args);
   assert.equal(r.status, 0, r.stderr + r.stdout);
@@ -138,7 +142,7 @@ try {
     '--until', new Date(reset).toISOString(), '--reset-redemption', '--', ...taskArgs, '--exclude-account', 'main,b']);
   assert.equal(approved.status, 0, approved.stderr);
   const approvalRef = approved.stdout.trim();
-  // Record timestamps follow wall-clock time; refresh the frozen route clock.
+  // The approval subprocess advances the shared fixture clock; refresh the route decision time.
   env.ROUTE_NOW = String(Date.now());
   const blocked = route('--exclude-account', 'main,b', '--user-ok', approvalRef);
   assert.equal(blocked.pick.command, null);

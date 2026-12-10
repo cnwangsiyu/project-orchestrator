@@ -8,34 +8,60 @@ import { suitePlacements } from './suite-registry.mjs';
 // This suite exercises sandbox-exec, TCP/DNS isolation and nested Darwin sandboxes.
 export const suiteTarget = name => suitePlacements[name]?.place ?? 'devbox';
 
-// Pack the desired workers on one admitted host if possible. A second host
-// is useful only when smaller reservations buy more concurrent workers.
+export const MAX_SUITE_WORKERS = 48;
+
+// Duration history currently measures wall time, not CPU time. Reserve at least
+// one core per worker; res place checks live spare cores and available memory
+// for the whole reservation. Never infer capacity from a host's hardware size.
 export function devboxSuitePlan(count, openHosts) {
-  const desired = Math.max(1, Math.min(6, count));
-  if (desired === 1) return { shards: 1, parallel: 1 };
+  const desired = Math.max(1, Math.min(MAX_SUITE_WORKERS, count));
+  const reason = `live res CPU/memory/disk admission; 1 core per suite (CPU history unavailable); worker cap=${desired}`;
+  if (desired === 1) return { shards: 1, parallel: 1, reason };
   let best = null;
   for (let cores = desired; cores >= 1; cores--) {
     const open = openHosts(cores);
     if (open === null) break; // Leave admission/queueing to the runner.
-    if (open > 0 && (!best || best.workers < cores || best.workers === cores && best.shards > 1)) {
-      best = { shards: 1, parallel: cores, workers: cores };
+    const shards = Math.min(open, Math.floor(desired / cores));
+    const workers = shards * cores;
+    if (shards > 0 && (!best || best.workers < workers || best.workers === workers && best.shards > shards)) {
+      best = { shards, parallel: cores, workers };
     }
-    if (open >= 2 && cores * 2 <= desired && (!best || best.workers < cores * 2)) {
-      best = { shards: 2, parallel: cores, workers: cores * 2 };
-    }
-    if (best?.workers === desired && (best.shards === 1 || cores < desired)) break;
+    if (best?.workers === desired) break;
   }
-  return best ? { shards: best.shards, parallel: best.parallel } : { shards: 1, parallel: desired };
+  return best ? { shards: best.shards, parallel: best.parallel, reason }
+    : { shards: 1, parallel: 1, reason: 'no live admitted width; queue a guarded one-core reservation' };
 }
 
-export function openSuiteHosts(res, cores) {
+export function openSuiteHosts(res, cores, memGiB = '0.000000001') {
   const r = spawnSync(res, ['place', '--pin', 'devbox', '--need', 'node', '--profile', 'medium',
-    '--cores', String(cores), '--mem-gib', String(2 * cores), '--disk-gib', '2',
+    '--cores', String(cores), '--mem-gib', String(memGiB), '--disk-gib', '2',
     '--project', 'project-orchestrator', '--json'], { encoding: 'utf8', timeout: 15000 });
   if (r.status !== 0) return null;
   try {
-    return new Set(JSON.parse(r.stdout).candidates.filter(row => row.eligible && row.reason === 'open' && row.machine?.startsWith('devbox:')).map(row => row.machine)).size;
+    const candidates = JSON.parse(r.stdout).candidates;
+    const capacity = spawnSync(res, ['pool-capacity', 'devbox-cn', '--cores', String(cores),
+      '--mem-gib', String(memGiB), '--disk-gib', '2'], { encoding: 'utf8', timeout: 15000 });
+    let slots = {};
+    if (capacity.status === 0) {
+      try { slots = JSON.parse(capacity.stdout); } catch { /* Fall back to one admitted slot per host. */ }
+    }
+    return admittedSuiteSlots(candidates, slots);
   } catch { return null; }
+}
+
+// Count simultaneous reservations, not just distinct hosts. This lets a
+// 36-core host and a 12-core host supply four 12-worker shards without ignoring
+// memory, disk, existing claims or the host's maximum number of live claims.
+export function admittedSuiteSlots(candidates, capacity = {}) {
+  const machines = new Set(candidates.filter(row => row.eligible && row.reason === 'open' &&
+    Number.isFinite(row.spareCores) && row.spareCores >= 0 && row.machine?.startsWith('devbox:')).map(row => row.machine));
+  if (!capacity || typeof capacity !== 'object' || Array.isArray(capacity)) capacity = {};
+  return [...machines].reduce((sum, machine) => {
+    const host = machine.slice('devbox:'.length);
+    if (!Object.hasOwn(capacity, host)) return sum + 1; // Legacy rows still have res place admission.
+    const row = capacity[host];
+    return sum + (row?.gate === 'headroom' && Number.isInteger(row.claims) && row.claims >= 0 ? row.claims : 0);
+  }, 0);
 }
 
 export function suiteParallelism(requested, location, env=process.env) {

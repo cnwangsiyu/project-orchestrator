@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { evaluate } from '../lib/tool-guard-rules.mjs';
 import { settings, count, hookError } from '../lib/tool-guard-state.mjs';
 import { isNightMode, nightCardDenial } from '../lib/night-mode.mjs';
+import { hookDeadlineMs } from '../lib/hook-deadline.mjs';
 
 export function bashDecision(toolInput, cwd, { config, native = false, host = os.hostname(), env = process.env } = {}) {
   if (typeof toolInput?.command !== 'string' || !path.isAbsolute(cwd ?? '')) throw Error('bad Bash input');
@@ -23,7 +24,7 @@ async function stdin() {
 async function main() {
   const [mode, arg] = process.argv.slice(2), replay = mode === '--dry-run', native = mode === '--native';
   let stage = 'input';
-  const timer = setTimeout(() => { if (!replay) hookError('deadline'); process.exit(0); }, 850);
+  const timer = setTimeout(() => { if (!replay) hookError('deadline'); process.exit(0); }, hookDeadlineMs('toolGuard'));
   try {
     const readConfig = () => settings();
     if (native && !readConfig().nativeHooks) return;
@@ -43,7 +44,7 @@ async function main() {
         const owner = await cardOwner(input);
         if (!owner) return;
         const now = new Date(Date.now()), questions = input.tool_input?.questions;
-        if (pre && isNightMode(now)) result = { action: 'block', rule: 'night-mode', kind: 'user-card', message: nightCardDenial };
+        if (pre && isNightMode(now)) result = { action: 'block', rule: 'night-mode', kind: 'user-card', message: nightCardDenial() };
         else if (pre) {
           if (nightBatchMarker(questions)) result = checkMorningCard(questions, owner.project(), now);
           if (!result) result = evaluate({ tool: input.tool_name, sessionKind: 'orchestrator', questions }, readConfig());

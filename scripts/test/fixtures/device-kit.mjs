@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 // Each suite gets private state, native-tool stubs, registries, leases and evidence.
 // Keep measured delays real; the foreground clock remains opt-in per command.
-export function withDeviceFixture(run, { removals = [], bundle = 'com.example.device.fixture', label = 'Device Fixture', project = 'fixture' } = {}) {
+export function withDeviceFixture(run, { removals = [], bundle = 'com.example.device.fixture', label = 'Device Fixture', project = 'fixture', foregroundClock = false, toolTimeoutMs = 2500 } = {}) {
   const res = fileURLToPath(new URL('../../res/res', import.meta.url));
   const rulesOwner = '9850afbb-edd7-492b-b885-913ccbf40020';
   const androidDumps = JSON.parse(fs.readFileSync(new URL('./android-launch-dumps.json', import.meta.url)));
@@ -42,9 +42,13 @@ export function withDeviceFixture(run, { removals = [], bundle = 'com.example.de
     cwd: dir, env: commandEnv, encoding: 'utf8', timeout: ['run-test', 'reclaim-run'].includes(verb) ? 180_000 : 90_000,
   });
   const command = (...args) => commandWithEnv(env, ...args);
-  const foregroundClock = fileURLToPath(new URL('./device-kit-foreground-clock.cjs', import.meta.url));
+  const foregroundClockFile = fileURLToPath(new URL('./device-kit-foreground-clock.cjs', import.meta.url));
+  if (foregroundClock) {
+    env.NODE_OPTIONS = '--require ' + JSON.stringify(foregroundClockFile);
+    env.FIXTURE_FOREGROUND_TOOL_TIMEOUT_MS = String(toolTimeoutMs);
+  }
   const fastForegroundCommand = (...args) => commandWithEnv({ ...env,
-    NODE_OPTIONS: [env.NODE_OPTIONS, '--require', JSON.stringify(foregroundClock)].filter(Boolean).join(' '),
+    NODE_OPTIONS: [env.NODE_OPTIONS, '--require', JSON.stringify(foregroundClockFile)].filter(Boolean).join(' '),
   }, ...args);
   function pass(verb, id, ...args) {
     const got = command(verb, id, ...args);
@@ -97,6 +101,9 @@ const tool = path.basename(process.argv[1]);
 const args = process.argv.slice(2);
 if (tool === 'adb' && args.length === 1 && args[0] === 'start-server') process.exit(0);
 const f = process.env.FIXTURE_STATE, s = JSON.parse(fs.readFileSync(f));
+if (tool === 'adb' && args[2] === 'shell' && /^'dumpsys' '(window|activity)'/.test(args[3] || '') && s.foregroundReadDelayMs) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.foregroundReadDelayMs);
+}
 const bundle = process.env.FIXTURE_BUNDLE, label = process.env.FIXTURE_NAME;
 const appURL = 'file:///private/var/containers/Bundle/Application/fixture/Fixture.app/';
 const save = () => { const next = f + '.' + process.pid; fs.writeFileSync(next, JSON.stringify(s)); fs.renameSync(next, f); };

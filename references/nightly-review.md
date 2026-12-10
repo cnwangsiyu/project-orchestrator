@@ -40,7 +40,6 @@ not automatic enforcement or permission to change another owner's work.
 
 | Metric/config key | Trigger | Basis and limits |
 |---|---|---|
-| `reviewTargetPct` | Share above project target | Default/video-agent 10%, vesdk-mainline 20%; explicit collector profile target takes precedence. No-review projects are excluded. Exact reviews/dispatches ratio; primary, second and re-review seats count as planned dispatches. |
 | `unroutedMax` | More than 3 in 24h | Uses attributed audit rows; attribution identifies the recipient and does not retroactively create a route. Unknown owners go to the routing owner. |
 | `mismatchesMax` | More than 5 in 24h | Actual launch versus routed tuple; retain historical evidence. |
 | `missingPersonalApprovalMax` | Any missing approval reference | A metadata finding, never proof that approval was absent outside the collected records. |

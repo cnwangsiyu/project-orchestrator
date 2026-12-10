@@ -1,3 +1,4 @@
+import { boardReadiness, readyCapacity } from './task-readiness.mjs';
 import { projectRenameInProgress, readProjectAliases } from './project-aliases.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -15,7 +16,8 @@ import { AGED_RESULT_MS, readWorkerItems, workerItemLine } from './worker-dispos
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
-export const CONTINUATION_POLL_MS = 25 * 60_000;
+export const CONTINUATION_POLL_MS = 5 * 60_000;
+export const CONTINUATION_NUDGE_MS = 25 * 60_000;
 const terminal = new Set(['done', 'cancelled']);
 const signature = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const stateFile = (project, shared = sharedDir()) => readProjectAliases(shared).existing(project, slug => path.join(shared, 'board', 'continuation', `${slug}.json`));
@@ -67,15 +69,8 @@ function dueCards(task, queue, sent, now) {
   return active.filter(due).map(item => item.id);
 }
 
-export function continuationIssues(board, { archive = [], cards = [], queueRows = [], now = Date.now(), cardStates = foldCardLog(cards, now), aliases = readProjectAliases() } = {}) {
-  const tasks = new Map(board.tasks.map(task => [task.id, task]));
-  const history = new Map(archive.map(row => [row.task?.id, row]));
-  const done = id => {
-    const task = tasks.get(id);
-    if (task) return (task.aliasOf ? tasks.get(task.aliasOf) : task)?.state === 'done';
-    const past = history.get(id);
-    return past?.action !== 'remove' && past?.task?.state === 'done';
-  };
+export function continuationIssues(board, { archive = [], cards = [], queueRows = [], now = Date.now(), cardStates = foldCardLog(cards, now), aliases = readProjectAliases(), capacity } = {}) {
+  const readiness = boardReadiness(board, archive, now);
   const { same } = aliases;
   const queue = foldQueue(queueRows).filter(row => same(row.project, board.project));
   const sent = cardEvidence(cardStates, queueRows, now, board, same).filter(row => same(row.project, board.project));
@@ -88,28 +83,27 @@ export function continuationIssues(board, { archive = [], cards = [], queueRows 
         revision: signature([task.state, task.note?.trim(), task.blocker]) });
       continue;
     }
+    const { active, blocker, waiting, missingDeps, released, ready } = readiness.get(task.id);
+    const deps = task.deps ?? [], next = task.next?.trim();
+    const readySince = ready ? task.readySince ?? null : null;
+    const readyIdleMs = readySince ? Math.max(0, now - timeOf(readySince)) : null;
+    const capacityFree = ready && readyCapacity(capacity, task.readyPool, now);
+    const readyIdleWithCapacity = capacityFree && readyIdleMs > 10 * 60_000;
     const workers = task.auto?.workers ?? [];
-    const active = workers.some(worker => worker.state === 'running');
-    const blocker = typedBlocker(task.blocker, { legacy: true });
-    const waiting = task.state === 'waiting-user' || blocker?.type === 'user';
-    const deps = task.deps ?? [];
-    const missingDeps = deps.filter(id => !done(id));
-    const released = blocker?.type === 'dep' && done(blocker.target) ||
-      blocker?.type === 'time' && timeOf(blocker.target) <= now;
-    const next = task.next?.trim();
-    const ready = !waiting && !active && !missingDeps.length && (!blocker || released) &&
-      Boolean(next || ['queued', 'blocked'].includes(task.state) || released);
+    const reconcileRunning = !waiting && !active && task.state === 'running' && !blocker;
+    const review = !waiting && !active && task.state === 'review' && Boolean(next);
     const taskCards = waiting ? sent.filter(row => row.task === task.id) : [];
     const items = waiting && !night ? dueCards(task, queue.filter(row => row.task === task.id), taskCards, now) : [];
-    const incomplete = !next && !blocker && !waiting;
+    const incomplete = !next && !blocker && !waiting && !active;
     const invalidBlocker = invalidBoardBlocker(task) || !blocker && !waiting && Boolean(task.blocker?.trim());
-    if (ready || items.length || incomplete || invalidBlocker) {
+    if (ready || reconcileRunning || review || items.length || incomplete || invalidBlocker) {
       const revision = signature([
         task.state, task.next, task.blocker, deps, task.userWaitSince,
         missingDeps, active, released, items, Math.max(0, ...taskCards.map(row => row.at)),
+        workers.map(({ eventAt, state, lastProgressAt }) => [eventAt, state, lastProgressAt]),
       ]);
-      issues.push({ task: task.id, ready, items, incomplete, revision, released,
-        invalidBlocker });
+      issues.push({ task: task.id, ready, next, reconcileRunning, review, items, incomplete, revision, released,
+        invalidBlocker, readySince, readyIdleMs, capacityFree, readyIdleWithCapacity });
     }
   }
   return issues;
@@ -119,21 +113,26 @@ const readOptional = async (file, signal) => {
   try { return await fs.readFile(file, { encoding: 'utf8', signal }); } catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
 };
 export async function readContinuation(project, { board, now = Date.now(), shared = sharedDir(),
-  data = path.join(shared, 'board'), file = boardFile(project), signal, cardLog, workerItems } = {}) {
-  const [boardText, archive, nativeCards, queue, nudgeText, results, deferred] = await Promise.all([
+  data = path.join(shared, 'board'), file = boardFile(project), signal, cardLog, workerItems, capacity } = {}) {
+  const [boardText, archive, nativeCards, queue, nudgeText, results, deferred, capacityText] = await Promise.all([
     board ? '' : readOptional(file, signal), readOptional(archiveFile(project, file), signal),
     cardLog ?? readCardLog(data, now, signal), readOptional(path.join(shared, 'user-queue.jsonl'), signal),
     readOptional(stateFile(project, shared), signal), workerItems ?? readWorkerItems({ shared, signal }),
     readOptional(nightQueueFile(shared), signal),
+    capacity ? '' : readOptional(path.join(data, 'snapshot.json'), signal),
   ]);
   const aliases = readProjectAliases(shared);
   project = aliases.resolve(project);
   board ??= boardText ? JSON.parse(boardText) : { project, schemaVersion: 1, tasks: [] };
   if (!aliases.same(board.project, project) || board.schemaVersion !== 1 || !Array.isArray(board.tasks)) throw Error('invalid continuation board');
   board = { ...board, project };
-  const issues = continuationIssues(board, { archive: jsonLines(archive), cardStates: nativeCards.cards, queueRows: jsonLines(queue), now, aliases });
+  let observedCapacity = capacity;
+  if (!observedCapacity && capacityText) { try { observedCapacity = JSON.parse(capacityText); } catch { /* Unknown capacity preserves ordinary reminders. */ } }
+  const issues = continuationIssues(board, { archive: jsonLines(archive), cardStates: nativeCards.cards, queueRows: jsonLines(queue), now, aliases, capacity: observedCapacity });
   return { issues, morning: morningBatch(project, jsonLines(deferred), nativeCards.cards, now, aliases), workerItems: results.filter(item => aliases.same(item.project, project)), nudges: nudgeText ? JSON.parse(nudgeText) : {} };
 }
+
+export const continuationActions = issues => issues.map(issue => ({ task: issue.task, action: taskAction(issue) }));
 
 export function continuationCounts({ issues, nudges, workerItems = [] }) {
   const nudged = issues.flatMap(({ task, revision }) => {
@@ -142,6 +141,8 @@ export function continuationCounts({ issues, nudges, workerItems = [] }) {
   });
   return {
     readyNotStarted: issues.filter(issue => issue.ready).length,
+    readyIdleWithCapacity: issues.filter(issue => issue.readyIdleWithCapacity).length,
+    readyTasks: issues.filter(issue => issue.ready).map(({ task, readySince, readyIdleMs, capacityFree }) => ({ task, readySince, readyIdleMs, capacityFree })),
     resultsUnprocessed: workerItems.length,
     waitingUserUncarded: issues.filter(issue => issue.items.length).length,
     nudgedWithoutProgress: nudged.reduce((sum, entry) => sum + entry.count, 0),
@@ -152,20 +153,26 @@ export function continuationCounts({ issues, nudges, workerItems = [] }) {
 const recentNudges = (entry, now) => (entry?.recent ?? []).filter(at => at > now - HOUR);
 const canNudge = (entry, now) => {
   const recent = recentNudges(entry, now);
-  return recent.length < 2 && (recent.at(-1) ?? -Infinity) <= now - CONTINUATION_POLL_MS;
+  return recent.length < 2 && (recent.at(-1) ?? -Infinity) <= now - CONTINUATION_NUDGE_MS;
 };
+
+function taskAction(issue) {
+  const actions = [];
+  if (issue.readyIdleWithCapacity) actions.push(`ready for ${Math.floor(issue.readyIdleMs / 60_000)} minutes with fresh free capacity; dispatch independent work in parallel`);
+  const next = issue.next ? `: ${oneLine(issue.next, 240)}` : ' (record the exact next step on the board)';
+  if (issue.ready) actions.push(`${issue.released ? 'unblocked: ' : ''}start it now${next}; dispatch if a worker is needed, or record a typed blocker`);
+  if (issue.reconcileRunning) actions.push(`marked running with no active linked worker: verify/attach the current run or update its state${issue.next ? next : ''}`);
+  if (issue.review) actions.push(`review${next}`);
+  if (issue.items.length) actions.push(`send a Chinese AskUserQuestion card now (default action and start time) for ${issue.items.map(id => id ?? 'this task').join(', ')} and log it with project/task and the queue id when applicable`);
+  if (issue.parkedReasonMissing) actions.push('record why it is parked in the board note');
+  if (issue.invalidBlocker) actions.push('replace the free-text or missing blocker with a typed blocker if still blocked');
+  else if (issue.incomplete && !issue.ready) actions.push('record a next action or typed blocker');
+  return actions.join(' | ');
+}
 
 export function continuationReason(issues) {
   return ['Task board continuation. Handle results first and advance independent ready tasks in parallel.',
-    ...issues.map(issue => {
-      const actions = [];
-      if (issue.ready) actions.push(`${issue.released ? 'unblocked: ' : ''}start it now (dispatch a worker) or record a concrete typed blocker`);
-      if (issue.items.length) actions.push(`send a Chinese AskUserQuestion card now (default action and start time) for ${issue.items.map(id => id ?? 'this task').join(', ')} and log it with project/task and the queue id when applicable`);
-      if (issue.parkedReasonMissing) actions.push('record why it is parked in the board note');
-      if (issue.invalidBlocker) actions.push('replace the free-text or missing blocker with a typed blocker if still blocked');
-      else if (issue.incomplete) actions.push('record a next action or typed blocker');
-      return `- ${oneLine(issue.task, 200)} — ${actions.join(' | ')}`;
-    }),
+    ...issues.map(issue => `- ${oneLine(issue.task, 200)} — ${taskAction(issue)}`),
     'For deliberately deferred work, set parked with a reason in the board note.',
   ].join('\n');
 }
@@ -208,7 +215,9 @@ async function nudgeBoard(project, now, signal) {
   signal?.throwIfAborted();
   const { morning } = snapshot;
   const due = [...snapshot.issues, ...(morning ? [{ task: '@night-morning', revision: morning.id }] : [])];
-  if (!due.some(issue => canNudge(snapshot.nudges[issue.task], now))) return '';
+  const canNudgeIssue = (issue, entry) => canNudge(entry, now) || issue.readyIdleWithCapacity
+    && entry?.capacityReadySince !== issue.readySince && recentNudges(entry, now).length < 2;
+  if (!due.some(issue => canNudgeIssue(issue, snapshot.nudges[issue.task]))) return '';
   if (projectRenameInProgress(project)) return '';
   const file = stateFile(project);
   const release = acquireLock(file, { timeoutMs: 0 });
@@ -216,17 +225,18 @@ async function nudgeBoard(project, now, signal) {
   try {
     if (projectRenameInProgress(project) || file !== stateFile(project)) return '';
     const prior = readJson(file, {});
-    const eligible = due.filter(issue => canNudge(prior[issue.task], now))
+    const eligible = due.filter(issue => canNudgeIssue(issue, prior[issue.task]))
       .sort((a, b) => Number(b.task === '@night-morning') - Number(a.task === '@night-morning')
         || (prior[a.task]?.recent?.at(-1) ?? 0) - (prior[b.task]?.recent?.at(-1) ?? 0)).slice(0, 12);
     if (!eligible.length) return '';
-    const current = Object.fromEntries(Object.entries(prior).filter(([, entry]) => recentNudges(entry, now).length));
+    const current = Object.fromEntries(due.filter(({ task }) => recentNudges(prior[task], now).length)
+      .map(({ task }) => [task, prior[task]]));
     const escalations = [];
-    for (const { task, revision } of eligible) {
+    for (const { task, revision, readySince, readyIdleWithCapacity } of eligible) {
       const entry = prior[task], same = entry?.revision === revision;
       const count = same ? entry.count + 1 : 1;
       const firstAt = same ? entry.firstAt : now;
-      current[task] = { revision, count, firstAt, recent: [...recentNudges(entry, now), now] };
+      current[task] = { revision, count, firstAt, capacityReadySince: readyIdleWithCapacity ? readySince : entry?.capacityReadySince, recent: [...recentNudges(entry, now), now] };
       if (count === 3 && task !== '@night-morning') escalations.push({
         id: signature([project, task, revision, firstAt]), event: 'continuation-escalated', at: iso(now), project, task, nudges: count,
       });

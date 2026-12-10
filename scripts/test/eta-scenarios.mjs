@@ -50,13 +50,14 @@ const route = ({lanes={}, familyQueue={}, queueStatus={}, probe=null, load={}, r
   return JSON.parse(raw);
 };
 try {
-  let r = route({lanes:{[ASTRA]:lane(500,0.5)}});
-  assert.equal(r.pick.model,SOL); assert.equal(r.deferred,null); assert.equal(r.queuePatienceMin,30);
+  const depleted = { lanes: { [SOL]: lane(60, 1), [ASTRA]: lane(500, 0.5) } };
+  let r = route(depleted);
+  assert.equal(r.pick.model,SOL); assert.equal(r.deferred,null); assert.equal(r.queuePatienceMin,20);
   assert.match(r.pick.command,/--queue-patience-min/); assert.match(r.queueAlt,/--failures 0.*--exclude-lane/);
   assert.equal(r.queueAlternative.routeArgs.includes('--fresh'),false);
   assert.ok(r.why.some((s)=>/ETA: task estimate.*chosen lane: company/.test(s)));
   assert.ok(!r.needsUserOK.some((s)=>s.startsWith('personal quota:')));
-  r = route({lanes:{[ASTRA]:lane(500,0.5)}});
+  r = route(depleted);
   assert.match(r.queueAlt,/scheduled dispatch.*--exclude-lane trae:gpt-6.1-sol/);
   assert.equal(r.queueAlternative.account,'ttadk'); assert.equal(r.queueAlternative.model,SOL);
   assert.ok(!r.queueAlt.includes("--exclude-model 'gpt-6.1-sol'"),'TTADK handoff must keep the same model eligible');
@@ -173,7 +174,7 @@ try {
   assert.ok(r.eta.filter((x)=>x.account==='trae').every((x)=>[SOL,ASTRA].includes(x.model)&&x.requests===120&&x.workMin===90),
     'retry estimates and alternatives belong to the selected hard rung');
   for (const category of ['implement-hard','debug','science','design','review-high']) {
-    r = route({args:category==='review-high'?[category,'--review-class','A','--review-reason','fixture independent reviewer set']:[category]}); assert.ok([SOL,ASTRA].includes(r.pick.model));
+    r = route({args:category==='review-high'?[category,'--review-class','A','--review-reason','fixture independent reviewer set','--review-scope','fixture-feature']:[category]}); assert.ok([SOL,ASTRA].includes(r.pick.model));
     if(category==='review-high') {assert.equal(r.blocked,false);assert.ok(r.secondOpinion || r.plan.gates.some(g=>g.kind==='independent-review'),'explicit class A retains the independent second or its acceptance gate');}
     else assert.ok(!r.needsUserOK.some((s)=>s.startsWith('personal quota:')),category);
   }

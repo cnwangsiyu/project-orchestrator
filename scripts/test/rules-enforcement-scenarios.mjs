@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { fixtureArtifact, fixtureReviewBrief, fixtureScope } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 // Real hook/launch/wrapper/review entry points; synthetic metadata and stub providers/res only.
@@ -139,16 +140,18 @@ fs.realpath=(file,...args)=>process.env.STALL_PHASE==='transcript'?stalled():rea
   const transport = path.join(tmp, 'transport.mjs'), captured = path.join(tmp, 'instructions.json');
   fs.writeFileSync(transport, `import fs from 'node:fs';
 globalThis.WebSocket=class { constructor(){setImmediate(()=>this.onopen());} close(){} send(raw){
-const m=JSON.parse(raw);if(m.id==null)return;if(m.method==='thread/start')fs.writeFileSync(process.env.CAPTURE,JSON.stringify(m.params));
+const m=JSON.parse(raw);if(m.id==null)return;if(m.method===(process.env.CAPTURE_METHOD||'thread/start'))fs.writeFileSync(process.env.CAPTURE,JSON.stringify(m.params));
 setImmediate(()=>{this.onmessage({data:JSON.stringify({id:m.id,result:m.method==='thread/start'?{thread:{id:'fixture'}}:m.method==='turn/start'?{turn:{id:'turn'}}:{}})});
 if(m.method==='turn/start')setImmediate(()=>this.onmessage({data:JSON.stringify({method:'turn/completed',params:{threadId:'fixture',turn:{id:'turn',status:'completed',items:[{type:'agentMessage',text:'DONE'}]}}})}));});}};`);
   const profiles = path.join(tmp, 'profiles.json'); fs.writeFileSync(profiles, JSON.stringify({ main: { home: tmp, hub: 'ws://127.0.0.1:1' } }));
   append({ t: Date.now() - 1, name: 'digest-fixture', category: 'lookup', pick: { account: 'main', model: 'gpt-6.1-sol' } });
   execFileSync(process.execPath, ['--import', transport, path.join(scripts, 'codex-worker.mjs'), '--account', 'main', 'start',
     '--cwd', tmp, '--effort', 'high', '--sandbox', 'read-only', '--model', 'gpt-6.1-sol', '--name', 'digest-fixture', '--log', path.join(tmp, 'worker.jsonl'), 'reply DONE'],
-  { env: { ...env, CODEX_ACCOUNTS: profiles, CAPTURE: captured }, encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] });
+  { env: { ...env, CODEX_ACCOUNTS: profiles, CAPTURE: captured, PATH: '/usr/bin:/bin' }, encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] });
   assert.equal(JSON.parse(fs.readFileSync(captured)).config.shell_environment_policy.set.BYTEDCLI_NO_AUTO_UPGRADE, '1');
-  const { developerInstructions } = JSON.parse(fs.readFileSync(captured));
+  const { config, developerInstructions } = JSON.parse(fs.readFileSync(captured));
+  const workerPath = `${path.join(scripts, 'hooks/shims')}:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin`;
+  assert.equal(config.shell_environment_policy.set.PATH, workerPath);
   const expected = `Global worker rules ${digest.version}\n${digest.worker}\n${workerResultInstructions}\n${kitSuitePreamble}`;
   assert.ok(developerInstructions === expected, 'worker launch must send the exact digest, outcome protocol and suite preamble');
   for (const clause of Object.values(WORKER_NOTES)) assert.ok(developerInstructions.includes(clause), clause);
@@ -156,12 +159,19 @@ if(m.method==='turn/start')setImmediate(()=>this.onmessage({data:JSON.stringify(
   const workerLaunch = rows().findLast((row) => row.kind === 'launch');
   assert.equal(workerLaunch.account, 'main'); assert.equal(workerLaunch.sandbox, 'read-only');
   assert.equal(rows().at(-1).kind, 'launch-model'); assert.equal(rows().at(-1).thread, 'fixture');
+  execFileSync(process.execPath, ['--import', transport, path.join(scripts, 'codex-worker.mjs'), '--account', 'main', 'turn',
+    '--thread', 'fixture', '--effort', 'high', '--model', 'gpt-6.1-sol', 'reply DONE'],
+  { env: { ...env, CODEX_ACCOUNTS: profiles, CAPTURE: captured, CAPTURE_METHOD: 'thread/resume', PATH: '/usr/bin:/bin' },
+    encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] });
+  assert.equal(JSON.parse(fs.readFileSync(captured)).config.shell_environment_policy.set.PATH, workerPath);
   console.log('ok   real codex-worker start preserves the worker digest, adds the outcome protocol and records launch evidence');
   const claudeEnv = path.join(tmp, 'claude-env.mjs');
-  fs.writeFileSync(claudeEnv, 'process.stdout.write(JSON.stringify({upgrade:process.env.BYTEDCLI_NO_AUTO_UPGRADE,prompt:process.argv[process.argv.indexOf("--append-system-prompt")+1]}));');
+  fs.writeFileSync(claudeEnv, 'process.stdout.write(JSON.stringify({upgrade:process.env.BYTEDCLI_NO_AUTO_UPGRADE,path:process.env.PATH,marker:process.env.FIXTURE_MARKER,prompt:process.argv[process.argv.indexOf("--append-system-prompt")+1]}));');
   const claude = JSON.parse(cli('launch-claude-worker.mjs', [JSON.stringify({ name: 'claude-review' }), process.execPath, claudeEnv, 'fixture'],
-    { BYTEDCLI_NO_AUTO_UPGRADE: '0' }));
+    { BYTEDCLI_NO_AUTO_UPGRADE: '0', PATH: '/usr/bin:/bin', FIXTURE_MARKER: 'keep-me' }));
   assert.equal(claude.upgrade, '1');
+  assert.equal(claude.path, [...new Set([path.dirname(process.execPath), ...workerPath.split(':')])].join(':'));
+  assert.equal(claude.marker, 'keep-me');
   assert.match(claude.prompt, /Write questions for the orchestrator in report\.md/);
   assert.match(claude.prompt, /reviewer must not edit source code/);
   assert.ok(!/codex-worker (?:ask|note)|CODEX_WORKER_|To (?:send|ask) the orchestrator/.test(claude.prompt), 'Claude launcher must not inject Codex talkback directions');
@@ -189,7 +199,7 @@ if(a[0]==='--help'){console.log('legacy help fixture');process.exit(0);}
 fs.appendFileSync(process.env.RES_LOG,JSON.stringify({cmd:a[0],id,args:a})+'\\n');
 let h={};try{h=JSON.parse(fs.readFileSync(process.env.RES_HOLDS));}catch{}
 if(a[0]==='wait'){if(process.env.BLOCK_ID===id){setInterval(()=>{},1000);}else if((process.env.FAIL_ID||'').split(',').includes(id)){process.exit(2);}else{h[id]=by;fs.writeFileSync(process.env.RES_HOLDS,JSON.stringify(h));if(process.env.INTERRUPT_RESOURCE===id){process.kill(Number(a[a.indexOf('--pid')+1]),process.env.RACE_SIGNAL);setInterval(()=>{},1000);}}}
-if(a[0]==='return'){if(h[id]!==by)process.exit(2);if(process.env.REPEAT_RETURN_SIGNAL){for(const sig of ['SIGTERM','SIGHUP','SIGINT'])process.kill(process.ppid,sig);}delete h[id];fs.writeFileSync(process.env.RES_HOLDS,JSON.stringify(h));}
+if(a[0]==='return'){if(h[id]!==by)process.exit(2);if(process.env.REPEAT_RETURN_SIGNAL){for(const sig of process.env.REPEAT_RETURN_SIGNAL==='TERM'?['SIGTERM','SIGTERM','SIGTERM']:['SIGTERM','SIGHUP','SIGINT'])process.kill(process.ppid,sig);}delete h[id];fs.writeFileSync(process.env.RES_HOLDS,JSON.stringify(h));}
 `, { mode: 0o755 });
   const buildEnv = { ...env, RES_COMMAND: res, RES_LOG: reslog, RES_HOLDS: holds, HEAVY_BUILD_BY: 'fixture-holder',
     HEAVY_BUILD_PROJECT: 'p', HEAVY_BUILD_TASK: 'B1', HEAVY_BUILD_TIMEOUT: '0.01' };
@@ -231,6 +241,7 @@ race() {
     before_held) { [ "$cmd" = 'build_held=1' ] && [ "$RACE_RESOURCE" = heavy-build ]; } || { [ "$cmd" = 'lane_held=1' ] && [ "$RACE_RESOURCE" = heavy-lane-1 ]; } ;;
     after_held) [ "$cmd" = 'acquiring=0' ] && [ "\${acquiring_id:-}" = "$RACE_RESOURCE" ] ;;
     payload_pid) [ "$cmd" = 'child=$!' ] && [ "\${acquiring:-0}" -eq 0 ] && [ "\${lane_held:-0}" -eq 1 ] ;;
+    build_return_gap) [ "$cmd" = 'build_held=0' ] && [ "$RACE_RESOURCE" = heavy-build ] ;;
     *) return 0 ;;
   esac || return 0
   hit=1
@@ -239,6 +250,21 @@ race() {
 trap 'race "$BASH_COMMAND"' DEBUG
 source "$BUILD_WRAPPER" --needs private-inputs "$@"
 `);
+  // Mixed pending signals have no delivery order. Repeat TERM here while the
+  // existing matrix verifies first-signal retention against mixed later signals.
+  for (const [signal, repeat] of [['SIGTERM', ''], ['SIGINT', ''], ['SIGHUP', ''], ['SIGTERM', 'TERM']]) {
+    reset();
+    const released = spawnSync('/bin/bash', [raceDriver, '/bin/sh', '-c', 'exit 0'], { env: { ...buildEnv,
+      BUILD_WRAPPER: path.join(scripts, 'heavy-build.sh'), RACE_RESOURCE: 'heavy-build',
+      RACE_SIGNAL: signal, RACE_STAGE: 'build_return_gap', FAIL_ID: 'heavy-lane-1,heavy-lane-2,heavy-lane-3',
+      REPEAT_RETURN_SIGNAL: repeat },
+      encoding: 'utf8', timeout: 15000 });
+    const returns = resrows().filter(row => row.cmd === 'return').map(row => row.id);
+    console.log('release-gap fixture', JSON.stringify({ signal, repeat: Boolean(repeat), status: released.status, returns }));
+    assert.deepEqual(returns, ['heavy-build'], 'a signal after returning the build must never return it twice');
+    assert.equal(released.status, { SIGTERM: 143, SIGINT: 130, SIGHUP: 129 }[signal], released.stderr);
+    assert.deepEqual(JSON.parse(fs.readFileSync(holds)), {});
+  }
   for (const resource of ['heavy-build', 'heavy-lane-1']) for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     for (const stage of ['before_pid', 'after_wait', 'clear_child', 'before_return', 'before_held', 'after_held']) {
       reset();
@@ -246,7 +272,9 @@ source "$BUILD_WRAPPER" --needs private-inputs "$@"
       assert.equal(result.status, { SIGTERM: 143, SIGINT: 130, SIGHUP: 129 }[signal], `${resource} ${stage}: ${result.stderr}`);
       assert.deepEqual(JSON.parse(fs.readFileSync(holds)), {}, `${resource} ${stage}`);
       const returns = resrows().filter((row) => row.cmd === 'return').map((row) => row.id);
-      assert.equal(returns.length, new Set(returns).size, 'no double return after held-flag assignment');
+      if (returns.length !== new Set(returns).size) console.error('wrapper return race', JSON.stringify({ resource, signal, stage, returns, rows: resrows() }));
+      assert.equal(returns.length, new Set(returns).size,
+        `no double return after held-flag assignment: ${resource} ${signal} ${stage}; ${JSON.stringify(resrows())}`);
     }
     reset();
     const interrupted = spawnSync('/bin/bash', [path.join(scripts, 'heavy-build.sh'), '--needs', 'private-inputs', '/bin/true'], { env: { ...buildEnv, INTERRUPT_RESOURCE: resource, RACE_SIGNAL: signal, REPEAT_RETURN_SIGNAL: '1' }, encoding: 'utf8', timeout: 15000 });
@@ -326,9 +354,14 @@ ${cleanupShield}`));
   append({t:Date.now()-4,kind:'route',name:'same-name',project:'other',category:'analysis',pick:{vendor:'codex',account:'trae',model:'gpt-6.1-sol'}});
   append({t:Date.now()-3,kind:'route',name:'same-name',project:'p',category:'analysis',pick:{vendor:'codex',account:'ttadk',model:'gpt-6.1-sol'}});
   cli('launch-audit.mjs',['--name','same-name','--project','other','--account','trae','--model','gpt-6.1-sol']);assert.equal(rows().at(-1).project,'other');
-  append({t:Date.now()-2,kind:'route',name:'two-seats',project:'p',category:'review-high',pick:{vendor:'codex',account:'trae',model:'gpt-6.1-sol'},
+  const pairedDir = path.join(tmp, 'paired-review'); fs.mkdirSync(pairedDir);
+  fs.writeFileSync(path.join(pairedDir, 'brief.md'), fixtureReviewBrief);
+  append({t:Date.now()-2,kind:'route',routeId:'route:two-seats',name:'two-seats',project:'p',category:'review-high',
+    reviewClass:'B',reviewReason:'fixture classified risk',reviewScope:fixtureScope,artifactRevision:fixtureArtifact,
+    pick:{vendor:'codex',account:'trae',model:'gpt-6.1-sol',effort:'high',sandbox:'read-only'},
     second:{vendor:'claude',account:'claude',model:'opus',effort:'high',sandbox:'read-only'}});
-  cli('launch-audit.mjs',['--name','two-seats-second','--project','p','--role','second','--vendor','claude','--account','claude','--model','opus','--effort','high','--sandbox','read-only']);
+  cli('launch-audit.mjs',['--name','two-seats','--project','p','--vendor','codex','--account','trae','--model','gpt-6.1-sol','--effort','high','--sandbox','read-only','--task-dir',pairedDir]);
+  cli('launch-audit.mjs',['--name','two-seats-second','--project','p','--role','second','--vendor','claude','--account','claude','--model','opus','--effort','high','--sandbox','read-only','--task-dir',pairedDir]);
   assert.equal(rows().at(-1).routed.model,'opus','second reviewer cross-checks its own seat');
   const bin = path.join(tmp, 'bin'); fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, 'codex'), '#!/bin/sh\nprintf \'{"models":[]}\\n\'\n', { mode: 0o755 });

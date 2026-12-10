@@ -18,8 +18,11 @@ The first digest injection contains all rules; subsequent versions deliver only 
 bullet lines since the seen snapshot. Unchanged rules are omitted. An unchanged SessionStart digest hook only
 reports no changes. Snapshot absence, corrupt seen state, invalid input, I/O failures and lock contention fail open
 (exit 0); they never reset the saved acknowledgement. Hard timers bound all asynchronous I/O: 700 ms for the digest
-hook and 220 ms for the inbox hook, within the existing two-second settings timeouts (and five-second Stop budget).
-On a digest change with tracked workers, either hook can use up to 1.6 seconds for the push and its output.
+hook and 1500 ms for the inbox hook, within the existing two-second settings timeouts (and five-second Stop budget).
+The inbox, reply-language (1500 ms) and tool-guard (3000 ms) budgets are defined in `scripts/lib/hook-deadline.mjs`;
+`HOOK_DEADLINE_MS` overrides them with a positive integer number of milliseconds for fixtures. Internal timers
+start after static module loading. The digest can use up to 1.6 seconds for worker pushes and output; inbox pushes
+retain their shorter sub-budget and defer to the watcher.
 
 `_shared/rules-seen.json` is the acknowledgement file, keyed by session id with `host`, `title`, optional `project`,
 `version`, `at` (epoch milliseconds) and cached `orchestrator` recognition. A nonblocking lock serializes merged

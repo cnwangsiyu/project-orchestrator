@@ -95,7 +95,7 @@ if mode == "worktree":
     for oid, path in changes(["diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", "HEAD"]):
         if npm_config(path):
             check_blob(oid, path)
-    changed = git("diff", "--name-only", "--no-renames", "-z", "HEAD").split(b"\0")
+    changed = git("diff", "--name-only", "--no-renames", "--ignore-submodules=dirty", "-z", commit).split(b"\0")
     extra = git("ls-files", "--others", "--exclude-standard", "-z").split(b"\0")
     for path in set(changed + extra) - {b""}:
         if os.path.islink(path):

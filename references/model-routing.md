@@ -172,7 +172,7 @@ Review policy: Mandatory review is ONLY explicit --review-class A|B|C|D plus --r
 
 User decision 2026-11-24: “A 可以，四类必审直接用 Claude 评审（不用每次问）”. For an explicit A–D review with `--review-reason` and `--author codex` or `--against codex`, the Claude Opus 5.5 catalog seat (`opus`, `medium`) has standing approval `standing:codex-mandatory-review-2026-11-24`; no per-use ask is needed. Ordinary classified reviews prefer this seat over ETA/quota preferences, including the personal routing window. Adversarial pairs retain their Kimi/DeepSeek primary order and prefer the approved independent Claude second. Class D still automatically carries adversarial/security labels; all content restrictions and reviewer-family checks remain. Explicit security reviews without a mandatory class retain their approval gates. If Claude is unavailable, denied, excluded or below an actual prior floor, retain the previous routing and explain the fallback. Optional reviews (including unclassified release impact), Claude-authored changes, other Claude models/efforts, Fable and max effort retain their existing behavior and gates. The router emits the existing approved-Claude background command with the standing decision in its reason and launch audit.
 
-At most two rounds per task/branch scope; no --review-override escape. Re-reviews check blocked findings. Targets: video-agent 10%, vesdk-mainline/webview 20%; aggregate share is observational. Optional excess warns and still dispatches; mandatory reviews remain. Outcome recording accepts `--review-result blocking|none`; interim notes `review: blocking found` / `review: none` are recognized. Unknown yield remains UNKNOWN.
+An independent review requires explicit A–D with a reason or `--user-requested-review REF`, and the same `--review-scope` feature key across renamed tasks. First accept the scenario on the real target; route the exact accepted `--artifact-ref`. One re-check of blocking items only; after two passes land or cut scope unless the user explicitly requests another. Review-share figures are observational. See the [review rubric](review-rubric.md) for the brief and verdict fields.
 
 Profiles live in `references/project-risk-profiles.json`. Video-agent uses package tests/typecheck/SG prepare and has no external release by default; SSO/employee admission, real deletion/retention and quota charging/refunds use explicit B/C, future production release A. Vesdk-mainline target 20% covers explicitly classified shipped mainline, concurrency/locks, signing and pre-merge review. Credential/device/lock and production approval rules remain.
 
@@ -282,6 +282,12 @@ Count-only retries without actual history retain the established Sol category/ef
 assumption; the company preference never invents an earlier Astra attempt from today's catalog.
 The retained Sol preference uses known actuals for the same task and role;
 planned records and attempts from another task or role do not change it.
+
+Exception (2026-12-09): a confirmed company infrastructure failure (quota,
+capacity or transport) without a quality rejection does not impose that failed
+model or effort as a floor on a non-HARD company retry. Use the same company
+ladder and category effort floor as fresh work, preserving exclusions and any
+separate quality/spec/process or explicit floor. HARD Astra/Sol rules are unchanged.
 
 Vision uses its separate qualified catalog. DeepSeek is unsuitable for full builds,
 executable/auth/storage acceptance or a large file in one output. Seed is vision
@@ -403,7 +409,7 @@ error prints a route excluding that lane. No global sandbox settings change.
 
 Release impact means class A only: a version reaches external users and cannot be rolled back within hours. Reading/writing local or user data is not release; real irreversible data operations are class C. Personal/family apps, internal demos and PPE/test packages, or features that only read existing data are not release.
 
-Project review defaults: `references/project-risk-profiles.json` has a `default` entry for new projects and named `profiles`. To disable optional review for a selected project, add `"<project-slug>": {"profile": "no-review"}`. To make it the new-project default, change `default.profile` to `no-review`. User decisions 2026-11-15 assign evelyns-world and acq (“evelyn 和获客都免审查吧”), and autotrader for now (“autotrader 也先免审查”). acq is its only key. New-project default remains standard; revisit autotrader when the user says. No-review projects print “no review (project profile no-review): accept on tests/build” and nightly reports counts without a review-share target. Such a project prints no review requirement or reviewer without an explicit A–D class and reason; a direct unclassified review request reports PROJECT_NO_REVIEW. Explicit user-requested classes override it.
+Project risk and target acceptance settings are in `references/project-risk-profiles.json`. Independent review eligibility is identical across projects.
 
 ## Failure and launch details (changed 2026-11-15)
 
@@ -439,6 +445,25 @@ The request is queued with automatic 20-minute no-work patience instead of an
 8-hour reset defer. Login, provider denial, restriction, capability, actual-floor,
 resource and observed-stall failures still forbid launch. Validation and queue
 options recompute the same qualification from the snapshot.
+
+Owner 2026-12-09: if no NORMAL company lane can serve, a fresh model-specific
+probe that queued on a depleted TRAE bucket without a drain measurement is a
+company option ahead of personal quota, reset redemption, max approval, or defer.
+Its wait is unknown, not zero; launch with the automatic 20-minute no-work
+handoff. Stale probes and measured stalls do not qualify for this exception.
+
+When no better authorized lane can serve, including when company priority and
+personal quotas are exhausted, keep dispatching on qualified TRAE low-priority
+lanes. Rank confirmed start delay first; unknown starts lose to measured ones.
+NORMAL and build-run can use Sol 6.2, 6.1 or 5.6; HARD Sol keeps its xhigh floor.
+A low-priority queue does not cause a defer or personal top-up request. In this
+scarce state, the 20-minute check switches only for a measurably faster start;
+if the evidence is missing or tied, keep the source queued. This does not
+relax actual-model, scope, login, provider or restriction checks. Reset-card
+proposals are daytime-only under [night mode](global-rules.md#orchestrator-rules).
+When falling back to personal, prefer a usable choice that needs neither
+personal max approval nor reset redemption. A defer or approval request names
+the company lanes considered and why they could not be used.
 
 Two policy changes are explicit: the tier-routing tie/proper cases change from
 main to company TRAE 5.6-Sol under the owner's reading of “company first”;

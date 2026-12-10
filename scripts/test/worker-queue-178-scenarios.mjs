@@ -113,16 +113,21 @@ try {
   }
   const priorPersonal = structuredClone(task()); priorPersonal.previousAttempts[0].actual.accountId = 'main';
   const repeated = routePure(priorPersonal, createSnapshot(fixture()));
-  assert.notEqual(repeated.kind, 'launch', 'standing approval does not repeat a failed personal quality step');
+  assert.equal(repeated.kind, 'launch');
+  assert.deepEqual([repeated.primary.candidate.accountId, repeated.primary.candidate.effort], ['trae', 'max'],
+    'low-priority company max is a stronger retry, not a repeat of the failed personal xhigh step');
   const disabled = fixture(); disabled.personalFallback = { ...policy, enabled: false };
-  assert.notEqual(routePure(task(), createSnapshot(disabled)).kind, 'launch');
+  const queuedCompany = routePure(task(), createSnapshot(disabled));
+  assert.equal(queuedCompany.kind, 'launch');
+  assert.deepEqual([queuedCompany.primary.candidate.accountId, queuedCompany.primary.candidate.effort], ['trae', 'max']);
+  assert.ok(queuedCompany.primary.estimate.scarceLowPriority, 'disabling personal fallback does not hide company capacity');
   const recent = structuredClone(createSnapshot(fixture()));
   const recentLane = recent.lanes.find(lane => lane.accountId === 'trae' && lane.modelId === ASTRA);
   recentLane.position.value = null; recentLane.queueState.value = null; recentLane.drainPerMin.value = null;
   recentLane.recentQueue = { status: 'KNOWN', value: { blocked: true }, source: 'synthetic-queue',
     sampledAt: recent.decisionAt, receivedAt: recent.decisionAt, maxAgeMs: 1800000 };
   assert.equal(routePure(task(), recent).primary.candidate.effort, 'xhigh');
-  console.log('PASS ready max-capable company lane stays at max; executed max and failed personal xhigh floors remain protected; disabled policy stays gated');
+  console.log('PASS ready max-capable company lane stays at max; executed max and failed personal xhigh floors remain protected; disabled personal policy still allows qualified company low priority');
 
   const profiles = path.join(tmp, 'accounts.json');
   const accountMap = Object.fromEntries(source.accounts.filter(account => account.kind !== 'claude').map(account =>

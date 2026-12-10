@@ -7,7 +7,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { autoUnitBudget, parseArgs, serialUnitReason, workerBatch } from '../devbox-run.mjs';
+import { autoUnitBudget, generousMemoryBytes, parseArgs, serialUnitReason, workerBatch } from '../devbox-run.mjs';
 
 const prefix = ['--task', 'fixture', '--repo', '.', '--units-file', 'units', '--workers', '2',
   '--cores', '1', '--mem-gib', '2', '--disk-gib', '1'];
@@ -21,6 +21,11 @@ assert.deepEqual(workerBatch(options, units, timings, 3).critical, [14, 8]);
 assert.equal(workerBatch(options, units, {}, 3).estimate, 'missing-unit-timing');
 assert.deepEqual(workerBatch(options, units, {}, 3).critical, [120]);
 const GiB = 1024 ** 3;
+assert.equal(generousMemoryBytes(2 * GiB, { memory_available_gib: '480', memory_grant_gib: '470' }), 120 * GiB);
+assert.equal(generousMemoryBytes(2 * GiB, { memory_available_gib: '480', memory_grant_gib: '80' }), 80 * GiB);
+assert.equal(generousMemoryBytes(150 * GiB, { memory_available_gib: '480', memory_grant_gib: '470' }), 150 * GiB);
+assert.equal(generousMemoryBytes(2 * GiB, {}), 2 * GiB);
+assert.throws(() => generousMemoryBytes(150 * GiB, { memory_available_gib: '480', memory_grant_gib: '80' }), /admission grant/);
 const usage = Object.fromEntries(units.map(unit => [unit, { cpuCores: 0.55, peakRssBytes: GiB / 2 }]));
 assert.deepEqual(autoUnitBudget(units, usage, 3, 8 * GiB), { workers: 3, cpu: 1, memory: GiB });
 assert.deepEqual(autoUnitBudget(units, usage, 4, 2 * GiB), { workers: 2, cpu: 1, memory: GiB });
@@ -39,6 +44,7 @@ const res = fileURLToPath(new URL('../res/res', import.meta.url));
 const env = { ...process.env, RES_DIR: root, RULES_SHARED: root, RES_TEST_POOL_FAST_POLL: '1' };
 const [alpha, beta] = ['192.0.2.10', '192.0.2.11'];
 const file = path.join(root, 'batch.json');
+// Subprocess coverage: scripts/lib/devbox-unit-workers.py and scripts/test/fixtures/test_devbox_unit_workers.py.
 const python = fileURLToPath(new URL('fixtures/test_devbox_unit_workers.py', import.meta.url));
 function fixtureCapacity(load) {
   for (const host of [alpha, beta]) {
@@ -82,6 +88,10 @@ try {
   assert.equal(packed.leases.length, 1);
   assert.equal(packed.workers, 2);
   assert.match(fs.readFileSync(path.join(root, 'locks', packed.leases[0].slot+'.d', 'info'), 'utf8'), /^claim_cores\t4(?:\.0)?$/m);
+  const packedInfo = fs.readFileSync(path.join(root, 'locks', packed.leases[0].slot+'.d', 'info'), 'utf8');
+  assert.match(packedInfo, /^claim_mem\t4(?:\.0)?$/m);
+  assert.match(packedInfo, /^memory_available_gib\t64(?:\.0)?$/m);
+  assert.ok(Number(/^memory_grant_gib\t(.+)$/m.exec(packedInfo)[1]) > 4);
   release(packed.leases, 'packed');
 
   fs.writeFileSync(file, JSON.stringify({ ...request, isolated: true }));

@@ -11,7 +11,7 @@ import { deferNightItem, recordNightDecision, morningBatch, readNightQueue, pend
 import { readCardLog, foldCardLog, summarizeCards, overdueUserCards } from '../board/card-log.mjs';
 import { classifyBoardHealth } from '../board/collect.mjs';
 import { makeSources } from '../board/sources.mjs';
-import { continuationIssues, nudgeContinuation, waitForContinuation } from '../lib/continuation.mjs';
+import { CONTINUATION_POLL_MS, CONTINUATION_NUDGE_MS, continuationIssues, nudgeContinuation, waitForContinuation } from '../lib/continuation.mjs';
 import { readBoard, setTask } from '../lib/task-board.mjs';
 import { typedBlocker } from '../lib/board-blocker.mjs';
 import { statusMismatches } from '../lib/task-status.mjs';
@@ -35,9 +35,12 @@ process.env.RULES_SHARED = shared;
 process.env.ORCH_ROOT = temp;
 // Each hook has an explicit logical time. Adding its startup duration can put
 // the recorded post at a later time than the next pre, which advances only 1 ms.
-const spawn = (script, args, clock, input, project = 'vak') => spawnSync(process.execPath, [...clockArgs(clock), path.join(root, script), ...args], {
-  env: { PATH: process.env.PATH, HOME: temp, RULES_SHARED: shared, ORCHESTRATOR_PROJECT: project },
+const postDelay = path.join(temp, 'post-delay.mjs');
+fs.writeFileSync(postDelay, 'await new Promise(resolve => setTimeout(resolve, 200));');
+const spawn = (script, args, clock, input, { project = 'vak', imports = [], deadline = '10000' } = {}) => spawnSync(process.execPath, [...clockArgs(clock), ...(input?.hook_event_name === 'PostToolUse' ? ['--import', postDelay] : []), ...imports.flatMap(file => ['--import', file]), path.join(root, script), ...args], {
+  env: { PATH: process.env.PATH, HOME: temp, RULES_SHARED: shared, ORCHESTRATOR_PROJECT: project, HOOK_DEADLINE_MS: deadline },
   input: input == null ? undefined : JSON.stringify(input), encoding: 'utf8',
+  timeout: 15000,
 });
 const hook = (input, clock = night) => spawn('scripts/hooks/tool-guard.mjs', [], clock, input);
 const card = { session_id: 'fixture-orchestrator', session_title: 'VAK 主对话', hook_event_name: 'PreToolUse', cwd: root,
@@ -74,6 +77,9 @@ try {
   assert.deepEqual(batch.items.map(row => row.id), [first.id, second.id]);
   assert.doesNotMatch(await nudgeContinuation(project, morning - 1), /AskUserQuestion/);
   assert.match(await nudgeContinuation(project, morning), /ONE Chinese AskUserQuestion card covering all 2/);
+  assert.match(await nudgeContinuation(project, morning + CONTINUATION_NUDGE_MS), /ONE Chinese AskUserQuestion card covering all 2/);
+  assert.doesNotMatch(await nudgeContinuation(project, morning + 2 * CONTINUATION_NUDGE_MS), /ONE Chinese AskUserQuestion/,
+    'morning batch retains the two-per-hour nudge limit');
   const listing = cli(['morning', '--project', 'vak'], morning + 10);
   assert.equal(listing.status, 0, listing.stderr);
   assert.equal(JSON.parse(listing.stdout).decisions[0].id, decision.id);
@@ -83,7 +89,22 @@ try {
   assert.equal(hook(card, morning + 60).status, 0);
   const post = { ...card, hook_event_name: 'PostToolUse', tool_response: { answers: { [question]: '暂缓（推荐）' } } };
   assert.equal(hook(post, morning + 61).status, 0);
+  assert.equal((await readCardLog(data, morning + 61)).cards.size, 1, 'the card is visible at its supplied event time');
   assert.equal(hook(card, morning + 62).status, 2, 'same batch cannot send again after recording');
+  const slowStartup = path.join(temp, 'slow-startup.mjs');
+  fs.writeFileSync(slowStartup, `import fs from 'node:fs/promises';
+await new Promise(resolve => setTimeout(resolve, 1000));
+const open = fs.open;
+fs.open = async (file, ...args) => {
+  if (String(file).endsWith('rules-seen.json')) await new Promise(resolve => setTimeout(resolve, 1000));
+  return open(file, ...args);
+};`);
+  const delayed = spawn('scripts/hooks/tool-guard.mjs', [], morning + 62, card, { imports: [slowStartup], deadline: '' });
+  assert.equal(delayed.status, 2, delayed.error?.message ?? 'delayed startup and card module I/O must retain the block decision');
+  assert.match(delayed.stderr, /already sent/);
+  const overrun = spawn('scripts/hooks/tool-guard.mjs', [], morning + 62, card, { imports: [slowStartup], deadline: '25' });
+  assert.equal(overrun.status, 0, overrun.error?.message ?? 'genuine guard overruns still fail open');
+  assert.equal(overrun.stderr, '');
   assert.equal(hook(post, morning + 63).status, 0, 'duplicate post is harmless');
   const { cards } = await readCardLog(data, morning + 1000);
   assert.equal(cards.size, 1);
@@ -96,7 +117,7 @@ try {
   // Bind the fixture to a different owner project, as the installed hook does.
   const lynxTime = morning + 2000;
   const lynxInput = { ...lynxCard, hook_event_name: 'PostToolUse', tool_response: { answers: {} } };
-  assert.equal(spawn('scripts/hooks/tool-guard.mjs', [], lynxTime, lynxInput, 'lynx').status, 0);
+  assert.equal(spawn('scripts/hooks/tool-guard.mjs', [], lynxTime, lynxInput, { project: 'lynx' }).status, 0);
   assert.equal(summarizeCards(await readCardLog(data, lynxTime + 1000), lynxTime + 1000).open[0].project, 'lynx-view');
   const source = makeSources({ data, now: morning - 1 }).cards;
   assert.equal((await source()).nightDeferred.length, 3);

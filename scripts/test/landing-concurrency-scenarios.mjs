@@ -5,10 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { land } from '../land.mjs';
+import { land, resolveLandingTasks, parseLandingOptions } from '../land.mjs';
 import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts } from '../lib/suite-receipts.mjs';
-import { landingChainFile } from '../lib/landing-chain.mjs';
-import { isolateLandingBatch } from '../lib/landing-batch.mjs';
+import { landingChainFile, followLandingChain } from '../lib/landing-chain.mjs';
+import { processIdentityActive } from '../lib/process-identity.mjs';
+import { isolateLandingBatch, registerLanding, landingBatchWarnings, claimLandingBatch } from '../lib/landing-batch.mjs';
+import { recordWorkerItem, readWorkerItems } from '../lib/worker-disposition.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'landing-concurrency-')));
 const git = (repo, ...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -43,6 +45,9 @@ const marker=${JSON.stringify(path.join(dir, 'gates'))};
 fs.appendFileSync(marker,JSON.stringify({names,started:Date.now(),pid:process.pid})+'\\n');
 const delayFile=${JSON.stringify(path.join(dir, 'delay'))};
 if(fs.existsSync(delayFile)) await sleep(Number(fs.readFileSync(delayFile,'utf8')));
+const holdFile=${JSON.stringify(path.join(dir, 'gate-hold'))};
+while(fs.existsSync(holdFile)) await sleep(25);
+fs.appendFileSync(${JSON.stringify(path.join(dir, 'gate-finishes'))},JSON.stringify({names,finished:Date.now()})+'\\n');
 const results=names.map(file=>({file,place:'devbox',pass:!file.startsWith('alpha') || !fs.existsSync('bad-present.json'),exit:0,error:null,durationSec:0.01}));
 for(const row of results) if(!row.pass) row.exit=1;
 fs.writeFileSync(args[args.indexOf('--report')+1],JSON.stringify({results}));
@@ -59,6 +64,57 @@ if(results.some(row=>!row.pass))process.exitCode=1;
 }
 
 try {
+  assert.equal(parseLandingOptions(['--ready']).ready, true);
+  assert.equal(parseLandingOptions(['--tasks', 'a,b', '--commit', 'a=abcd', '--commit', 'b=bcde']).commit, 'a=abcd,b=bcde');
+  assert.throws(() => parseLandingOptions(['--task', 'a', '--ready']));
+  assert.throws(() => parseLandingOptions(['--ready', '--commit', 'abcd']));
+  assert.throws(() => parseLandingOptions(['--ready', '--retry', '--cancel']));
+
+  const ready = fixture('all-ready');
+  const readyTasks = ['a', 'b', 'c'].map(id => ready.task(id, `${id}.md`, id, 'alpha-scenarios.mjs,beta-scenarios.mjs'));
+  const taskRoot = path.join(ready.shared, 'tasks'); fs.mkdirSync(taskRoot, { recursive: true });
+  for (const item of readyTasks) {
+    const directory = path.join(taskRoot, path.basename(item.tree)); fs.mkdirSync(directory);
+    fs.renameSync(item.tree, path.join(directory, 'worktree'));
+    item.tree = path.join(directory, 'worktree');
+    fs.writeFileSync(path.join(directory, 'report.md'), 'DONE\n## Summary\nready\n');
+  }
+  const notDone = ready.task('blocked', 'blocked.md', 'blocked', 'alpha-scenarios.mjs');
+  fs.renameSync(notDone.tree, path.join(taskRoot, 'blocked'));
+  fs.writeFileSync(path.join(taskRoot, 'blocked/report.md'), 'BLOCKED\n');
+  const already = path.join(taskRoot, 'already'); git(ready.dir, 'clone', ready.remote, already);
+  fs.writeFileSync(path.join(already, 'report.md'), 'DONE\n');
+  const foreign = fixture('foreign').task('foreign', 'foreign.md', 'foreign', 'alpha-scenarios.mjs');
+  fs.renameSync(foreign.tree, path.join(taskRoot, 'foreign'));
+  fs.writeFileSync(path.join(taskRoot, 'foreign/report.md'), 'DONE\n');
+  const readyOpts = { ready: true, suites: 'alpha-scenarios.mjs,beta-scenarios.mjs', 'no-switch': true };
+  assert.deepEqual(resolveLandingTasks(readyOpts, ready).map(item => item.taskId), ['a','b','c']);
+  const explicit = resolveLandingTasks({ tasks: 'c,a', commit: `a=${readyTasks[0].sha},c=${readyTasks[2].sha}` }, ready);
+  assert.deepEqual(explicit.map(item => item.sha), [readyTasks[0].sha, readyTasks[2].sha]);
+  assert.throws(() => resolveLandingTasks({ tasks: 'a', commit: `missing=${readyTasks[0].sha}` }, ready), /unselected tasks/);
+  const readyRevision = await land(readyOpts, ready);
+  assert.equal(ready.gates().length, 1, 'three DONE tasks are registered before one union gate');
+  assert.equal(rows(path.join(ready.dir, 'board')).length, 3);
+  for (const item of readyTasks) assert.equal(git(ready.remote, 'merge-base', '--is-ancestor', item.sha, readyRevision), '');
+  assert.equal(resolveLandingTasks(readyOpts, ready).length, 0, 'published tasks are excluded using fresh origin/main');
+
+  const warningState = path.join(root, 'warning-state');
+  const warningOptions = { live: ready.live, rulesMode: 'advisory', opts: { 'no-switch': true } };
+  const warningA = registerLanding(warningState, { taskId: 'warning-a' }, warningOptions);
+  const warningB = registerLanding(warningState, { taskId: 'warning-b' }, { ...warningOptions, opts: { 'no-switch': true, 'accept-not-run': 'mini2-scenarios.mjs' } });
+  const warningMembers = claimLandingBatch(warningState, warningA);
+  assert.equal(warningMembers.length, 1);
+  assert.match(landingBatchWarnings(warningState, warningA, warningMembers).join('\n'), /only batch member while warning-b is ready.*--accept-not-run/);
+  const failedChain = path.join(root, 'failed-chain.json'), failedRequest = { tree: ready.live };
+  fs.writeFileSync(failedChain, JSON.stringify({ request: failedRequest, status: 'failed',
+    error: 'recorded failure', exitCode: 7, finishedAt: Date.now() }));
+  const replayLines = [], previousLog = console.log;
+  console.log = (...args) => replayLines.push(args.join(' '));
+  try {
+    await assert.rejects(followLandingChain(failedChain, failedRequest, 'unused'), error => error.exitCode === 7);
+  } finally { console.log = previousLog; }
+  assert.match(replayLines.join('\n'), /CHAIN REPLAY failed from .*no new gate ran/);
+
   // The dependency and runner can change independently of the suite itself.
   const inputs = fixture('inputs'), tree = inputs.live;
   write(tree, 'scripts/test/run-all.mjs', '// stable input runner\n');
@@ -87,35 +143,64 @@ try {
 
   const batch = fixture('batch');
   const a = batch.task('a', 'a.md', 'a', 'alpha-scenarios.mjs'), b = batch.task('b', 'b.md', 'b', 'beta-scenarios.mjs');
-  const landed = await Promise.all([batch.invoke(a), batch.invoke(b)]);
+  const pendingItem = (fixture, task, runId, project = 'orchestrator') => recordWorkerItem({
+    event: 'finished', owner: 'landing-fixture', account: 'fixture', project, task, runId, t: Date.now(),
+  }, { shared: fixture.shared });
+  const aItem = pendingItem(batch, 'a', 'a-result'), bItem = pendingItem(batch, 'b', 'b-result');
+  const foreignItem = pendingItem(batch, 'a', 'foreign-result', 'other-project');
+  write(batch.dir, 'delay', '150');
+  const batchRun = Promise.all([batch.invoke(a), batch.invoke(b)]);
+  await wait(() => batch.gates().length === 1);
+  const laterItem = pendingItem(batch, 'a', 'later-result');
+  const landed = await batchRun;
   assert.equal(landed[0], landed[1]); assert.equal(batch.gates().length, 1, 'ready landings use one union gate');
   assert.deepEqual(new Set(batch.gates()[0].names), new Set(['alpha-scenarios.mjs','beta-scenarios.mjs']));
   assert.equal(rows(path.join(batch.dir, 'board')).length, 2);
+  const batchItems = await readWorkerItems({ shared: batch.shared, includeDisposed: true });
+  for (const id of [aItem, bItem]) {
+    const decision = batchItems.find(row => row.id === id).disposition;
+    assert.equal(decision?.as, 'landed', 'every accepted task receives a landing disposition');
+    assert.equal(decision.sha, landed[0], 'every accepted task receives the published batch SHA');
+  }
+  for (const id of [foreignItem, laterItem]) assert.equal(batchItems.find(row => row.id === id).disposition, undefined,
+    'another project or a result created after submission stays pending');
   const c = batch.task('c', 'c.md', 'c', 'alpha-scenarios.mjs,beta-scenarios.mjs');
   await batch.invoke(c); assert.equal(batch.gates().length, 1, 'ancestor receipts avoid a second gate');
   const d = batch.task('d', 'scripts/alpha.mjs', 'export const value = 3;', 'alpha-scenarios.mjs,beta-scenarios.mjs');
   await batch.invoke(d); assert.deepEqual(batch.gates().at(-1).names, ['alpha-scenarios.mjs']);
 
-  const overlap = fixture('overlap'); write(overlap.dir, 'delay', '800');
+  const overlap = fixture('overlap'); write(overlap.dir, 'gate-hold', 'hold both gates until they overlap');
   const first = overlap.task('first', 'first.md', 'first', 'alpha-scenarios.mjs');
   const second = overlap.task('second', 'second.md', 'second', 'beta-scenarios.mjs');
+  second.opts['accept-not-run'] = 'mini2-scenarios.mjs';
+  const overlapLines = [], originalLog = console.log;
+  console.log = (...args) => { overlapLines.push(args.join(' ')); originalLog(...args); };
+  try {
   const firstRun = overlap.invoke(first);
   await wait(() => overlap.gates().length === 1);
   assert.equal(fs.existsSync(path.join(overlap.shared, 'kit-landings/queue.lock')), false, 'gate releases publication lock');
   const secondRun = overlap.invoke(second);
   await wait(() => overlap.gates().length === 2);
-  assert.ok(overlap.gates()[1].started - overlap.gates()[0].started < 800, 'independent gates overlap');
+  assert.equal(rows(path.join(overlap.dir, 'gate-finishes')).length, 0, 'both gates start before either can finish');
+  fs.unlinkSync(path.join(overlap.dir, 'gate-hold'));
   await Promise.all([firstRun, secondRun]);
+  assert.ok(overlap.gates()[1].started < rows(path.join(overlap.dir, 'gate-finishes'))[0].finished, 'independent gates overlap');
   assert.equal(overlap.gates().length, 2, 'moving main reuses unchanged inputs');
+  assert.match(overlapLines.join('\n'), /BATCH WARN second: first is already gating.*--accept-not-run/);
+  } finally { fs.rmSync(path.join(overlap.dir, 'gate-hold'), { force: true }); console.log = originalLog; }
 
   const failed = fixture('split');
   const bad = failed.task('bad', 'bad-present.json', '{}', 'alpha-scenarios.mjs');
   const good = failed.task('good', 'good.md', 'good', 'beta-scenarios.mjs');
+  const badItem = pendingItem(failed, 'bad', 'bad-result'), goodItem = pendingItem(failed, 'good', 'good-result');
   const dispositions = await Promise.allSettled([failed.invoke(bad), failed.invoke(good)]);
   assert.equal(dispositions[0].status, 'rejected'); assert.equal(dispositions[1].status, 'fulfilled');
   assert.equal(git(failed.remote, 'ls-tree', '--name-only', 'main', 'bad-present.json'), '');
   assert.equal(git(failed.remote, 'show', 'main:good.md'), 'good');
   assert.equal(rows(path.join(failed.dir, 'board')).length, 1);
+  const splitItems = await readWorkerItems({ shared: failed.shared, includeDisposed: true });
+  assert.equal(splitItems.find(row => row.id === badItem).disposition, undefined, 'rejected task stays pending');
+  assert.equal(splitItems.find(row => row.id === goodItem).disposition.sha, dispositions[1].value);
   let calls = 0;
   await assert.rejects(isolateLandingBatch([{file:'a'},{file:'b'}], async () => { calls++; throw Error('transport missing'); }), /transport missing/);
   assert.equal(calls, 1, 'environment failures do not trigger bisection');
@@ -131,22 +216,57 @@ try {
   const request = { tree: item.tree, live: durable.live, shared: durable.shared, opts: item.opts };
   const stateFile = landingChainFile(durable.shared, request);
   const program = `import {followLandingChain} from ${JSON.stringify(new URL('../lib/landing-chain.mjs', import.meta.url).href)};
-await followLandingChain(${JSON.stringify(stateFile)},${JSON.stringify(request)},${JSON.stringify(new URL('../land.mjs', import.meta.url).pathname)});`;
-  const launch = () => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', program], { stdio: ['ignore','pipe','pipe'] });
+await followLandingChain(${JSON.stringify(stateFile)},${JSON.stringify(request)},${JSON.stringify(new URL('../land.mjs', import.meta.url).pathname)},{retry:process.argv.includes('--retry')});`;
+  const launch = (retry = false) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', program, ...(retry ? ['--', '--retry'] : [])], { stdio: ['ignore','pipe','pipe'] });
     const ended = new Promise(resolve => child.once('close', (status, signal) => resolve({status,signal})));
     let output = ''; child.stdout.on('data', b => {output += b;}); child.stderr.on('data', b => {output += b;});
     return { child, ended, output: () => output };
   };
   const follower = launch();
   await wait(() => durable.gates().length === 1); follower.child.kill('SIGKILL'); await follower.ended;
-  const resumed = launch();
+  const resumed = launch(true);
   assert.deepEqual(await resumed.ended, {status:0,signal:null}, resumed.output());
   assert.equal(durable.gates().length, 1); assert.equal(JSON.parse(fs.readFileSync(stateFile)).status, 'done');
   assert.match(resumed.output(), /CHAIN FOLLOW/);
+  assert.doesNotMatch(resumed.output(), /CHAIN RETRY/, '--retry follows a still-running owner');
   const duplicate = launch();
   assert.deepEqual(await duplicate.ended, {status:0,signal:null}, duplicate.output());
+  assert.match(duplicate.output(), /CHAIN REPLAY done from .*; no new gate ran; pass --retry to start a fresh gate/);
+  assert.doesNotMatch(duplicate.output(), /SUITES RUN/);
   assert.equal(durable.gates().length, 1, 'terminal chain reuse never dispatches another gate');
+  const retried = launch(true);
+  assert.deepEqual(await retried.ended, {status:0,signal:null}, retried.output());
+  assert.match(retried.output(), /CHAIN RETRY previous receipt/);
+  assert.equal(durable.gates().length, 2, '--retry starts a new chain and fresh gate despite reusable receipts');
+  assert.equal(fs.readdirSync(path.dirname(stateFile)).filter(name => name.includes('.attempt-') && name.endsWith('.json')).length, 1);
   assert.equal(fs.existsSync(path.join(durable.shared, 'kit-landings/queue.lock')), false);
+  // Publish the terminal receipt between a follower's running-state read and
+  // its dead-owner probe. The owner must not be mistaken for an abandoned run.
+  const terminal = JSON.parse(fs.readFileSync(stateFile));
+  await wait(() => !processIdentityActive(terminal.owner));
+  const racedFile = path.join(path.dirname(stateFile), 'terminal-read-race.json');
+  fs.writeFileSync(racedFile, JSON.stringify({ ...terminal, status: 'running' }));
+  const openFile = fs.openSync, readFile = fs.readFileSync;
+  const descriptors = new Set();
+  let chainReads = 0, publishedBetweenReadAndProbe = false;
+  fs.openSync = (file, ...args) => {
+    const fd = openFile(file, ...args);
+    if (file === racedFile) descriptors.add(fd);
+    else descriptors.delete(fd);
+    return fd;
+  };
+  fs.readFileSync = (file, ...args) => {
+    const content = readFile(file, ...args);
+    if (descriptors.has(file) && ++chainReads === 3) {
+      fs.writeFileSync(racedFile, JSON.stringify(terminal));
+      publishedBetweenReadAndProbe = true;
+    }
+    return content;
+  };
+  try {
+    assert.equal(await followLandingChain(racedFile, request, new URL('../land.mjs', import.meta.url).pathname), terminal.revision);
+    assert.ok(publishedBetweenReadAndProbe, 'the terminal receipt was published after the stale running read');
+  } finally { fs.openSync = openFile; fs.readFileSync = readFile; }
   console.log('PASS landing concurrency: input receipts, union gates, overlap, bisection and detached reattachment');
 } finally { fs.rmSync(root, {recursive:true,force:true}); }

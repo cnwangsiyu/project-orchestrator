@@ -384,7 +384,7 @@ async function run(f, extra = [], command = 'echo {shard}/{shards}', signalWhen,
   assert.ok(Number.isFinite(watchdogMs) && watchdogMs >= 1000 && watchdogMs <= 600000, 'bounded fixture watchdog');
   const args = extra[0] === 'gc' ? extra : extra[0] === 'prewarm'
     ? ['prewarm', '--project', 'fixture', '--repo', f.repo, '--ref', 'HEAD', '--out', out, '--timeout', timeout, ...extra.slice(1), '--command', command]
-    : ['--project', 'fixture', '--task', 'scenario', '--repo', f.repo, '--out', out, '--timeout', timeout, ...extra, '--', command];
+    : ['--project', 'fixture', '--task', 'scenario', '--repo', f.repo, '--out', out, '--timeout', timeout, ...extra, ...(extra.includes('--commands-file') ? [] : ['--', command])];
   const child = spawn(process.execPath, [f.runner || script, ...args], { env: f.env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '', stderr = ''; child.stdout.on('data', b => { stdout += b; }); child.stderr.on('data', b => { stderr += b; });
   let finished = false;
@@ -573,8 +573,11 @@ async function workerScenarios() {
   assert.deepEqual(result.summary.shards[0].units, names.toReversed());
   assert.equal(result.summary.shards[0].attempts[0].unitTimings.length, names.length);
   assert.deepEqual(f.events().find(event => event.op === 'worker-envelope'), {
-    op: 'worker-envelope', workers: 2, cpu: 1, memory: 2*1024**3, units: names.toReversed(),
+    op: 'worker-envelope', workers: 2, cpu: 1,
+    memory: result.summary.shards[0].attempts[0].workerBudget.memoryBytes, units: names.toReversed(),
   });
+  assert.ok(result.summary.shards[0].attempts[0].workerBudget.memoryBytes > 2*1024**3);
+  assert.equal(result.summary.shards[0].attempts[0].workerBudget.reservedMemoryBytes, 2*1024**3);
   returned(f);
   const explicit = await run(f, [...args, '--shards', '2'], 'test -f {units}');
   ok(explicit);
@@ -890,6 +893,50 @@ async function receiptScenarios() {
   assert.equal(git(workspace(f, '192.0.2.1', 'devbox-cn-2'), 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'), exclude);
   returned(f);
   console.log('PASS clean git status with discoverable receipt, worktree-aware shared exclude, idempotence and existing-rule preservation');
+}
+
+async function projectCommandScenarios() {
+  const f = fixture(), commands = path.join(f.dir, 'commands.json');
+  fs.writeFileSync(commands, JSON.stringify([
+    {id:'one',command:'printf "one\\n"; sleep 0.2'},
+    {id:'two',command:'printf "two\\n"; sleep 0.2'},
+    {id:'three',command:'printf "three\\n"; sleep 0.2'},
+  ]));
+  const result = await run(f, ['--commands-file', commands, '--shards', '3', '--cores', '2', '--memory', '4']);
+  ok(result); returned(f);
+  assert.equal(result.summary.shards.length,3);
+  assert.deepEqual(result.summary.projectCommands.map(row=>row.id),['one','two','three']);
+  const records=result.summary.shards.flatMap(shard=>shard.attempts.flatMap(attempt=>attempt.unitTimings||[]));
+  assert.deepEqual(records.map(row=>row.unit).sort(),['one','three','two']);
+  assert.ok(records.every(row=>row.exit===0));
+  assert.ok(result.summary.shards.every(shard=>shard.attempts.some(attempt=>attempt.commandStartedAt && attempt.admissionToCommandSec>=0)));
+  for (const shard of result.summary.shards) {
+    const state=JSON.parse(fs.readFileSync(shard.stateFile));
+    assert.equal(state.status,'complete');
+    assert.ok(state.transitions.some(row=>row.phase==='sourceTransferIn'));
+    assert.ok(state.transitions.some(row=>row.phase==='remoteCommand'));
+  }
+  // Both command-list and direct Make-proof-style invocations preserve exclusions.
+  for (const commandList of [false,true]) {
+    const target=fixture(), file=path.join(target.dir,'command.json');
+    fs.writeFileSync(file,JSON.stringify([{id:'make-proof',command:'printf Make-proof'}]));
+    const flags=['--exclude-host','192.0.2.1','--exclude-reason','fixture host unavailable','--prefer-host','192.0.2.1'];
+    const proof=await run(target,[...flags,...(commandList?['--commands-file',file]:[])],'printf Make-proof');
+    ok(proof);returned(target);assert.equal(proof.summary.shards[0].host,'192.0.2.2');
+    assert.ok(target.events().filter(event=>event.op==='acquire-call').every(event=>event.args.includes('--exclude-host')));
+  }
+  let observed=false;
+  const live=fixture();
+  const execution=await run(live, [], 'sleep 0.5', () => {
+    const out=fs.readdirSync(live.dir).find(name=>name.startsWith('out-'));
+    const file=out&&path.join(live.dir,out,'shard-1-state.json');
+    return file&&fs.existsSync(file)&&JSON.parse(fs.readFileSync(file)).status==='running';
+  }, (child,out) => {
+    const state=JSON.parse(fs.readFileSync(path.join(out,'shard-1-state.json')));
+    assert.ok(state.admittedAt&&state.commandStartedAt);observed=true;
+  });
+  ok(execution);returned(live);assert.ok(observed);
+  console.log('PASS project command list across claims, unit receipts, phase markers and live running readback');
 }
 
 async function resProgressScenarios() {
@@ -2576,13 +2623,14 @@ async function scenarios() {
   if (only === 'readback') { await artifactDirectScenarios(); await artifactResumeScenarios(); return; }
   if (only === 'artifact-direct') { await artifactDirectScenarios(); return; }
   if (only === 'overhead') { await overheadScenarios(); return; }
+  if (only === 'concurrency') { await resProgressScenarios(); await projectCommandScenarios(); return; }
   if (only === 'budget') { await budgetScenarios(); return; }
   if (!only || only === 'upload-budget') { await uploadBudgetScenarios(); if (only) return; }
   if (only === 'stop-shards') { await stopShardScenarios(); return; }
   if (only === 'cleanup-pending') { await cleanupPendingScenarios(); return; }
   if (!only) { await budgetScenarios(); await stopShardScenarios(); await cleanupPendingScenarios(); }
   if (!only) await overheadScenarios();
-  const perf = { 'seed-allows':seedAllowanceScenarios, 'archive-cache':archiveCacheScenarios, 'run-data': dataCleanupScenarios, mux: muxScenarios, 'readback-admission': readbackAdmissionScenarios, affinity:affinityScopeScenarios, 'dead-slot':deadSlotScenarios, inputs:inputScenarios,hygiene:hygieneScenarios,credentials: credentialScenarios, 'packed-module': packedModuleRecovery, receipt: receiptScenarios, 'res-progress': resProgressScenarios, cpu: cpuScenarios, auto: autoScenarios, units: unitScenarios, prewarm: prewarmScenarios, metrics: metricScenarios, placement: placementScenarios, 'ssh-drop': sshDropScenarios };
+  const perf = { 'project-commands':projectCommandScenarios, 'seed-allows':seedAllowanceScenarios, 'archive-cache':archiveCacheScenarios, 'run-data': dataCleanupScenarios, mux: muxScenarios, 'readback-admission': readbackAdmissionScenarios, affinity:affinityScopeScenarios, 'dead-slot':deadSlotScenarios, inputs:inputScenarios,hygiene:hygieneScenarios,credentials: credentialScenarios, 'packed-module': packedModuleRecovery, receipt: receiptScenarios, 'res-progress': resProgressScenarios, cpu: cpuScenarios, auto: autoScenarios, units: unitScenarios, prewarm: prewarmScenarios, metrics: metricScenarios, placement: placementScenarios, 'ssh-drop': sshDropScenarios };
   const baseline = ['baseline-core', 'baseline-config', 'baseline-warm', 'baseline-placement', 'baseline-artifacts', 'baseline-cleanup', 'baseline-gc', 'baseline-ssh'];
   if (only && !['baseline', 'bundle', 'ownership', ...baseline, ...Object.keys(perf)].includes(only)) throw Error('unknown devbox fixture case');
   for (const [name, scenario] of Object.entries(perf)) if (!only || only === name) await scenario();

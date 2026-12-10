@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { reviewArgs, fixtureReviewBrief } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
@@ -129,6 +130,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
   // company Astra; ordinary analysis cannot silently fall to 5.6-Sol or Flash.
   let routeArgs = [options.category ?? (options.strong && !hardStrong ? 'implement' : 'implement-hard'), '--impact', 'service', '--project', 'reroute', '--name', label, '--cwd', dir, '--task-dir', task,
     '--failures', '0', ...(!options.strong ? ['--exclude-account', 'main,b'] : []), ...flags];
+  routeArgs = reviewArgs(routeArgs);
   if (options.template) for (const key of ['cwd', 'task-dir']) routeArgs = setRouteFlag(routeArgs, key, null);
   if (options.plainTurn) routeArgs = setRouteFlag(routeArgs, 'task-dir', null);
   const priorFinal = options.turn && path.join(task, 'final.md');
@@ -148,6 +150,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
       '--thread', 'fixture', '--account', sourceAccount], { env });
     if (options.brokenBoard) fs.writeFileSync(path.join(env.ORCH_ROOT, 'reroute', 'board.json'), 'not valid JSON');
   }
+  if (options.category === 'review') fs.writeFileSync(path.join(task, 'brief.md'), fixtureReviewBrief);
   if (options.turn) {
     const launchDir = path.join(dir, 'worker-launches', sourceAccount);
     fs.mkdirSync(launchDir, { recursive: true });
@@ -181,6 +184,7 @@ const run = (label, config = {}, flags = [], options = {}) => {
     ...(options.requireModel ? ['--require-model'] : []),
     ...(options.workerBackground ? ['--background'] : []),
     ...(options.noAutoHandoff ? ['--no-auto-handoff'] : []),
+    ...(options.noAutoContinue ? ['--no-auto-continue'] : []),
     prompt];
   // This outer watchdog covers process startup and result cleanup as well as
   // the fixture's own queue/settlement deadlines, which are asserted below.
@@ -455,8 +459,37 @@ try {
     assert.doesNotMatch(state.recovery.continuationPrompt, /Fresh-thread handoff|END OF HANDOFF/);
     assert.equal(r.calls.filter(c => c.method === 'turn/start').length, 2);
     assert.equal(r.calls.filter(c => c.method === 'turn/interrupt').length, 0);
+    const handoffFile=routeFlag(state.recovery.workerArgs,'brief');
+    assert.match(path.basename(handoffFile),/^auto-handoff-.*\.md$/);
+    const handoffText=fs.readFileSync(handoffFile,'utf8');
+    assert.match(handoffText,/Fresh-thread handoff/);
+    assert.match(handoffText,/git status --short/);
+    assert.match(handoffText,/git diff --stat HEAD/);
     console.log('ok   ' + kind + ' TTADK quota persists and hands off a worked turn');
   }
+  const initialSize=run('initial-size-provider',{mode:'size'},[],{handoff:'small'});
+  assert.equal(initialSize.status,0,initialSize.stderr+initialSize.stdout);
+  assert.equal(initialSize.calls.filter(c=>c.method==='turn/start').length,2,'initial oversized turn starts one fresh successor');
+  const initialState=recovery(initialSize);
+  assert.equal(initialState.reason,'thread-too-large');
+  assert.equal(initialState.depth,1);
+  const initialBrief=routeFlag(initialState.recovery.workerArgs,'brief');
+  assert.match(path.basename(initialBrief),/^auto-handoff-.*\.md$/);
+  const initialContext=fs.readFileSync(initialBrief,'utf8');
+  assert.match(initialContext,/Recent worker notes/);
+  assert.match(initialContext,/git diff --stat HEAD/);
+  assert.match(initialContext,/report\.md/);
+  console.log('ok   oversized initial turn automatically routes a fresh successor with report, notes and workspace context');
+  const initialCap=run('initial-size-depth-cap',{mode:'size'},[],{depth:2});
+  assert.equal(initialCap.status,10,initialCap.stderr+initialCap.stdout);
+  assert.equal(initialCap.calls.filter(c=>c.method==='turn/start').length,1,'depth cap never launches a successor');
+  const initialManual=run('initial-size-manual',{mode:'size'},[],{noAutoContinue:true});
+  assert.equal(initialManual.status,9,initialManual.stderr+initialManual.stdout);
+  assert.equal(initialManual.calls.filter(c=>c.method==='turn/start').length,1,'explicit continuation opt-out is retained');
+  const quotaManual=run('quota-manual',{mode:'quota',readWork:true,error:'403 Forbidden: Daily Limits exceeded. Resets at '+new Date(now+60*min).toISOString()},[],{ttName:'ttadk',ttReady:true,noAutoContinue:true});
+  assert.equal(quotaManual.status,1,quotaManual.stderr+quotaManual.stdout);
+  assert.equal(quotaManual.calls.filter(c=>c.method==='turn/start').length,1,'quota continuation opt-out never starts a successor');
+  console.log('ok   initial-turn continuation keeps its depth cap and manual opt-out');
   const quotaUnconfirmed = run('quota-unconfirmed', { mode: 'quota', readStatus: 'inProgress',
     error: 'Daily Limits exceeded. Resets at ' + new Date(now + 60 * min).toISOString() }, [], { ttName: 'ttadk' });
   assert.equal(quotaUnconfirmed.status, 1, quotaUnconfirmed.stderr + quotaUnconfirmed.stdout);
@@ -523,7 +556,11 @@ try {
     const successor = r.calls.find(c => c.method === 'turn/start' && c.params.threadId === 'fresh-successor');
     assert.ok(successor, `${turn}: expected a fresh successor turn`);
     const prompt = successor.params.input[0].text;
-    assert.ok(prompt.includes(r.brief));
+    const autoBrief=routeFlag(recovery(r).recovery.workerArgs,'brief');
+    assert.ok(prompt.includes(autoBrief));
+    const autoContext=fs.readFileSync(autoBrief,'utf8');
+    assert.ok(autoContext.includes(r.brief));
+    assert.match(autoContext,/git diff --stat HEAD/);
     assert.match(prompt, /Prior thread: fixture/);
     assert.match(prompt, /Replacement reason: thread-too-large/);
     assert.match(prompt, /Standing constraints.*\n> - Local commit only; no push or live devices/);
@@ -543,10 +580,10 @@ try {
     assert.match(prompt, /Verify what the prior thread already did before redoing side effects/);
     const receipt = recovery(r);
     assert.equal(routeFlag(receipt.routeArgs, 'failure-kind'), 'infra');
-    assert.equal(routeFlag(receipt.recovery.workerArgs, 'brief'), r.brief);
+    assert.equal(routeFlag(receipt.recovery.workerArgs, 'brief'), autoBrief);
     const recoveryPrompt = receipt.recovery.continuationPrompt;
     checkBoundary(recoveryPrompt);
-    assert.ok(recoveryPrompt.includes(r.brief));
+    assert.ok(recoveryPrompt.includes(autoBrief));
     assert.match(recoveryPrompt, /Prior final message: .*contents not included/);
     assert.ok(recoveryPrompt.endsWith(`${OWNER_MESSAGE_BOUNDARY}\n\nVerify the result of the first step.`));
     assert.ok(Buffer.byteLength(recoveryPrompt) < 24000 && !recoveryPrompt.includes(r.fixtureValue));
@@ -668,7 +705,9 @@ try {
   const canonical = run('ttadk-sol-reset', {complete:true,completeDelayMs:5000}, [], { canonical: true });
   assert.equal(canonical.status, 0, canonical.stderr + canonical.stdout);
   const scheduled = JSON.parse(fs.readFileSync(path.join(canonical.task, 'reroute.json')));
-  assert.equal(scheduled.route.plan.trigger,'capacity-reset');assert.equal(scheduled.route.pick,null);
+  assert.equal(scheduled.status,'waiting-queue-evidence');
+  assert.equal(scheduled.route.queueAlternative.scarceLowPriority, true);
+  assert.deepEqual(scheduled.route.needsUserOK, []);
   assert.ok(scheduled.route.eta.some((r) => r.account === 'ttadk' && r.model === SOL));
   assert.ok(!routeFlag(scheduled.routeArgs, 'exclude-model')); assert.equal(routeFlag(scheduled.routeArgs, 'exclude-lane'), `trae:${SOL}`);
   assert.equal(canonical.calls.filter((c) => c.method === 'thread/start').length, 1, 'no second launch while the remaining company lanes are exhausted');

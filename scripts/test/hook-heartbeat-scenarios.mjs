@@ -8,6 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ackFile, createEventTail, eventFile, inbox, readAck, readEvents } from '../lib/worker-events.mjs';
 import { heartbeatFile } from '../lib/hook-heartbeat.mjs';
+import { hookDeadlineMs } from '../lib/hook-deadline.mjs';
 import { HOOK_SCAN_BYTES, hookInboxFile, readHookInbox, readHookCursor, HOOK_FULL_READ_BYTES } from '../lib/hook-inbox.mjs';
 import { readHookSession, sessionIndexFile } from '../lib/hook-session.mjs';
 
@@ -21,7 +22,7 @@ const row = (seq, fields = {}) => ({ id: `event-${seq}`, runId: `run-${seq}`, se
   event: 'finished', account: 'fixture', name: `worker-${seq}`, followerCommand: 'exec', ...fields });
 const writeEvents = rows => fs.writeFileSync(eventFile(), rows.map(row => JSON.stringify(row)).join('\n') + '\n');
 const clock = path.join(root, 'functional-clock.mjs');
-fs.writeFileSync(clock, 'const timer = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...args) => timer(f, ms === 220 ? 2000 : ms === 20 ? 500 : ms, ...args);');
+fs.writeFileSync(clock, 'process.env.HOOK_DEADLINE_MS = "2000"; const timer = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...args) => timer(f, ms === 20 ? 500 : ms, ...args);');
 const runHook = ({ imports = [clock], extra = {} } = {}) => {
   const result = spawnSync(process.execPath, [...imports.flatMap(file => ['--import', file]), path.join(scripts, 'worker-inbox-hook.mjs')], {
     env, input: JSON.stringify({ session_id: owner, hook_event_name: 'Stop', session_title: 'Fixture 主对话', ...extra }),
@@ -35,6 +36,23 @@ const reset = () => {
     fs.rmSync(path.join(root, directory), { recursive: true, force: true });
 };
 try {
+  for (const [hook, expected] of [['inbox', 1500], ['replyLanguage', 1500], ['toolGuard', 3000]]) {
+    assert.equal(hookDeadlineMs(hook, {}), expected);
+    assert.equal(hookDeadlineMs(hook, { HOOK_DEADLINE_MS: '10000' }), 10000);
+    for (const value of ['', '0', '-1', '1.5', 'nope', 'Infinity', '2147483648'])
+      assert.equal(hookDeadlineMs(hook, { HOOK_DEADLINE_MS: value }), expected, 'invalid overrides retain the production budget');
+  }
+  const slowInput = path.join(root, 'slow-input.mjs');
+  fs.writeFileSync(slowInput, `const iterator = process.stdin[Symbol.asyncIterator].bind(process.stdin);
+process.stdin[Symbol.asyncIterator] = async function* () {
+  await new Promise(resolve => setTimeout(resolve, 300));
+  yield* iterator();
+};`);
+  const started = performance.now();
+  runHook({ imports: [slowInput], extra: { stop_hook_active: true } });
+  assert.equal(JSON.parse(fs.readFileSync(heartbeatFile(owner))).event, 'Stop', 'a delayed inbox still stamps a successful Stop heartbeat');
+  assert.ok(performance.now() - started >= 300, 'the inbox receives input after 300 ms of hook work');
+
   // Slow rules state used to prevent both the heartbeat and all inbox delivery.
   const stalledRules = path.join(root, 'stalled-rules.mjs');
   fs.writeFileSync(stalledRules, `import fs from 'node:fs/promises';
@@ -57,6 +75,24 @@ fs.open = (file, ...args) => String(file).endsWith('rules-seen.json') ? new Prom
   console.log('PASS indexed identity, heartbeat and delivery with stalled rules history');
 
   reset();
+  writeEvents([row(12)]);
+  const slowAck = path.join(root, 'slow-ack.mjs');
+  fs.writeFileSync(slowAck, `import fs from 'node:fs/promises';
+const rename = fs.rename; let delayed = false;
+fs.rename = async (file, target) => {
+  if (!delayed && String(target).includes('/worker-acks/')) {
+    delayed = true;
+    await new Promise(resolve => setTimeout(resolve, 265));
+  }
+  return rename(file, target);
+};`);
+  // Exercise the production timer: a healthy pass lasting longer than the
+  // old 220 ms deadline still delivers, commits and records a Stop heartbeat.
+  assert.match(runHook({ imports: [slowAck] }).reason, /worker-12/);
+  assert.equal(JSON.parse(fs.readFileSync(heartbeatFile(owner))).event, 'Stop');
+  assert.equal(inbox(readEvents(), owner, readAck(owner)).pending.length, 0);
+
+  reset();
   writeEvents([row(2)]);
   const largeTasks = [{ id: 'large-task', status: 'completed', command: 'x'.repeat(80 * 1024) }];
   assert.match(runHook({ extra: { background_tasks: largeTasks } }).reason, /worker-2/);
@@ -68,6 +104,7 @@ fs.open = (file, ...args) => String(file).endsWith('rules-seen.json') ? new Prom
     ...Array.from({ length: 13 }, (_, i) => row(i + 1000))]);
   let result = runHook();
   assert.match(result.reason, /Inbox scan continues/, 'an incomplete scan still produces a watcher reminder');
+  assert.equal(JSON.parse(fs.readFileSync(heartbeatFile(owner))).event, 'Input', 'partial scan is not a successful Stop');
   assert.equal(fs.existsSync(ackFile(owner)), false);
   let cached = (await readHookCursor(owner)).checkpoint;
   assert.ok(cached.offset > 0 && cached.offset <= HOOK_SCAN_BYTES);
@@ -140,9 +177,9 @@ syncBuiltinESMExports();`);
   writeEvents([row(5000, { event: 'running', pid: process.pid, followerCommand: 'claude', thread: 'fixture-live' })]);
   assert.match(runHook({ imports: [clock, slowPush] }).reason, /UNCONFIRMED worker rules/);
   const budgets = JSON.parse(fs.readFileSync(timers));
-  assert.ok(budgets.includes(220));
-  assert.ok(!budgets.includes(1600), 'a stalled worker-rule probe cannot replace the 220ms deadline');
-  console.log('PASS stalled worker-rule probing retains the fixed 220ms hook deadline');
+  assert.ok(budgets.includes(2000));
+  assert.ok(!budgets.includes(1600), 'a stalled worker-rule probe cannot replace the overridden 2000ms deadline');
+  console.log('PASS stalled worker-rule probing retains the overridden 2000ms hook deadline');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }

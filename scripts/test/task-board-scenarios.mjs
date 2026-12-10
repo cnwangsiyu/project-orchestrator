@@ -164,7 +164,8 @@ try {
   assert.equal(worker.result.commit, 'abc1234def567890'); assert.deepEqual(worker.result.tests, { passed: 8, failed: 0 });
   assert.equal(worker.finishedAt, iso(now + 70));
   setTask('beta', 'T-build', { state: 'done' }, now + 80);
-  await refreshBoard('beta', { facts: facts([l1], [e1, finished]), now: now + 81 });
+  const late = event('beta', 'exact-worker-name', 'th1', 'finished', now + 81);
+  await refreshBoard('beta', { facts: facts([l1], [e1, finished, late]), now: now + 82 });
   assert.equal(taskOf('beta', 'T-build').state, 'done');
   archiveTasks('beta', 0, now + 90);
   await refreshBoard('beta', { facts: facts([l1], [e1, finished]), now: now + 100 });
@@ -302,7 +303,7 @@ try {
   fs.writeFileSync(clock, `const startup = Date.now();
     Date.now = () => startup;
     const timeout = globalThis.setTimeout;
-    globalThis.setTimeout = (fn, ms, ...args) => timeout(fn, ms === 220 ? 10000 : ms, ...args);
+    process.env.HOOK_DEADLINE_MS = '10000';
     const abort = AbortSignal.timeout;
     AbortSignal.timeout = ms => abort(Math.max(ms, 1000));
   `);

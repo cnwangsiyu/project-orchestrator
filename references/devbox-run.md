@@ -51,6 +51,41 @@ explicit `--env` values are applied after this bootstrap. The runner never
 copies this file between machines; the box owner maintains it. TikTok host
 repositories remain on RemoteX / TT-VEIS, rather than these devbox worktrees.
 
+## Project test fan-out
+
+Any project repo can supply a JSON command list, for example:
+
+```json
+[
+  {"id":"agent", "command":"node --test packages/agent/test/*.test.mjs"},
+  {"id":"render", "command":"node --test packages/render/test/*.test.mjs"},
+  {"id":"types", "command":"npm run typecheck"}
+]
+```
+
+```sh
+node scripts/devbox-run.mjs --project my-project --task focused --repo /absolute/project \
+  --ref worktree --commands-file /absolute/task/commands.json --shards 3 \
+  --cores 2 --memory 4 --disk-gib 2 --need node --out /absolute/task/devbox
+```
+
+Each shard acquires its own claim and isolated checkout. Listed commands run once as units;
+`summary.json` joins `projectCommands` ids/hashes to shard `attempts[].unitTimings` and return receipts.
+Use explicit shards to start independent claims; auto uses measured capacity and duration history.
+For more unit workers within claims, add `--workers N` with per-worker cores/memory/disk;
+existing fixed-port, checkout-mutating and artifact constraints retain serial unit execution.
+Keep setup inside each command if required; the runner does not infer dependencies between entries.
+Commands cannot contain the runner's `{units}`, `{shard}` or `{shards}` placeholders.
+
+`shard-k-state.json` follows acquisition, preparing, launching, running, transferring and returning.
+`running` requires the remote command-start marker; `admittedAt`, `commandStartedAt`,
+phase transitions and `preparingSec` distinguish upload/setup from command execution.
+A heartbeat updates active state every 15 seconds. Preparation over a minute is marked for diagnosis,
+with final phase timings and admission-to-command seconds; it does not assert a command started.
+Slow uploads still need their measured transfer budget. Cached/warm host preference spills immediately on max-claims or closed I/O admission when another eligible host is ready; other warm waits get at most 30 seconds before selecting ready capacity. A waiter for one cached host does not reserve unrelated hosts. Adapters must forward `--exclude-host` and `--exclude-reason` before the shared runner's `--` delimiter on every direct or command-list path. A task-local function override cannot affect a path that calls the runner subprocess directly.
+A holder's `yield-requested=yes` is
+advisory waiting demand; it does not automatically stop preparation or preempt a running devbox job.
+
 ## Options and results
 
 | Option | Behavior |
@@ -60,12 +95,13 @@ repositories remain on RemoteX / TT-VEIS, rather than these devbox worktrees.
 | `--allow-lfs-pointers` | Explicitly permit intentional pointer text (for example fixture repositories). Defaults off; `summary.json` records `allowLfsPointers` and bounded pointer findings. Source-transfer gates still apply. |
 | `--pool devbox-cn\|devbox-cn-light` | Heavy default weights; light inherits small weights for checks under about five minutes; host capacity is shared |
 | `--shards N\|auto` | 1–64 independent shard holders; auto estimates weighted host headroom and duration history for host rows |
-| `--cores N`, `--mem-gib GiB`, `--disk-gib GiB` | Explicit per-claim reservations; omitted values inherit the category/host configuration |
+| `--cores N`, `--mem-gib GiB` (or `--memory GiB`), `--disk-gib GiB` | Explicit per-claim reservations; omitted values inherit the category/host configuration |
 | `--workers N` | Set an explicit worker limit. N=1 selects serial execution. N>1 takes explicit per-worker claim weights |
 | `--serial` | Use historical serial execution within each shard |
 | `--serial-units-file PATH` | List source-relative units that require serial execution. If one is selected, the invocation uses serial execution within each shard |
 | `--target-seconds N` | Estimated batch turnaround target for worker placement. Defaults to the remote command timeout in seconds |
 | `--worker-trees` | Give each unit a private writable source copy and use independent lease lanes |
+| `--commands-file JSON` | Independent project commands as strings or `{id, command}` entries; scheduled as named units with per-command hashes and unit receipts; replaces `-- COMMAND` and `--units-file` |
 | `--units-file PATH` | One source-relative test file per line; units are balanced and invoked separately |
 | `--timeout MIN` | Positive minutes, at most 120, default 120; each remote command gets this full budget starting at launch |
 | `--queue-timeout MIN\|auto` | Positive minutes, at most 120, or opt-in `auto`; defaults to `max(timeout, 30)`; bounds cumulative admission, source transfer and input preparation per shard across retries, excluding command execution |
@@ -441,7 +477,7 @@ and starts with serial execution when it lacks resource measurements for a unit.
 Serial receipts record average CPU cores and peak process RSS. Automatic budgets
 use the highest observed samples for the same command and unit list, with CPU
 and memory headroom. RSS is a sizing estimate for subprocess trees. The user
-scope enforces the aggregate memory ceiling and CPU quota.
+scope enforces a generous memory ceiling and proportional CPU sharing.
 
 Use `--workers N` with N>1 to request explicit per-worker reservations.
 With the default `--shards 1`, explicit worker mode coordinates the claims for
@@ -451,21 +487,33 @@ coordinated placement. Incomplete duration history reduces explicit placement
 width to one and coordinated placement records `missing-unit-timing`.
 
 `--cores` and `--mem-gib` reserve capacity per simultaneous unit. One packed
-claim multiplies those weights by its admitted width. `--disk-gib` covers a
+claim multiplies those weights by its admitted width. Core reservations govern
+admission and placement; they do not impose a runtime CPU ceiling. Units can use
+idle cores beyond their reservations. `--disk-gib` covers a
 lease's checkout, source view and transient output. Independent claims each
 reserve that disk weight. Verified input seeding charges its additional disk
 requirement. For writable trees, include the possible overlapping copies in the lease's disk estimate.
+
+Memory reservations remain the requested or measured admission weights. Runtime
+memory ceilings serve as runaway guards: each lease and unit receives the larger
+of its requested memory and 25% of the host's available memory at admission,
+capped by the memory that admission can grant after other reservations and the
+host's memory reserve. These ceilings do not reserve that extra memory. The lease
+records its admission sample and grant; later memory changes do not raise the
+ceiling. Older controllers without this metadata retain the requested ceiling.
 
 Measured host rows run worker batches with bubblewrap and unprivileged
 namespaces. The runner prefers the non-setuid
 `shared/toolchains/bubblewrap-0.13.1/bin/bwrap` under the registered runner
 root, with a PATH lookup as a fallback. When the systemd user manager delegates
-cgroup v2 controllers, every child scope verifies CPU and memory ceilings and
-disabled swap before executing. Receipts record `limits: cgroup`.
+cgroup v2 controllers, every child scope sets `CPUWeight` to 100 times its
+reserved cores, rounded down and bounded to 1–10000. It verifies the effective
+CPU weight, memory ceiling and disabled swap before executing. CPU weight
+controls proportional sharing under contention. `MemoryMax` and
+`MemorySwapMax=0` enforce the memory budget. Receipts record `limits: cgroup`.
 
-When the cgroup probe fails, the runner can use `limits: soft`. It derives
-CPU affinity from the lease budget and the host's allowed CPU set, with
-reduced scheduling priority. Fractional budgets share whole CPUs. Every
+When the cgroup probe fails, the runner can use `limits: soft`. Every unit uses
+the host's full allowed CPU set with reduced scheduling priority (`nice -n 5`). Every
 250 ms the runner samples the sum of resident memory across the unit's
 process tree. Two continuous seconds above the budget terminate that unit's
 PID namespace. Its receipt records `resourceFailure: memory` and peak
@@ -473,7 +521,17 @@ sampled RSS. These are best-effort limits. Short spikes can go undetected,
 and summed RSS counts shared pages once per process. CPU usage receipts
 include sampled process-tree CPU time.
 
+The outer lease also uses the generous memory ceiling, with a verified systemd
+scope when available and process-tree RSS sampling as a fallback. A sustained
+two-second overage ends the lease. Swap remains disabled in systemd scopes.
+
 Node, Gradle, Make and CMake receive job-count hints in both modes.
+`run-all.mjs` records suite peak RSS in result receipts and its `suite-memory`
+cache. Placement requests twice the sum of the highest measured suite peaks for
+the planned concurrency, independently of core counts. Unknown usage carries a
+minimal one-byte request; host admission still checks available memory,
+reservations and pressure. Devbox, Mini2 and local suite observations are kept
+separately.
 The sealed source view contains checked-out tracked files and symlinks,
 including initialized submodule contents, plus validated overlays. Missing
 paths and empty gitlink directories are omitted. Verified inputs are mounted
@@ -799,10 +857,14 @@ Use the normal local-heavy lane wrapper for a substantial packing probe.
 Checkout resets tracked files to the requested commit and removes only the
 previous overlay's uploaded untracked files. It leaves build outputs,
 `node_modules`, `.gradle`, and other generated files in place. It does not run
-`git clean -fdx`. Unchanged tracked files retain their mtimes. Worktree mode
-creates `git diff --binary HEAD` with LFS clean/process conversion disabled
-for this command and the local
-source scans. A private temporary index invalidates cached LFS file metadata,
+`git clean -fdx`. Unchanged tracked files retain their mtimes. A worktree
+with no staged changes or transferable edits uses the `HEAD` snapshot without
+creating a patch or untracked archive. Snapshots do not scan submodule working
+trees; `--submodules` transfers committed pins only. For tracked edits, Git
+generates a binary patch and allows up to five minutes without patch output
+before reporting a stalled diff. Worktree snapshots disable LFS clean/process
+conversion for change detection, patch generation and local source scans. A
+private temporary index invalidates cached LFS file metadata,
 so Git compares the bytes even when the original index considers them clean.
 It restores each LFS entry's `skip-worktree` and `assume-unchanged` flags.
 Sparse paths therefore remain in the committed tree, and local edits hidden by

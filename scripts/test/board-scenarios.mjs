@@ -11,6 +11,8 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { classifyBoardHealth, collect } from '../board/collect.mjs';
+import { archiveSnapshot } from '../board/history.mjs';
+import { makeRouteFeed } from '../board/route-feed.mjs';
 import { createBoardServer } from '../board/serve.mjs';
 import { makeQuotaSource, makeSources, parseQuota } from '../board/sources.mjs';
 import { QUEUE_NO_WORK_DEADLINE_MIN } from '../lib/pipeline/policy.mjs';
@@ -164,6 +166,48 @@ async function command(bin, args, signal) {
 }
 const putLines = (file, items) => fs.writeFile(file, items.map((row) => JSON.stringify(row)).join('\n') + '\n');
 
+async function checkBoundedFeeds() {
+  const dir = path.join(root, 'bounded');
+  const start = Date.parse('2026-11-23T18:00:00Z');
+  const sample = (minute, state) => {
+    const at = new Date(start + minute * 60_000).toISOString();
+    return { at, version: 1, health: { level: state }, blocks: { quotaHistory: { updatedAt: at, stale: false, data: ['x'.repeat(10_000)] } } };
+  };
+  const limit = 640;
+  const archive = (snapshot, previous) => archiveSnapshot(dir, snapshot, previous, { limit });
+  let mark = await archive(sample(0, 'ok'), null);
+  assert.deepEqual(await archive(sample(1, 'ok'), mark), mark, 'freshness-only changes are deduplicated');
+  mark = await archive(sample(5, 'ok'), mark);
+  assert.equal(mark.at, sample(5, 'ok').at, 'stable health has a periodic checkpoint');
+  for (let i = 6; i < 20; i++) mark = await archive(sample(i, String(i)), mark);
+  const text = await fs.readFile(path.join(dir, '2026-11-23.compact.ndjson'), 'utf8');
+  const saved = text.trim().split('\n').map(line => JSON.parse(line));
+  assert.ok(Buffer.byteLength(text) <= limit);
+  assert.ok(saved.length > 1);
+  assert.equal(saved.at(-1).at, mark.at);
+  assert.ok(saved.every(row => row.blocks.quotaHistory.data === undefined));
+
+  const file = path.join(dir, 'route-log.jsonl');
+  const event = { t: start, kind: 'launch-model', project: 'test', name: 'one', state: 'running' };
+  const decision = { t: start, kind: 'route', project: 'test', name: 'one', why: ['first'] };
+  await putLines(file, [{ padding: 'x'.repeat(1024) }, event, decision]);
+  const feed = makeRouteFeed({ limit: 512 });
+  const read = () => feed(file, start + 1000, AbortSignal.timeout(2000));
+  const cold = await read();
+  assert.equal(cold.events[0].name, 'one');
+  assert.deepEqual(cold.routes[0].why, ['first']);
+  const changed = JSON.stringify({ ...decision, why: ['更新'], t: start + 1 });
+  await fs.appendFile(file, changed.slice(0, -2));
+  assert.deepEqual((await read()).routes, cold.routes, 'in-progress appends are not consumed');
+  await fs.appendFile(file, changed.slice(-2) + '\n');
+  assert.deepEqual((await read()).routes[0].why, ['更新']);
+  const replacement = `${file}.next`;
+  await putLines(replacement, [{ ...event, name: 'new file' }]);
+  await fs.rename(replacement, file);
+  assert.deepEqual((await read()).routes, []);
+  assert.equal((await read()).events[0].name, 'new file');
+}
+
 async function checkLargeQuotaHistory() {
   const fixtureData = path.join(root, 'large-history');
   const directory = path.join(fixtureData, 'history');
@@ -192,13 +236,14 @@ async function checkLargeQuotaHistory() {
   const result = await read(AbortSignal.timeout(10_000));
   const elapsed = performance.now() - started;
   assert.ok(elapsed < 3000, `large quota history took ${Math.round(elapsed)} ms`);
-  assert.deepEqual(result, [...Array.from({ length: 256 }, () => ({ at: boundary.at, items: [item] })),
-    { at: afterMidnight.at, items: afterMidnight.quota.items }]);
+  assert.deepEqual(result, [boundary, afterMidnight].map(({ at, quota }) => ({ at,
+    items: quota.items.map(({ id, label, exhausted }) => ({ id, label, exhausted })) })));
   console.log(`PASS large quota history fixture in ${Math.round(elapsed)} ms`);
 }
 
 let server;
 try {
+  await checkBoundedFeeds();
   await checkLargeQuotaHistory();
   const boardRoot = path.join(root, '.claude/orchestrator', project);
   const briefRoot = path.join(root, 'code/.claude-data/orchestrator', project, 'tasks', old.task);
@@ -359,8 +404,10 @@ try {
     ['legacy', '已经确认', asked.at],
     ['orphan', '', null],
   ]);
-  assert.deepEqual(first.continuation.find(row => row.project === project), {
-    project, readyNotStarted: 1, resultsUnprocessed: 2, waitingUserUncarded: 2, nudgedWithoutProgress: 0, nudged: [],
+  const { actions, ...counts } = first.continuation.find(row => row.project === project);
+  assert.ok(actions.some(row => /start it now/.test(row.action)));
+  assert.deepEqual(counts, {
+    project, readyNotStarted: 1, readyIdleWithCapacity: 0, readyTasks: [{ task: 'ready', readySince: null, readyIdleMs: null, capacityFree: false }], resultsUnprocessed: 2, waitingUserUncarded: 2, nudgedWithoutProgress: 0, nudged: [],
     workerItems: [{ at: aged, label: `oldest — finished (>2h) (account=fixture, thread=-); owner ${itemOwner}` },
       { at: now - 1000, label: `newer — finished (account=fixture, thread=-); owner ${itemOwner}` }],
   });
@@ -445,14 +492,15 @@ try {
     ...sourcePaths, productionReleases: emptyReleaseFile } });
   assert.equal(emptyRelease.releases.production.version, '1.0.0.105');
   assert.equal(emptyRelease.releases.production.fallback, true);
-  const daily = await fs.readFile(path.join(history, '2026-11-23.ndjson'), 'utf8');
+  const daily = await fs.readFile(path.join(history, '2026-11-23.compact.ndjson'), 'utf8');
   const snapshot = await fs.readFile(path.join(data, 'snapshot.json'), 'utf8');
   for (const raw of [daily, snapshot]) {
     for (const hidden of [fakeToken, fakeHost, fakeSerial, 'fd12::1234', 'example.invalid', 'main.local', 'mini2.local', 'iphone15pm', '正文不可见']) assert.ok(!raw.includes(hidden), `unexpected ${hidden}`);
   }
-  assert.ok(daily.endsWith(snapshot));
-  assert.deepEqual(await fs.readdir(history), ['2026-11-21.ndjson', '2026-11-23.ndjson']);
-  assert.match(await fs.readFile(path.join(history, '2026-11-21.ndjson'), 'utf8'), /^\{"at":"2026-11-21T20:01:00.000Z"\}\n$/);
+  assert.ok(daily.length < snapshot.length * daily.trim().split('\n').length);
+  assert.ok(daily.trim().split('\n').every(line => JSON.parse(line).blocks.quotaHistory.data === undefined));
+  assert.deepEqual((await fs.readdir(history)).sort(), ['2026-11-21.ndjson', '2026-11-23.compact.ndjson', '2026-11-23.ndjson']);
+  assert.match(await fs.readFile(path.join(history, '2026-11-21.ndjson'), 'utf8'), /19:59:00/, 'legacy boundary file is not rewritten');
 
   await fs.writeFile(sampleFile, JSON.stringify({ schema: 1, hosts: {
     [fakeHost]: { at: (now - 60_000) / 1000, ok: true, cores: 64, load1: 8, load5: 7.7, load15: 6,
@@ -626,7 +674,7 @@ try {
   const appendedAt = new Date(now + 4 * 60_000).toISOString();
   const legacy = { ...first, at: appendedAt, marker: 'incremental-index', sessionHealth: healthRows };
   delete legacy.health;
-  await fs.appendFile(path.join(history, '2026-11-23.ndjson'), `${JSON.stringify(legacy)}\n`);
+  await fs.appendFile(path.join(history, '2026-11-23.compact.ndjson'), `${JSON.stringify(legacy)}\n`);
   const appended = await request(`/history?at=${encodeURIComponent(appendedAt)}`, { cookie });
   assert.equal(appended.status, 200); assert.equal(JSON.parse(appended.body).marker, 'incremental-index');
   assert.deepEqual(JSON.parse(appended.body).health, first.health);

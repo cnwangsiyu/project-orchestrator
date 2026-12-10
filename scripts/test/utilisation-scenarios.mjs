@@ -15,6 +15,7 @@ import { ttadkBurn, ttadkExpiringUnused, TTADK_EXPIRY_HINT } from '../lib/compan
 import { quotaUtilisation } from '../lib/resource-utilisation.mjs';
 import { collect } from '../resource-sample.mjs';
 import { review, formatReview } from '../resource-review.mjs';
+import { reviewArgs } from './helpers/review-intent.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'utilisation-test-'));
@@ -145,7 +146,7 @@ try {
   const route = (args) => { const r = spawnSync(process.execPath, [path.join(root, 'route.mjs'), ...args, '--json'], { env: fixtureEnv, encoding: 'utf8', timeout: 5000 }); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout); };
   writeCache();
   for (const args of [['analysis', '--background'], ['lookup'], ['review', '--background']]) {
-    const r = route([...args, '--exclude-account', 'trae']); assert.equal(r.pick.account, 'ttadk'); assert.ok(r.why.some(line => /^TTADK quota expiring unused:/.test(line))); assert.ok(r.quota.some(line => /^TTADK quota expiring unused:/.test(line)));
+    const r = route(reviewArgs([...args, '--exclude-account', 'trae'])); assert.equal(r.pick.account, 'ttadk'); assert.ok(r.why.some(line => /^TTADK quota expiring unused:/.test(line))); assert.ok(r.quota.some(line => /^TTADK quota expiring unused:/.test(line)));
   }
   assert.equal(route(['analysis', '--background', '--exclude-account', 'ttadk']).pick.account, 'trae');
   fs.writeFileSync(historyFile, '');

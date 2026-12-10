@@ -52,7 +52,7 @@ export function companyServesInfraRetry(snapshot, { candidate, estimate }) {
     && (account.kind !== 'trae' || estimate.balance?.admission?.allowed === true);
 }
 
-function laneStartEstimate(a, l, now, workMin, requests, capacityReset) {
+function laneStartEstimate(a, l, now, workMin, requests, capacityReset, boundedProbeQueue = false) {
   const queueValue = a.kind === 'trae' ? o => traeQueueValue(o, now) : known;
   const ready = queueValue(l.readyAt), position = queueValue(l.position), drainPerMin = queueValue(l.drainPerMin);
   const state = queueValue(l.queueState);
@@ -91,7 +91,9 @@ function laneStartEstimate(a, l, now, workMin, requests, capacityReset) {
       unknown: ready === null && !directClear && !(position !== null && drainPerMin > 0) && !astraNoLoad, startDelayMin: ready === null ? 0 : Math.max(0, (ready - now) / 60000) });
   // Startup for a new depleted turn is distinct from throughput of running turns.
   const low = (depleted || observedLowQueue || probe) && lowPriorityStart(l, now, probe);
-  if (!capacityReset && low?.stalled) {
+  if (boundedProbeQueue) {
+    raw = {startDelayMin:null,completionMin:null,unknown:true,basis:'unknown'};
+  } else if (!capacityReset && low?.stalled) {
     raw = {startDelayMin:null,completionMin:null,stalled:true,basis:'stalled'};
   } else if (!capacityReset && low && low.minutes !== null) {
     raw = low.basis === 'queue' && low.minutes > 0
@@ -119,7 +121,7 @@ function laneStartEstimate(a, l, now, workMin, requests, capacityReset) {
 
 export const traeAdmissionForLane = (account, lane, now) => laneStartEstimate(account, lane, now, 1, 1, false).admission;
 
-export function estimateCandidate(task, snapshot, candidate, { capacityReset = false } = {}) {
+export function estimateCandidate(task, snapshot, candidate, { capacityReset = false, boundedProbeQueue = false } = {}) {
   const { account: a, lane: l } = candidateParts(snapshot, candidate), now = snapshot.decisionAt;
   // Use the established category/effort median, with its actual provenance.
   // It is a heuristic across models/accounts, not proof of equivalent speed.
@@ -139,7 +141,7 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
     ? Math.max(workMin, workMinutes(task.category, task.tier, laneHistory)) : workMin;
   const headroom = quotaHeadroom(a, l, snapshot, headroomWorkMin);
   const { startDelayMin, completionMin, stalled, unknown, basis, resetAt, admission, queueEstimateMin,
-    load, dq, queued, recentAstraQueue, astraNoLoad, congested, quotaMode } = laneStartEstimate(a, l, now, workMin, requests, capacityReset);
+    load, dq, queued, recentAstraQueue, astraNoLoad, congested, quotaMode } = laneStartEstimate(a, l, now, workMin, requests, capacityReset, boundedProbeQueue);
   const uncertainty = [];
   if (stalled) uncertainty.push(reason('estimate', 'ETA_STALLED', 'Fresh queue telemetry reports zero drain or waiting without progress; no finite start/completion estimate.', [candidate.id]));
   if (unknown) uncertainty.push(reason('estimate', 'ETA_UNKNOWN', 'Optimistic fallback; start delay is unmeasured and queue patience is bounded.', [candidate.id]));
@@ -193,5 +195,5 @@ export function estimateCandidate(task, snapshot, candidate, { capacityReset = f
     workMin, workBasis, requests, sampleIds: rows.length >= ETA.historyMin ? rows.map((r) => r.attemptId) : [], costs, noPrioritySpend, expiryOpportunity,expiryEvidence,
     uncertainty, patienceMin: a.company&&(unknown||basis==='queue'||startDelayMin>0||quotaMode==='low-priority') ? patienceMinutes({ now, nextAvailableAt:nextReset }) : null,
     inputAges: { readyAt: l.readyAt.ageMs, position: l.position.ageMs, drainPerMin: l.drainPerMin.ageMs, progressAt: l.progressAt.ageMs, loadPercent: l.loadPercent.ageMs },
-    balance, headroom, quotaMode, capacityReset, deferUntil: capacityReset ? resetAt : null });
+    balance, headroom, quotaMode, ...(boundedProbeQueue ? { boundedProbeQueue: true } : {}), capacityReset, deferUntil: capacityReset ? resetAt : null });
 }

@@ -1,5 +1,6 @@
 // state: read Claude's and every Codex account's usage, and derive the quota state that quota.mjs prints and route.mjs
 // routes on. All quota policy lives here (POLICY, analyze, leanLines), so both scripts and the docs agree.
+import { isNightMode } from './night-mode.mjs';
 import { readProjectAliases } from './project-aliases.mjs';
 import { accountRegistryPath, configuredPersonalAccounts, readAccountRegistry } from './personal-accounts.mjs';
 import { policyModel } from './pipeline/common.mjs';
@@ -846,7 +847,7 @@ export const analyze = (data) => {
     const spent = personal ? a.allowed === false || !!activePersonalProviderDenial({
       shared: process.env.RULES_SHARED || SHARED, account: a.name, personalAccounts, observation: { ...a, seenAt: a.seenAt ?? data.checkedAt }, now }) : !unconstrained && !!s && (s.used >= P.redeemAt || (a.allowed === false && !(w5 && w5.used >= P.throttle5h)));
     const throttledUntil = !personal && w5 && w5.used >= P.throttle5h && w5.resetsAt && !spent ? w5.resetsAt : null;
-    const cp = cardPlan(s, a.resets, spent, personal);
+    const cp = isNightMode(now) ? null : cardPlan(s, a.resets, spent, personal);
     const deadline = unconstrained ? Infinity : Math.min(s?.left ?? Infinity, cp?.deadlineH ?? Infinity);
     return { a, s, unconstrained, spent, throttledUntil, cp, deadline, known: unconstrained || !!s };
   });
@@ -931,7 +932,7 @@ export const leanLines = (st, data) => {
       out.push('TTADK device: leave the ChatGPT and Claude quota for the user\'s other device (no TTADK there) — spend it only on work TTADK can\'t do; no effort raises or extra reviews just to use quota (route.mjs applies this)');
     }
     else if (T.quotaOut && X.trae?.usable) out.push(`TTADK paused — ${T.reason}: nothing to fix; its work goes to TRAE meanwhile (see below)`);
-    else if (T.quotaOut) out.push(`TTADK paused — ${T.reason}: nothing to fix; ask the user once whether TTADK's work goes on now on personal quota (then --urgent until the reset) or waits for the reset (route.mjs gates it on that OK; high stakes ask too)`);
+    else if (T.quotaOut) out.push(`TTADK paused — ${T.reason}: continue qualified work through the company routing ladder, including TRAE low-priority capacity when needed.`);
     else if (T.companyLoginProblem) out.push(`TTADK unavailable — ${T.reason}: report the tool problem to the rules owner; no user login action`);
     else if (X.trae?.usable) out.push(`TTADK unavailable — ${T.reason}: tell the user now so they can fix it; meanwhile its work goes to TRAE`);
     else out.push(`TTADK unavailable — ${T.reason}: tell the user now so they can fix it; route.mjs asks the user before its work goes to personal quota (--urgent only once the user said go on; high stakes ask too); never hold work without asking`);
@@ -960,7 +961,7 @@ export const leanLines = (st, data) => {
   if (X.rotate) out.push(`${companyDevice ? 'approved ChatGPT-account work' : 'new Codex work'} → rotate across ${X.rotate.map((r) => r.a.name).join(', ')} (each must be spent within ${hours(Math.max(...X.rotate.map((r) => r.deadline)))}); route.mjs alternates per launch`);
   else if (X.pick && multi) out.push(`${companyDevice ? 'approved ChatGPT-account work (images, company capability fallback)' : 'new Codex work'} → account ${who(X.pick)} (week ${X.pick.s?.used ?? '-'}%, quota deadline in ${hours(X.pick.deadline)})${X.pickStale ? ' — from a stale reading' : ''}`);
   if (X.exclusiveWait) out.push('New personal Codex work waits for personal capacity; qualified company lanes remain available through route.mjs.');
-  else if (X.out && (T?.usable||TR?.usable)) out.push('Personal ChatGPT accounts are out; qualified company work continues through route.mjs on TTADK/TRAE; ask for any remaining personal option.');
+  else if (X.out && (companyDevice || T?.usable || TR?.usable)) out.push('Personal ChatGPT accounts are out; qualified company work continues through route.mjs on TTADK/TRAE.');
   else if (X.out && X.throttledOnly) out.push(`codex paused: 5h windows full, free in ${hours(X.nextFree)} — Claude takes it only while it has spare; otherwise request a capacity decision`);
   else if (X.out) out.push(`codex out on every account (next free in ${hours(X.nextFree)}): tell the user; ${C.status === 'over' || C.status === 'unknown'
     ? 'Claude takes only Claude-only work that can\'t wait; ask for a runnable personal option or a recorded capacity decision'

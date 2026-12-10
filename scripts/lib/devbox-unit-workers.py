@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import zlib
 
 
 BWRAP_VERSION = '0.13.1'
@@ -21,23 +20,22 @@ RSS_GRACE_SECONDS = 2
 
 
 # The user manager must actually delegate the controllers, not just accept
-# the scope properties. Verify the effective limits before entering bwrap.
+# the scope properties. Verify the effective weight and memory limits before bwrap.
 CHECK_SCOPE = """
 import os, pathlib, sys
-name, cpu, memory, *command = sys.argv[1:]
+name, weight, memory, *command = sys.argv[1:]
 group = next((line[3:] for line in pathlib.Path('/proc/self/cgroup').read_text().splitlines()
               if line.startswith('0::')), '')
 path = pathlib.Path('/sys/fs/cgroup') / group.lstrip('/')
 try:
     if not group or path.name != name:
         raise ValueError('scope mismatch')
-    quota, period = (path/'cpu.max').read_text().split()
-    if (int(quota)/int(period) > float(cpu)+0.00001
+    if (int((path/'cpu.weight').read_text()) != int(weight)
             or int((path/'memory.max').read_text()) > int(memory)
             or int((path/'memory.swap.max').read_text()) != 0):
         raise ValueError('scope limit mismatch')
 except (OSError, ValueError):
-    sys.exit('devbox workers: scope CPU/memory ceilings could not be verified')
+    sys.exit('devbox workers: scope CPU weight/memory ceilings could not be verified')
 os.execv(command[0], command)
 """
 
@@ -139,11 +137,18 @@ def serial_fallback(data, reason, results=None):
     return run_serial(data, results)
 
 
+def cpu_weight(cpu):
+    # One reserved core has systemd's default weight. Reservations determine
+    # proportional sharing under contention; idle cores remain available.
+    return min(10000, max(1, math.floor(cpu*100)))
+
+
 def scope_command(scope, cpu, memory):
+    weight = cpu_weight(cpu)
     return [shutil.which('systemd-run'), '--user', '--scope', '--quiet', '--unit='+scope,
-            '--property=CPUQuota='+str(math.floor(cpu*10000)/100)+'%',
+            '--property=CPUWeight='+str(weight),
             '--property=MemoryMax='+str(memory), '--property=MemorySwapMax=0',
-            sys.executable, '-c', CHECK_SCOPE, scope, str(cpu), str(memory)]
+            sys.executable, '-c', CHECK_SCOPE, scope, str(weight), str(memory)]
 
 
 def find_bwrap(toolchains):
@@ -175,15 +180,10 @@ def probe(command):
         return False
 
 
-def soft_affinities(allowed, width, cpu, lease_id):
-    # Spread leases across the scheduler's allowed CPUs. A fractional budget
-    # shares whole CPUs, since affinity has no fractional CPU representation.
-    per_unit = max(1, math.floor(cpu))
-    count = min(len(allowed), max(1, math.floor(width*cpu)))
-    offset = zlib.crc32(lease_id.encode()) % len(allowed)
-    reserved = [allowed[(offset+i) % len(allowed)] for i in range(count)]
-    return [','.join(str(reserved[(lane*per_unit+i) % count])
-                     for i in range(min(per_unit, count))) for lane in range(width)]
+def soft_affinities(allowed, width):
+    # Every unit can use the host's entire allowed set. Admission reservations
+    # must not turn into a runtime CPU ceiling in the soft fallback either.
+    return [','.join(map(str, allowed))] * width
 
 
 def worker_capabilities(data):
@@ -204,7 +204,7 @@ def worker_capabilities(data):
     if (not affinity or not taskset or not nice
             or not pathlib.Path('/proc/thread-self/children').is_file()):
         return 'soft-limits-unavailable'
-    data['affinities'] = soft_affinities(affinity, data['workers'], data['cpu'], scope)
+    data['affinities'] = soft_affinities(affinity, data['workers'])
     data['softPrefix'] = [nice, '-n', '5', taskset, '-c']
     if not probe(data['softPrefix'] + [data['affinities'][0]] + command):
         return 'soft-limits-probe-failed'

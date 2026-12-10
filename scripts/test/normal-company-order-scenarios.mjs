@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { reviewArgs } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 // Tonight's company capacity snapshot; fixtures only, no provider or hub calls.
@@ -10,11 +11,11 @@ import { fileURLToPath } from 'node:url';
 import { acquireRoute } from '../lib/route-data.mjs';
 import { parseTaskSpec, createSnapshot, routePure, renderPlan, validatePlan } from '../lib/pipeline/index.mjs';
 import { normalCompanyCanServe } from '../lib/pipeline/company-service.mjs';
-import { queueOptionPlan } from '../lib/queue-decision.mjs';
+import { automaticQueueOption, queueOptionPlan } from '../lib/queue-decision.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'normal-company-order-'));
-const now = Date.parse('2026-12-08T06:15:00Z'), minute = 60000, reset = now + 8 * 3600000;
+const now = Date.parse('2026-12-08T06:59:00Z'), minute = 60000, reset = now + 8 * 3600000;
 const SOL = 'gpt-6.2-sol', OLD = 'gpt-6.1-sol', LEGACY = 'gpt-5.6-sol', ASTRA = 'gpt-6.2-astra', OLD_ASTRA = 'gpt-6-astra';
 const models = [SOL, OLD, LEGACY, ASTRA, OLD_ASTRA];
 const home = path.join(tmp, 'trae'); fs.mkdirSync(home);
@@ -27,14 +28,20 @@ const env = { ...process.env, RULES_SHARED: tmp, ROUTE_NOW: String(now), TRAE_PR
 const usage = (left, limit = 80) => ({ used: limit - left, limit, remaining: left, depleted: left === 0, resetsAt: reset });
 const queue = (minutes, t = now) => ({ t, state: 'queued', position: minutes * 30, drainPerMin: 30 });
 function fixture({ latest = 0, older = 0, legacy = 80, astra = 38, ttadk = false,
-  telemetry = { [SOL]: queue(30), [OLD]: queue(30) }, category = 'implement', flags = [], probe = false, cursor = false, grant = true, personalModels = [SOL] } = {}) {
+  telemetry = { [SOL]: queue(30), [OLD]: queue(30) }, category = 'implement', impact = 'throwaway', flags = [],
+  probe = false, cursor = false, grant = true, personalModels = [SOL], personalExhausted = false } = {}) {
   fs.writeFileSync(fallback, JSON.stringify({ ...policy, enabled: grant }));
   fs.writeFileSync(path.join(home, 'lane-state.json'), JSON.stringify(telemetry));
   const probes = path.join(home, 'low-priority-probes');
   fs.rmSync(probes, { recursive: true, force: true });
   if (probe) {
     fs.mkdirSync(probes);
-    fs.writeFileSync(path.join(probes, `${SOL}.json`), JSON.stringify({ tiny: { attemptedAt: now, sample: { t: now, state: 'started', startMs: 5000, sawQueue: false, resetsAt: reset } } }));
+    for (const model of probe === true ? [SOL] : [SOL, OLD]) {
+      const sample = probe === true ? { state: 'started', startMs: 5000, sawQueue: false }
+        : { state: 'queued', position: 120, drainPerMin: probe === 'flat' ? 0 : null };
+      const t = probe === 'stale' ? now - 11 * minute : now;
+      fs.writeFileSync(path.join(probes, `${model}.json`), JSON.stringify({ tiny: { attemptedAt: t, sample: { ...sample, t, resetsAt: reset } } }));
+    }
   }
   fs.writeFileSync(env.QUOTA_CACHE, JSON.stringify({ checkedAt: now, claude: [], codexAccounts: [
     { name: 'trae', kind: 'trae', home, healthy: true, live: true, models, windows: [],
@@ -45,10 +52,12 @@ function fixture({ latest = 0, older = 0, legacy = 80, astra = 38, ttadk = false
     { name: 'main', kind: 'chatgpt', home: path.join(tmp, 'main'), healthy: true, live: true,
       models: personalModels, windows: [], usage: { used: 10, limit: 100, resetsAt: reset } },
   ] }));
-  const parsed = parseTaskSpec([category, '--impact', 'throwaway', '--dry', ...flags], { taskId: 'fixture', requestId: 'fixture' });
+  const parsed = parseTaskSpec(reviewArgs([category, '--impact', impact, '--dry', ...flags]), { taskId: 'fixture', requestId: 'fixture' });
   const context = acquireRoute(parsed, { root, now, env });
   const snapshot = createSnapshot({ ...context.snapshot,
-    accounts: [...context.snapshot.accounts, ...(cursor ? [{ id: 'cursor', kind: 'cursor', catalog: [SOL], auth: true, transport: true, health: true, capabilities: {search:true,'git-write':false} }] : [])],
+    accounts: [...context.snapshot.accounts.map(a => ttadk === 'quota' && a.id === 'ttadk' ? { ...a, providerDenied: true, denialResetAt: reset } :
+      !personalExhausted || a.id !== 'main' ? a : { ...a, providerDenied: true,
+      budget: { ...a.budget, value: { ...a.budget.value, redemption: { cardId: 'fixture-card' } } } }), ...(cursor ? [{ id: 'cursor', kind: 'cursor', catalog: [SOL], auth: true, transport: true, health: true, capabilities: {search:true,'git-write':false} }] : [])],
     lanes: [...context.snapshot.lanes, ...(cursor ? [{ id: `cursor:${SOL}:cli`, accountId: 'cursor', modelId: SOL, harness: 'cursor-cli', efforts:['low','medium','high','xhigh','max'], mode:'standard', selectable:true, readyAt:now, capabilities:{search:true,'git-write':false} }] : [])], etaHistory: models.flatMap(modelId => Array.from({ length: 3 }, (_, i) => ({
     attemptId: `${modelId}-${i}`, category, effort: 'high', minutes: 44, accountId: 'trae', modelId, attributed: true,
   }))) });
@@ -74,6 +83,47 @@ try {
   assert.ok(!tonight.view.why.some(s => /using the company downgrade order/.test(s)));
   assert.equal(tonight.view.why.filter(s => s.startsWith(`trae/${LEGACY} priority quota:`)).length, 1);
   assert.ok(tonight.plan.rejected.some(r => r.reason?.code === 'NORMAL_ASTRA_SOL_SERVING'));
+  const retry = ['--failures', '1', '--failure-kind', 'infra', '--actual', `codex:${SOL}:xhigh@ttadk`, '--exclude-account', 'ttadk'];
+  const incident = { impact: 'service', ttadk: 'exhausted', telemetry: {}, probe: 'queued', astra: 0, flags: retry };
+  for (const [id, category] of [['W1453', 'build-run'], ['W1454', 'implement']]) {
+    const routed = pick(`${id} TTADK daily-quota retry reaches 5.6-Sol`, { ...incident, category, legacy: 33 }, LEGACY);
+    assert.equal(routed.task.tier, 'normal');
+    assert.equal(routed.view.redeemFirst, null);
+    assert.equal(routed.plan.primary.candidate.effort,
+      fixture({ ...incident, category, legacy: 33, flags: ['--exclude-account', 'ttadk'] }).plan.primary.candidate.effort,
+      'infra recovery uses the same effort floor as a fresh route');
+  }
+  pick('infra recovery can use serving 6.1-Sol ahead of 5.6-Sol', { ...incident, older: 8 }, OLD);
+  const queuedRetry = pick('unmeasured depleted probe gets a bounded launch before standing personal quota',
+    { ...incident, legacy: 0 }, SOL);
+  assert.equal(queuedRetry.view.queueMode, 'automatic');
+  assert.equal(queuedRetry.plan.primary.estimate.startDelayMin, null);
+  assert.equal(queuedRetry.plan.primary.estimate.stalled, false);
+  assert.match(queuedRetry.view.queueAlt, /--exclude-lane.*trae:gpt-6\.2-sol/);
+  assert.match(queuedRetry.view.queueAlt, /--exclude-account.*ttadk/);
+  const source = { owner: 'fixture-owner', account: 'trae', model: SOL, effort: queuedRetry.plan.primary.candidate.effort,
+    thread: 'fixture', turn: 'turn', runId: 'run' };
+  const successor = queuedRetry.plan.trace.candidates.find(r => r.candidate.accountId === 'trae'
+    && r.candidate.modelId === OLD && r.candidate.effort === source.effort);
+  const queued = { state: 'queued', since: now - 20 * minute, workStarted: false };
+  const queueContext = { ...queuedRetry, root, now, depth: 0 };
+  const switched = queueOptionPlan(queueContext, source, queued, successor.candidate.id, 'deadline', null, true);
+  assert.equal(switched.blocked, false);
+  assert.ok(validatePlan(switched.plan, queuedRetry.snapshot).ok);
+  assert.equal(automaticQueueOption(source, queued, {}, queueContext, 'deadline', queuedRetry.snapshot.personalFallback), null, 'an unmeasured queue does not beat an unmeasured queue');
+  assert.equal(automaticQueueOption(source, queued, {}, { ...queueContext, depth: 2 }, 'deadline', queuedRetry.snapshot.personalFallback), null);
+  for (const probe of ['flat', 'stale']) {
+    const unqualified = fixture({ ...incident, legacy: 0, probe, telemetry: { [SOL]: queue(30), [OLD]: queue(30) } });
+    assert.ok(!unqualified.plan.primary?.estimate.boundedProbeQueue, `${probe} probe is not fresh unmeasured queue evidence`);
+  }
+  const hardRetry = fixture({ ...incident, category: 'implement-hard' });
+  assert.ok(hardRetry.plan.rejected.some(p => p.reason.code === 'RETRY_BELOW_ACTUAL_FLOOR'
+    && hardRetry.plan.trace.candidates.some(r => r.candidate.id === p.candidateId && r.candidate.modelId === OLD)));
+  const mixed = routePure({ ...queuedRetry.task, previousAttempts: [...queuedRetry.task.previousAttempts,
+    { ...queuedRetry.task.previousAttempts[0], id: 'prior-quality', failureKind: 'quality', qualityFailure: true }] }, queuedRetry.snapshot);
+  assert.ok(mixed.trace.candidates.filter(r => r.candidate.accountId === 'trae' && r.candidate.modelId === LEGACY)
+    .every(r => r.predicates.some(p => p.reason?.code === 'RETRY_BELOW_ACTUAL_FLOOR')));
+  console.log('PASS incident replays, bounded queue handoff and preserved quality floors');
   pick('5.6-Sol with positive quota retains priority over 6.2-Astra', { legacy: 1 }, LEGACY);
   pick('exhausted 5.6-Sol uses priority 6.2-Astra', { legacy: 0 }, ASTRA);
   const personal = pick('both fallback priority buckets empty and long Sol queue uses standing personal fallback', { legacy: 0, astra: 0 }, SOL, 'main');
@@ -194,6 +244,62 @@ try {
   assert.equal(routePure(blocked.task, restricted).kind, 'blocked', 'model restriction is not a queue fallback');
   const noLogin = createSnapshot({ ...blocked.snapshot, accounts:blocked.snapshot.accounts.map(a => a.id === 'trae' ? {...a,auth:false} : a) });
   assert.equal(routePure(blocked.task, noLogin).kind, 'blocked', 'a denied login cannot launch a queue');
+  const fallback = fixture({ ...incident, grant: false, legacy: 0 });
+  const personalAccount = fallback.snapshot.accounts.find(a => a.id === 'main');
+  const personalLane = fallback.snapshot.lanes.find(l => l.accountId === 'main' && l.modelId === SOL);
+  for (const extra of ['max-effort', 'reset-redemption']) {
+    const snap = createSnapshot({ ...fallback.snapshot, personalAccounts: ['main', 'b'],
+      health: models.map(modelId => ({ accountId: 'trae', modelId, restricted: true, generation: 'fixture' })),
+      accounts: [...fallback.snapshot.accounts.map(a => a.id === 'main' && extra === 'reset-redemption' ? {
+        ...a, providerDenied: true, budget: { ...a.budget, value: { ...a.budget.value, redemption: { cardId: 'fixture-card' } } },
+      } : a), { ...personalAccount, id: 'b' }],
+      lanes: [...fallback.snapshot.lanes.map(l => l.id === personalLane.id && extra === 'max-effort'
+        ? { ...l, efforts: ['max'] } : l), { ...personalLane, id: 'b-sol', accountId: 'b' }],
+    });
+    const plan = routePure(fallback.task, snap);
+    const view = renderPlan(plan, { ...fallback, snapshot: snap });
+    assert.equal(plan.primaryProposal?.candidate.accountId, 'b', extra);
+    assert.ok(plan.rejected.some(p => (p.gates ?? [p.gate]).some(g => g?.kind === extra)), extra);
+    assert.deepEqual(plan.gates.map(g => g.kind), ['personal-quota'], extra);
+    assert.equal(view.redeemFirst, null);
+    const tried = view.tellUser.find(line => line.startsWith('Company lanes considered:'));
+    assert.match(tried, /trae\/gpt-6\.2-sol:.*Restriction/);
+    assert.match(tried, /ttadk\/gpt-6\.1-sol:.*exclusion/);
+  }
+  const ready = { t: now, state: 'ready', position: 0, lowStart: { t: now, minutes: 0 } };
+  const exhausted = { latest: 0, older: 0, legacy: 0, astra: 0, ttadk: 'quota', personalExhausted: true };
+  for (const category of ['implement', 'build-run', 'implement-hard']) {
+    const result = pick(`all priority and personal quota exhausted (${category})`, { ...exhausted, category,
+      telemetry: { [SOL]: queue(15), [OLD]: ready, [LEGACY]: queue(3) } }, OLD);
+    assert.equal(result.view.redeemFirst, null);
+    assert.equal(result.view.queueMode, 'automatic');
+    if (category === 'implement-hard') assert.equal(result.view.pick.effort, 'xhigh');
+  }
+  pick('depleted 5.6-Sol wins on the shortest measured queue', { ...exhausted,
+    telemetry: { [SOL]: queue(50), [OLD]: queue(40), [LEGACY]: queue(32) } }, LEGACY);
+  const onlyObservedStall = pick('depleted queues retain company dispatch even without measured start', { ...exhausted,
+    flags: ['--exclude-model', `${OLD},${LEGACY},${ASTRA},${OLD_ASTRA}`], telemetry: { [SOL]: { ...queue(5), drainPerMin: 0 } } }, SOL);
+  assert.equal(onlyObservedStall.view.redeemFirst, null);
+
+  const moving = fixture({ ...exhausted, telemetry: { [SOL]: queue(30), [OLD]: ready, [LEGACY]: queue(5) } });
+  const live = { state: 'queued', since: now - 20 * minute, workStarted: false, position: 300, drainPerMin: 30, drainMeasuredMinutes: 5 };
+  const liveSource = { ...source, effort: moving.plan.primary.candidate.effort };
+  const liveContext = { ...moving, root, now, depth: 0 };
+  const auto = q => automaticQueueOption(liveSource, q, {}, liveContext, 'deadline', moving.snapshot.personalFallback);
+  assert.equal(auto({ ...live, since: now - 20 * minute + 1 }), null);
+  assert.equal(auto(live)?.model, OLD);
+  assert.equal(auto({ ...live, position: undefined })?.model, OLD, 'recent ready evidence beats an unmeasured wait after the deadline');
+  const slower = fixture({ ...exhausted, telemetry: { [SOL]: queue(30), [OLD]: queue(10), [LEGACY]: queue(12) } });
+  assert.equal(automaticQueueOption(liveSource, live, {}, { ...slower, root, now, depth: 0 }, 'deadline', slower.snapshot.personalFallback), null);
+
+  const dayOnly = createSnapshot({ ...moving.snapshot, health: models.map(modelId => ({ accountId: 'trae', modelId, restricted: true, generation: 'fixture' })) });
+  const dayPlan = routePure(moving.task, dayOnly);
+  assert.equal(dayPlan.primaryProposal?.candidate.accountId, 'main');
+  assert.deepEqual(dayPlan.gates.map(g => g.kind), ['reset-redemption']);
+  const nightOnly = createSnapshot({ ...dayOnly, decisionAt: Date.parse('2026-12-08T07:00:00Z') });
+  const nightPlan = routePure(moving.task, nightOnly);
+  assert.ok(!nightPlan.rejected.some(p => p.gate?.kind === 'reset-redemption'));
+  assert.equal(renderPlan(nightPlan, { ...moving, snapshot: nightOnly }).redeemFirst, null);
   console.log('PASS queue-switch qualification shares service predicates and treats eligible 5.6-Sol as NORMAL');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

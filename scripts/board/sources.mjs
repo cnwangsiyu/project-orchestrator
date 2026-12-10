@@ -14,11 +14,12 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { defaultBoardData, readCardLog, summarizeCards } from './card-log.mjs';
 import { activeModelCooldowns, MODEL_NOT_FOUND } from '../lib/model-availability.mjs';
+import { makeRouteFeed } from './route-feed.mjs';
 import { readQuotaSnapshots } from './quota-history.mjs';
 import { companyLoginBanner } from '../lib/company-login.mjs';
 import { iso, ndjson } from './read-data.mjs';
 import { pendingNightItems } from '../lib/night-queue.mjs';
-import { readContinuation, continuationCounts } from '../lib/continuation.mjs';
+import { readContinuation, continuationCounts, continuationActions } from '../lib/continuation.mjs';
 import { readWorkerItems, workerItemLine } from '../lib/worker-disposition.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
 
@@ -357,25 +358,38 @@ async function releaseState(vakRoot, nightlyRoot, productionFile, signal, now) {
 async function quotaHistory(data, signal, now) {
   const root = path.join(data, 'history');
   const cutoff = now - 12 * 3600_000;
-  const firstFile = new Date(cutoff).toISOString().slice(0, 10) + '.ndjson';
-  let entries;
-  try { entries = await fs.readdir(root, { withFileTypes: true }); }
-  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-  const rows = [];
-  // The collector partitions history by the UTC day of snapshot.at.
-  const days = entries.filter((row) => row.isFile() && row.name >= firstFile && /^\d{4}-\d{2}-\d{2}\.ndjson$/.test(row.name));
-  for (const entry of days.sort((a, b) => a.name.localeCompare(b.name))) {
-    await readQuotaSnapshots(path.join(root, entry.name), signal, (snapshot) => {
-      const at = iso(snapshot?.at);
-      if (!at || Date.parse(at) < cutoff || !Array.isArray(snapshot.quota?.items)) return;
-      rows.push({ at, items: snapshot.quota.items.map((row) => ({ id: string(row.id), label: string(row.label),
-        exhausted: row.exhausted === true, resetsAt: iso(row.resetsAt), percent: number(row.percent) })) });
+  const days = [...new Set([new Date(cutoff).toISOString().slice(0, 10), new Date(now).toISOString().slice(0, 10)])];
+  const samples = [];
+  const add = snapshot => {
+    const at = iso(snapshot?.at);
+    if (!at || Date.parse(at) > now || !Array.isArray(snapshot.quota?.items) || snapshot.blocks?.quota?.stale) return;
+    const items = snapshot.quota.items.filter(row => typeof row?.id === 'string').map((row) => ({
+      id: row.id, label: string(row.label), exhausted: row.exhausted === true,
+    })).sort((a, b) => a.id.localeCompare(b.id));
+    if (items.length) samples.push({ at, items });
+  };
+  for (const day of days) await readQuotaSnapshots(path.join(root, `${day}.compact.ndjson`), signal, add);
+  const first = samples[0]?.at;
+  // Only bridge the upgrade while the compact log has not covered the window.
+  // Each legacy partition is a bounded tail read, never a full-day replay.
+  if (!first || Date.parse(first) > cutoff) {
+    for (const day of days) await readQuotaSnapshots(path.join(root, `${day}.ndjson`), signal, snapshot => {
+      if (!first || String(snapshot?.at) < first) add(snapshot);
     });
   }
-  return rows.slice(-1500);
+  const changes = [];
+  let signature;
+  for (const sample of samples.sort((a, b) => a.at.localeCompare(b.at))) {
+    const next = JSON.stringify(sample.items);
+    if (next === signature) continue;
+    signature = next;
+    if (Date.parse(sample.at) < cutoff) changes.length = 0; // Retain one baseline before the window.
+    changes.push(sample);
+  }
+  return changes.slice(-1500);
 }
 
-async function activityState(shared, rulesFile, signal, now) {
+async function activityState(shared, rulesFile, signal, now, readRoutes) {
   const { resolve } = readProjectAliases(shared);
   const personal = personalFor(shared);
   const laneLabel = id => id === 'ttadk' || id === 'trae' ? id.toUpperCase() : personal.includes(id) ? `个人 ${id}` : string(id) || '其他通道';
@@ -397,15 +411,15 @@ async function activityState(shared, rulesFile, signal, now) {
     }
   }, { optional: true });
   const route = new Map();
-  await ndjson(path.join(shared, 'route-log.jsonl'), signal, (row) => {
+  for (const row of (await readRoutes()).events) {
     const at = iso(row.t);
-    if (!at || Date.parse(at) < cutoff) return;
+    if (!at || Date.parse(at) < cutoff) continue;
     if (row.kind === MODEL_NOT_FOUND) {
       events.push({ at, project: resolve(string(row.project)) || 'general',
         text: `${laneLabel(row.account)} / ${string(row.model)}：供应商不支持此模型，已暂停路由`, tone: 'warn' });
-      return;
+      continue;
     }
-    if (row.kind !== 'launch-model' || !row.project || !row.name) return;
+    if (row.kind !== 'launch-model' || !row.project || !row.name) continue;
     const id = `${resolve(row.project)}\0${row.name}`;
     const before = route.get(id);
     if (row.state === 'running' && before?.account && before.account !== row.account && before.state !== 'completed') {
@@ -413,7 +427,7 @@ async function activityState(shared, rulesFile, signal, now) {
       if (!rerouted.has(id)) events.push({ at, project: resolve(string(row.project)), text: `${string(row.name)} 已改派到 ${lane}`, tone: 'warn' });
     }
     if (row.actualStatus === 'KNOWN' || row.state !== 'running') route.set(id, { account: string(row.account), state: string(row.state) });
-  }, { optional: true });
+  }
   try {
     const [text, stat] = await Promise.all([fs.readFile(rulesFile, { encoding: 'utf8', signal }), fs.stat(rulesFile)]);
     const version = /^version:\s*(\S+)/m.exec(text)?.[1];
@@ -423,7 +437,7 @@ async function activityState(shared, rulesFile, signal, now) {
 }
 
 export function makeSources({ data, shared = sharedDirectory(), home = os.homedir(), command = run, labels, now,
-  sampleFile = path.join(shared, 'host-samples/latest.json'), sourcePaths = {}, quotaSource = makeQuotaSource({ shared, command }) }) {
+  sampleFile = path.join(shared, 'host-samples/latest.json'), sourcePaths = {}, quotaSource = makeQuotaSource({ shared, command }), routeFeed = makeRouteFeed() }) {
   const aliases = readProjectAliases(shared);
   const idsForTabs = [...new Set(Object.keys(projects).map(aliases.resolve))];
   const projectRow = row => row.project ? { ...row, project: aliases.resolve(row.project) } : row;
@@ -432,7 +446,8 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
   const quota = (signal, ...args) => command(process.execPath, [quotaScript, ...args], signal).then(JSON.parse);
   // Share these subprocesses across sources; each consumer still has its own
   // stale block and the subprocess itself has a ten-second deadline.
-  let registry, status;
+  let registry, status, routes;
+  const readRoutes = () => routes ??= routeFeed(path.join(shared, 'route-log.jsonl'), now, AbortSignal.timeout(9000));
   const getRegistry = () => registry ??= res(AbortSignal.timeout(10_000), 'devbox-registry').then(JSON.parse).then((v) => rows(v, '资源目录'));
   const names = async () => ({ local: labels.local, mini2: labels['mini2-exec-1'], remote: hostAliases(await getRegistry(), labels) });
   const getStatus = () => status ??= (async () => {
@@ -465,7 +480,8 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
           if (!items.length) await fs.access(file);
           cardLog ??= readCardLog(data, now, signal);
           const snapshot = await readContinuation(project, { shared, now, file, signal, cardLog, workerItems: items });
-          return { project, ...continuationCounts(snapshot), ...results };
+          const actions = continuationActions(snapshot.issues);
+          return { project, ...continuationCounts(snapshot), ...(actions.length && { actions }), ...results };
         } catch (error) {
           return error.code === 'ENOENT' && !idsForTabs.includes(project) && !items.length ? null
             : { project, unavailable: true, ...results };
@@ -600,19 +616,20 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
     },
     routes: async (signal, workers) => {
       const latest = new Map(), wanted = new Set(workers.map((w) => w.routeRef));
-      await ndjson(path.join(shared, 'route-log.jsonl'), signal, (row) => {
-        if ((!row.kind || row.kind === 'route') && row.name && Array.isArray(row.why)) {
-          const id = nameKey(row, aliases);
-          if (wanted.has(id) && (!latest.has(id) || row.t >= latest.get(id).t)) latest.set(id, { text: row.why.filter((v) => typeof v === 'string').join('；'), t: row.t });
-        }
-      });
+      const feed = await readRoutes();
+      signal.throwIfAborted();
+      if (!feed.present) throw Object.assign(Error('routing log not found'), { code: 'ENOENT' });
+      for (const row of feed.routes) {
+        const id = nameKey(row, aliases);
+        if (wanted.has(id) && (!latest.has(id) || row.t >= latest.get(id).t)) latest.set(id, { text: row.why.join('；'), t: row.t });
+      }
       return Object.fromEntries([...latest].map(([k, v]) => [k, v.text]));
     },
     releases: (signal) => releaseState(sourcePaths.vakRoot ?? path.join(home, 'code/.claude-data/orchestrator/video-agent'),
       sourcePaths.nightlyRoot ?? path.join(shared, 'nightly'), sourcePaths.productionReleases ?? projectSettings['video-agent'].productionReleases,
       signal, now),
     activity: (signal) => activityState(shared,
-      sourcePaths.rulesFile ?? fileURLToPath(new URL('../../references/global-rules.md', import.meta.url)), signal, now),
+      sourcePaths.rulesFile ?? fileURLToPath(new URL('../../references/global-rules.md', import.meta.url)), signal, now, readRoutes),
     quotaHistory: (signal) => quotaHistory(data, signal, now),
   };
   for (const pool of pools) sources[`pool:${pool}`] = async (signal) => {

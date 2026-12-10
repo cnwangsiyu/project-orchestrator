@@ -1,6 +1,6 @@
 const phases = ['slotWaitAdmission', 'sourceTransferIn', 'inputPreparation', 'remoteCommand', 'artifactCollection', 'transferOut', 'cleanup'];
 
-export function attemptTiming(now = () => performance.now()) {
+export function attemptTiming(now = () => performance.now(), onPhase = () => {}) {
   const start = now(), data = { seconds: Object.fromEntries(phases.map(phase => [phase, 0])), substeps: {}, inputs: {}, bytesIn: 0, bytesOut: 0 };
   let phase = 'slotWaitAdmission', since = start, finished = false;
   const input = name => data.inputs[name] ||= { verifySec: 0, seedSec: 0, rebuildSec: 0 };
@@ -18,7 +18,7 @@ export function attemptTiming(now = () => performance.now()) {
     phase(next) {
       if (finished) return;
       if (!phases.includes(next)) throw Error('unknown attempt phase');
-      const time = now(); data.seconds[phase] += Math.max(0, time - since) / 1000; since = time; phase = next;
+      const time = now(); data.seconds[phase] += Math.max(0, time - since) / 1000; since = time; phase = next; onPhase(next);
     },
     addInput(name, kind, seconds) {
       if (!['verifySec', 'seedSec', 'rebuildSec'].includes(kind) || !Number.isFinite(seconds) || seconds < 0) return;

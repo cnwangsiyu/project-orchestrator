@@ -60,7 +60,10 @@ withDeviceFixture(({
   const namedLookalike = launchFocus('mCurrentFocus=Window{a01 u0 com.example.foreign/.GrantPermissionsActivity}', '');
   assert.equal(namedLookalike.focus.mCurrentFocus.dialog, undefined);
   const dispatchBefore = calls().length;
+  // Reproduce mock-tool startup taking longer than the production I/O budget.
+  update({ foregroundReadDelayMs: 2700 });
   assert.equal(pass('launch', 's21', ...app).foreground, true);
+  update({ foregroundReadDelayMs: 0 });
   const dispatch = calls().slice(dispatchBefore);
   const resolverIndex = dispatch.findIndex(row => row.args[3]?.includes("'resolve-activity'"));
   assert.ok(resolverIndex >= 0 && resolverIndex < dispatch.findIndex(isAndroidStart));
@@ -256,4 +259,4 @@ withDeviceFixture(({
   assert.deepEqual(pass('terminate', 's21', ...app).pids, []);
 
   console.log('device-kit android-launch scenarios passed');
-});
+}, { foregroundClock: true, toolTimeoutMs: 10000 });

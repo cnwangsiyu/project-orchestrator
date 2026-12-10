@@ -87,8 +87,9 @@ Subscribe to Claude idle notifications with `SendMessage(to=<worker>, message=""
 renew while the task stays open. For Codex/TRAE, reconcile worker events after an
 orchestrator restart. Detached followers remain attached. Reattach a start/turn/wait follower
 only when the prior follower is gone and the hub evidence calls for it. An armed owner-scoped
-`codex-worker watch` covers detached workers and pending asks/risk notes; re-arm after wakes and handle
-finished workers first. Info/progress notes do not wake, risk/scope/ask do; default debounce is 45 s.
+`codex-worker watch` continuously streams detached-worker events and pending asks/risk notes. Handle
+finished workers first; the same watcher stays armed after each batch. `--once` exits after one wake
+for callers that need the prior behavior. Stop the tracked watcher when the owner ends. Info/progress notes do not wake, risk/scope/ask do; default debounce is 45 s.
 Use [worker inbox](worker-inbox.md) for identity, `mine`, reply and durable recovery.
 
 A report opens with `DONE` or `BLOCKED`, then `## Summary` (at most 20 lines); `report-summary.mjs <task dir>` prints <=3 KB. Delegate
@@ -241,3 +242,26 @@ Codex hub workers and one-shot exec use the same client policy in `scripts/lib/w
 | TTADK | 1,048,576: Gemini-4-Neon/Hydrogen; 1,000,000: GPT-6.2-Sol, GPT-6.1-Sol, GPT-5.6-Terra, DeepSeek-V4.1-Flash/V4-Pro-0813/V4-Flash-0731, GLM-5.3/Flash, Kimi-K3; 872,000: other listed GPT-6.x/GPT-5.6 models; 272,000: GPT-5.4/5.5; 262,144: Kimi-K2.5. | Codex app-server `thread/compact/start`; ceiling comes from TTADK's Codex catalog. |
 | Personal (`main`, `b`, `c`) | 872,000 for listed GPT models (account `c` catalog lists GPT-6-Luna and GPT-5.6-Luna only). | Codex app-server `thread/compact/start`; ceiling comes from the personal Codex catalogs. |
 | Cursor | Provider-managed. The registered CLI lists exact model variants (including marked 1M variants); it does not expose a verified per-model auto-compaction threshold. | No supported explicit compaction operation found in the registered non-interactive CLI. Do not send `/compact` as a plain user prompt. |
+
+## Automatic lifecycle continuation
+
+A confirmed terminal TTADK quota denial or oversized-thread rejection starts a fresh successor
+through the saved route, preserving the task directory, worktree, actual floor and exclusions.
+The failed quota account is excluded. Initial `start` turns as well as resumed `turn` and
+reattached `wait` turns can hand off oversized work. The owner receives the reroute event and
+can find the successor in `codex-worker mine`. An automatic handoff brief in the task directory
+carries bounded, masked report/output context, recent notes and Git status/diff statistics.
+The successor must inspect the original brief and current workspace before repeating side effects.
+
+There are at most two automatic reroute hops. Unconfirmed source state, held resources,
+signing, background work and route approval/deferral gates retain their existing stop behavior.
+Use `--no-auto-handoff` for manual oversized-thread handoffs or `--no-auto-continue` to disable
+terminal automatic continuation for irreversible work.
+
+When another process owns the same task/role dispatch, a new launcher queues in FIFO order
+before hub setup. It prints its position and an ETA relative to predecessor exit; the exact
+completion time is unknown. It acquires automatically within one second after the predecessor
+and delegated followers release or exit. Waiting owns no task, device or compute lease.
+Cancellation removes its queue entry; exited waiters are pruned by process identity. Unrelated
+tasks and reviewer roles remain independently dispatchable. An invalid inherited cutover
+receipt fails immediately rather than waiting on its own controller.

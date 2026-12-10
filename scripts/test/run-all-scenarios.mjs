@@ -10,10 +10,22 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { suiteTarget } from '../lib/suite-placement.mjs';
 import { selectChangedSuites } from '../lib/suite-selection.mjs';
+import { saveSuiteMemory, suiteMemoryGiB, suiteMemory } from '../lib/suite-memory.mjs';
 
 const root = path.dirname(path.dirname(path.dirname(fileURLToPath(import.meta.url))));
 const runner = path.join(root, 'scripts/test/run-all.mjs');
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'run-all-scenarios-'));
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'run-all-scenarios-')));
+const memoryDir = path.join(tmp, 'measured-memory');
+assert.equal(suiteMemoryGiB(memoryDir, 'devbox', ['unknown']), '0.000000001');
+assert.equal(suiteMemoryGiB(memoryDir, 'mini2', ['unknown']), '0.250000000');
+saveSuiteMemory(memoryDir, 'mini2', [{ file: 'native', peakRssBytes: 2**28 }]);
+assert.equal(suiteMemoryGiB(memoryDir, 'mini2', ['native']), '0.500000000');
+assert.equal(suiteMemoryGiB(memoryDir, 'mini2', ['native'], 6), '0.500000000', 'native sizing follows observed RSS rather than a per-core floor');
+saveSuiteMemory(memoryDir, 'devbox', [{ file: 'first', peakRssBytes: 2**28 }, { file: 'second', peakRssBytes: 2**29 }]);
+assert.equal(suiteMemoryGiB(memoryDir, 'devbox', ['first', 'second'], 1), '1.000000000');
+assert.equal(suiteMemoryGiB(memoryDir, 'devbox', ['first', 'second'], 2), '1.500000000');
+saveSuiteMemory(memoryDir, 'devbox', [{ file: 'second', peakRssBytes: 1 }]);
+assert.equal(suiteMemory(memoryDir, 'devbox', 'second'), 2**29);
 const fake = path.join(tmp, 'res');
 const fakeDevbox = path.join(tmp, 'devbox-run.mjs');
 const fakeMini2 = path.join(tmp, 'mini2-run.mjs');
@@ -23,7 +35,7 @@ const devboxCalls = path.join(tmp, 'devbox-calls.jsonl');
 fs.writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"\ncase "$1" in\n  status) if [ -n "$FAKE_MINI2_STATUS" ]; then printf '%s\\n' "$FAKE_MINI2_STATUS"; else printf '{"held":0,"pending":0,"queued":0,"reason":"open"}\\n'; fi ;;\n  pool-capacity) printf '{"fixture":{"claims":0,"gate":"%s"}}\\n' "\${FAKE_RES_GATE:-headroom}" ;;\n  wait-lane)\n    if [ "\${FAKE_RES_BUSY:-0}" = 1 ]; then\n      printf 'res local: local admission busy: load (idle_cores=1 requested_cores=1 margin_cores=1 holders=[])\\n' >&2; exit 2\n    fi\n    printf 'lane=fixture-lane\\n' ;;\n  return) printf 'returned fixture-lane\\n' ;;\nesac\n`, { mode: 0o700 });
 fs.writeFileSync(fakeDevbox, `
 import fs from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 const at = process.argv.indexOf('--');
 fs.appendFileSync(${JSON.stringify(devboxCalls)}, JSON.stringify(process.argv.slice(2)) + '\\n');
 if (process.env.FAKE_SHARD_EMPTY) {
@@ -58,18 +70,21 @@ if (process.env.FAKE_SHARD_EMPTY) {
 } else {
   const flag = name => process.argv[process.argv.indexOf(name) + 1];
   const count = Number(flag('--shards')), out = flag('--out');
-  const summary = { shards: [] };
   if (count > 1) fs.mkdirSync(out);
-  for (let shard = 1; shard <= count; shard++) {
+  const env = { ...process.env };
+  if (env.FAKE_SCHEDULER_PRELOAD) env.NODE_OPTIONS = '--import=' + env.FAKE_SCHEDULER_PRELOAD;
+  const shards = await Promise.all(Array.from({ length: count }, (_, index) => new Promise(resolve => {
+    const shard = index + 1;
     const command = process.argv[at + 1].replaceAll('{shard}', String(shard));
-    const run = spawnSync('/bin/bash', ['-c', command], { encoding: 'utf8' });
-    if (count > 1) fs.writeFileSync(out + '/shard-' + shard + '.log', run.stdout || '');
-    process.stdout.write(run.stdout || '');
-    process.stderr.write(run.stderr || '');
-    process.exitCode ||= run.status;
-    summary.shards.push({ shard, exit: run.status });
-  }
-  if (count > 1) fs.writeFileSync(out + '/summary.json', JSON.stringify(summary));
+    execFile('/bin/bash', ['-c', command], { env }, (error, stdout, stderr) => {
+      if (count > 1) fs.writeFileSync(out + '/shard-' + shard + '.log', stdout);
+      process.stdout.write(stdout);
+      process.stderr.write(stderr);
+      resolve({ shard, exit: error ? error.code || 1 : 0 });
+    });
+  })));
+  process.exitCode = shards.find(row => row.exit)?.exit ?? 0;
+  if (count > 1) fs.writeFileSync(out + '/summary.json', JSON.stringify({ shards }));
 }
 `);
 fs.writeFileSync(fakeMini2, `
@@ -94,7 +109,7 @@ fs.writeFileSync(path.join(out, 'build.log'), 'PASS [mini2] mini2-scenarios.mjs:
 process.exitCode = Number(process.env.FAKE_MINI2_EXIT || 0);
 `);
 const repeated = Array(9).fill('resource-scenarios.mjs').join(',');
-const runEnv = env => ({ ...process.env, SUITE_RES_BIN: fake, SUITE_MINI2_RUN_BIN: fakeMini2, SUITE_MINI2_ADMISSION_TIMEOUT_MS: '0', SUITE_NO_CLAIM_REASON: '', SUITE_REMOTE_CHILD: '', SUITE_LOCATION: '', SUITE_RESULT_STDOUT: '', SUITE_ON: '', SUITE_LAND_GATE: '', ...env });
+const runEnv = env => ({ ...process.env, RULES_SHARED: fs.mkdtempSync(path.join(tmp, 'runner-state-')), SUITE_RES_BIN: fake, SUITE_MINI2_RUN_BIN: fakeMini2, SUITE_MINI2_ADMISSION_TIMEOUT_MS: '0', SUITE_NO_CLAIM_REASON: '', SUITE_REMOTE_CHILD: '', SUITE_LOCATION: '', SUITE_RESULT_STDOUT: '', SUITE_ON: '', SUITE_LAND_GATE: '', ...env });
 const run = (extra = [], env = {}, imports = []) => spawnSync(process.execPath, [...imports.flatMap(file => ['--import', file]), runner, ...extra], { cwd: root, env: runEnv(env), encoding: 'utf8', timeout: 30000 });
 const mainClaims = () => fs.readFileSync(calls, 'utf8').split('\n').filter(line => line && line !== 'status mini2' && !line.startsWith('place '));
 
@@ -102,7 +117,7 @@ let result = run(['--on', 'local', '--files', repeated]);
 assert.equal(result.status, 0, result.stderr);
 assert.match(result.stdout, /waiting for a suite slot: 0 ahead/);
 assert.match(result.stdout, /suite slot: fixture-lane/);
-assert.match(fs.readFileSync(calls, 'utf8'), /wait-lane .*--profile medium .*--cores 1 .*--mem-gib 2 .*--wrapper/);
+assert.match(fs.readFileSync(calls, 'utf8'), /wait-lane .*--profile medium .*--cores 1 .*--mem-gib 0\.000000001 .*--wrapper/);
 assert.match(fs.readFileSync(calls, 'utf8'), /return fixture-lane/);
 fs.writeFileSync(calls, '');
 for (const gate of ['memory', 'pressure', 'disk', 'stale']) {
@@ -117,7 +132,7 @@ fs.writeFileSync(calls, '');
 result = run(['--on', 'local', '--files', repeated], { FAKE_RES_BUSY: '1' });
 assert.notEqual(result.status, 0);
 assert.match(result.stderr, /local admission busy: load \(idle_cores=1 requested_cores=1 margin_cores=1 holders=\[\]\)/);
-assert.equal(fs.readFileSync(calls, 'utf8').match(/^pool-capacity local --profile medium --cores 1 --mem-gib 2$/gm)?.length, 2);
+assert.equal(fs.readFileSync(calls, 'utf8').match(/^pool-capacity local --profile medium --cores 1 --mem-gib 0\.000000001$/gm)?.length, 2);
 
 fs.writeFileSync(calls, '');
 result = run(['--on', 'local', '--files', repeated, '--no-claim']);
@@ -138,6 +153,39 @@ assert.equal((result.stdout.match(/Full suite:/g) || []).length, 1);
 assert.doesNotMatch(result.stdout, /SUITE_RESULT_JSON=/);
 
 const parallelFiles = 'resource-scenarios.mjs,cleanup-python';
+const liveRes = path.join(tmp, 'live-res');
+fs.writeFileSync(liveRes, `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+const args = process.argv.slice(2), flag = name => Number(args[args.indexOf(name) + 1]);
+if (args[0] === 'pool-capacity') {
+  const claims = Math.min(Math.floor(36 / flag('--cores')),
+    Math.floor(Number(process.env.FAKE_SUITE_MEMORY) / flag('--mem-gib')));
+  console.log(JSON.stringify({ fixture: { claims, gate: claims ? 'headroom' : 'memory' } }));
+  process.exit(0);
+}
+if (args[0] !== 'place') {
+  const r = spawnSync(${JSON.stringify(fake)}, args, { stdio: 'inherit' });
+  process.exit(r.status);
+}
+const open = flag('--cores') <= 36 && flag('--mem-gib') <= Number(process.env.FAKE_SUITE_MEMORY);
+console.log(JSON.stringify({ candidates: [{ machine: 'devbox:fixture', eligible: open,
+  reason: open ? 'open' : 'memory', spareCores: process.env.FAKE_SUITE_STALE ? null : 36 - flag('--cores') }] }));
+`, { mode: 0o700 });
+const plannerState = path.join(tmp, 'planner-memory-state');
+saveSuiteMemory(path.join(plannerState, 'suite-memory'), 'devbox',
+  parallelFiles.split(',').map(file => ({ file, peakRssBytes: 2**28 })));
+for (const [memory, width, stale] of [[72, 2, ''], [0.5, 1, ''], [72, 1, '1']]) {
+  result = run(['--on', 'devbox', '--files', parallelFiles], {
+    RULES_SHARED: plannerState, SUITE_RES_BIN: liveRes, SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SUITE_MEMORY: String(memory),
+    FAKE_SUITE_STALE: stale,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp('width=' + width + '; ' +
+    (stale ? 'no live admitted width' : 'live res CPU/memory/disk admission')));
+  const launch = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1));
+  assert.equal(launch[launch.indexOf('--cores') + 1], String(width));
+  assert.equal(Number(launch[launch.indexOf('--mem-gib') + 1]), 0.5 * width);
+}
 for (const [options, cores] of [[['--parallel', '2'], 2], [['--shards', '2'], 1]]) {
   const report = path.join(tmp, `parallel-${cores}.json`);
   result = run(['--on', 'devbox', '--files', parallelFiles, '--report', report, ...options],
@@ -148,11 +196,87 @@ for (const [options, cores] of [[['--parallel', '2'], 2], [['--shards', '2'], 1]
   const rows = JSON.parse(fs.readFileSync(report, 'utf8')).results;
   assert.equal(rows.length, 2);
   assert.ok(rows.every(row => row.pass && row.place === 'devbox'));
+  assert.ok(rows.every(row => Number.isFinite(row.peakRssBytes) && row.peakRssBytes > 0));
   if (cores > 1) assert.equal(new Set(rows.map(row => path.dirname(row.log))).size, 2);
   const launch = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1));
   assert.equal(launch[launch.indexOf('--cores') + 1], String(cores));
-  assert.equal(launch[launch.indexOf('--mem-gib') + 1], String(2 * cores));
+  assert.equal(launch[launch.indexOf('--mem-gib') + 1], '0.000000001');
 }
+
+const measuredState = path.join(tmp, 'measured-runner-state');
+saveSuiteMemory(path.join(measuredState, 'suite-memory'), 'devbox', [{ file: 'resource-scenarios.mjs', peakRssBytes: 2**28 }]);
+result = run(['--on', 'devbox', '--files', 'resource-scenarios.mjs'], {
+  RULES_SHARED: measuredState, SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_PASSES: 'resource-scenarios.mjs',
+});
+assert.equal(result.status, 0, result.stderr);
+const measuredLaunch = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1));
+assert.equal(measuredLaunch[measuredLaunch.indexOf('--mem-gib') + 1], '0.500000000');
+
+const schedulerPreload = path.join(tmp, 'scheduler-preload.mjs');
+const durations = JSON.parse(fs.readFileSync(path.join(root, 'scripts/test/suite-durations.json'), 'utf8'));
+const scheduledSuites = ['pipeline-invariants.mjs', 'reroute-scenarios.mjs', 'run-all-scenarios.mjs',
+  'board-scenarios.mjs', 'resource-scenarios.mjs'].sort((a, b) => durations[b] - durations[a]);
+fs.writeFileSync(schedulerPreload, String.raw`
+import fs from 'node:fs';
+import cp from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const suites = ${JSON.stringify(scheduledSuites)};
+const original = cp.execFile;
+cp.execFile = (exe, args, options, callback) => {
+  const name = args.at(-1)?.split('/').at(-1);
+  if (!suites.includes(name)) return original(exe, args, options, callback);
+  const events = process.env.FAKE_SCHEDULER_EVENTS;
+  const fail = Number(process.env.FAKE_SCHEDULER_INITIAL_WIDTH);
+  fs.appendFileSync(events, 'start ' + name + '\n');
+  const until = Date.now() + 3000;
+  const timer = setInterval(() => {
+    const rows = fs.readFileSync(events, 'utf8').trim().split('\n');
+    const failing = fail && name === suites[0];
+    const ready = !fail || (failing ? rows.filter(row => row.startsWith('start ')).length >= fail
+      : rows.includes('fail ' + suites[0]));
+    if (!ready && Date.now() < until) return;
+    clearInterval(timer);
+    if (failing || !ready) {
+      callback(Object.assign(Error('scheduled fixture failure'), { code: 1 }), '', '');
+      fs.appendFileSync(events, 'fail ' + name + '\n');
+    } else {
+      fs.appendFileSync(events, 'finish ' + name + '\n');
+      callback(null, '', '');
+    }
+  }, 5);
+};
+syncBuiltinESMExports();
+`);
+for (const [label, shards, fail, stop, dispatches] of [
+  ['packed', 1, true, true, 1], ['split', 2, true, true, 1], ['split-pass', 2, false, true, 2],
+  ['split-keep-going', 2, true, false, 1],
+]) {
+  const width = shards * 2;
+  const events = path.join(tmp, `scheduler-${label}.log`), report = path.join(tmp, `scheduler-${label}.json`);
+  const before = fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').length;
+  result = run(['--on', 'devbox', '--no-local-retry', '--shards', String(shards), '--parallel', '2',
+    '--files', scheduledSuites.join(','), '--report', report, ...(stop ? ['--stop-on-failure'] : [])], {
+    SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SCHEDULER_PRELOAD: schedulerPreload,
+    FAKE_SCHEDULER_EVENTS: events, FAKE_SCHEDULER_INITIAL_WIDTH: fail ? String(stop ? width : 1) : '',
+  });
+  assert.equal(result.status, fail ? 1 : 0, result.stderr + result.stdout);
+  const calls = fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').slice(before).map(JSON.parse);
+  assert.equal(calls.length, dispatches, 'do not dispatch another wave after a failure');
+  assert.equal(calls[0][calls[0].indexOf('--shards') + 1], String(shards));
+  assert.equal(calls[0][calls[0].indexOf('--cores') + 1], '2');
+  const rows = JSON.parse(fs.readFileSync(report, 'utf8')).results;
+  assert.equal(rows.length, scheduledSuites.length);
+  const history = fs.readFileSync(events, 'utf8').trim().split('\n');
+  const attempted = fail && stop ? scheduledSuites.slice(0, width) : scheduledSuites;
+  assert.deepEqual(history.filter(line => line.startsWith('start ')).map(line => line.slice(6)).sort(), attempted.toSorted());
+  assert.deepEqual(history.filter(line => line.startsWith('finish ')).map(line => line.slice(7)).sort(),
+    attempted.slice(fail ? 1 : 0).toSorted(), 'all in-flight siblings finish');
+  assert.deepEqual(rows.filter(row => row.pass).map(row => row.file).sort(), attempted.slice(fail ? 1 : 0).toSorted());
+  if (fail) assert.equal(rows.find(row => row.file === scheduledSuites[0]).exit, 1);
+  assert.deepEqual(rows.filter(row => row.status === 'NOT RUN').map(row => [row.file, row.reason]).sort(),
+    (fail && stop ? scheduledSuites.slice(width) : []).map(file => [file, 'prior-failure']).sort());
+}
+console.log('PASS parallel fail-fast drains in-flight suites and does not start more, across one or multiple slots');
 
 result = run(['--files', repeated, '--list-failing'],
   { SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_EMPTY: '1' });
@@ -179,6 +303,7 @@ assert.equal(flaky.shard.pass, false);
 
 const fakePython = path.join(tmp, 'python3');
 fs.writeFileSync(fakePython, `#!/bin/sh
+if [ "$1" = -B ] && [ "$3" != python3 ]; then exec /usr/bin/python3 "$@"; fi
 git rev-parse HEAD >> "${retryHeads}"
 echo fixture-local-failure
 exit 7
@@ -220,10 +345,12 @@ assert.deepEqual(mainClaims(), [], 'successful remote batches only probe Mini2 a
 assert.deepEqual(JSON.parse(fs.readFileSync(placementsReport, 'utf8')).results.map(row => row.place), ['devbox', 'devbox', 'devbox', 'devbox', 'mini2']);
 const nativeCalls = fs.readFileSync(mini2Calls, 'utf8').trim().split('\n').map(JSON.parse);
 assert.equal(nativeCalls.length, 1);
-assert.match(nativeCalls[0].args.join(' '), /--profile light --need cmake-native --cores 1 --mem-gib 2 --disk-gib 2/);
+assert.match(nativeCalls[0].args.join(' '), /--profile light --need cmake-native --cores 1 --mem-gib 0\.250000000 --disk-gib 2/);
 assert.match(nativeCalls[0].args.at(-1), /SUITE_REMOTE_CHILD=1 SUITE_LOCATION=mini2/);
 assert.ok(nativeCalls[0].allowed > 0);
-assert.match(JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1)).at(-1), /--files' 'devbox-run-scenarios.mjs,devbox-tree-scenarios.mjs,worker-inbox-fix-scenarios.mjs,worker-inbox-scenarios.mjs/);
+const placementCommand = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1)).at(-1);
+assert.deepEqual(placementCommand.match(/--files' '([^']+)'/)[1].split(','),
+  formerLocal.toSorted((a, b) => (durations[b] || 0) - (durations[a] || 0)), 'remote suites start in measured slow-first order');
 
 const nativeRepeated = Array(9).fill('mini2-scenarios.mjs').join(',');
 result = run(['--files', nativeRepeated, '--list-failing'], { FAKE_MINI2_UNAVAILABLE: '1', FAKE_RES_GATE: 'memory' });
@@ -241,7 +368,7 @@ const original = cp.spawn;
 cp.spawn = (exe, args, options) => {
   if (args.at(-1) !== 'scripts/test/mini2-scenarios.mjs') return original(exe, args, options);
   fs.writeFileSync(${JSON.stringify(localReceipt)}, JSON.stringify({ args, cwd: options.cwd }));
-  return original(exe, ['-e', 'console.log("fixture local execution")'], options);
+  return original(process.execPath, ['-e', 'console.log("fixture local execution")'], options);
 };
 syncBuiltinESMExports();
 `);
@@ -249,7 +376,7 @@ result = run(['--files', nativeRepeated, '--list-failing'], { FAKE_MINI2_UNAVAIL
 assert.equal(result.status, 0, result.stderr + result.stdout);
 assert.match(result.stdout, /Full suite: 1\/1 passed/);
 assert.equal(JSON.parse(fs.readFileSync(localReceipt, 'utf8')).args.at(-1), 'scripts/test/mini2-scenarios.mjs');
-assert.match(fs.readFileSync(calls, 'utf8'), /wait-lane .*--profile light .*--cores 1 .*--mem-gib 2 .*--wrapper/);
+assert.match(fs.readFileSync(calls, 'utf8'), /wait-lane .*--profile light .*--cores 1 .*--mem-gib 0\.000000001 .*--wrapper/);
 assert.match(fs.readFileSync(calls, 'utf8'), /return fixture-lane/);
 result = run(['--on', 'devbox', '--files', 'mini2-scenarios.mjs'], { FAKE_MINI2_UNAVAILABLE: '1' });
 assert.notEqual(result.status, 0);
@@ -320,7 +447,7 @@ assert.match(result.stdout,/PASS with NOT RUN: mini2-scenarios.mjs/);
 assert.equal(JSON.parse(fs.readFileSync(raceReport)).results[0].reason,'resource-busy');
 fs.writeFileSync(failFast, `import cp from 'node:child_process'; import {syncBuiltinESMExports} from 'node:module';
 const original=cp.spawn; cp.spawn=(exe,args,opts)=>{
- if(args.at(-1)?.endsWith('/${firstFile}'))return original(exe,['-e','process.exit(1)'],opts);
+ if(args.at(-1)?.endsWith('/${firstFile}'))return original(process.execPath,['-e','process.exit(1)'],opts);
  if(args.at(-1)?.endsWith('/${laterFile}'))throw Error('later suite must not execute');
  return original(exe,args,opts);
 };syncBuiltinESMExports();`);
@@ -451,7 +578,7 @@ import cp from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 const original = cp.spawn;
 cp.spawn = (exe, args, options) => args.at(-1) !== 'scripts/test/resource-scenarios.mjs' ? original(exe, args, options)
-  : original(exe, ['--input-type=module', '-e', "import fs from 'node:fs'; const state=process.env.LOCAL_INTERRUPT_STATE; const timer=setInterval(()=>{},50); process.on('SIGTERM',()=>{fs.writeFileSync(state+'/suite-exited','yes');clearInterval(timer);});fs.writeFileSync(state+'/suite-started','yes');"], options);
+  : original(process.execPath, ['--input-type=module', '-e', "import fs from 'node:fs'; const state=process.env.LOCAL_INTERRUPT_STATE; const timer=setInterval(()=>{},50); process.on('SIGTERM',()=>{fs.writeFileSync(state+'/suite-exited','yes');clearInterval(timer);});fs.writeFileSync(state+'/suite-started','yes');"], options);
 syncBuiltinESMExports();
 `);
 {

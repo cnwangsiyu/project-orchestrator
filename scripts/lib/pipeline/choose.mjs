@@ -3,9 +3,9 @@ import { unavailableDayQuota, previousReleaseFallback, releaseUnavailable, indep
 import { candidateParts } from './candidates.mjs';
 import { matchingApproval, needsReviewer } from './filters.mjs';
 import { companyServesInfraRetry, laneTransportDemoted, usesExclusiveInfraOverflow } from './estimate.mjs';
-import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels, traeStrongFallbackModel, traeSolPreferredModel, hardAstraQueueSol } from './policy.mjs';
+import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels, traeStrongFallbackModel, traeSolPreferredModel, hardAstraQueueSol, QUEUE_NO_WORK_DEADLINE_MIN } from './policy.mjs';
 import { personalLaunchChoice, personalLaunchExplanation } from '../personal-launch.mjs';
-import { companyRowCanServe, normalCompanyOrder, normalCompanyRank, normalCompanyCanServe, grantedAlternativeCanStart } from './company-service.mjs';
+import { companyRowCanServe, normalCompanyOrder, normalCompanyRank, normalCompanyCanServe, grantedAlternativeCanStart, measuredLowStart, unmeasuredLowProgress } from './company-service.mjs';
 export const prefersPersonalCodex = task => ['lookup','extract','analysis','implement','implement-hard','debug','science','review','draft','build-run','image-gen','second-opinion'].includes(task.category);
 
 // Use the existing company ladder to scope the new grant. A Flash entry in the
@@ -47,6 +47,26 @@ function finishLeaders(rows) {
 }
 
 export function orderCandidates(task, snapshot, rows) {
+  // Assessment admits a bounded probe queue only when no company lane serves.
+  const lowPriority = rows.filter(r => r.ok && r.estimate.scarceLowPriority);
+  if (lowPriority.length) {
+    const shortest = Math.min(...lowPriority.map(r => measuredLowStart(r.estimate)));
+    // Recent work is not a start ETA for a new turn, but don't replace it
+    // with a known long wait solely because the other queue has a number.
+    const progressing = shortest > QUEUE_NO_WORK_DEADLINE_MIN
+      ? lowPriority.filter(r => unmeasuredLowProgress(snapshot, r)) : [];
+    rows = progressing.length ? progressing : lowPriority.filter(r => measuredLowStart(r.estimate) === shortest);
+  } else {
+    const queues = rows.filter(r => r.ok && r.estimate.boundedProbeQueue);
+    if (queues.length) rows = queues;
+  }
+  // Avoid a separate max-effort or reset decision when a usable personal
+  // account can do the task with at most the ordinary personal-quota gate.
+  const personal = r => snapshot.personalAccounts.includes(r.candidate.accountId);
+  const extraGate = r => r.predicates?.some(p => (p.gates ?? (p.gate ? [p.gate] : []))
+    .some(g => ['max-effort', 'reset-redemption'].includes(g.kind)));
+  if (rows.some(r => personal(r) && !extraGate(r) && !r.estimate.stalled && !r.estimate.capacityReset
+    && r.predicates?.every(p => p.ok || p.gate))) rows = rows.filter(r => !personal(r) || !extraGate(r));
   // Effort is an approved quality stage, not a speed/expiry bidding dimension.
   const minimum = new Map();
   const stageKey=(c)=>`${c.accountId}:${c.modelId}`;
@@ -379,6 +399,7 @@ export function orderCandidates(task, snapshot, rows) {
 export function orderDispatch(task, snapshot, rows) {
   const baseline = orderCandidates(task, snapshot, rows);
   const selected = baseline.winner?.candidate;
+  if (baseline.winner?.estimate.scarceLowPriority) return baseline;
   const personal = snapshot.personalAccounts.includes(baseline.winner?.candidate.accountId)
     ? baseline.winner.candidate
     : orderCandidates(task, snapshot, rows.filter(r => snapshot.personalAccounts.includes(r.candidate.accountId))).winner?.candidate;

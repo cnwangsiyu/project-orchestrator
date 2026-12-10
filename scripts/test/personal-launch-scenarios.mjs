@@ -10,7 +10,10 @@ import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { clockArgs, DAYTIME, setFixtureClock } from './fixtures/fixture-clock.mjs';
 
+setFixtureClock(DAYTIME);
+const clock = clockArgs(DAYTIME);
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'personal-launch-'));
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const shared = path.join(tmp, 'shared'), h = 3600000, now = Date.now(), ASTRA = 'gpt-6.2-astra';
@@ -157,12 +160,12 @@ try {
     assert.doesNotMatch(r.why.join('\n'), /b 98% used: below launch headroom/);
   });
   const d = data();
-  const quota = await exec(process.execPath, [path.join(root, 'scripts/quota.mjs')], { env, maxBuffer: 2 ** 20 });
+  const quota = await exec(process.execPath, [...clock, path.join(root, 'scripts/quota.mjs')], { env, maxBuffer: 2 ** 20 });
   assert.match(quota.stdout, /budget:.*codex → main/);
   assert.match(quota.stdout, /fixture-b 98% used: below launch headroom 5%.*-> main/);
   count++; console.log('PASS quota CLI summary agrees with the hard personal launch');
   fs.writeFileSync(cache, JSON.stringify(d));
-  const cli = await exec(process.execPath, [path.join(root, 'scripts/route.mjs'), 'implement-hard', '--impact', 'service', '--json'],
+  const cli = await exec(process.execPath, [...clock, path.join(root, 'scripts/route.mjs'), 'implement-hard', '--impact', 'service', '--json'],
     { env: { ...env, ROUTE_NOW: String(now) }, maxBuffer: 2 ** 20 });
   const routed = JSON.parse(cli.stdout); assert.equal(routed.pick.account, 'main');
   assert.match(routed.why.join('\n'), /below launch headroom 5%.*-> main/);

@@ -7,16 +7,45 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { migrate, currentRelease, installation, undoPlan, undo } from '../lib/kit-releases.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { land, landingRulesMode } from '../land.mjs';
-import { devboxSuitePlan } from '../lib/suite-placement.mjs';
+import { devboxSuitePlan, admittedSuiteSlots } from '../lib/suite-placement.mjs';
+import { recordWorkerItem, readWorkerItems } from '../lib/worker-disposition.mjs';
 import { landingHoldFile } from '../skill-autoupdate.mjs';
 
-assert.deepEqual(devboxSuitePlan(42, cores => cores <= 6 ? 2 : 0), { shards: 1, parallel: 6 });
-assert.deepEqual(devboxSuitePlan(42, cores => cores <= 3 ? 2 : cores <= 4 ? 1 : 0), { shards: 2, parallel: 3 });
-assert.deepEqual(devboxSuitePlan(42, cores => cores <= 2 ? 1 : 0), { shards: 1, parallel: 2 });
-assert.deepEqual(devboxSuitePlan(3, () => null), { shards: 1, parallel: 3 });
+function assertPlan(count, hosts, expected) {
+  const { reason, ...plan } = devboxSuitePlan(count, hosts);
+  assert.deepEqual(plan, expected);
+  assert.ok(reason.length);
+  assert.ok(plan.shards * plan.parallel <= Math.max(1, count));
+  return reason;
+}
+assertPlan(42, cores => cores <= 6 ? 2 : 0, { shards: 2, parallel: 6 });
+assertPlan(42, cores => cores <= 3 ? 2 : cores <= 4 ? 1 : 0, { shards: 2, parallel: 3 });
+assertPlan(42, cores => cores <= 2 ? 1 : 0, { shards: 1, parallel: 2 });
+assert.match(assertPlan(3, () => null, { shards: 1, parallel: 1 }), /no live admitted width/);
+assertPlan(230, cores => cores <= 36 ? 1 : 0, { shards: 1, parallel: 36 });
+assertPlan(230, cores => cores <= 4 ? 1 : 0, { shards: 1, parallel: 4 });
+assertPlan(230, cores => cores <= 16 ? 3 : 0, { shards: 3, parallel: 16 });
+assertPlan(230, () => 1, { shards: 1, parallel: 48 });
+assertPlan(5, () => 10, { shards: 1, parallel: 5 });
+// CPU permits 36 workers, but available memory admits only ten reservations.
+assertPlan(230, cores => cores <= 36 && 2 * cores <= 20 ? 1 : 0, { shards: 1, parallel: 10 });
+assertPlan(230, () => 0, { shards: 1, parallel: 1 });
+const candidates = ['large', 'small'].map(host => ({ machine: `devbox:${host}`, eligible: true, reason: 'open', spareCores: 1 }));
+assertPlan(230, cores => admittedSuiteSlots(candidates, {
+  large: { gate: 'headroom', claims: Math.floor(36 / cores) },
+  small: { gate: 'headroom', claims: Math.floor(12 / cores) },
+}), { shards: 4, parallel: 12 });
+assert.equal(admittedSuiteSlots([...candidates, candidates[0]], {
+  large: { gate: 'headroom', claims: 3 }, small: { gate: 'memory', claims: 2 },
+}), 3);
+assert.equal(admittedSuiteSlots([{ ...candidates[0], spareCores: null }], {
+  large: { gate: 'headroom', claims: 3 },
+}), 0);
+assert.equal(admittedSuiteSlots(candidates), 2);
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'land-fixtures-')));
 const initial = Array.from({length: 20}, (_, i) => `line ${i}`).join('\n') + '\n';
+const parallelSuites = ['pipeline-invariants.mjs', 'land-scenarios.mjs', 'run-all-scenarios.mjs', 'resource-scenarios.mjs'];
 const g = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const log = (base, file) => fs.existsSync(path.join(base, file)) ? fs.readFileSync(path.join(base, file), 'utf8') : '';
 function fixture(name, behavior = '', location = 'task.txt', content) {
@@ -46,8 +75,24 @@ for (const finding of issues) console.log(formatRulesFinding(finding));
 if (issues.length) process.exitCode=1;
 `);
   write(live, 'scripts/res/test/.keep', '');
-  write(live, 'scripts/test/pipeline-invariants.mjs', '');
-  write(live, 'scripts/res/res', '#!/bin/sh\nprintf "ok %s\\n" "$1"\n', 0o755);
+  for (const name of parallelSuites) write(live, `scripts/test/${name}`, '');
+  write(live, 'scripts/test/other-scenarios.mjs', '');
+  write(live, 'scripts/res/res', String.raw`#!/bin/sh
+if [ "$1" = place ]; then
+  shift
+  while [ "$#" -gt 1 ]; do
+    if [ "$1" = --cores ]; then cores=$2; break; fi
+    shift
+  done
+  if [ "$cores" -le 2 ]; then
+    printf '%s\n' '{"candidates":[{"eligible":true,"reason":"open","machine":"devbox:fixture-a","spareCores":2},{"eligible":true,"reason":"open","machine":"devbox:fixture-b","spareCores":2}]}'
+  else
+    printf '%s\n' '{"candidates":[]}'
+  fi
+else
+  printf "ok %s\n" "$1"
+fi
+`, 0o755);
   write(live, 'scripts/board.mjs', `import fs from 'node:fs'; fs.appendFileSync(process.env.LAND_FIXTURE_ROOT+'/board-log',process.argv.slice(2).join(' ')+'\\n');`);
   write(live, 'scripts/test/run-all.mjs', `import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -72,14 +117,22 @@ const names=args[args.indexOf('--files')+1].split(',');
 const candidate=fs.readFileSync('task.txt','utf8').startsWith('changed 0');
 if (behavior==='baseline-unavailable' && !candidate) process.exit(3);
 if (behavior==='baseline-dirty' && !candidate) fs.appendFileSync('task.txt','fixture dirty baseline\\n');
+if (behavior==='isolation-unavailable' && candidate && !first) process.exit(3);
+if (behavior==='isolation-dirty' && candidate && !first) fs.appendFileSync('task.txt','fixture dirty isolation\\n');
 const timedOut=behavior==='pre-existing-timeout';
 if (behavior==='not-run') {
  fs.writeFileSync(args[args.indexOf('--report')+1], JSON.stringify({results:names.map(file=>({file,pass:false,status:'NOT RUN',reason:'resource-busy',exit:null,error:null,place:'mini2'}))}));
  process.exit(0);
 }
-const failed=timedOut || behavior==='pre-existing' || (['caused','baseline-unavailable','baseline-dirty'].includes(behavior) && candidate);
-fs.writeFileSync(args[args.indexOf('--report')+1], JSON.stringify({results:names.map(file=>({file,pass:!failed,exit:timedOut?null:failed?1:0,error:timedOut?'ETIMEDOUT':null,place:behavior==='local'?'local':'devbox'}))}));
-if (failed) process.exit(1);
+const failed=timedOut || behavior==='pre-existing' || (['caused','baseline-unavailable','baseline-dirty'].includes(behavior) && candidate)
+ || (['flake','flake-stop','mixed-flake','isolation-unavailable','isolation-dirty'].includes(behavior) && candidate && first);
+const results=names.map(file=>{
+ if (behavior==='flake-stop' && first && file==='other-scenarios.mjs')
+  return {file,pass:false,status:'NOT RUN',reason:'prior-failure',exit:null,error:null,place:'devbox'};
+ const bad=failed || behavior==='mixed-flake' && candidate && file==='other-scenarios.mjs';
+ return {file,pass:!bad,exit:timedOut?null:bad?1:0,error:timedOut?'ETIMEDOUT':null,place:behavior==='local'?'local':'devbox'}; });
+fs.writeFileSync(args[args.indexOf('--report')+1], JSON.stringify({results}));
+if (results.some(row=>!row.pass)) process.exit(1);
 `);
   const previous = commit(live, 'baseline');
   g(live, 'push', 'origin', 'HEAD:refs/heads/main');
@@ -142,6 +195,9 @@ finally { dispose(); }`;
   const plan = await normal.invoke({'dry-run':true});
   assert.match(plan.lines, /GATE PLAN/);
   assert.equal(fs.existsSync(normal.shared), false);
+  const submitted = { event: 'finished', owner: 'landing-fixture', account: 'fixture', project: 'orchestrator', task: 'R-short-sha', t: Date.now() - 1000 };
+  const landedItem = recordWorkerItem({ ...submitted, runId: 'approved' }, { shared: normal.shared });
+  const otherItem = recordWorkerItem({ ...submitted, runId: 'other-project', project: 'other' }, { shared: normal.shared });
   const receiveHook = path.join(normal.dir, 'bare.git', 'hooks', 'pre-receive');
   fs.writeFileSync(receiveHook, '#!/bin/sh\n[ "$KIT_LAND" = 1 ] || exit 1\nprintf "marked\\n" > kit-land-receipt\n', { mode: 0o755 });
   const done = await normal.invoke();
@@ -154,6 +210,10 @@ finally { dispose(); }`;
   assert.equal(g(normal.live, 'rev-parse', 'HEAD'), normal.sha);
   assert.match(log(normal.shared, 'rules-owner-ledger.md'), /landed [a-f0-9]+ \(R-short-sha\).*live smoke passed/);
   assert.match(log(normal.dir, 'board-log'), new RegExp(`set R-short-sha --project orchestrator --state done --note Landed ${normal.sha}`));
+  assert.match(done.lines, /DISPOSITION OK 1 item/);
+  const disposition = await readWorkerItems({ shared: normal.shared, includeDisposed: true });
+  assert.equal(disposition.find(row => row.id === landedItem).disposition.sha, normal.sha);
+  assert.equal(disposition.find(row => row.id === otherItem).disposition, undefined);
   assert.match(done.lines, /SMOKE OK scripts\/res\/res place-devboxes/);
   assert.match(done.lines, /HUBS SKIP not reloaded/);
   assert.equal(log(normal.dir, 'lint-log'), '', 'unchanged legacy findings do not dispatch lint');
@@ -217,19 +277,62 @@ finally { dispose(); }`;
     const bad = await failing.invoke();
     assert.match(bad.lines, /GATE FAIL/);
     assert.match(bad.lines, new RegExp(`pipeline-invariants.mjs: ${classification}`), bad.lines);
-    assert.equal(log(failing.dir, 'gate-log').match(/gate/g).length, 2, 'rerun only the failed suite on clean base');
+    assert.equal(log(failing.dir, 'gate-log').match(/gate/g).length, behavior === 'caused' ? 3 : 2, 'a passing baseline requires an isolated candidate rerun');
     assert.equal(failing.remoteHead(), failing.previous, 'a baseline failure never permits landing');
     assert.equal(g(failing.live, 'rev-parse', 'HEAD'), failing.previous);
     assert.equal(log(failing.dir, 'board-log'), '');
   }
+  const flake = fixture('R-explain-flake', 'flake');
+  const isolatedPass = await flake.invoke();
+  assert.equal(isolatedPass.error, undefined, isolatedPass.lines);
+  assert.match(isolatedPass.lines, /pipeline-invariants.mjs: FLAKE \(passed in isolation\)/);
+  assert.equal(log(flake.dir, 'gate-log').match(/gate/g).length, 3);
+  const flakeRun = fs.readdirSync(path.join(flake.shared, 'kit-landings')).find(name => name.startsWith('R-explain-flake-'));
+  const flakeRows = JSON.parse(fs.readFileSync(path.join(flake.shared, 'kit-landings', flakeRun, 'suites-1.json'))).results;
+  assert.equal(flakeRows[0].status, 'FLAKE'); assert.equal(flakeRows[0].originalFailure.pass, false);
+  assert.equal(JSON.parse(fs.readFileSync(flakeRows[0].isolationReceipt)).results[0].pass, true);
+  assert.equal(fs.readdirSync(path.join(flake.shared, 'kit-landings/receipts')).length, 0, 'flakes never supply reusable passing receipts');
+  const stoppedFlake = fixture('R-flake-stop', 'flake-stop');
+  const continuedFlake = await stoppedFlake.invoke({ suites: 'pipeline-invariants.mjs,other-scenarios.mjs' });
+  assert.equal(continuedFlake.error, undefined, continuedFlake.lines);
+  assert.match(continuedFlake.lines, /SUITES CONTINUE other-scenarios.mjs/);
+  const continuedArgs = log(stoppedFlake.dir, 'gate-args').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(continuedArgs.length, 4);
+  assert.equal(continuedArgs.at(-1)[continuedArgs.at(-1).indexOf('--files') + 1], 'other-scenarios.mjs');
+  assert.ok(!continuedArgs.at(-1).includes('--stop-on-failure'));
+  for (const behavior of ['isolation-unavailable', 'isolation-dirty']) {
+    const uncertain = fixture(`R-${behavior}`, behavior);
+    const verdict = await uncertain.invoke();
+    assert.match(verdict.lines, /pipeline-invariants.mjs: UNCONFIRMED/);
+    assert.match(verdict.lines, /GATE FAIL/);
+    assert.equal(uncertain.remoteHead(), uncertain.previous);
+  }
+  const mixed = fixture('R-mixed-flake', 'mixed-flake');
+  const mixedResult = await mixed.invoke({ suites: 'pipeline-invariants.mjs,other-scenarios.mjs' });
+  assert.match(mixedResult.lines, /pipeline-invariants.mjs: FLAKE \(passed in isolation\)/);
+  assert.match(mixedResult.lines, /other-scenarios.mjs: caused by this change/);
+  assert.match(mixedResult.lines, /GATE FAIL/);
+  assert.equal(mixed.remoteHead(), mixed.previous, 'a real failure still blocks despite a peer flake');
   const quietFailure = fixture('R-no-explain', 'pre-existing');
   const quiet = await quietFailure.invoke({ 'no-explain-failures': true });
   assert.match(quiet.lines, /GATE FAIL/);
   assert.doesNotMatch(quiet.lines, /BASELINE RUN/);
   assert.equal(log(quietFailure.dir, 'gate-log').match(/gate/g).length, 1);
-  const keepGoing=fixture('R-keep-going','pre-existing');
-  await keepGoing.invoke({'keep-going':true});
-  assert.ok(!JSON.parse(log(keepGoing.dir,'gate-args').trim().split('\n')[0]).includes('--stop-on-failure'));
+  for (const keepGoing of [false, true]) {
+    const failing = fixture(keepGoing ? 'R-keep-going' : 'R-parallel-fail-fast', 'pre-existing');
+    const bad = await failing.invoke({ suites: parallelSuites.join(','), 'keep-going': keepGoing });
+    assert.match(bad.lines, /GATE FAIL/);
+    const [candidate, baseline, ...more] = log(failing.dir, 'gate-args').trim().split('\n').map(JSON.parse);
+    assert.equal(more.length, 0);
+    for (const args of [candidate, baseline]) {
+      assert.equal(args[args.indexOf('--files') + 1], parallelSuites.join(','));
+      assert.equal(args[args.indexOf('--shards') + 1], '2');
+      assert.equal(args[args.indexOf('--parallel') + 1], '2');
+    }
+    assert.equal(candidate.includes('--stop-on-failure'), !keepGoing);
+    assert.ok(!baseline.includes('--stop-on-failure'), 'compare every observed failure on the clean base');
+    assert.equal(failing.remoteHead(), failing.previous);
+  }
   for (const accepted of [undefined,'pipeline-invariants.mjs','mini2-scenarios.mjs']) {
     const native=fixture(`R-not-run-${accepted??'none'}`,'not-run','scripts/test/mini2-scenarios.mjs');
     const result=await native.invoke({suites:'mini2-scenarios.mjs','no-switch':true,...(accepted?{'accept-not-run':accepted}:{})});

@@ -79,7 +79,7 @@ export function suiteInputSnapshots(root, revision, suites) {
 
 export function passingRemoteRow(row) {
   return row?.pass === true && row.exit === 0 && !row.error && !row.signal &&
-    ['devbox', 'mini2'].includes(row.place) && !['NOT RUN', 'FLAKY-SHARD'].includes(row.status);
+    ['devbox', 'mini2'].includes(row.place) && !['NOT RUN', 'FLAKY-SHARD', 'FLAKE'].includes(row.status);
 }
 
 export function findSuiteReceipts(directory, root, revision, snapshots) {
@@ -113,7 +113,8 @@ export function saveSuiteReceipts(directory, revision, snapshots, rows) {
   for (const row of rows) {
     const snapshot = snapshots.get(row.file);
     if (!snapshot || snapshot.place !== row.place || row.status === 'REUSED' || !passingRemoteRow(row)) continue;
-    const result = { file: row.file, pass: true, exit: 0, error: null, place: row.place, durationSec: row.durationSec };
+    const result = { file: row.file, pass: true, exit: 0, error: null, place: row.place, durationSec: row.durationSec,
+      ...(Number.isFinite(row.peakRssBytes) && row.peakRssBytes > 0 ? { peakRssBytes: row.peakRssBytes } : {}) };
     const raw = JSON.stringify({ version: 1, suite: row.file, revision, fingerprint: snapshot.fingerprint, result }) + '\n';
     const file = path.join(directory, hash(raw) + '.json');
     try { replaceRegularFile(file, raw, { exclusive: true }); fs.chmodSync(file, 0o400); }

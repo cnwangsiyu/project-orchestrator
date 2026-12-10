@@ -6,13 +6,14 @@ import { rulesLog, readRecords, isRouteDecision } from './global-rules.mjs';
 import { withLock } from './shared-file.mjs';
 import { completionKind } from './worker-completion.mjs';
 import { blockedEnvironmentFinal, environmentOutcome } from './worker-result.mjs';
+import { parseReviewVerdict } from './review-contract.mjs';
 
 const bare = (project, name) => readProjectAliases().bareTask(project, name);
 const sameTask = (project, name, row) => sameProject(row.project, project) && typeof row.name === 'string'
   && bare(project, row.name) === bare(project, name);
 export const reviewSeat = ({ category, role, name }) => ['review', 'review-high', 'adversarial', 'second-opinion'].includes(category)
   || role === 'second' || /-R\d*$/.test(name ?? '');
-export const reviewInstructions = 'End your final message with exactly one line REVIEW-RESULT: blocking or REVIEW-RESULT: none. Use blocking when at least one finding must be fixed before acceptance; otherwise use none.';
+export const reviewInstructions = 'End your final message with exactly one line REVIEW-RESULT: blocking or REVIEW-RESULT: none. Use blocking only for a P0/P1 finding naming both the shipped business scenario and evidence. In the report put Verdict: MERGE, MERGE-WITH-NOTES or BLOCK after the worker status; under each P0/P1 finding give separate Scenario: and Evidence: lines. Put notes/P2/NIT in the backlog; use none if there are no blockers.';
 export const parseReviewResult = (final = '') => {
   const lines = final.trimEnd().split(/\r?\n/);
   const markers = lines.filter(line => /^REVIEW-RESULT:/.test(line));
@@ -23,7 +24,7 @@ export const parseReviewResult = (final = '') => {
 export const unresolvedFinal = (final = '') => /^(?:\s*(?:#{1,6}\s+|[-*]\s+)?(?:\*\*)?(?:[\w.-]+[ :]+)?(?:BLOCKED|FAILED|FAIL|QUESTION|NEEDS[-_ ]USER)\b)|\bneeds[-_ ]user\b/im.test(final);
 
 export function recordWorkerOutcome({ project, name, category, role, account = 'main', model, effort, actualModel,
-  startedAt, command, thread, turn, exit, final = '', terminal = false, status, error, cumulativeInput, reportStatus, skip = false, log = rulesLog(), time = Date.now() }) {
+  startedAt, command, thread, turn, exit, final = '', terminal = false, status, error, cumulativeInput, reportStatus, reportReview, skip = false, log = rulesLog(), time = Date.now() }) {
   // Exit 4 leaves a live turn. Handoffs, approval/deferral and cancellation uncertainty are not task results.
   if (skip || [4, 7, 8, 9, 10, 130, 143, 129].includes(exit)) return null;
   const records = readRecords(log);
@@ -33,10 +34,12 @@ export function recordWorkerOutcome({ project, name, category, role, account = '
   if (typeof project !== 'string' || typeof name !== 'string' || !name || !category) return null;
   // Only proven completions can pass; other terminal/launcher failures provisionally count as infra failures.
   if (exit === 0 && !terminal) return null;
-  const reviewRun = reviewSeat({ category, role, name });
+  const reviewRun = Boolean(reportReview?.declared) || reviewSeat({ category, role, name });
   const incompleteReport = reportStatus === 'INCOMPLETE-REPORT';
-  const reviewResult = reviewRun && terminal && exit === 0 && !incompleteReport ? parseReviewResult(final) : null;
-  const unresolved = reportStatus === 'BLOCKED' || unresolvedFinal(final);
+  const review = reviewRun && terminal && exit === 0 && !incompleteReport
+    ? (reportReview?.declared ? reportReview : parseReviewVerdict(final)) : null;
+  const reviewResult = !review ? null : review.blocking ? 'blocking' : review.verdict ? 'none' : parseReviewResult(final);
+  const unresolved = review?.notice ? false : review?.blocking || reportStatus === 'BLOCKED' || unresolvedFinal(final);
   const transport = completionKind({ status, error }) === 'transport-failed';
   const environmentSignal = terminal && !transport ? blockedEnvironmentFinal(final) : null;
   // A review verdict may say BLOCKED while supplying a valid blocking marker. Keep that yield as metadata,
@@ -69,7 +72,7 @@ export function recordWorkerOutcome({ project, name, category, role, account = '
       first: owned[0]?.pick ?? previous?.first ?? pick, accepted: exit === 0 && !environmentSignal && !incompleteReport ? pick : null,
       impact: owned[0]?.impact ?? null, decisions: owned.length,
       ...(actual ? { actual } : {}), actualStatus: actualModel ? 'KNOWN' : 'UNKNOWN',
-      ...(reviewRun ? { reviewResult } : {}) };
+      ...(reviewRun ? { reviewResult, reviewVerdict: review?.verdict ?? null, ...(review?.notice ? { reviewNotice: review.notice } : {}) } : {}) };
     fs.appendFileSync(log, JSON.stringify(rec) + '\n');
     return rec;
   });

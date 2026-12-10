@@ -47,10 +47,10 @@ require('node:module').syncBuiltinESMExports();`);
   assert.deepEqual(result.completed.map(x => x.action), ['install', 'verify-developer', 'launch', 'screenshot', 'terminate']);
   assert.equal(holds(id), false);
   const loan = { phase: 'active', owner: project, task: 'old-task', name: label, approvedBy: project,
-    reason: 'fixture loan', original: { name: label, version: '1.0/1' }, loanWindowEndsAt: '2020-01-02T00:00:00Z' };
+    reason: 'fixture loan', original: { name: label, version: '1.0/1' }, loanWindowEndsAt: new Date(Date.now() + 3_600_000).toISOString() };
   register(id, 'borrower', '1.0/1', 'borrower-task', { name: 'Borrower Demo', replacement: loan });
   update({ iosPID: 200, coreName: 'Borrower Demo', coreVersion: '1.0/1' });
-  const reclaimed = pass('reclaim-run', id, ...input, '--fresh-container');
+  const reclaimed = pass('reclaim-run', id, ...input, '--fresh-container', '--owner-attests-release', 'borrower');
   assert.deepEqual(reclaimed.completed.map(x => x.action), ['prepare-reclaim', 'terminate', 'install', 'verify-developer', 'launch']);
   removals.push(['xcrun', 'FAKEIOS11', bundle]);
   assert.equal(reclaimed.leaseReturned, true); assert.equal(holds(id), false);

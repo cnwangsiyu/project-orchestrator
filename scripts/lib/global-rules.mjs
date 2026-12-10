@@ -1,6 +1,6 @@
 import { projectShared, readProjectAliases, sameProject } from './project-aliases.mjs';
 import fs from 'node:fs';
-import { contractError, repairLaunch } from './launch-contract.mjs';
+import { contractError, readBriefContract, repairLaunch } from './launch-contract.mjs';
 import { fixedWorkerInstructions } from './fixed-worker-notes.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +8,10 @@ import { randomUUID } from 'node:crypto';
 import { modelId, company } from './pipeline/common.mjs';
 import { modelFamily } from './worker-model.mjs';
 import { assertExclusiveNewThread } from './personal-launch-admission.mjs';
+import { withLock } from './shared-file.mjs';
+import { featureReviewPasses, REVIEW_CATEGORIES, reviewLaunchHistory, reviewRoundProblem } from './review-policy-data.mjs';
+import { readReviewReport, reviewBriefHash, reviewLaunchProblem } from './review-contract.mjs';
+import { acceptedSource, checkReviewGrowth } from './review-growth.mjs';
 
 export const SKILL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const rulesShared = projectShared;
@@ -74,11 +78,12 @@ export function compareLaunch(expected, actual, profiles={}) {
 }
 // `continuation` (a thread id) marks a further turn on an already launched thread: it is recorded as a launch but is not a new,
 // unrouted launch (its routing was decided when the thread started).
-export const auditLaunch = ({ name, project, account, model, effort, vendor = 'codex', sandbox, userOK, role='primary', seat, continuation, cwd, taskDir, routeArgs, owner, time = Date.now(), log = rulesLog() }) => {
+export const auditLaunch = ({ name, project, account, model, effort, vendor = 'codex', sandbox, userOK, role='primary', seat, continuation, reviewTransportRetry, cwd, taskDir, routeArgs, owner, time = Date.now(), log = rulesLog() }) => {
   let profiles={};try { profiles=JSON.parse(fs.readFileSync(process.env.CODEX_ACCOUNTS||path.join(rulesShared(),'codex-accounts.json'),'utf8'))??{}; } catch {}
   const records = readRecords(log);
-  const decision = seat?.routeId ? findDecision(records.filter(row => row.routeId === seat.routeId), name, time, project)
-    : findDecision(records, name, time, project);
+  const matching = seat?.routeId ? records.filter(row => row.routeId === seat.routeId) : records;
+  const decision = findDecision(matching, name, time, project) ?? (continuation && seat?.routeId
+    ? matching.find(row => isRouteDecision(row) && row.t <= time && nameMatches(name, row, project)) : null);
   const supplied=seat&&seat.name===name&&(project===undefined||sameProject(seat.project, project))?seat:null;
   const recorded=routedSeat(decision,name,role,project);
   const expected=recorded?{...recorded,sandbox:recorded.sandbox??supplied?.sandbox,
@@ -102,11 +107,56 @@ export const auditLaunch = ({ name, project, account, model, effort, vendor = 'c
   if (unrouted) process.stderr.write(`unrouted-launch: ${name ?? '(unnamed)'} ${account ?? '?'} ${model ?? '?'}; route it first\n`);
   try {
     fs.mkdirSync(path.dirname(log), { recursive: true });
-    const rows = [...(unrouted ? [{ kind: 'unrouted', ...base }] : []),
-      ...(mismatch?[{kind:'launch-mismatch',...base,...mismatch,blocked}]:[]),{ kind: 'launch', ...base,blocked,
-        ...(admissionError ? { admissionReason: admissionError.code } : {}), ...(continuation?{continuation}:{}) }];
-    fs.appendFileSync(log, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
-  } catch { process.stderr.write('launch-audit: route log unavailable; launch evidence not recorded\n'); }
+    const scope = { ...decision, project: base.project, category: role === 'second' ? 'second-opinion' : decision?.category ?? seat?.category };
+    const reviewRun = REVIEW_CATEGORIES.includes(scope.category);
+    const dir = decision?.launchContract?.taskDir ?? taskDir;
+    const worktree = decision?.launchContract?.cwd ?? cwd;
+    const brief = !blocked && dir ? readBriefContract(dir).text : undefined;
+    const report = !blocked && dir ? readReviewReport(dir, role === 'second' ? 'report-second.md' : 'report.md') : '';
+    const append = () => {
+      let growth, baseline, samePass;
+      if (!blocked) {
+        const history = reviewLaunchHistory(readRecords(log));
+        const passes = featureReviewPasses(history, scope);
+        const paired = role === 'second' && decision?.second && history.some(row => row.routeId === decision.routeId && (row.role ?? 'primary') === 'primary');
+        const usedPair = paired && history.some(row => row.routeId === decision.routeId && row.role === 'second');
+        const matchingPass = row => row.name === name && row.role === role && sameProject(row.project, scope.project)
+          && row.reviewScope?.toLowerCase() === scope.reviewScope?.toLowerCase() && row.reviewBriefHash === (scope.reviewBriefHash ?? reviewBriefHash(brief));
+        samePass = reviewTransportRetry && continuation && history.some(row => row.routeId === scope.routeId && matchingPass(row))
+          || scope.reviewResumeOf && history.some(row => row.auditId === scope.reviewResumeOf && matchingPass(row))
+          && !history.some(row => row.routeId === scope.routeId && row.role === role);
+        const problem = reviewLaunchProblem(scope, brief, report, { priorPasses: !paired && !samePass ? passes.length : 0 })
+          ?? (reviewRun && role === 'second' && (!paired || usedPair && !samePass) ? { code: 'REVIEW_PAIR_REQUIRED', text: 'A second seat must be the unused paired reviewer of an admitted primary pass.' } : null)
+          ?? (reviewRun && !paired && !samePass ? reviewRoundProblem(scope, history) : null);
+        if (problem) throw contractError(problem.code, problem.text, fix);
+        if (reviewRun && decision?.reviewBriefHash && reviewBriefHash(brief) !== decision.reviewBriefHash)
+          throw contractError('REVIEW_BRIEF_CHANGED', 'The accepted review brief changed after routing; route the pinned build again.', fix);
+        const directScope = decision?.reviewScope;
+        if (reviewRun || directScope || /^(?:[-*]\s*)?(?:Feature base|First accepted source|Blocking findings to fix|Fix budget):/im.test(brief ?? '')) {
+          try {
+            baseline = acceptedSource(brief);
+            growth = checkReviewGrowth({ cwd: worktree, task: scope, brief, history });
+          } catch (error) { throw contractError('FIX_BUDGET_UNVERIFIED', error.message, fix); }
+          if (growth) {
+            process.stderr.write(`${growth.text}\n`);
+            if (growth.exceeded) throw contractError('FIX_GROWTH_LIMIT', 'Stop patching; cut scope or simplify before dispatch.', fix);
+          }
+        }
+      }
+      const rows = [...(unrouted ? [{ kind: 'unrouted', ...base }] : []),
+        ...(mismatch?[{kind:'launch-mismatch',...base,...mismatch,blocked}]:[]),{ kind: 'launch', ...base,blocked,
+          ...(reviewRun && { reviewRun: true, category: scope.category, reviewScope: scope.reviewScope,
+            userRequestedReview: scope.userRequestedReview, reviewBriefHash: scope.reviewBriefHash ?? reviewBriefHash(brief), acceptedSource: baseline, ...(samePass ? { reviewResume: true } : {}) }),
+          ...(admissionError ? { admissionReason: admissionError.code } : {}), ...(continuation?{continuation}:{}) }];
+      fs.appendFileSync(log, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+    };
+    // Recheck and consume a pass under one journal lock even across task names.
+    if (reviewRun && !blocked) withLock(log, append, { ownerPid: true });
+    else append();
+  } catch (error) {
+    if (error.exitCode || !blocked && (REVIEW_CATEGORIES.includes(decision?.category) || role === 'second')) throw error;
+    process.stderr.write('launch-audit: route log unavailable; launch evidence not recorded\n');
+  }
   if(admissionError) throw admissionError;
   if(unrouted) throw contractError('UNROUTED_LAUNCH', 'no recorded route decision matches this task and seat', fix);
   if(incomplete) throw contractError('ROUTE_LAUNCH_MISMATCH', 'new starts require a complete recorded and actual account/model/effort/sandbox tuple; missing recorded: '+['account','model','effort','sandbox'].filter(field=>typeof expected?.[field]!=='string').join(',')+'; missing actual: '+['account','model','effort','sandbox'].filter(field=>typeof base[field]!=='string').join(','), fix);

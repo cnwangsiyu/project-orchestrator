@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { reviewArgs } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 // Astra-first trial: public fixture snapshots only, with no hub or shared-state access.
@@ -31,7 +32,7 @@ const measured = raw => {
 };
 const cli = (args, s = base) => {
   fs.writeFileSync(env.ROUTE_SNAPSHOT_FILE, JSON.stringify(measured(s)));
-  return JSON.parse(execFileSync(process.execPath, [route, ...args, '--dry', '--json'], { env, encoding: 'utf8', maxBuffer: 16 << 20 }));
+  return JSON.parse(execFileSync(process.execPath, [route, ...reviewArgs(args), '--dry', '--json'], { env, encoding: 'utf8', maxBuffer: 16 << 20 }));
 };
 const hard = ['implement-hard', '--impact', 'service'];
 let checks = 0;

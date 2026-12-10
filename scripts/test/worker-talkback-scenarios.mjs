@@ -102,7 +102,7 @@ try {
   // before measuring the exact talkback payload and which watcher wakes.
   for (const owner of ['1be5e1ea-b928-566d-8b57-991d2b507b6e', '5c5a00d0-2f02-5ba1-af93-9898f8807636'])
     assert.equal(run(['rules-push', '--owner', owner]).status, 0);
-  const a = start(['watch', '--debounce-sec', '0', '--owner', '1be5e1ea-b928-566d-8b57-991d2b507b6e']), b = start(['watch', '--debounce-sec', '0', '--owner', '5c5a00d0-2f02-5ba1-af93-9898f8807636']);
+  const a = start(['watch', '--once', '--debounce-sec', '0', '--owner', '1be5e1ea-b928-566d-8b57-991d2b507b6e']), b = start(['watch', '--once', '--debounce-sec', '0', '--owner', '5c5a00d0-2f02-5ba1-af93-9898f8807636']);
   await until(() => hasWatcher('1be5e1ea-b928-566d-8b57-991d2b507b6e') && hasWatcher('5c5a00d0-2f02-5ba1-af93-9898f8807636'), 'watchers armed');
   assert.equal(run(['note', '--kind', 'scope', 'Need scope decision'], identities.ttadk).status, 0);
   const awake = await b.done; assert.equal(awake.code, 0); assert.match(awake.stdout, /^worker ttadk-thread notes \[scope\]: Need scope decision\n$/);
@@ -119,7 +119,7 @@ try {
   assert.equal(hook('5c5a00d0-2f02-5ba1-af93-9898f8807636'), null, 'already delivered note never reappears');
 
   deliver('6dfeb901-8648-5c87-8068-8db0a72f5725', () => {});
-  const riskWatch = start(['watch', '--debounce-sec', '0', '--owner', '6dfeb901-8648-5c87-8068-8db0a72f5725']);
+  const riskWatch = start(['watch', '--once', '--debounce-sec', '0', '--owner', '6dfeb901-8648-5c87-8068-8db0a72f5725']);
   await until(() => hasWatcher('6dfeb901-8648-5c87-8068-8db0a72f5725'), 'risk watcher armed');
   assert.equal(run(['note', '--account', 'trae', '--thread', 'fallback-thread', '--kind', 'risk', 'Risk needs action']).status, 0);
   assert.match((await riskWatch.done).stdout, /notes \[risk\]: Risk needs action/);

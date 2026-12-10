@@ -30,7 +30,8 @@ export function verifyQueueDispatch(receipt) {
   const record=receipt&&read(receipt.file);
   return !!record&&record.id===receipt.id&&participants(record).some(identity=>identity.pid===process.pid&&sameProcessIdentity(identity));
 }
-export function acquireQueueDispatch(scope,{inherited}={}) {
+const queued = file => (read(file+'.queue.json')?.waiters ?? []).filter(row=>alive(row.identity));
+export function acquireQueueDispatch(scope,{inherited,waiterId}={}) {
   const file=queueDispatchFile(scope), self=processIdentity(process.pid);
   if(!self)throw Error('task dispatch process identity is unavailable');
   const releaseUpdate=acquireLock(file,{timeoutMs:1000,ownerPid:true});
@@ -50,6 +51,8 @@ export function acquireQueueDispatch(scope,{inherited}={}) {
       },{ownerPid:true})};
     }
     if(participants(current).some(alive))return null;
+    const first=queued(file)[0];
+    if(first && first.id!==waiterId)return null;
     if(current)removeClaim(file,current);
     const unlock=acquireLock(file+'.dispatch',{timeoutMs:0,ownerPid:true});
     if(!unlock)return null;
@@ -63,4 +66,54 @@ export function acquireQueueDispatch(scope,{inherited}={}) {
       else writeJson(file,{...record,retired:true});
     },{ownerPid:true})};
   } finally { releaseUpdate(); }
+}
+
+// The waiting process owns no task claim or compute/device resources. Its public
+// process identity lets the next requester discard waiters that have exited.
+export async function waitQueueDispatch(scope,{inherited,print=console.log,pollMs=1000,signal}={}) {
+  if(signal?.aborted)throw Object.assign(Error('task dispatch wait cancelled'),{exitCode:130});
+  if(!Number.isFinite(pollMs)||pollMs<=0)throw Error('task dispatch poll interval must be positive');
+  const immediate=acquireQueueDispatch(scope,{inherited});
+  if(immediate)return immediate;
+  // A delegated cutover must not wait for the controller it is joining.
+  if(inherited)throw Error('task dispatch is already claimed; inherited dispatch no longer matches');
+  const file=queueDispatchFile(scope), queueFile=file+'.queue.json';
+  const waiter={id:randomUUID(),identity:processIdentity(process.pid),at:Date.now(),scope};
+  if(!waiter.identity)throw Error('task dispatch process identity is unavailable');
+  const update=fn=>withLock(file,()=>{
+    const waiters=fn(queued(file));
+    if(waiters.length)writeJson(queueFile,{waiters});
+    else fs.rmSync(queueFile,{force:true});
+    return waiters;
+  },{ownerPid:true});
+  let cancelled, wake;
+  const stop=code=>()=>{cancelled=Object.assign(Error('task dispatch wait cancelled'),{exitCode:code});wake?.();};
+  const handlers={SIGINT:stop(130),SIGTERM:stop(143),SIGHUP:stop(129)};
+  const abort=stop(130);
+  for(const [name,fn] of Object.entries(handlers))process.on(name,fn);
+  signal?.addEventListener('abort',abort,{once:true});
+  try {
+    if(signal?.aborted)abort();
+    const waiters=update(rows=>[...rows,waiter]);
+    print(`task dispatch is already claimed; queued position=${waiters.length}; ETA: starts within ${pollMs/1000}s of predecessor exit (completion time unknown)`);
+    for(;;) {
+      if(cancelled)throw cancelled;
+      const dispatch=acquireQueueDispatch(scope,{waiterId:waiter.id});
+      if(dispatch) {
+        try {update(rows=>rows.filter(row=>row.id!==waiter.id));}
+        catch(error){dispatch.release();throw error;}
+        try {print('task-dispatch: predecessor exited; queued dispatch acquired');}
+        catch(error){dispatch.release();throw error;}
+        return dispatch;
+      }
+      await new Promise(resolve=>{
+        const timer=setTimeout(()=>{wake=null;resolve();},pollMs);
+        wake=()=>{clearTimeout(timer);wake=null;resolve();};
+      });
+    }
+  } finally {
+    for(const [name,fn] of Object.entries(handlers))process.off(name,fn);
+    signal?.removeEventListener('abort',abort);
+    update(rows=>rows.filter(row=>row.id!==waiter.id));
+  }
 }

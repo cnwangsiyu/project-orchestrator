@@ -85,10 +85,8 @@ export function computeNightly({ day, review, resources, usage, resourceLog, res
   const projects = review?.reviews?.window?.byProject;
   if (!projects) add('review-share', null, null, 'review', 'reviews.window.byProject');
   for (const [project, p] of entries(projects)) {
-    const target = p.targetExcluded ? null : p.targetPct ?? aliases.setting(config.reviewTargetPct, project) ?? config.reviewTargetPct.default;
-    // Compare the exact ratio, not the collector's rounded display percentage.
-    add(`review-share/${project}`, p.dispatches > 0 ? p.reviews / p.dispatches * 100 : null, target, 'review', `reviews.window.byProject.${project}`,
-      { project, owner: ownerFor(project), comparison: target == null ? 'observe' : 'above', unknownClass: 'review-share' });
+    add(`review-share/${project}`, p.dispatches > 0 ? p.reviews / p.dispatches * 100 : null, null, 'review', `reviews.window.byProject.${project}`,
+      { project, owner: ownerFor(project), comparison: 'observe', unknownClass: 'review-share' });
     add(`review-yield/${project}`, p.reviews > 0 ? `${p.yield?.blocking ?? 'UNKNOWN'}/${p.yield?.known ?? 'UNKNOWN'} known; ${p.yield?.unknown ?? 'UNKNOWN'} unknown; mandatory ${p.requiredReviews}; second ${p.secondReviewers}; re-review ${p.reReviews}` : 'no reviews', null, 'review', `reviews.window.byProject.${project}.yield`, { project });
     if (p.reviews > 0 && (!p.yield || p.yield.unknown > 0)) unknown.add('review-yield');
   }

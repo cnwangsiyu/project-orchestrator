@@ -26,17 +26,13 @@ const hook = path.join(scripts, 'worker-inbox-hook.mjs'), worker = path.join(scr
 const transport = path.join(scripts, 'test/fixtures/worker-events-transport.mjs');
 const children = new Set();
 // Functional assertions must not race the production fail-open deadline under filesystem/CPU load.
-// Dedicated deadline probes below retain the real 220 ms budget.
-const functionalClock = path.join(tmp, 'functional-clock.mjs');
-fs.writeFileSync(functionalClock, `const timeout = globalThis.setTimeout;
-globalThis.setTimeout = (fn, ms, ...args) => timeout(fn, ms === 220 ? 10000 : ms, ...args);
-`);
+// Dedicated deadline probes below use an explicit 220 ms override for bounded fault checks.
 const input = (owner, extra = {}) => ({ session_id: owner, hook_event_name: 'Stop', session_title: 'Fix fixture 主对话', cwd: tmp,
   stop_hook_active: false, ...extra });
 const hookRun = (owner, extra = {}, nodeOptions = {}) => {
-  const imports = [...(nodeOptions.realDeadline ? [] : [functionalClock]), ...(nodeOptions.import ? [nodeOptions.import] : [])];
+  const imports = nodeOptions.import ? [nodeOptions.import] : [];
   const r = spawnSync(process.execPath, [...imports.flatMap((file) => ['--import', file]), hook], {
-    env: { ...env, ...nodeOptions.env }, input: JSON.stringify(input(owner, extra)), encoding: 'utf8', timeout: 15000 });
+    env: { ...env, HOOK_DEADLINE_MS: nodeOptions.realDeadline ? '220' : '10000', ...nodeOptions.env }, input: JSON.stringify(input(owner, extra)), encoding: 'utf8', timeout: 15000 });
   assert.equal(r.status, 0, r.stderr + r.error?.message); assert.equal(r.stderr, '');
   return r.stdout ? JSON.parse(r.stdout) : null;
 };
@@ -51,8 +47,8 @@ const until = async (test, label) => {
   const end = Date.now() + 10000;
   while (!test()) { if (Date.now() >= end) throw Error(`timeout: ${label}`); await new Promise((r) => setTimeout(r, 20)); }
 };
-const startWatch = (owner, extra = {}) => {
-  const child = spawn(process.execPath, [worker, 'watch', '--debounce-sec', '0', '--owner', owner], { env: { ...env, ...extra }, stdio: ['ignore', 'pipe', 'pipe'] });
+const startWatch = (owner, extra = {}, once = true) => {
+  const child = spawn(process.execPath, [worker, 'watch', ...(once ? ['--once'] : []), '--debounce-sec', '0', '--owner', owner], { env: { ...env, ...extra }, stdio: ['ignore', 'pipe', 'pipe'] });
   children.add(child); let stdout = '', stderr = '';
   child.stdout.on('data', (b) => { stdout += b; }); child.stderr.on('data', (b) => { stderr += b; });
   const done = new Promise((resolve) => {
@@ -62,6 +58,19 @@ const startWatch = (owner, extra = {}) => {
   return { child, done, output: () => stdout };
 };
 try {
+  const streamOwner='ffce3056-8b03-4abd-a41e-9f3a7e419f22';
+  const stream=startWatch(streamOwner,{},false);
+  await until(()=>hasWatcher(streamOwner),'continuous watcher armed');
+  record(streamOwner,'finished',{runId:'stream-first',finalLine:'first streamed batch'});
+  await until(()=>stream.output().includes('first streamed batch'),'first stream batch delivered');
+  assert.equal(hasWatcher(streamOwner),true,'delivery retains the continuous watcher claim');
+  record(streamOwner,'finished',{runId:'stream-second',finalLine:'second streamed batch'});
+  await until(()=>stream.output().includes('second streamed batch'),'second stream batch delivered without re-arm');
+  assert.equal(stream.output().match(/first streamed batch/g).length,1,'ack prevents duplicate batches');
+  stream.child.kill('SIGTERM');
+  assert.equal((await stream.done).code,143);
+  assert.equal(hasWatcher(streamOwner),false,'stopping the stream releases its claim');
+  console.log('PASS continuous watch streams successive batches without re-arm and cleans up on signal');
   const fault = path.join(tmp, 'ack-fault.mjs');
   fs.writeFileSync(fault, `import fs from 'node:fs/promises';
 const open = fs.open, rename = fs.rename;
@@ -394,7 +403,7 @@ fsp.rename = (...args) => process.env.DEADLINE_MODE === 'ack' && String(args[1])
   fs.writeFileSync(outputProbe, `import fs from 'node:fs'; import fsp from 'node:fs/promises';
 const timeout = globalThis.setTimeout, rename = fsp.rename;
 let deadline, prepared = false;
-// Arm the real 220 ms callback at the probed boundary, not before potentially slow fixture setup.
+// Arm the overridden 220 ms callback at the probed boundary, not before potentially slow fixture setup.
 globalThis.setTimeout = (fn, ms, ...args) => {
   if (ms === 220) { deadline = () => { fs.writeFileSync(process.env.PROBE_DEADLINE, '220'); fn(...args); }; return undefined; }
   return timeout(fn, ms, ...args);
@@ -432,7 +441,7 @@ if (process.env.PROBE_MODE === 'output') process.stdout.write = () => true;
     assert.equal(readAck(owner).transaction, null);
   }
   console.log('PASS successful rename plus stalled completion/output past deadline; next Stop and watcher redeliver and commit');
-  console.log(`PASS internal 220ms hook deadline; fixtures: ${tmp}`);
+  console.log(`PASS overridden 220ms hook deadline; fixtures: ${tmp}`);
 } finally {
   for (const child of children) child.kill('SIGKILL');
   if (previous === undefined) delete process.env.RULES_SHARED; else process.env.RULES_SHARED = previous;

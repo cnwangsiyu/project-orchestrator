@@ -302,7 +302,7 @@ the nightly review compares dispatch reasons and recorded wall-clock time, inclu
     DeepSeek-V4.1-Flash second reviewer). Resolve any disagreement by whichever side reproduces it with an executable
     test, and list the rest for the user.
 
-  > **changed 2026-11-15:** Hard substitutions end at Sol/Astra; no weaker family is a hard fallback. Review-high without explicit A–D is ordinary optional review. Tier tables live in `scripts/lib/pipeline/policy.mjs`; retries use actual floors, not an indexed normalized ladder. The implementation description below is historical.
+  > **changed 2026-11-15:** Hard substitutions end at Sol/Astra; no weaker family is a hard fallback. Independent review requires an explicit A–D class or a user request. Tier tables live in `scripts/lib/pipeline/policy.mjs`; retries use actual floors, not an indexed normalized ladder. The implementation description below is historical.
 
   - **Difficulty-tiered company model choice (user-approved 2026-11-13).** One `COMPANY_TIERS` table in `route.mjs`
     controls TRAE substitution when Sol is depleted, paused, excluded or absent, and balanced/background TRAE picks.

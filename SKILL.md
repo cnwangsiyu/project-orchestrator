@@ -145,6 +145,13 @@ unexpected evidence needs stronger judgment, never an invented rollback conditio
 Takeover/continuation and publish/build-run briefs carry the full checked checklist: exact
 commands, non-secret variables and expected artifacts; never say "repeat the last steps".
 
+**Kit landing:** owners use `node scripts/land.mjs --ready` to register all unlanded DONE kit
+tasks before one batch gate. Use `--tasks A,B,C` and repeated `--commit TASK=SHA` to pin a
+chosen batch. Align policies named by `BATCH WARN`, especially `--accept-not-run` lists.
+`CHAIN REPLAY` reports a prior terminal result; `--retry` preserves it and starts a fresh gate.
+Failed suites with passing merge-base checks run once alone on the integration tree; an isolated
+pass is recorded as `FLAKE` and does not block that gate. See [landing](references/landing.md).
+
 **Shared mechanisms:** one owner defines a state table and common fixtures before parallel
 adapters. Any state/side-effect change needs an executable failure contract for success, partial
 failure, cancel, retry, duplicate, restart, revoke and timeout; effects at most once and preserved
@@ -251,30 +258,20 @@ Review costly-to-undo work under an explicit `--review-class A|B|C|D` and `--rev
 | C | Irreversible data operations or billing/quota accounting. |
 | D | Named adversarial review. |
 
-Ordinary work is accepted on executable checks, with one optional ordinary review when those
-cannot cover it. PPE/test/internal-demo/trace packages are at most service. Explicit classes
-override profile defaults; `review-high` without a class becomes ordinary review. Classified
-writers receive applicable preaction/acceptance review; A/C and registered signing actions need
-artifact review before acting. Classified adversarial/review-high/release reviews require
-independent families; use distinct seats/output files on the same frozen artifact. If a required
-second cannot finish, replan that set against the same artifact/families, never reuse the primary's
-reroute arguments or silently accept an incomplete set.
+Accept the business scenario on the real target using the brief's acceptance steps. Then dispatch
+independent review only for explicit A–D work or a user request (`--user-requested-review REF`).
+Pin the exact accepted artifact, the shipped path and how the real host loads it. PPE/test/internal
+packages are at most service. Keep required review before any irreversible action. Classified
+adversarial/review-high/release reviews require independent families on the same frozen artifact;
+replan an incomplete required set rather than reusing primary reroute arguments.
 
-Follow [review rubric](references/review-rubric.md): concrete P0/P1 only block, at most three P2
-notes; frozen SHA/base and no concurrent writer. Re-review only blocked findings and touched
-neighboring paths. At most two rounds per task/branch scope; no renamed review/override escape.
-If the fix introduces a blocking regression at re-check, treat its next fix as a new change:
-A–D receive one focused re-check of those regression points, others use the reviewer's acceptance
-tests. A user's explicit pre-release re-review instruction wins. Default-off code still needs
-ON/OFF proof; no P0/P1 is waived. Batch related small changes; docs/rule-text-only fixes use owner
-diff verification.
-
-Project defaults in `references/project-risk-profiles.json`: new projects remain standard;
-video-agent internal-demo accepts package tests/typecheck/SG prepare, with full verify for wide
-changes or once/day main, and target 10%; vesdk-mainline/webview target 20%. Targets warn, never
-suppress mandatory reviews. User 2026-11-15: evelyns-world/acq and autotrader **for now** use
-no-review, accept tests/build and have no optional reviewer/share target unless explicitly
-classified. Revisit autotrader only when the user says.
+Follow the [review rubric](references/review-rubric.md). Only a P0/P1 tied to a shipped business
+scenario and evidence can block. Backlog notes, P2 and NIT. Use a stable `--review-scope` across
+renamed tasks: initial review plus one re-check of its blockers, then land or cut scope unless
+the user explicitly requests another pass. Fix only the cited scenario; stop when non-test
+source additions exceed the first accepted version by more than 50% or 150 lines. Classify
+target failures as environment or source before changing code; environment failures don't trigger
+review. Project-specific checks are in `references/project-risk-profiles.json`.
 
 **Outcomes and review results are recorded automatically.** A provisional pass is execution
 evidence, not target acceptance. BLOCKED/FAILED/needs-user stays unresolved; absent actual model

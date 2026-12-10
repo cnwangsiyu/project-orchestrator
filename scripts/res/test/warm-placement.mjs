@@ -42,9 +42,9 @@ function seedHold(id, elapsed, estimate) {
     ['start', Math.floor(Date.now() / 1000) - elapsed], ['expected_sec', estimate],
   ].map(pair => pair.join('\t')).join('\n') + '\n');
 }
-function scores(coldCost = 1109) {
+function scores(coldCost = 1109, cachedSeed = false) {
   const score = rebuildSec => ({ eligible: true, waitSec: 0, rebuildSec, extraDiskGiB: 0, hardReasons: [] });
-  const warm = { ...score(0), warm: true, coldRebuildSec: coldCost };
+  const warm = { ...score(0), warm: true, cachedSeed, coldRebuildSec: coldCost };
   fs.writeFileSync(placement, JSON.stringify({ version: 1, at: Date.now() / 1000,
     waitCapSec: 2700, workspaceWarmth: true,
     slots: { [lease(1)]: warm, [lease(2)]: warm, [lease(3)]: score(coldCost), [nextBox]: score(1000) },
@@ -128,6 +128,33 @@ try {
   eq(assigned(overflow), nextBox, 'a saturated warm host spills to free cores');
   release(assigned(overflow), overflow.by);
   release(lease(1)); release(lease(2));
+
+  // A free cached workspace on a max-claims host cannot pin the FIFO head.
+  sample(box,0);sample(spill,0);
+  fs.writeFileSync(path.join(root,'machine.conf'),`DEVBOX_MAX_CLAIMS.${box}=1\n`);
+  seedHold(lease(2),1,900);scores(1109,true);
+  const capped=start('capped-cache');eq(await capped.closed,0,capped.stderr);
+  eq(assigned(capped),nextBox,'cached host at max-claims spills immediately');release(assigned(capped),capped.by);
+
+  const waiter=path.join(root,'pool-waiters','devbox-cn','waiter.cached');fs.mkdirSync(waiter,{recursive:true});
+  const earlier={holder:'cached-head',pid:process.pid,host:os.hostname(),order:'00000000000000000001',
+    heartbeat:Math.floor(Date.now()/1000),claim_kind:'HEAVY',claim_cores:'3',claim_mem:'4',claim_disk:'2',need:'node',
+    input_allowed_slots:lease(1),input_eligible_slots:[lease(1),nextBox].join(','),warm_wait_slot:lease(1)};
+  fs.writeFileSync(path.join(waiter,'info'),Object.entries(earlier).map(pair=>pair.join('\t')).join('\n')+'\n');
+  const younger=run('wait-pool','devbox-cn','--by','younger','--project','fixture','--for','foreign head',
+    '--pid',String(process.pid),'--timeout','0','--need','node','--exclude-host',box,'--exclude-reason','fixture target');
+  eq(younger.status,0,younger.stderr);eq(/^slot=(\S+)$/m.exec(younger.stdout)?.[1],nextBox,'unavailable cached host does not block other host FIFO');
+  release(nextBox,'younger');fs.rmSync(waiter,{recursive:true});release(lease(2));
+  fs.writeFileSync(path.join(root,'machine.conf'),'\n');sample(box,1);seedHold(lease(1),1,900);seedHold(lease(2),1,1000);scores();
+  const bounded=start('bounded-warm');await until(()=>decisions(bounded).length);
+  eq(decisions(bounded)[0].chosen,lease(1));
+  const waiters=path.join(root,'pool-waiters','devbox-cn');
+  const own=fs.readdirSync(waiters).filter(name=>name.startsWith('waiter.')).map(name=>path.join(waiters,name,'info'))
+    .find(file=>fs.readFileSync(file,'utf8').includes('holder\tbounded-warm\n'));
+  const content=fs.readFileSync(own,'utf8').replace(/^affinity_blocked_since\t.*\n/m,'');
+  fs.writeFileSync(own,content+'affinity_blocked_since\t'+(Date.now()/1000-31)+'\n');
+  eq(await bounded.closed,0,bounded.stderr);eq(assigned(bounded),lease(3),'warm wait spills after bounded cache preference');
+  release(assigned(bounded),bounded.by);release(lease(1));release(lease(2));
   console.log('Fixture: single warm=1; eight lanes warm=2 cold-on-warm-host=6; full host spill=1');
   console.log(`ALL ${assertions} ASSERTIONS PASSED`);
 } finally {

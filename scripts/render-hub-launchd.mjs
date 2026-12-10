@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { publicKitPath } from './lib/is-main.mjs';
 import { SKILL_ROOT } from './lib/global-rules.mjs';
+import { HOMEBREW_PATH } from './lib/homebrew-path.mjs';
 
 const argv = process.argv.slice(2), opts = {};
 const usage = 'usage: render-hub-launchd.mjs --out <template-directory> [--node <absolute binary>] [--skill <installed skill>] [--home <home>] [--accounts a,b]';
@@ -22,6 +23,7 @@ if (out === path.join(home, 'Library/LaunchAgents') || out.startsWith(`${path.jo
 const node = opts.node ?? process.execPath;
 if (!path.isAbsolute(node)) throw Error('--node must be an absolute binary path; omit it to use process.execPath');
 const skill = path.resolve(opts.skill ?? publicKitPath(SKILL_ROOT));
+const launchPath = [...new Set([path.dirname(node), ...HOMEBREW_PATH, '/usr/local/bin', '/usr/bin', '/bin', path.join(home, '.local/bin')])].join(path.delimiter);
 let accounts;
 if (opts.accounts !== undefined) accounts = opts.accounts.split(',').map((name) => name.trim());
 else {
@@ -47,7 +49,7 @@ for (const account of new Set(accounts)) {
       .replaceAll('hub.main', `hub.${account}`).replaceAll('<string>main</string>', `<string>${account}</string>`)
       .replaceAll('/main.', `/${account}.`);
   }
-  for (const [key, value] of Object.entries({ NODE: node, NODE_DIR: path.dirname(node), SKILL: skill, HOME: home }))
+  for (const [key, value] of Object.entries({ NODE: node, SKILL: skill, HOME: home, PATH: launchPath }))
     text = text.replaceAll(`__${key}__`, escape(value));
   if (/__[A-Z_]+__/.test(text)) throw Error(`unresolved template variable: ${name}`);
   fs.writeFileSync(path.join(out, name), text);

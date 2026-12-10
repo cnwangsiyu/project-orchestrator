@@ -2,9 +2,10 @@
 import { orchestrator } from './lib/hook-context.mjs';
 import { hookOutput, readSeen, validRulesSession } from './lib/rules-delivery.mjs';
 import { finalAssistantText, REPLY_LANGUAGE_REMINDER, shouldRewriteReply } from './lib/reply-language.mjs';
+import { hookDeadlineMs } from './lib/hook-deadline.mjs';
 
 // Fail open on unavailable transcript/registry I/O and keep the hook off the critical path.
-const deadline = setTimeout(() => process.exit(0), 220);
+const deadline = setTimeout(() => process.exit(0), hookDeadlineMs('replyLanguage'));
 try {
   let raw = '';
   for await (const chunk of process.stdin) {

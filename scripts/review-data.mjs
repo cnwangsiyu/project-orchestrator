@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readProjectAliases } from './lib/project-aliases.mjs';
-import {mandatoryReview,projectReviewPolicy,reviewYield} from './lib/review-policy-data.mjs';
+import {mandatoryReview, requestedReview, reviewYield} from './lib/review-policy-data.mjs';
 // review-data: the facts the nightly routing review starts from, for the last N hours (default 24).
 //
 //   review-data [--hours N] [--json] [--save-catalog]
@@ -42,11 +42,10 @@ const reviewBase = (r) => bareName(r.project ?? '', r.name ?? '')
   .replace(/-(?:re-?review|rereview)(?:-?\d+)?$/i, '')
   .replace(/-(?:review|r)(?:-?\d+)?$/i, '');
 const namedReReview = (name = '') => /-(?:re-?review|rereview)(?:-?\d+)?$|-(?:review|r)-?([2-9]\d*)$/i.test(name);
-const requiredReview=mandatoryReview;
+const requiredReview = r => mandatoryReview(r) || Boolean(requestedReview(r));
 const yieldFrom=reviewYield;
 const recordedYield = (outcomes, evidence) => outcomes.some(o => o.autoRecords > 0)
   && !outcomes.some(o => ['blocking', 'none'].includes(o.reviewResult)) ? 'UNKNOWN' : yieldFrom(evidence);
-const reviewProfiles=JSON.parse(fs.readFileSync(new URL('../references/project-risk-profiles.json',import.meta.url),'utf8'));
 
 // ---- routing ----
 const rawRoutes = lines(ROUTE_LOG);
@@ -180,10 +179,10 @@ const reviewWindow = (windowSince) => {
   const decisions = all.filter((r) => r.t >= windowSince && isRouteDecision(r) && r.pick);
   const launches = reviewLaunches.filter((r) => r.t >= windowSince);
   const dispatches = decisions.length + decisions.filter((r) => r.second).length;
-  const summarize = (rs, ds, targetPct=null) => {
+  const summarize = (rs, ds) => {
     const byTask = count(rs, (r) => r.task);
     const found = rs.filter((r) => r.yield === 'found-p0-p1').length, none = rs.filter((r) => r.yield === 'none').length;
-    return { dispatches: ds, reviews: rs.length, reviewSharePct: pct(rs.length, ds), targetPct,targetExcluded:targetPct===null,overBudget:targetPct===null?null:ds>0&&rs.length/ds>targetPct/100,
+    return { dispatches: ds, reviews: rs.length, reviewSharePct: pct(rs.length, ds),
       requiredReviews: rs.filter((r) => r.required).length, requiredReviewSharePct: pct(rs.filter((r) => r.required).length, ds),
       secondReviewers: rs.filter((r) => r.secondReviewer).length, secondReviewerSharePct: pct(rs.filter((r) => r.secondReviewer).length, rs.length),
       reReviews: rs.filter((r) => r.reReview).length, reReviewSharePct: pct(rs.filter((r) => r.reReview).length, rs.length),
@@ -193,20 +192,18 @@ const reviewWindow = (windowSince) => {
   const projects = [...new Set(decisions.map((r) => r.project ?? '(none)').concat(launches.map((r) => r.project)))];
   const byProject = Object.fromEntries(projects.map((project) => {
     const pd = decisions.filter((r) => (r.project ?? '(none)') === project);
-    return [project, summarize(launches.filter((r) => r.project === project), pd.length + pd.filter((r) => r.second).length,projectReviewPolicy(project,reviewProfiles).reviewTargetPct)];
+    return [project, summarize(launches.filter((r) => r.project === project), pd.length + pd.filter((r) => r.second).length)];
   }));
   const dayKeys = [...new Set(decisions.map((r) => `${new Date(r.t).toISOString().slice(0, 10)}\0${r.project ?? '(none)'}`))];
   const byProjectDay = Object.fromEntries(dayKeys.map((key) => {
     const [day, project] = key.split('\0');
     const pd = decisions.filter((r) => new Date(r.t).toISOString().startsWith(day) && (r.project ?? '(none)') === project);
     const pr = launches.filter((r) => new Date(r.t).toISOString().startsWith(day) && r.project === project);
-    return [`${day}/${project}`, summarize(pr, pd.length + pd.filter((r) => r.second).length,projectReviewPolicy(project,reviewProfiles).reviewTargetPct)];
+    return [`${day}/${project}`, summarize(pr, pd.length + pd.filter((r) => r.second).length)];
   }));
-  const noReviewProjects=Object.fromEntries(projects.filter(project=>projectReviewPolicy(project,reviewProfiles).profile==='no-review').map(project=>[project,{dispatches:byProject[project].dispatches,reviews:byProject[project].reviews}]));
-  return { ...summarize(launches, dispatches), byProject, byProjectDay,noReviewProjects };
+  return { ...summarize(launches, dispatches), byProject, byProjectDay };
 };
-const reviewBudget = {
-  policyLimitPct:null,projectTargets:Object.fromEntries(Object.entries(reviewProfiles).filter(([p])=>!['default','profiles'].includes(p)).map(([p])=>[p,projectReviewPolicy(p,reviewProfiles).reviewTargetPct])),
+const reviewStats = {
   window: { hours: H, ...reviewWindow(since) },
   rolling24h: reviewWindow(Date.now() - 24 * 3600000),
   rolling7d: reviewWindow(Date.now() - 7 * 86400000),
@@ -490,13 +487,13 @@ outcomes.autoCoverage = {
 const companyHealth = data.codexAccounts.filter(a => ['ttadk', 'trae'].includes(a.kind)).map(a => ({ name: a.name, kind: a.kind,
   sampledAt: data.checkedAt, healthy: a.healthy ?? null, ssoExpiresAt: a.ssoExpiresAt ?? null, quotaExpiresAt: a.quotaExpiresAt ?? null }));
 const digestChangedAt = (() => { try { return fs.statSync(process.env.RULES_DIGEST || new URL('../references/global-rules.md', import.meta.url)).mtimeMs; } catch { return null; } })();
-const result = { collectedAt: Date.now(), digestChangedAt, companyHealth, overdueQuestions, residents, hours: H, routing, reviews: reviewBudget, outcomes, background, quota, utilisation, now, catalog, globalRules, workerInbox };
+const result = { collectedAt: Date.now(), digestChangedAt, companyHealth, overdueQuestions, residents, hours: H, routing, reviews: reviewStats, outcomes, background, quota, utilisation, now, catalog, globalRules, workerInbox };
 // Exit only after the pipe has drained; process.exit right after console.log truncates piped output at ~64 KB.
 if (opt('json')) { await new Promise((done) => process.stdout.write(JSON.stringify(result, null, 1) + '\n', done)); process.exit(0); }
 const show = (title, v) => console.log(`\n## ${title}\n${typeof v === 'string' ? v : JSON.stringify(v, null, 1)}`);
 console.log(`# routing review data — last ${H}h (to ${fmt(Date.now())})`);
 show('routing', routing);
-show('review budget', reviewBudget);
+show('reviews', reviewStats);
 show('outcomes (first attempt\'s vendor/model/category)', outcomes);
 show('background tasks (wall-clock minutes, including queues)', background);
 show('quota and cards', quota);

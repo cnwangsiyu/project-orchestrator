@@ -1,3 +1,4 @@
+import { recordReadyTransitions, READY_POOLS } from './task-readiness.mjs';
 import { canonicalProject, projectRenameInProgress, sameProject } from './project-aliases.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -19,7 +20,8 @@ export const readBoard = (project, file = boardFile(project)) => {
   if (board.schemaVersion !== BOARD_VERSION || !sameProject(board.project, project) || !Array.isArray(board.tasks)) throw Error('unsupported or invalid board');
   return { ...board, project: canonicalProject(board.project) };
 };
-const writeBoard = (file, board, previous) => {
+const writeBoard = (file, board, previous, now = Date.now()) => {
+  recordReadyTransitions(board, previous, now, jsonLines(readText(path.join(path.dirname(file), 'board-archive.jsonl'))));
   const before = new Map(previous.tasks.map(task => [task.id, task]));
   for (const task of board.tasks) {
     const prior = before.get(task.id);
@@ -53,7 +55,7 @@ export const mutateBoard = (project, fn, options = { timeoutMs: 1800, retryMs: 2
   try {
     const board = readBoard(project, file), before = JSON.stringify(board);
     const result = fn(board);
-    if (JSON.stringify(board) !== before) { board.updatedAt = iso(Date.now()); writeBoard(file, board, JSON.parse(before)); }
+    if (JSON.stringify(board) !== before) { board.updatedAt = iso(Date.now()); writeBoard(file, board, JSON.parse(before), options.now); }
     return result ?? board;
   } finally { release(); }
 };
@@ -79,8 +81,9 @@ const ensureTask = (board, id, title, now) => {
 };
 export const setTask = (project, id, fields, now = Date.now()) => {
   publicId(id, 'task');
-  const allowed = ['title', 'state', 'next', 'blocker', 'deps', 'deadline', 'note', 'reaskHours'];
+  const allowed = ['title', 'state', 'next', 'blocker', 'deps', 'deadline', 'note', 'reaskHours', 'readyPool'];
   for (const key of Object.keys(fields)) if (!allowed.includes(key)) throw Error(`not an orchestrator field: ${key}`);
+  if (fields.readyPool !== undefined && fields.readyPool !== '' && !READY_POOLS.includes(fields.readyPool)) throw Error('invalid ready pool');
   if (fields.reaskHours !== undefined && (!Number.isFinite(fields.reaskHours) || fields.reaskHours <= 0)) throw Error('re-ask interval needs positive hours');
   if (fields.state !== undefined && !TASK_STATES.includes(fields.state)) throw Error('invalid task state');
   if (fields.deps !== undefined && (!Array.isArray(fields.deps) || fields.deps.some(dep => { publicId(dep, 'dependency'); return dep === id; }))) throw Error('invalid dependencies');
@@ -103,7 +106,7 @@ export const setTask = (project, id, fields, now = Date.now()) => {
     }
     if (task.state !== 'waiting-user' && !isUser(task)) delete task.userWaitSince;
     return task;
-  });
+  }, { timeoutMs: 1800, retryMs: 20, now });
 };
 export const linkTask = (project, id, thread, account) => {
   publicId(id, 'task'); publicId(thread, 'thread'); if (account) publicId(account, 'account');
@@ -354,7 +357,7 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
       task.updatedAt = iso(Math.max(timeOf(task.orchestratorUpdatedAt), timeOf(task.auto.updatedAt)));
     }
     for (const task of board.tasks) {
-      if (task.aliasOf || task.state === 'parked') continue;
+      if (task.aliasOf || ['done', 'cancelled', 'parked'].includes(task.state)) continue;
       const workers = task.auto.workers.filter(worker => !['rerouted', 'interrupted'].includes(worker.state)), recent = [...workers].sort((a, b) => b.eventAt - a.eventAt)[0];
       if (task.state === 'waiting-user' && task.queueWait) continue;
       if (!recent || recent.eventAt <= timeOf(task.stateUpdatedAt)) continue;
@@ -379,13 +382,14 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
   for (let attempt = 0; attempt < 3; attempt++) {
     const file = boardFile(project), snapshot = readBoard(project, file), before = JSON.stringify(snapshot);
     const candidate = update(structuredClone(snapshot));
+    recordReadyTransitions(candidate, snapshot, now, jsonLines(readText(archiveFile(project, file))));
     const release = acquireBoardLock(project, file, '', { timeoutMs: 0 });
     if (!release) return readBoard(project);
     try {
       const current = readBoard(project, file);
       if (JSON.stringify(current) !== before) continue;
       if (JSON.stringify(candidate) !== before) {
-        candidate.updatedAt = iso(now); writeBoard(file, candidate, current);
+        candidate.updatedAt = iso(now); writeBoard(file, candidate, current, now);
       }
       return candidate;
     } finally { release(); }

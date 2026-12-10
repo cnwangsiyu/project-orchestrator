@@ -2,7 +2,7 @@ import { scopedFlags } from '../route-args.mjs';
 import { CONTEXT_MODES } from '../trae-context.mjs';
 import { transportOutcome } from '../worker-completion.mjs';
 import { environmentOutcome, rejectedQualityAttempt } from '../worker-result.mjs';
-import {REVIEW_CLASSES,projectReviewPolicy} from '../review-policy-data.mjs';
+import {REVIEW_CLASSES, projectReviewPolicy, validReviewRequest, validReviewScope} from '../review-policy-data.mjs';
 import { VERSION, array, object, idOK, modelSelector, modelId, unique, clone, freeze, fingerprint, isReview, compare, stable } from './common.mjs';
 
 export const CATEGORIES = Object.freeze(['lookup', 'extract', 'analysis', 'research', 'implement', 'implement-hard', 'ui-browser',
@@ -12,7 +12,7 @@ const BOOLEANS = new Set(['allow-low-priority-queue', 'auto-check', 'writes', 'r
   'urgent', 'security', 'adversarial', 'defensive', 'background', 'device-lease', 'shared-lock', 'no-local-build', 'worker', 'installed', 'no-browser-preflight', 'no-auto-continue', 'needs-res', 'needs-device', 'needs-steering', 'needs-git-write']);
 const VALUES = new Set(['stakes', 'failures', 'against', 'author', 'impact', 'env', 'exclude-account', 'exclude-model', 'origins', 'mode',
   'sandbox', 'cwd', 'task-dir', 'task', 'name', 'project', 'apps', 'browser-origins', 'browser-kind', 'computer-use-apps', 'user-ok', 'auto-reroute-depth', 'previous-attempt', 'execution', 'actual',
-  'owner', 'failure-kind', 'trusted-cwd', 'exclude-lane', 'review-override', 'review-required', 'profile-override', 'artifact-ref', 'network', 'review-class', 'review-reason', 'review-scope', 'needs-cli', 'context']);
+  'owner', 'failure-kind', 'trusted-cwd', 'exclude-lane', 'review-override', 'review-required', 'profile-override', 'artifact-ref', 'network', 'review-class', 'review-reason', 'review-scope', 'user-requested-review', 'needs-cli', 'context']);
 const CODE = new Set(['implement', 'implement-hard', 'debug', 'science']);
 export class TaskInputError extends Error {
   constructor(code, message) { super(message); this.name = 'TaskInputError'; this.code = code; this.exitCode = 2; }
@@ -55,12 +55,14 @@ export function parseTaskSpec(argv, context = {}) {
 }
 export function createTaskSpec(input) {
   if (!object(input) || !CATEGORIES.includes(input.category)) fail('INVALID_CATEGORY', 'Unknown task category.');
-  const f = clone(input.flags ?? {}); let cat = input.category; const policyNotes=[];
+  const f = clone(input.flags ?? {}); const cat = input.category, policyNotes=[];
   const reviewClass=f['review-class']??input.reviewClass??null,reviewReason=f['review-reason']??input.reviewReason??null;
   if(reviewClass!==null&&!REVIEW_CLASSES.includes(reviewClass)) fail('INVALID_REVIEW_CLASS','review-class takes A, B, C or D.');
   if(reviewClass&&(!validText(reviewReason)||!reviewReason.trim()))fail('REVIEW_REASON_REQUIRED','review-class needs --review-reason with its A–D basis.');
   if(f['review-required']&&!reviewClass)policyNotes.push('review-required does not establish mandatory review: provide review-class A–D and review-reason.');
-  if(cat==='review-high'&&!reviewClass){cat='review';policyNotes.push('review-high without review-class A–D: using an ordinary optional review.');}
+  const reviewScope = f['review-scope'] ?? input.reviewScope ?? null, userRequestedReview = f['user-requested-review'] ?? input.userRequestedReview ?? null;
+  if (reviewScope !== null && !validReviewScope(reviewScope)) fail('INVALID_REVIEW_SCOPE', '--review-scope requires a stable public feature key.');
+  if (userRequestedReview !== null && !validReviewRequest(userRequestedReview)) fail('INVALID_USER_REVIEW_REF', '--user-requested-review requires a reference to an explicit user instruction.');
   for (const k of ['writes', 'runsTests', 'background', 'ownTestApp']) if (input[k] !== undefined && typeof input[k] !== 'boolean') fail('INVALID_TASK_SHAPE', `${k} must be boolean.`);
   if (input.requirements !== undefined && !object(input.requirements)) fail('INVALID_TASK_SHAPE', 'Requirements must be a record.');
   if (input.previousAttempts !== undefined && (!Array.isArray(input.previousAttempts) || input.previousAttempts.some((a) => !object(a)))) fail('INVALID_HISTORY', 'Previous attempts must be sanitized records.');
@@ -149,8 +151,8 @@ export function createTaskSpec(input) {
   const environmentFailures = attempts.filter(a => environmentOutcome(a) && a.taskId === (input.taskId ?? f.name)
     && (a.role ?? 'primary') === (input.role ?? 'primary')).sort((a,b) => compare(String(a.id),String(b.id)));
   const environmentIds = new Set(environmentFailures.map(a => a.thread && a.turn ? `${a.thread}:${a.turn}` : a.id));
-  // Normalized specs retain these actual tuples as a floor. Only consume their
-  // retry-count contribution when first normalizing the incoming history.
+  // Normalized specs retain the actual tuples for history and floor evaluation.
+  // Only subtract their retry-count contribution on the first normalization.
   const normalizedEnvironmentIds = new Set(array(input.environmentFailures).map(a => a.thread && a.turn ? `${a.thread}:${a.turn}` : a.id));
   failures = Math.max(0, failures - [...environmentIds].filter(id => !normalizedEnvironmentIds.has(id)).length);
   if (environmentIds.size) f.failures = String(failures);
@@ -199,7 +201,7 @@ export function createTaskSpec(input) {
   const task = { schemaVersion: VERSION, taskId, requestId, project: f.project ?? input.project ?? 'UNKNOWN', owner: f.owner ?? input.owner ?? 'UNKNOWN', category: cat,
     role: input.role ?? 'primary', parentTaskId: input.parentTaskId ?? null, briefHash: input.briefHash ?? 'UNKNOWN', flags: f,
     ...(browserKind && (f['browser-kind'] !== undefined || input.browserKind !== undefined) ? { browserKind } : {}),
-    reviewClass,reviewReason,reviewScope:f['review-scope']??input.reviewScope??null,policyNotes:unique([...array(input.policyNotes),...policyNotes]), tier, stakes, impact, env, execution, writes, runsTests: f['runs-tests'] ?? input.runsTests ?? false, background,
+    reviewClass,reviewReason,reviewScope,userRequestedReview,policyNotes:unique([...array(input.policyNotes),...policyNotes]), tier, stakes, impact, env, execution, writes, runsTests: f['runs-tests'] ?? input.runsTests ?? false, background,
     contentLabels: unique([...labels]), capabilitiesNeeded: unique([...caps]), exclusions: unique(exclusions.map(stable)).map(JSON.parse),
     failures, failureKind, qualityFailures, infraRetry, environmentFailures, transportFailures: transportFailures.length ? transportFailures : clone(array(input.transportFailures)),
     previousAttempts: attempts.sort((a, b) => compare(String(a?.id), String(b?.id))),

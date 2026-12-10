@@ -3,6 +3,7 @@ import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 // Launcher regressions use only synthetic homes, public records, and an in-memory hub.
 import assert from 'node:assert/strict';
+import { reviewArgs, fixtureReviewBrief } from './helpers/review-intent.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -32,6 +33,15 @@ const fixture = (label, kind = 'trae') => {
     CLAUDE_SESSION_ID: '', CLAUDE_JOB_DIR: '', CLAUDECODE: '' } };
 };
 const run = (f, cmd = 'start', config = {}, flags = []) => {
+  const routeAt = flags.lastIndexOf('--route-args');
+  const reviewRoute = routeAt >= 0 && ['review', 'review-high', 'second-opinion'].includes(JSON.parse(flags[routeAt + 1])[0]);
+  if (reviewRoute) {
+    config = { resSandbox: 'verified', ...config };
+    const reviewDir = path.join(tmp, 'review-artifacts', path.basename(f.dir));
+    fs.mkdirSync(reviewDir, { recursive: true });
+    fs.writeFileSync(path.join(reviewDir, 'brief.md'), fixtureReviewBrief);
+    if (!flags.includes('--task-dir')) flags = [...flags, '--task-dir', reviewDir];
+  }
   const field = (flag, fallback) => { const i = flags.lastIndexOf(`--${flag}`); return i < 0 ? fallback : flags[i + 1]; };
   const name = field('name', path.basename(f.dir));
   if (cmd === 'start' && !fs.existsSync(f.log) && !config.unrouted) {
@@ -39,6 +49,9 @@ const run = (f, cmd = 'start', config = {}, flags = []) => {
     const routeArgs = JSON.parse(field('route-args', '[]')), projectAt = routeArgs.indexOf('--project');
     fs.writeFileSync(f.log, JSON.stringify({ kind: 'route', t: Date.now() - 1, name,
       project: field('project', projectAt < 0 ? (seat ? JSON.parse(seat).project : undefined) : routeArgs[projectAt + 1]), category: routeArgs[0] ?? 'lookup',
+      ...(reviewRoute ? { userRequestedReview: routeArgs[routeArgs.indexOf('--user-requested-review') + 1],
+        reviewScope: routeArgs[routeArgs.indexOf('--review-scope') + 1],
+        artifactRevision: routeArgs[routeArgs.indexOf('--artifact-ref') + 1] } : {}),
       ...(seat ? { routeId: JSON.parse(seat).routeId } : {}),
       pick: { account: f.account ?? 'fixture', model: field('model', 'gpt-6.1-sol'), effort: field('effort', 'high'), sandbox: field('sandbox', 'read-only'), company: true } }) + '\n');
   }
@@ -51,6 +64,24 @@ const run = (f, cmd = 'start', config = {}, flags = []) => {
   return { ...r, events: rows(path.join(f.dir, 'worker-events.jsonl')), calls: rows(f.rpc), records: rows(f.log) };
 };
 const check = (label, fn) => { fn(); passed++; console.log(`ok   ${label}`); };
+const checkWorkerPath = (result, f, command) => {
+  assert.equal(result.status, 0, result.stderr);
+  const methods = command === 'start' ? ['thread/start', 'thread/resume'] : ['thread/resume'];
+  for (const method of methods) {
+    const env = result.calls.find(call => call.method === method).params.config.shell_environment_policy.set;
+    assert.equal(env.PATH, `${path.join(scripts, 'hooks/shims')}:/opt/homebrew/sbin:/usr/bin:/opt/homebrew/bin:/bin`);
+    assert.equal(env.BYTEDCLI_NO_AUTO_UPGRADE, '1');
+    if (method === 'thread/resume') assert.equal(env.RULES_SHARED, f.dir);
+  }
+};
+const partiallySeededPath = '/usr/bin:/opt/homebrew/bin:/bin:/opt/homebrew/bin';
+for (const kind of ['ttadk', 'trae']) check(`${kind} start and turn prepend the missing Homebrew dir and retain the existing one`, () => {
+  const f = fixture(`path-${kind}`, kind);
+  f.env.PATH = partiallySeededPath;
+  checkWorkerPath(run(f), f, 'start');
+  fs.writeFileSync(f.rpc, '');
+  checkWorkerPath(run(f, 'turn'), f, 'turn');
+});
 check('TRAE large context reaches start and resume and is inherited by later turns', () => {
   const f = fixture('trae-large-context');
   const start = run(f, 'start', {}, ['--model', 'GPT-6.2-Sol', '--context', 'large']);
@@ -89,12 +120,24 @@ const delegated = (model, params = {}) => ({ method: 'item/completed', params: {
 try {
   check('interrupt resolves an omitted turn and honors an explicit string target',()=>{
     for (const explicit of [false,true]) {
-      const r=run(fixture(`interrupt-target-${explicit}`),'interrupt',{},explicit?['--turn','explicit-turn']:[]);
+      const f=fixture(`interrupt-target-${explicit}`);
+      const target=explicit?'explicit-turn':'guard-turn';
+      fs.writeFileSync(f.log,JSON.stringify({kind:'launch-model',t:Date.now()-1000,name:'interrupt-task',project:'fixture',category:'lookup',
+        role:'primary',account:'fixture',thread:'guard-thread',turn:target,accepted:true,state:'running',actualStatus:'UNKNOWN'})+'\n');
+      const r=run(f,'interrupt',{turn:target},explicit?['--turn',target]:[]);
       assert.equal(r.status,0,r.stderr);
       const call=r.calls.find(c=>c.method==='turn/interrupt');
       assert.deepEqual(call.params,{threadId:'guard-thread',turnId:explicit?'explicit-turn':'guard-turn'});
-      assert.equal(r.calls.some(c=>c.method==='thread/read'),!explicit);
+      assert.ok(r.calls.slice(r.calls.indexOf(call)+1).some(c=>c.method==='thread/read'),'terminal readback follows the interrupt RPC');
+      assert.ok(r.records.some(row=>row.kind==='attempt-terminal'&&row.state==='interrupted'&&row.turn===target&&row.account==='fixture'));
       assert.deepEqual(r.events,[]);
+    }
+  });
+  check('interrupt acknowledgement without exact terminal readback does not close the attempt',()=>{
+    for(const config of [{refuseInterrupt:true},{turn:'another-turn'},{rpcFailure:'thread/read'}]) {
+      const f=fixture('interrupt-unconfirmed-'+Object.keys(config)[0]);
+      const r=run(f,'interrupt',config,['--turn','guard-turn','--interrupt-timeout-sec','0.4']);
+      assert.notEqual(r.status,0);assert.ok(!r.records.some(row=>row.kind==='attempt-terminal'));
     }
   });
   check('interrupt rejects malformed IDs before RPC and explains unresolved turns',()=>{
@@ -331,8 +374,12 @@ try {
     assert.equal(r.events.at(-1).event,'failed');
     const ref="Owner recorded yes for alt; user's review on 2026-11-15";
     fs.appendFileSync(f.log,JSON.stringify({...record,t:Date.now()-10,approvalRef:ref,pick:{...record.pick,account:'fixture',company:false}})+'\n');
-    r=run(f,'start',{},['--name','personal-replacement','--project','guards']);assert.equal(r.status,0,r.stderr);
+    f.env.PATH = partiallySeededPath;
+    r=run(f,'start',{},['--name','personal-replacement','--project','guards']);
+    checkWorkerPath(r, f, 'start');
     assert.equal(r.records.findLast(x=>x.kind==='launch').userOK,ref);
+    fs.writeFileSync(f.rpc, '');
+    checkWorkerPath(run(f, 'turn'), f, 'turn');
   });
   check('continuation cross-check blocks a personal turn on a saved company seat',()=>{
     const f=fixture('turn-mismatch'),name='turn-mismatch';
@@ -471,7 +518,9 @@ fs.writeFileSync(lock,'fixture');fs.writeFileSync(ready,'ready');setInterval(()=
       const until=Date.now()+4000;
       while(!fs.existsSync(ready)&&Date.now()<until)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);
       assert.ok(fs.existsSync(ready),'old synthetic wrapper claimed the task');
+      f.env.WORKER_TASK_DISPATCH=JSON.stringify({file:'synthetic-unmatched-dispatch',id:'invalid'});
       const blocked=run(f,'start',{},flags);
+      delete f.env.WORKER_TASK_DISPATCH;
       assert.notEqual(blocked.status,0);
       assert.match(blocked.stderr,/task dispatch is already claimed/);
       assert.ok(!blocked.calls.some(call=>call.method==='turn/start'),'concurrent --failure-kind infra relaunch must not dispatch');
@@ -664,7 +713,7 @@ fs.writeFileSync(lock,'fixture');fs.writeFileSync(ready,'ready');setInterval(()=
     const r = run(fixture('early-model'), 'start', { beforeReply: true, messages: [usage('GPT-6.1-Sol')] }, ['--name', 'review']);
     assert.equal(r.status, 0, r.stderr + r.stdout); assert.match(r.stdout, /actual-model: GPT-6.1-Sol/);
   });
-  for (const flags of [['--require-model'], ['--name', 'review'], ['--route-args', '["review-high"]'], ['--route-args', '["second-opinion"]']]) {
+  for (const flags of [['--require-model'], ['--name', 'review'], ['--route-args', JSON.stringify(reviewArgs(['review-high']))], ['--route-args', JSON.stringify(reviewArgs(['second-opinion']))]]) {
     check(`execution family mismatch rejects ${flags.join(' ')}`, () => {
       const f = fixture(`mismatch-${passed}`), out = path.join(f.dir, 'review.md');
       const r = run(f, 'start', { messages: [usage('DeepSeek-V4.1-Flash')] }, [...flags, '--out', out]);

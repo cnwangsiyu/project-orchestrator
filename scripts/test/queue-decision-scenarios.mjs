@@ -1070,7 +1070,7 @@ try {
         continue;
       }
       const unavailable=label.endsWith('unavailable');
-      assert.equal(completed.length,unavailable||noRecovery?0:1,'at most one replacement result is delivered');
+      assert.equal(completed.length,unavailable||noRecovery?0:1,`at most one replacement result is delivered (${label}; completed=${JSON.stringify(Object.entries(turns).filter(([,turn])=>turn.status==='completed').map(([id])=>id))}; status=${diagnostic.status})`);
       assert.equal(calls.filter(c=>c.method==='turn/start').length,noRecovery||completedFirst||unavailable?2:3,'ineligible or completed attempts are never re-dispatched');
       assert.equal(diagnostic.depth,1,'late recovery counts as the original hop');
       const receipts=Object.values(decision.choiceResults);

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { reconcileQueueCutover, resolveQueueOverlap, writeQueueCutover, readQueueCutover, armQueueSourceInterrupt, queueLateInterruptRefusal } from '../lib/queue-cutover.mjs';
 import { queueDecisionFile } from '../lib/worker-queue.mjs';
@@ -91,6 +91,45 @@ try {
   assert.equal(rival.status,0,'another controller/manual relaunch cannot acquire the active cutover claim');
   borrow.release();hold.release();
   assert.equal(spawnSync(process.execPath,['--input-type=module','-e',script],{encoding:'utf8'}).status,17,'claim is returned after all followers finish');
+  const queueScope={...scope,name:'queued',taskDir:path.join(guardTmp,'queued')};
+  const predecessor=acquireQueueDispatch(queueScope);
+  const queuedChildren=new Set();
+  const queueScript=`import fs from 'node:fs';
+    import {waitQueueDispatch} from ${JSON.stringify(new URL('../lib/queue-dispatch.mjs',import.meta.url).href)};
+    const [label,hold]=process.argv.slice(1);
+    const claim=await waitQueueDispatch(${JSON.stringify(queueScope)},{pollMs:20});
+    fs.appendFileSync(${JSON.stringify(path.join(guardTmp,'queue-order'))},label+'\\n');
+    await new Promise(resolve=>setTimeout(resolve,Number(hold)));claim.release();`;
+  const launchQueued=(label,hold=50)=>{
+    const child=spawn(process.execPath,['--input-type=module','-e',queueScript,label,String(hold)],{env:{...process.env,WORKER_TASK_DISPATCH:''},stdio:['ignore','pipe','pipe']});
+    queuedChildren.add(child);let stdout='',stderr='';
+    child.stdout.on('data',data=>{stdout+=data;});child.stderr.on('data',data=>{stderr+=data;});
+    const done=new Promise(resolve=>child.on('close',code=>{queuedChildren.delete(child);resolve({code,stdout,stderr});}));
+    return {child,done,output:()=>stdout};
+  };
+  const until=async predicate=>{
+    const end=Date.now()+5000;
+    while(!predicate() && Date.now()<end)await new Promise(resolve=>setTimeout(resolve,20));
+    assert.ok(predicate(),'queued fixture reached its checkpoint');
+  };
+  try {
+    const first=launchQueued('first');await until(()=>first.output().includes('queued position=1'));
+    const cancelled=launchQueued('cancelled');await until(()=>cancelled.output().includes('queued position=2'));
+    cancelled.child.kill('SIGTERM');await cancelled.done;
+    const second=launchQueued('second');await until(()=>second.output().includes('queued position=2'));
+    assert.match(first.output(),/ETA: starts within.*predecessor exit/);
+    assert.equal(fs.existsSync(path.join(guardTmp,'queue-order')),false,'queued dispatches do not start while predecessor lives');
+    const unrelated=acquireQueueDispatch({...queueScope,role:'review:independent'});
+    assert.ok(unrelated,'an unrelated reviewer role is not serialized');unrelated.release();
+    predecessor.release();
+    for(const result of await Promise.all([first.done,second.done]))assert.equal(result.code,0,result.stderr);
+    assert.equal(fs.readFileSync(path.join(guardTmp,'queue-order'),'utf8'),'first\nsecond\n','release starts surviving waiters in FIFO order');
+    assert.equal(fs.existsSync(queueDispatchFile(queueScope)+'.queue.json'),false,'queue entries are returned on finish and cancellation');
+    console.log('PASS task dispatch queues with ETA, preserves roles, removes cancelled waiters and automatically starts FIFO successors');
+  } finally {
+    predecessor.release();
+    for(const child of queuedChildren)child.kill('SIGTERM');
+  }
   const bare={owner:scope.owner,project:scope.project,cwd:guardTmp,name:'bare'};
   const workerScope={...bare,taskDir:queueDispatchTaskDir(bare)};
   assert.equal(queueDispatchFile(bare),queueDispatchFile(workerScope),'bare source and explicit reroute task directory share a key');

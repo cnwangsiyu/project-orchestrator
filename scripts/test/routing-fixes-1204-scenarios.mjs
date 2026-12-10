@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { reviewFlags } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 // Frozen public quota/queue fixtures; no provider calls, login data or live writes.
@@ -20,7 +21,7 @@ const sol = 'gpt-6.2-sol', oldSol = 'gpt-6.1-sol', astra = 'gpt-6.2-astra', oldA
 const flash = 'deepseek-v4.1-flash', old = 'gpt-5.6-sol', terra = 'gpt-5.6-terra';
 const ids = [sol, oldSol, astra, oldAstra, old, terra, flash], efforts = ['medium','high','xhigh','max'];
 const policy = JSON.parse(fs.readFileSync(path.join(root, 'references/personal-fallback.json')));
-const spec = extra => createTaskSpec({ category:'implement', impact:'service', project:'fixture', taskId:'routing-fixes', requestId:'routing-fixes', sandboxCeiling:'danger-full-access', ...extra });
+const spec = extra => createTaskSpec({ category:'implement', impact:'service', project:'fixture', taskId:'routing-fixes', requestId:'routing-fixes', sandboxCeiling:'danger-full-access', ...extra, flags: reviewFlags(extra?.category, extra?.flags) });
 function fixture() {
   const accounts = [['trae','trae',ids],['ttadk','ttadk',[oldSol]],['cursor','cursor',[sol]],['main','chatgpt',[sol,astra]]];
   return { schemaVersion:'pipeline-v1',decisionAt:now,collectedFrom:now,collectedThrough:now,personalFallback:policy,
@@ -205,7 +206,12 @@ try {
     assert.equal(plan.primary.personalFallback.approvalRef,companyCannotServeApprovalRef);
     raw.accounts.find(a=>a.id==='trae').providerDenied=false;
     exhaust(raw,sol,{wait:21});exhaust(raw,oldSol,{wait:21});
-    assert.equal(pick(raw,t).modelId,sol,'environment failure does not escalate to company Astra');
+    const recovered=run(raw,t).plan;
+    assert.equal(recovered.kind,'launch');
+    assert.deepEqual([recovered.primary.candidate.accountId,recovered.primary.candidate.modelId],['trae',old],
+      'the available 5.6-Sol pool serves when both modern Sol queues exceed the deadline');
+    assert.ok(recovered.trace.candidates.some(r=>r.candidate.accountId==='trae'&&r.candidate.modelId===astra
+      &&r.predicates.some(p=>p.reason?.code==='ENVIRONMENT_RETRY_NO_TIER_UPGRADE')), 'environment failure does not escalate to company Astra');
   });
   for (const [account, model] of [['trae', sol], ['ttadk', oldSol], ['cursor', sol], ['trae', astra]]) {
     for (const category of account==='cursor'?['review']:['implement', 'review']) check(`normal ${category} selects ${account}/${model} in Sol-before-Astra order`,()=>{

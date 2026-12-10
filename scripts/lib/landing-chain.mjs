@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { acquireLock, readRegularFile, replaceRegularFile } from './shared-file.mjs';
@@ -14,14 +14,28 @@ export const landingChainFile = (shared, request) => path.join(shared, 'kit-land
 // The launcher follows a durable owner, without an IPC/parent lifetime link.
 // A terminal state is never implicitly retried; a dead owner is retained for
 // inspection because it may already have published or left transport cleanup.
-export async function followLandingChain(file, request, script, { cancel = false, signal } = {}) {
+export async function followLandingChain(file, request, script, { cancel = false, retry = false, signal } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const release = acquireLock(file, { ownerPid: true });
   if (!release) throw Error(`landing launch lock busy: ${file}`);
+  let replay;
   try {
+    if (fs.existsSync(file)) {
+      const previous = read(file);
+      if (JSON.stringify(previous.request) !== JSON.stringify(request)) throw Error('landing chain request does not match');
+      if (['done', 'failed'].includes(previous.status)) {
+        if (retry && !cancel) {
+          const archive = file.slice(0, -5) + `.attempt-${randomUUID()}`;
+          fs.renameSync(file, archive + '.json');
+          const log = file.slice(0, -5) + '.log';
+          if (fs.existsSync(log)) fs.renameSync(log, archive + '.log');
+          console.log(`CHAIN RETRY previous receipt: ${archive}.json`);
+        } else replay = previous;
+      }
+    }
     if (!fs.existsSync(file)) {
       if (cancel) throw Error('no landing chain to cancel');
-      replaceRegularFile(file, JSON.stringify({ version: 1, status: 'starting', request, createdAt: Date.now() }) + '\n', { exclusive: true });
+      replaceRegularFile(file, JSON.stringify({ version: 1, status: 'starting', request, retry, createdAt: Date.now() }) + '\n', { exclusive: true });
       const log = file.slice(0, -5) + '.log';
       const fd = fs.openSync(log, 'ax', 0o600);
       try {
@@ -42,6 +56,11 @@ export async function followLandingChain(file, request, script, { cancel = false
       process.kill(state.owner.pid, 'SIGTERM');
     }
   } finally { release(); }
+  if (replay) {
+    console.log(`CHAIN REPLAY ${replay.status} from ${new Date(replay.finishedAt ?? replay.createdAt).toISOString()}; no new gate ran; pass --retry to start a fresh gate`);
+    if (replay.status === 'failed') throw Object.assign(Error(replay.error), { exitCode: replay.exitCode });
+    return replay.revision;
+  }
   console.log(`CHAIN ${cancel ? 'CANCEL' : 'FOLLOW'} ${file}`);
   const log = file.slice(0, -5) + '.log';
   let offset = 0;
@@ -64,8 +83,12 @@ export async function followLandingChain(file, request, script, { cancel = false
     printLog();
     if (state.status === 'done') return state.revision;
     if (state.status === 'failed') throw Object.assign(Error(state.error), { exitCode: state.exitCode });
-    if (state.status === 'running' && !processIdentityActive(state.owner))
+    if (state.status === 'running' && !processIdentityActive(state.owner)) {
+      // The owner can publish its terminal receipt after our read and exit
+      // before the identity probe finishes. Confirm against the latest receipt.
+      if (['done', 'failed'].includes(read(file).status)) continue;
       throw Error(`landing owner exited without a terminal receipt; inspect ${file}; do not relaunch over unfinished work`);
+    }
     if (state.status === 'starting' && Date.now() - state.createdAt > 30_000)
       throw Error(`landing owner did not start; inspect ${file}`);
     await sleep(200, undefined, { signal });
@@ -85,7 +108,7 @@ export async function ownLandingChain(file, execute) {
   // Detached owners watch explicit signals, never their launcher's parent PID.
   const { signal, dispose } = suiteCancellation({ independent: true });
   try {
-    const revision = await execute(state.request, signal);
+    const revision = await execute(state.request, signal, { retry: Boolean(state.retry) });
     replaceRegularFile(file, JSON.stringify({ ...state, status: 'done', revision, finishedAt: Date.now() }) + '\n');
   } catch (error) {
     const failure = signal.aborted ? signal.reason : error;

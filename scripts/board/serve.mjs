@@ -85,8 +85,11 @@ function historyReader(data) {
     const earliest = at - TEN_MINUTES;
     const days = new Set([new Date(at).toISOString().slice(0, 10), new Date(earliest).toISOString().slice(0, 10)]);
     let best = null;
-    for (const day of days) {
-      const file = path.join(history, `${day}.ndjson`);
+    for (const day of days) for (const suffix of ['.compact.ndjson', '.ndjson']) {
+      // If compact history already provides a near sample, never scan a
+      // multi-GB legacy file for the same day after cutover.
+      if (suffix === '.ndjson' && best?.entry.at >= Date.parse(`${day}T00:00:00Z`)) continue;
+      const file = path.join(history, `${day}${suffix}`);
       const entries = await index(file);
       let low = 0, high = entries.length;
       while (low < high) {

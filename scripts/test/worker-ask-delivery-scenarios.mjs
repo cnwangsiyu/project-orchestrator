@@ -23,7 +23,7 @@ const env = { ...process.env, RULES_SHARED: dir, CODEX_ACCOUNTS: profiles, NODE_
   CODEX_WORKER_THREAD: '', CODEX_WORKER_ACCOUNT: '', CODEX_THREAD_ID: thread, TRAECLI_THREAD_ID: '',
   WORKER_EVENTS_FIXTURE: JSON.stringify({ thread, turn }) };
 const children = new Map();
-const watchArgs = ['watch', '--owner', owner, '--debounce-sec', '0'];
+const watchArgs = ['watch', '--owner', owner, '--debounce-sec', '0', '--once'];
 const start = (args, at) => {
   const child = spawn(process.execPath, ['--import', transport, ...(at ? ['--import', clock] : []), worker, ...args], {
     env: { ...env, FIXTURE_TIME: String(at ?? '') }, cwd: dir, stdio: ['ignore', 'pipe', 'pipe'],

@@ -87,14 +87,14 @@ try {
       : command === 'turn' ? ['--thread', 'owner-prefix-thread', '--effort', 'high', 'Fixture']
         : command === 'note' ? ['--thread', 'owner-prefix-thread', 'Owner fixture finding']
           : command === 'ask' ? ['--thread', 'owner-prefix-thread', '--timeout-min', '0.003', '--default', 'Continue', 'Owner fixture question']
-            : command === 'watch' ? ['--debounce-sec', '0'] : [];
+            : command === 'watch' ? ['--once', '--debounce-sec', '0'] : [];
     const accepted = ownerCommand(command, '2b03d1f3', { ORCHESTRATOR_OWNER: fullOwner }, flags);
     assert.equal(accepted.status, command === 'ask' ? 3 : 0, `${command}: ${accepted.stderr}`);
     assert.ok(readEvents().filter(row => row.thread === 'owner-prefix-thread').every(row => row.owner === fullOwner));
   }
   console.log('PASS BC-71 full UUID owners and prefix expansion; mismatches/no env refused before events for start/turn/watch/mine/note/ask');
   fs.writeFileSync(path.join(tmp, 'final.md'), 'DONE first final line\nsecond line\n');
-  const waiting = start(worker, ['watch', '--debounce-sec', '0', '--owner', '59970f96-5c74-5706-97c4-fa55b3438de4']);
+  const waiting = start(worker, ['watch', '--once', '--debounce-sec', '0', '--owner', '59970f96-5c74-5706-97c4-fa55b3438de4']);
   await until(() => hasWatcher('59970f96-5c74-5706-97c4-fa55b3438de4'), 'watch armed');
   record('43a535be-2703-585a-a301-ed7fb53ad82c', 'finished', 'B');
   await new Promise((r) => setTimeout(r, 220)); assert.equal(waiting.output(), '', 'watch blocks, owner B does not wake A');
@@ -118,7 +118,7 @@ try {
   record('f6868a96-07f4-5382-b200-13ac087f9fda', 'finished', 'new-result');
   assert.equal(hookRun(input('f6868a96-07f4-5382-b200-13ac087f9fda', { stop_hook_active: true })).output, null, 'new completions never bypass the stop-cycle guard');
   hookRun(input('f6868a96-07f4-5382-b200-13ac087f9fda'));
-  const armed = start(worker, ['watch', '--debounce-sec', '0', '--owner', 'f6868a96-07f4-5382-b200-13ac087f9fda']);
+  const armed = start(worker, ['watch', '--once', '--debounce-sec', '0', '--owner', 'f6868a96-07f4-5382-b200-13ac087f9fda']);
   await until(() => hasWatcher('f6868a96-07f4-5382-b200-13ac087f9fda'), 'second watcher armed');
   assert.equal(hookRun(input('f6868a96-07f4-5382-b200-13ac087f9fda')).output, null);
   assert.match(hookRun(input('f6868a96-07f4-5382-b200-13ac087f9fda', { background_tasks: [] })).output.reason, /arm the watcher/, 'an untracked live watcher is not enough when the registry is available');
@@ -279,7 +279,7 @@ try {
   assert.equal(hookRun(input(noteOwner)).output,null,'a handled note is not re-shown');
 
   // One process exit batches three completions; default notes join the batch without triggering it.
-  const burst = start(worker, ['watch', '--owner', '9788877b-1811-5b8a-9707-0047ae923d8e', '--debounce-sec', '0.8']);
+  const burst = start(worker, ['watch', '--once', '--owner', '9788877b-1811-5b8a-9707-0047ae923d8e', '--debounce-sec', '0.8']);
   await until(() => hasWatcher('9788877b-1811-5b8a-9707-0047ae923d8e'), 'burst watcher armed');
   record('9788877b-1811-5b8a-9707-0047ae923d8e', 'message', 'info-peer', { kind: 'info', text: 'Deferred finding', wake: false });
   await new Promise((r) => setTimeout(r, 200)); assert.equal(burst.output(), '');
@@ -297,7 +297,7 @@ try {
   assert.equal(inbox(readEvents(), '9788877b-1811-5b8a-9707-0047ae923d8e', readAck('9788877b-1811-5b8a-9707-0047ae923d8e')).pending.length, 0);
 
   // A short ask arriving after a risk caps the existing window to leave 80% of its timeout.
-  const shortAskWatch = start(worker, ['watch', '--owner', '39884b13-e4df-585b-b363-f58e5dcf13d8', '--debounce-sec', '45']);
+  const shortAskWatch = start(worker, ['watch', '--once', '--owner', '39884b13-e4df-585b-b363-f58e5dcf13d8', '--debounce-sec', '45']);
   await until(() => hasWatcher('39884b13-e4df-585b-b363-f58e5dcf13d8'), 'short ask watcher armed');
   record('39884b13-e4df-585b-b363-f58e5dcf13d8', 'message', 'risk-worker', { kind: 'risk', wake: true, text: 'Decision now' });
   await new Promise((r) => setTimeout(r, 200));
@@ -311,7 +311,7 @@ try {
   assert.equal(watchDeadline(scheduled - 1, [shortAsk]), scheduled - 1, 'an earlier batch deadline is never extended');
   assert.equal(watchDeadline(scheduled + 100, [shortAsk, { ...shortAsk, expiresAt: shortAsk.expiresAt - 50 }]),
     scheduled - 50, 'every late ask can shorten the existing batch deadline');
-  const legacyAskWatch = start(worker, ['watch', '--owner', 'c496ca32-27f9-52e7-9bd0-ee6639810512', '--debounce-sec', '45']);
+  const legacyAskWatch = start(worker, ['watch', '--once', '--owner', 'c496ca32-27f9-52e7-9bd0-ee6639810512', '--debounce-sec', '45']);
   await until(() => hasWatcher('c496ca32-27f9-52e7-9bd0-ee6639810512'), 'legacy ask watcher armed');
   record('c496ca32-27f9-52e7-9bd0-ee6639810512', 'question', 'legacy-asking-worker', { questionId: 'legacy-choice', text: 'Legacy ask', expiresAt: Date.now() + 3000 });
   const legacyAt = Date.now();
@@ -319,12 +319,12 @@ try {
   assert.ok(Date.now() - legacyAt < 1500, 'missing deadline metadata flushes rather than stranding the watcher');
   const immediateAt = Date.now();
   record('33e4fb54-b15d-5147-a38b-037ff95cd47a', 'finished', 'immediate-finish');
-  const immediate = await start(worker, ['watch', '--owner', '33e4fb54-b15d-5147-a38b-037ff95cd47a', '--debounce-sec', '0']).done;
+  const immediate = await start(worker, ['watch', '--once', '--owner', '33e4fb54-b15d-5147-a38b-037ff95cd47a', '--debounce-sec', '0']).done;
   assert.match(immediate.stdout, /immediate-finish/); assert.ok(Date.now() - immediateAt < 1500);
-  const missingDebounce = await start(worker, ['watch', '--owner', '4a001394-5dd5-5074-957e-ebc89e5b23b7', '--debounce-sec']).done;
+  const missingDebounce = await start(worker, ['watch', '--once', '--owner', '4a001394-5dd5-5074-957e-ebc89e5b23b7', '--debounce-sec']).done;
   assert.equal(missingDebounce.code, 1); assert.match(missingDebounce.stderr, /nonnegative finite/);
   for (const bad of ['-1', 'NaN', 'Infinity']) {
-    const invalid = await start(worker, ['watch', '--owner', '4a001394-5dd5-5074-957e-ebc89e5b23b7', '--debounce-sec', bad]).done;
+    const invalid = await start(worker, ['watch', '--once', '--owner', '4a001394-5dd5-5074-957e-ebc89e5b23b7', '--debounce-sec', bad]).done;
     assert.equal(invalid.code, 1); assert.match(invalid.stderr, /nonnegative finite/);
   }
   record('95f8112e-5c9c-5c4d-838c-4a0b726da928', 'finished', 'not-an-orchestrator');
@@ -334,16 +334,16 @@ try {
   const idleStart = performance.now(), idleHook = start(hook, []);
   const idleResult = await idleHook.done;
   assert.equal(idleResult.code, 0); assert.equal(idleResult.stdout, ''); assert.equal(idleResult.stderr, '');
-  assert.ok(performance.now() - idleStart < 2000, 'unterminated stdin is bounded by the settings timeout');
+  assert.ok(performance.now() - idleStart < 3500, 'unterminated stdin is bounded, with allowance for cold startup under parallel load');
   const stalledIO = path.join(tmp, 'inbox-6fadc195-4335-5258-9dff-7aeeede10d33.mjs');
   fs.writeFileSync(stalledIO, `import fs from 'node:fs/promises';
 const open = fs.open;
 fs.open = (file, ...args) => String(file).endsWith('worker-events.jsonl') ? new Promise(() => {}) : open(file, ...args);
 `);
   const stalledStart = performance.now();
-  const ioResult = spawnSync(process.execPath, ['--import', stalledIO, hook], { env, input: JSON.stringify(input('6fadc195-4335-5258-9dff-7aeeede10d33')), encoding: 'utf8', timeout: 1000 });
+  const ioResult = spawnSync(process.execPath, ['--import', stalledIO, hook], { env, input: JSON.stringify(input('6fadc195-4335-5258-9dff-7aeeede10d33')), encoding: 'utf8', timeout: 5000 });
   assert.equal(ioResult.status, 0); assert.equal(ioResult.stdout, ''); assert.equal(ioResult.stderr, '');
-  assert.ok(performance.now() - stalledStart < 2000, 'stalled event I/O is bounded by the settings timeout');
+  assert.ok(performance.now() - stalledStart < 3500, 'stalled event I/O is bounded, with allowance for cold startup under parallel load');
   assert.equal(fs.existsSync(`${ackFile('6fadc195-4335-5258-9dff-7aeeede10d33')}.lock`), false, 'the hard deadline releases its acknowledgement lock');
   const bridgeFile = path.join(tmp, 'session-env');
   record('a6f5dce8-4000-5b6d-bee3-14d80d401e3c', 'finished', 'resume-result');
@@ -377,7 +377,7 @@ fs.open = (file, ...args) => String(file).endsWith('worker-events.jsonl') ? new 
     `import { appendEvent } from ${JSON.stringify(writerModule)}; for (let i=0;i<4;i++) appendEvent({owner:'122a109b-2a61-5825-8365-fac5be9ea130',runId:'${n}-'+i,event:'finished',name:'concurrent'});`]));
   for (const writer of writers) assert.equal((await writer.done).code, 0);
   assert.equal(inbox(readEvents(), '122a109b-2a61-5825-8365-fac5be9ea130', readAck('122a109b-2a61-5825-8365-fac5be9ea130')).pending.length, 20);
-  const raceA = start(worker, ['watch', '--debounce-sec', '0', '--owner', '2b854d9d-5960-5be6-a93a-a2c354a39b99']), raceB = start(worker, ['watch', '--debounce-sec', '0', '--owner', '2b854d9d-5960-5be6-a93a-a2c354a39b99']);
+  const raceA = start(worker, ['watch', '--once', '--debounce-sec', '0', '--owner', '2b854d9d-5960-5be6-a93a-a2c354a39b99']), raceB = start(worker, ['watch', '--once', '--debounce-sec', '0', '--owner', '2b854d9d-5960-5be6-a93a-a2c354a39b99']);
   await until(() => hasWatcher('2b854d9d-5960-5be6-a93a-a2c354a39b99'), 'racing watchers armed');
   record('2b854d9d-5960-5be6-a93a-a2c354a39b99', 'finished', 'race-event');
   await until(() => (raceA.output() + raceB.output()).includes('race-event'), 'one racing watcher delivered');
@@ -403,7 +403,7 @@ fs.open = (file, ...args) => String(file).endsWith('worker-events.jsonl') ? new 
   assert.equal(fallbackEvent.launcher.jobId, 'job-only', 'job directories remain launcher metadata, never session owners');
   const rpc = path.join(tmp, 'sigterm-rpc.jsonl');
   const sig = start('--import', [fixture, worker, 'start', '--owner', '47ba610f-34a8-5362-a84d-d009bffc3f5f', '--name', 'term', '--cwd', tmp,
-    '--sandbox', 'read-only', '--effort', 'high', '--model', 'fixture', 'Follow the fixture brief.'], { WORKER_EVENTS_FIXTURE: JSON.stringify({ hold: true, rpc, thread: 'term-thread', turn: 'term-turn' }) });
+    '--sandbox', 'read-only', '--effort', 'high', '--model', 'fixture', 'Follow the fixture brief.'], { WORKER_EVENTS_FIXTURE: JSON.stringify({ hold: true, ignoreInterrupt: true, rpc, thread: 'term-thread', turn: 'term-turn' }) });
   await until(() => sig.output().includes('thread=term-thread turn=term-turn'), 'follower attached'); sig.child.kill('SIGTERM');
   assert.equal((await sig.done).code, 143);
   const ended = readEvents().filter((row) => row.name === 'term').at(-1);

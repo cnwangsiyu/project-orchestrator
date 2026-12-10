@@ -484,7 +484,7 @@ export async function checkTransfer(repo, commit, mode, repoId, { scope = 'all',
   appendCleanOids(cleanFile, newlyClean);
   if (scope !== 'history' && mode === 'worktree') {
     report('worktree-files');
-    const changed = git(['diff', '--name-only', '--no-renames', '-z', 'HEAD']).toString('utf8').split('\0');
+    const changed = git(['diff', '--name-only', '--no-renames', '--ignore-submodules=dirty', '-z', commit]).toString('utf8').split('\0');
     const extra = git(['ls-files', '--others', '--exclude-standard', '-z']).toString('utf8').split('\0');
     // A target can change without changing the symlink's own Git entry.
     const committedLinks = snapshotConfigSymlinks.map(({ file }) => file);

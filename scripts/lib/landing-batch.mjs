@@ -14,10 +14,44 @@ export function registerLanding(state, item, options) {
     switch: !options.opts['no-switch'], rulesPush: Boolean(options.opts['rules-push']),
     reload: Boolean(options.opts['reload-hubs']), keepGoing: Boolean(options.opts['keep-going']),
     explain: !options.opts['no-explain-failures'] && options.opts['explain-failures'] !== false,
-    accepted: (options.opts['accept-not-run'] ?? '').split(',').sort() };
+    freshGate: Boolean(options.opts['fresh-gate']),
+    accepted: [...new Set((options.opts['accept-not-run'] ?? '').split(',').filter(Boolean))].sort() };
   replaceRegularFile(file, JSON.stringify({ ...item, opts: options.opts, policy, status: 'ready',
     owner: processIdentity(process.pid), createdAt: Date.now() }) + '\n', { exclusive: true });
   return { file, read: () => read(file), write: value => replaceRegularFile(file, JSON.stringify(value) + '\n') };
+}
+
+const policyFlags = { live: 'installation', rulesMode: 'rulesLint', switch: '--no-switch',
+  rulesPush: '--rules-push', reload: '--reload-hubs', keepGoing: '--keep-going',
+  explain: '--explain-failures', freshGate: '--retry', accepted: '--accept-not-run' };
+function policyDifference(a, b) {
+  const value = v => Array.isArray(v) ? v.join(',') || '(none)' : String(v);
+  const differences = Object.keys(policyFlags).filter(key => JSON.stringify(a[key]) !== JSON.stringify(b[key]));
+  return differences.map(key => `${policyFlags[key]}: ${value(key === 'switch' ? !a[key] : a[key])} vs ${value(key === 'switch' ? !b[key] : b[key])}`).join('; ') || 'same policy';
+}
+
+// Advisory only: never alter another owner's policy or claim its running gate.
+export function landingBatchWarnings(state, own, members) {
+  const current = own.read(), warnings = [];
+  const peers = fs.readdirSync(path.join(state, 'ready')).filter(name => /^[a-f0-9-]+\.json$/.test(name))
+    .map(name => ({ ...read(path.join(state, 'ready', name)), file: path.join(state, 'ready', name) }))
+    .filter(row => row.file !== own.file && ['ready', 'claimed'].includes(row.status)
+      && processIdentityActive(row.status === 'claimed' ? row.leader : row.owner));
+  for (const row of peers) {
+    const difference = policyDifference(current.policy, row.policy);
+    if (row.gating && difference !== 'same policy')
+      warnings.push(`${current.taskId}: ${row.taskId} is already gating with a different policy (${difference})`);
+    if (members?.length === 1 && row.status === 'ready')
+      warnings.push(`${current.taskId} is the only batch member while ${row.taskId} is ready (${difference})`);
+  }
+  return warnings;
+}
+
+export function markLandingBatchGating(items, gating) {
+  for (const item of items) {
+    const current = read(item.file);
+    replaceRegularFile(item.file, JSON.stringify({ ...current, gating }) + '\n');
+  }
 }
 
 // Call only while holding the landing lock. The oldest compatible ready

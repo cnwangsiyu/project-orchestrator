@@ -8,6 +8,7 @@ import { dayExhaustion, unavailableDayQuota, previousReleaseFallback } from './r
 import { candidateParts } from './candidates.mjs';
 import {mandatoryReview,projectReviewPolicy} from '../review-policy-data.mjs';
 import { deriveReview, isBrowserLane } from './taskspec.mjs';
+import { reviewInstructions } from '../worker-outcome.mjs';
 import { reviewAfterWrite } from './review-policy.mjs';
 import { estimateCandidate, laneTransportDemoted } from './estimate.mjs';
 import { taskEstimateText, laneStartText } from '../eta.mjs';
@@ -44,6 +45,30 @@ const startText = e => {
   const reason = traeWaitReason(e);
   return reason ? `${laneStartText(e)} — ${reason}` : laneStartText(e);
 };
+function companyLaneSummary(plan, snapshot) {
+  const accounts = snapshot.accounts.filter(company);
+  if (!accounts.length) return 'Company lanes considered: no company accounts registered.';
+  const lanes = new Map();
+  for (const row of plan.trace.candidates) {
+    const { accountId, modelId, id } = row.candidate;
+    if (!accounts.some(a => a.id === accountId)) continue;
+    const key = `${accountId}/${modelId}`;
+    const failures = row.predicates.filter(p => !p.ok);
+    if (!failures.length) failures.push(...plan.rejected.filter(p => p.candidateId === id));
+    if (lanes.has(key) && lanes.get(key).failures <= failures.length) continue;
+    const e = row.estimate;
+    const why = failures.length ? failures.map(p => p.reason.text).join(', ')
+      : e.stalled ? 'queue stalled' : e.startDelayMin > QUEUE_NO_WORK_DEADLINE_MIN
+        ? `start ~${Math.round(e.startDelayMin)} min exceeds ${QUEUE_NO_WORK_DEADLINE_MIN} min`
+        : 'no executable plan';
+    lanes.set(key, { failures: failures.length, why });
+  }
+  const descriptions = [...lanes].map(([key, { why }]) => `${key}: ${why}`);
+  for (const a of accounts) if (!plan.trace.candidates.some(r => r.candidate.accountId === a.id))
+    descriptions.push(`${a.id}: no declared model/effort lane`);
+  return `Company lanes considered: ${descriptions.join('; ')}.`;
+}
+
 export function presentRoute(plan, view, context) {
   const { snapshot, root, owner, profiles = {}, digest:sourceDigest = { version:'UNKNOWN',worker:'' } } = context;
   const resources=known(snapshot.resources)??{}, hasTrae=snapshot.accounts.some(a=>a.kind==='trae');
@@ -55,6 +80,7 @@ export function presentRoute(plan, view, context) {
   const t = plan.task, f = t.flags, seat = plan.primary ?? plan.primaryProposal, c = seat?.candidate;
   const fixedNotes = [];
   const notes = [...view.notes,...(t.policyNotes??[])], why = [...(t.policyNotes??[])], tellUser = [...view.tellUser], needsUserOK = [...view.needsOK];
+  if (plan.kind !== 'launch' && plan.trace) tellUser.push(companyLaneSummary(plan, snapshot));
   if (plan.kind==='launch' && t.tier==='normal' && t.category!=='image-read' && c && isAstra(c.modelId) && candidateParts(snapshot,c).account.kind==='trae')
     why.push(seat.estimate.balance?.admission?.highPriority
       ? 'NORMAL company order 2026-12-07: modern Sol, TTADK, scoped Cursor and priority 5.6-Sol cannot serve; priority TRAE Astra is the next company rung.'
@@ -64,7 +90,7 @@ export function presentRoute(plan, view, context) {
   const queueSuccessor = t.autoRerouteDepth > 0 && c && ['trae','ttadk'].includes(candidateParts(snapshot,c).account.kind)
     && !t.background && !f.signing && (!t.queueOwnerChoice || t.queueOwnerChoice.requireFloor && !t.queueOwnerChoice.midTurn)
     && t.previousAttempts.some(a => a.state === 'cancelled-no-work' && a.rerouteReason === 'queue-too-slow');
-  const strongDeadline = plan.kind === 'launch' && (plan.trace?.comparator?.traeStrongDeadline || queueSuccessor
+  const strongDeadline = plan.kind === 'launch' && (plan.trace?.comparator?.traeStrongDeadline || seat?.estimate.scarceLowPriority || queueSuccessor
     || normalCompanyOrder(t) && c && company(candidateParts(snapshot, c).account));
   const ownerQueue = snapshot.personalFallback?.enabled;
   if (strongDeadline) {
@@ -73,7 +99,8 @@ export function presentRoute(plan, view, context) {
     const subject = normalCompanyOrder(t) && !['gpt-6.2-sol', 'gpt-6.1-sol'].includes(c.modelId)
       ? `NORMAL company ${c.accountId}/${c.modelId} under the routing decision 2026-12-07`
       : `${candidateParts(snapshot,c).account.kind.toUpperCase()} ${c.modelId} first under user decision ${traeStrongSince} (${traeStrongDecision})`;
-    why.push(`${subject}; if it has not started in ${QUEUE_NO_WORK_DEADLINE_MIN} min, confirm no work, exclude this lane, and rerun the normal route order`);
+    if (seat.estimate.scarceLowPriority) why.push(`TRAE low-priority capacity (including depleted buckets): selected the best measured start among qualified lanes. After ${QUEUE_NO_WORK_DEADLINE_MIN} min without work, keep this queue unless a qualified replacement has measurably better start evidence.`);
+    else why.push(`${subject}; if it has not started in ${QUEUE_NO_WORK_DEADLINE_MIN} min, confirm no work, exclude this lane, and rerun the normal route order`);
   }
   const strongRetry = plan.kind === 'launch' && traeStrongRetry(t);
   const earlySolSwitch = strongRetry?.actual?.modelId === traeSolPreferredModel && c.modelId === traeStrongFallbackModel
@@ -127,7 +154,9 @@ export function presentRoute(plan, view, context) {
       skipped.set(row.candidate.laneId, `${account.id}/${row.candidate.modelId}: ${short ? [short, wait].filter(Boolean).join(', ') : unavailable ?? wait ?? 'cannot serve'}`);
     }
     if (skipped.size) why.push(`${[...skipped.values()].join('; ')}; ${c.accountId}/${c.modelId} is the next company rung.`);
-    if (plan.trace?.comparator?.normalCompanyFallback)
+    if (seat.estimate.boundedProbeQueue)
+      why.push('No company lane meets the start threshold; a fresh low-priority probe confirms this queue accepts work, but its wait is unmeasured. Launching with the automatic no-work deadline before personal fallback.');
+    else if (plan.trace?.comparator?.normalCompanyFallback)
       why.push('No company lane meets the start threshold and no granted alternative can start; launching the best qualified company queue in the NORMAL ladder (including depleted buckets) rather than holding work for personal approval or reset.');
   }
   if (plan.kind === 'launch' && normalTierOverflow(t) && company(candidateParts(snapshot, c).account) && companyDowngrade(c.modelId)
@@ -151,8 +180,6 @@ export function presentRoute(plan, view, context) {
   else if (t.flags['needs-res']) notes.push('The full-access worker uses res directly.');
   else if (f['read-only'] && t.sandbox === 'read-only') notes.push('read-only sandbox: keychain-backed CLIs (lark-cli, bytedcli) will not work; add --needs-cli if the task must use them');
   if(['implement','implement-hard','build-run','debug','ui-browser'].includes(t.category))fixedNotes.push(sourceDigest.worker.split('\n').find(line=>line.startsWith('- Project dependencies'))??'');
-  const noReview=projectReviewPolicy(t.project,snapshot.projectProfiles).profile==='no-review'&&!mandatoryReview(t);
-  if(noReview)notes.push('no review (project profile no-review): accept on tests/build');
   const unknownCompany=snapshot.accounts.filter(a=>company(a)&&(known(a.auth)!==true||known(a.transport)!==true));
   const quota=snapshot.accounts.map(a=>`${a.id}/${a.kind}: ${known(a.auth)===true&&known(a.transport)===true?'available status':'account state unknown or unavailable'}`);
   const personalAccounts=snapshot.accounts.filter(a=>!company(a)&&a.kind!=='claude');
@@ -216,7 +243,7 @@ export function presentRoute(plan, view, context) {
   }
   if(context.retryAssumption) why.push(context.retryAssumption);
   if(t.transportFailures?.length) why.push(`Ignored ${new Set(t.transportFailures.map(a=>a.thread&&a.turn?`${a.thread}:${a.turn}`:a.id)).size} transport-failed turn(s): no quality attempt, --failures increment, repeat gate or dominance floor.`);
-  if(t.environmentFailures?.length) why.push(`Ignored ${new Set(t.environmentFailures.map(a=>a.thread&&a.turn?`${a.thread}:${a.turn}`:a.id)).size} blocked-environment turn(s) for quality escalation: ${f['failure-kind'] ? 'explicit --failure-kind takes precedence' : 'retry on the same tier and company lanes'}; retain the actual model/effort floor.`);
+  if(t.environmentFailures?.length) why.push(`Ignored ${new Set(t.environmentFailures.map(a=>a.thread&&a.turn?`${a.thread}:${a.turn}`:a.id)).size} blocked-environment turn(s) for quality escalation: ${f['failure-kind'] ? 'explicit --failure-kind takes precedence' : 'retry on the same tier and company lanes'}; retain the actual tuples for audit and preserve applicable floors.`);
   if(t.infraRetry) why.push('Infrastructure recovery: raw --failures does not advance the quality ladder; completed personal turns without quality rejection do not prevent a qualified company retry. Genuine quality failures and company execution floors remain in force.');
   if(c && t.qualityFailures > 0 && !company(candidateParts(snapshot,c).account)
     && !snapshot.accounts.some(a => company(a) && known(a.catalog)?.includes(c.modelId)))
@@ -261,7 +288,8 @@ export function presentRoute(plan, view, context) {
   if(c) altArgs.push('--exclude-lane',[f['exclude-lane'],`${c.accountId}:${c.modelId}`].filter(Boolean).join(','));
   const queueAlternative = low ? { model:alternative?.candidate.modelId??null,account:alternative?.candidate.accountId??null,
     basis:alternative?.estimate.basis??null,startDelayMin:alternative?.estimate.startDelayMin??null,routeArgs:altArgs,
-    ...(strongDeadline ? { decision: traeStrongDecision } : {}) } : null;
+    ...(strongDeadline ? { decision: traeStrongDecision } : {}),
+    ...(seat.estimate.scarceLowPriority && { scarceLowPriority: true }) } : null;
   const listedCandidates = [c, ...(plan.reviewers ?? []).map(row => row.candidate),
     ...(plan.reviewerProposals ?? []).map(row => row.candidate), ...(plan.suggestions ?? []),
     ...(plan.gatedAlternatives ?? []).map(row => row.candidate), ...(low ? [alternative?.candidate] : [])];
@@ -296,12 +324,13 @@ export function presentRoute(plan, view, context) {
       company:company(a),routeId:plan.routeId,approvalRef:out.approvalRef,
       ...(task.flags['needs-git-write'] ? { needsGitWrite: true } : {})};
     const audit=command([process.execPath,`${root}/scripts/launch-audit.mjs`,'--name',name,'--project',task.project,'--role',s.role,'--vendor',vendor,'--account',an,'--model',c.modelId,
-      '--effort',c.effort,'--sandbox',launchSandbox,'--routed-seat',JSON.stringify(routed),...(f['user-ok']?['--user-ok',f['user-ok']]:[])]);
+      '--effort',c.effort,'--sandbox',launchSandbox,'--routed-seat',JSON.stringify(routed),
+      ...(task.flags.cwd ? ['--cwd', cwd] : []), ...(task.flags['task-dir'] ? ['--task-dir', taskDir] : []),...(f['user-ok']?['--user-ok',f['user-ok']]:[])]);
     if(vendor==='claude') {
       const review = /^(?:review(?:-high)?|second-opinion)$/.test(task.category);
       const browserScope = ['browser', 'ui-browser'].includes(task.category);
       const reportFile = `${taskDir}/report${suffix}.md`;
-      const claudePrompt = `${claudeWorkspacePreamble(cwd, review)} ${browserScope ? `Allowed browser origins (--browser-origins): ${task.allowedOrigins.join(',')}. ` : ''}${prompt}\n\n${reportInstruction(reportFile)}`;
+      const claudePrompt = `${claudeWorkspacePreamble(cwd, review)} ${browserScope ? `Allowed browser origins (--browser-origins): ${task.allowedOrigins.join(',')}. ` : ''}${prompt}\n\n${reportInstruction(reportFile)}${review ? `\n\n${reviewInstructions}` : ''}`;
       const metadata = JSON.stringify({ name, model: c.modelId, effort: c.effort, project: task.project, owner, task: f.task ?? name, reportFile,
         ...(browserScope ? { browserOrigins: task.allowedOrigins, browserKind: task.browserKind, routeArgs } : {}) });
       if (browserScope) out.routeArgs = routeArgs;
@@ -427,8 +456,8 @@ export function presentRoute(plan, view, context) {
     if(t.category==='image-read') fixedNotes.push(WORKER_NOTES.image);
     if(t.sandbox==='danger-full-access') fixedNotes.push(WORKER_NOTES.commits);
     if(t.runsTests&&!t.writes) fixedNotes.push(WORKER_NOTES.reviewTests);
-    if(reviewAfterWrite(t,snapshot,c)) notes.push(`review required (class ${t.reviewClass}, impact ${t.impact}): pin the artifact before its gated action/acceptance, route.mjs ${deriveReview(t).category} --review-class ${t.reviewClass} --review-reason ${shellQuote(t.reviewReason)} --review-scope ${shellQuote(t.reviewScope??t.flags.name??t.taskId)} --author ${c.family==='claude'?'claude':'codex'}${['deepseek','gemini','seed'].includes(c.family)?` --exclude-model ${c.family}`:''}${t.contentLabels.includes('security')?' --security':''} --impact ${t.impact} --project ${t.project} --name ${f.name??t.taskId}-R; pin the actual author and artifact; blocks only on P0/P1, at most 2 rounds; then record with scripts/outcome.mjs --reviewed`);
-    else if(!noReview&&['implement','implement-hard','debug','science'].includes(t.category)) notes.push(`no review (impact ${t.impact}): accept on your own check (tests, build, acceptance), then record with scripts/outcome.mjs`);
+    if(reviewAfterWrite(t,snapshot,c)) notes.push(`review required (class ${t.reviewClass}, impact ${t.impact}): first pass business-scenario acceptance on the real target, then route.mjs ${deriveReview(t).category} --review-class ${t.reviewClass} --review-reason ${shellQuote(t.reviewReason)} --review-scope ${shellQuote(t.reviewScope??t.flags.name??t.taskId)} --author ${c.family==='claude'?'claude':'codex'}${['deepseek','gemini','seed'].includes(c.family)?` --exclude-model ${c.family}`:''}${t.contentLabels.includes('security')?' --security':''} --impact ${t.impact} --project ${t.project} --name ${f.name??t.taskId}-R --artifact-ref <accepted-artifact>; pin the actual author, acceptance steps and real host load path; block only on a P0/P1 with a shipped scenario and evidence; then record with scripts/outcome.mjs --reviewed`);
+    else if(['implement','implement-hard','debug','science'].includes(t.category)) notes.push(`no review (impact ${t.impact}): accept the business scenario on the real target, then record with scripts/outcome.mjs`);
     if(isReview(t)) fixedNotes.push(WORKER_NOTES.rereview);
   }
     if(['build-run','implement','implement-hard','debug','ui-browser'].includes(t.category)) {

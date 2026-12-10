@@ -291,9 +291,9 @@ exit 127
   fs.writeFileSync(path.join(cursorDir, 'state-path'), scheduled + '\n');
   fs.symlinkSync(process.execPath, path.join(agentDir, 'node'));
   fs.writeFileSync(path.join(agentDir, 'cursor-agent'), `#!/bin/sh
-exec "${'$'}{0%/*}/node" -e 'if (process.env.PATH === "/usr/bin:/bin:/usr/sbin:/sbin") console.log("Logged in"); else process.exit(9)'
+exec "${'$'}{0%/*}/node" -e 'if (process.env.PATH === "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin") console.log("Logged in"); else process.exit(9)'
 `, { mode: 0o700 });
-  assert.equal(probeCompanyLogin('cursor', wrapper).login?.state, 'active', 'Cursor uses the bundled runtime without widening worker PATH');
+  assert.equal(probeCompanyLogin('cursor', wrapper).login?.state, 'active', 'Cursor uses the bundled runtime with only the fixed tool dirs on PATH');
   console.log('PASS company login warning, expiry, daily dedupe, recovery, unattended wake, board and route ledger');
 } finally {
   if (originalShared === undefined) delete process.env.RULES_SHARED; else process.env.RULES_SHARED = originalShared;

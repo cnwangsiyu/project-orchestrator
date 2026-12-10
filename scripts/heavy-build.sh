@@ -85,7 +85,7 @@ fi
 if [ "$placement" = local ] && [ -n "$runners" ]; then
   echo 'heavy-build: omit remote recipe variables when using heavy-build.sh --needs REASON -- COMMAND' >&2; exit 2
 fi
-child='' watcher='' spawning=0 acquiring=0 acquiring_id='' output='' modern=1 build_held=0 lane_held=0 lane='' cancel_status=0
+child='' watcher='' spawning=0 acquiring=0 acquiring_id='' output='' modern=1 build_held=0 lane_held=0 lane='' cancel_status=0 returning=0
 dynamic_bind='' dispatch_fifo='' remote_running=0 local_candidate=0
 stop_group() {
   [ -n "$1" ] || return 0
@@ -141,6 +141,9 @@ cleanup() {
 }
 wrapper_signal() {
   [ "$cancel_status" -ne 0 ] || cancel_status="$1"
+  # Finish the controller return and clear ownership before cancellation can
+  # enter EXIT cleanup. Otherwise a successful return can be sent twice.
+  [ "$returning" -eq 0 ] || return 0
   # A signal-driven exit inside an EXIT handler can skip the remaining cleanup.
   case " ${FUNCNAME[*]} " in *' cleanup '*) return 0 ;; esac
   exit "$cancel_status"
@@ -205,8 +208,15 @@ legacy_pair() {
         elif [ "$status" -ne 2 ]; then rm -f "$output.err"; return "$status"; fi
         rm -f "$output.err"
       done
-      "$res" return heavy-build --by "$by" || return 1
-      build_held=0
+      # Every lane attempt has finished without a claim. Release the build
+      # without leaving stale acquisition/ownership flags visible to a signal.
+      acquiring=0
+      returning=1
+      "$res" return heavy-build --by "$by"; status=$?
+      [ "$status" -ne 0 ] || build_held=0
+      returning=0
+      [ "$cancel_status" -eq 0 ] || exit "$cancel_status"
+      [ "$status" -eq 0 ] || return "$status"
     else status=$?; [ "$status" -eq 2 ] || return "$status"; fi
     acquiring=0
     remaining=$((deadline - SECONDS))

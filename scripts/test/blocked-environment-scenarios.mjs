@@ -92,12 +92,15 @@ try {
     assert.equal(declared.pick?.account,'main'); assert.ok(declared.plan.task.qualityFailures>0);
     const higherCompany=history.map(row=>row.thread==='trae'?{...row,actual:Array.isArray(row.actual)
       ?row.actual.map(a=>({...a,effort:'high'})):{...row.actual,effort:'high'}}:row);
-    const retained=route(higherCompany,99,['--failure-kind','infra'],true,context);
-    assert.equal(retained.pick?.account,'trae'); assert.equal(retained.pick.effort,'high');
+    const recovered=route(higherCompany,99,['--failure-kind','infra'],true,context);
+    const fresh=route([],0,[],true,context);
+    assert.equal(recovered.pick?.account,'trae');
+    assert.equal(recovered.pick.effort,fresh.pick.effort,'a non-HARD company infrastructure retry uses the fresh category effort floor');
+    assert.ok(recovered.plan.task.environmentFailures.some(a=>a.actual.effort==='high'),'the failed effort remains in the audit history');
     const testEnv=route(history,99,['--env','test','--failure-kind','infra'],true,context);
     assert.equal(testEnv.pick?.account,'trae'); assert.equal(testEnv.plan.task.tier,'light');
-    const normalized=createTaskSpec(retained.plan.task);
-    assert.equal(normalized.qualityFailures,0); assert.equal(normalized.constraintHash,retained.plan.task.constraintHash);
+    const normalized=createTaskSpec(recovered.plan.task);
+    assert.equal(normalized.qualityFailures,0); assert.equal(normalized.constraintHash,recovered.plan.task.constraintHash);
   });
   check('structured marker and conservative legacy status labels classify environment blockers',()=>{
     assert.equal(parseWorkerResult('Report\nWORKER-RESULT: blocked-environment\nREVIEW-RESULT: none'),'blocked-environment');

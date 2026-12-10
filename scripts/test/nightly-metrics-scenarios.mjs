@@ -12,7 +12,7 @@ import { rulesAcknowledgements } from '../lib/rules-acknowledgements.mjs';
 
 const now = Date.parse('2026-11-17T12:00:00Z');
 const review = {
-  reviews: { window: {byProject: {'video-agent': { dispatches: 10, reviews: 1, targetPct: 10, requiredReviews: 0, secondReviewers: 0, reReviews: 0, yield: {blocking: 0, known: 1, unknown: 0} }}}},
+  reviews: { window: {byProject: {'video-agent': { dispatches: 10, reviews: 2, requiredReviews: 0, secondReviewers: 0, reReviews: 0, yield: {blocking: 0, known: 1, unknown: 0} }}}},
   outcomes: {coverage: {completed: 10, autoCompleted: 8}},
   digestChangedAt: now - 2 * 3600000,
   globalRules: {unrouted: [], launchMismatches: [], personalQuotaWithoutOK: [], coverage: {decisionsWithoutLaunchEvidence: 0}, acknowledgements: [
@@ -30,10 +30,9 @@ const base = {day: '2026-11-17', review, resources, evidence, now, resourceLog: 
 const computed = computeNightly(base);
 assert.equal(computed.needsModel, false, JSON.stringify(computed.findings));
 assert.ok(metricTable(computed).split('\n').length <= 40);
-console.log('PASS exact threshold boundaries: 10% review, 30min inbox, 80% outcomes/resources, zero over-gate');
+console.log('PASS observational review share, 30min inbox, 80% outcomes/resources, zero over-gate');
 
 for (const [id, mutate] of [
-  ['review-share/video-agent', r => r.reviews.window.byProject['video-agent'].reviews = 2],
   ['unrouted', r => r.globalRules.unrouted = Array.from({length: 4}, () => ({project: 'video-agent', name: 'task'}))],
   ['mismatches', r => r.globalRules.launchMismatches = Array.from({length: 6}, () => ({project: 'video-agent', name: 'task'}))],
   ['personal-approval', r => r.globalRules.personalQuotaWithoutOK = [{project: 'video-agent', name: 'task'}]],

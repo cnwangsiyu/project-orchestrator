@@ -66,7 +66,7 @@ try {
   // Give the real hook functional fixture time even on a contended suite shard.
   const functionalClock = path.join(root, 'clock.mjs');
   fs.writeFileSync(functionalClock, `const timer = globalThis.setTimeout;
-globalThis.setTimeout = (f, ms, ...args) => timer(f, ms === 220 || ms === 20 ? 1000 : ms, ...args);`);
+process.env.HOOK_DEADLINE_MS = '1000'; globalThis.setTimeout = (f, ms, ...args) => timer(f, ms === 20 ? 1000 : ms, ...args);`);
   const heartbeatSession = '000000ff-aaab-4ccc-8ddd-000000000000';
   for (const event of ['SessionStart', 'Stop']) {
     const result = invokeHook('worker-inbox-hook', { session_id: heartbeatSession, hook_event_name: event,
@@ -86,7 +86,7 @@ globalThis.setTimeout = (f, ms, ...args) => timer(f, ms === 220 || ms === 20 ? 1
   const stalledFs = path.join(root, 'stalled-heartbeat-io.mjs');
   fs.writeFileSync(stalledFs, `import fs from 'node:fs/promises';
 const mkdir = fs.mkdir, timer = globalThis.setTimeout;
-globalThis.setTimeout = (f, ms, ...args) => timer(f, ms === 220 ? 750 : ms, ...args);
+process.env.HOOK_DEADLINE_MS = '750';
 fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   ? new Promise(() => { setInterval(() => {}, 10000); }) : mkdir(dir, ...args);`);
   const pendingWorker = 'inbox survives heartbeat stall';
