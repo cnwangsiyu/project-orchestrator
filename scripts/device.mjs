@@ -71,7 +71,7 @@ const options = {
   text: ['bundle', 'name', 'approved-card', 'selector', 'value', 'submit', 'task-dir', 'out', ...wdaOptions],
   terminate: ['bundle', 'name', 'approved-card', 'unattended-proof', 'replace-approved-by', 'reclaim-for'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
-  screenshot: ['bundle', 'name', 'out', 'approved-card', ...wdaOptions],
+  screenshot: ['bundle', 'name', 'out', 'approved-card', 'no-input', ...wdaOptions],
   screenrecord: ['bundle', 'name', 'out', 'approved-card', 'seconds'],
   ...observabilityOptions,
   'safe-state': ['snapshot', 'restore', 'preset', 'observe', 'receipt', 'wda-session', 'wda-bundle', 'wda-name', 'manual-readback', 'reason'],
@@ -111,7 +111,7 @@ function parse(verb, args, global = false, warn = console.error) {
       const flag = /^--[a-z][a-z0-9-]*$/.test(args[i]) ? ' ' + args[i] : '';
       fail('USAGE', `unknown option${flag} for ${verb}`);
     }
-    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'audio', 'perfetto', 'clear', 'reuse-only', 'dvt-url-argument'].includes(name)) {
+    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'audio', 'perfetto', 'clear', 'reuse-only', 'dvt-url-argument', 'no-input'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -1250,7 +1250,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (session && !namePattern.test(session)) fail('USAGE', 'invalid WDA session id');
     const alerts = fs.readFileSync(path.join(here, 'res/device-wda-alerts.py'), 'utf8');
     const nextCommand = `res device wda-status ${id} --wda-bundle ${wda.bundle} --by ${context.by} --project ${context.project} --task ${context.task}`;
-    let recovery;
+    let recovery, bindingReadiness;
     const invokeWda = (mode, request, timeout = 55_000) => invoke('python3', ['-B', '-c', alerts + '\n' + source,
       lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, toolLookup,
         ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode], { timeout });
@@ -1308,7 +1308,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (!failure) {
         const check = await invokeWda('tap', { checkBinding: true, bundle: targetBundle ?? 'auto' });
         try { failure = JSON.parse(check.stdout); } catch {}
-        if (check.code === 0 && !check.timedOut && failure?.status === 'PASS') break;
+        if (check.code === 0 && !check.timedOut && failure?.status === 'PASS') {
+          bindingReadiness = failure.readiness;
+          break;
+        }
         failure ??= { status: 'WDA_UNAVAILABLE', reasonCode: check.timedOut ? 'READBACK_TIMEOUT' : 'INVALID_READBACK_RESPONSE',
           stage: 'bound-readback', reason: 'bound WDA settings were unreadable' };
       }
@@ -1318,8 +1321,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         || !cold && failure.status === 'WDA_START_FAILED' && failure.stage === 'runner-status')
         && !['RUNNER_IDENTITY_MISMATCH', 'HOST_TOOL_MISSING'].includes(failure.reasonCode)
         && !/listener.*(?:ownership|owned iproxy)/.test(failure.reason ?? '');
-      if (attempt || !recoverable) fail(failure.status ?? 'WDA_UNAVAILABLE', failure.reason ?? 'WDA binding refused',
-        { ...failure, recovery, nextCommand });
+      const statusTimeout = failure.reasonCode === 'WDA_RUNNER_STATUS_TIMEOUT'
+        || failure.stage === 'runner-status' && failure.lastReadback?.reasonCode === 'WDA_RUNNER_STATUS_TIMEOUT';
+      // A status timeout is not proof the runner died. If its verified process
+      // is still present, fail closed without replacing it on a busy page.
+      const runnerProcessCount = statusTimeout ? (await device.pids(wda.bundle, await verifyRegistration())).length : undefined;
+      if (attempt || !recoverable || runnerProcessCount) fail(failure.status ?? 'WDA_UNAVAILABLE', failure.reason ?? 'WDA binding refused',
+        { ...failure, ...(runnerProcessCount !== undefined && { runnerProcessCount }), recovery, nextCommand });
       recovery = { restarted: true, attempts: 1,
         cause: (failure.stage === 'runner-status' ? failure.lastReadback?.reasonCode : undefined) ?? failure.reasonCode ?? failure.status,
         stage: failure.stage, ...(failure.lastReadback && { lastReadback: failure.lastReadback }) };
@@ -1331,6 +1339,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (!cold) reusableSession = { session, bundle: wda.bundle };
     runnerBackend = wdaHelper(selected, session, { recovery, nextCommand });
     runnerBackend.recovery = recovery;
+    runnerBackend.bindingReadiness = bindingReadiness;
     runnerBackend.rebind = async (options, bundle) => {
       await verifyRegistration();
       await releaseIosWda();
@@ -2462,7 +2471,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const backend = await iosWda(opts);
       const view = await backend('tap', { checkBinding: true, bundle: 'auto' });
       if (view.status !== 'PASS') fail('WDA_SESSION_UNAVAILABLE', 'WDA session settings could not be verified');
-      return { status: 'PASS', sessionBound: true, ...(reusableSession && { reusableSession }), ...(backend.recovery && { recovery: backend.recovery }) };
+      return { status: 'PASS', sessionBound: true, readiness: view.readiness, bindingReadiness: backend.bindingReadiness,
+        ...(reusableSession && { reusableSession }), ...(backend.recovery && { recovery: backend.recovery }) };
     },
     ...observabilityActions({ id, profile, lease, checkLease, native, fds }),
     reboot: async () => {
@@ -2606,6 +2616,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         } });
     },
     screenshot: async opts => {
+      if (opts['no-input'] && (!device.ios || !opts.bundle || wdaOptions.some(name => opts[name] !== undefined))) {
+        fail('USAGE', '--no-input screenshot requires a scoped iOS app and no WDA options');
+      }
       const approvedAndroid = !device.ios && (!!opts['approved-card'] || profile.accountBundleNames?.includes(opts.bundle));
       (approvedAndroid ? taskOutputAvailable : outputAvailable)(opts.out);
       const scoped = opts.bundle || opts.name || opts['approved-card'];
@@ -2618,6 +2631,20 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           if (pids.length === 1) [pid] = pids;
         }
         checkLaunchOnlyClaim(app);
+      }
+      if (opts['no-input']) {
+        if (!pid) fail('APP_NOT_RUNNING', 'zero-input capture requires one owned app process');
+        const screen = await device.screen();
+        if (screen.locked !== false || screen.unlockedSinceBoot !== true) {
+          fail('SCREEN_LOCKED', 'zero-input capture requires an unlocked device', { screen });
+        }
+        const capture = await shot(opts.out, false);
+        checkLease();
+        checkLaunchOnlyClaim(app);
+        const pids = await device.pids(opts.bundle, app);
+        if (pids.length !== 1 || pids[0] !== pid) fail('APP_NOT_RUNNING', 'owned app process changed during zero-input capture');
+        return { ...capture, source: 'dvt', noInput: true, pids, foreground: UNKNOWN,
+          foregroundSource: device.legacy ? 'dvt-process' : 'coredevice-process', screen };
       }
       if (device.ios) return iosScreenshot(opts, app, pid);
       const screenReadiness = await androidScreenReady(sharedRead);

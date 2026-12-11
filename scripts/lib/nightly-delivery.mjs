@@ -5,11 +5,19 @@ import { retiredOrchestratorTitle } from './hook-context.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 
+const unique = rows => rows.length === 1 ? rows[0] : undefined;
+
 export function nightlyRecipients(review, agents = [], roster = '') {
   const rows = [];
   // Session identity can join projects; a shared title alone cannot.
-  const matchRow = (name, session, project) => rows.find(r => validOwner(session) && r.aliases.includes(session))
-    ?? rows.find(r => r.aliases.includes(name) && (!project || !r.projects.length || r.projects.some(slug => sameProject(slug, project))));
+  const liveSessions = new Set((Array.isArray(agents) ? agents : []).filter(a =>
+    /主对话$/.test(a?.name ?? '') && !retiredOrchestratorTitle(a.name)).map(a => a.sessionId).filter(validOwner));
+  const matchRow = (name, session, project) => {
+    const exact = rows.filter(r => validOwner(session) && r.aliases.includes(session));
+    if (exact.length) return unique(exact);
+    return unique(rows.filter(r => r.aliases.includes(name) && (!project || !r.projects.length || r.projects.some(slug => sameProject(slug, project)))
+      && !(liveSessions.has(session) && r.aliases.some(id => liveSessions.has(id) && id !== session))));
+  };
   for (const a of review?.globalRules?.acknowledgements ?? []) {
     if (retiredOrchestratorTitle(a.orchestrator)) continue;
     const match = matchRow(a.orchestrator, a.session, a.project);
@@ -49,9 +57,10 @@ export function nightlyRecipients(review, agents = [], roster = '') {
 
 export function rulesOwner(recipients) {
   recipients = recipients.filter(r => !retiredOrchestratorTitle(r.name));
-  return recipients.find(r => r.name === '全局规则主对话')
-    ?? recipients.find(r => r.project === 'routing')
-    ?? recipients.find(r => r.project === 'orchestrator');
+  for (const matches of [recipients.filter(r => r.name === '全局规则主对话'),
+    recipients.filter(r => r.project === 'routing'), recipients.filter(r => r.project === 'orchestrator')]) {
+    if (matches.length) return unique(matches);
+  }
 }
 
 export function decisionMessage(day, decisions, reportPath) {
@@ -68,11 +77,17 @@ export function decisionMessage(day, decisions, reportPath) {
 export function deliveryPlan(result, notify, recipients, reportPath) {
   const groups = new Map(), unresolved = [], droppedActions = [];
   recipients = recipients.filter(r => !retiredOrchestratorTitle(r.name));
-  const resolve = identity => typeof identity === 'string' && identity ? recipients.find(r =>
-    r.owner === identity || r.name === identity || sameProject(r.project, identity) || r.aliases?.includes(identity) || r.projects?.some(slug => sameProject(slug, identity))) : undefined;
+  const matches = identity => typeof identity === 'string' && identity ? recipients.filter(r =>
+    r.owner === identity || r.name === identity || sameProject(r.project, identity) || r.aliases?.includes(identity) || r.projects?.some(slug => sameProject(slug, identity))) : [];
   const routing = rulesOwner(recipients);
-  const push = (recipient, text, findingId) => {
-    if (!recipient || !validOwner(recipient.owner)) { unresolved.push({ recipient: recipient?.name ?? 'unknown routing owner', findingId, text }); return; }
+  // Only unscoped findings go to rules. A missing or conflicting project owner is not a global finding.
+  const ownerOf = row => {
+    if (row.ownerResolution) return undefined;
+    const identity = row.owner || row.project;
+    return identity ? unique(matches(identity)) : routing;
+  };
+  const push = (recipient, text, findingId, reason = 'recipient session unavailable') => {
+    if (!recipient || !validOwner(recipient.owner)) { unresolved.push({ recipient: recipient?.name ?? null, findingId, reason, text }); return; }
     if (!groups.has(recipient.owner)) groups.set(recipient.owner, { owner: recipient.owner, name: recipient.name, items: [] });
     const items = groups.get(recipient.owner).items;
     if (!items.includes(text)) items.push(text);
@@ -81,23 +96,25 @@ export function deliveryPlan(result, notify, recipients, reportPath) {
     if (f.items?.length) {
       const own = new Map();
       for (const i of f.items) {
-        const r = resolve(i.owner) ?? resolve(i.project) ?? routing;
-        const identity = r?.owner ?? r?.name ?? 'unknown';
+        const r = ownerOf(i);
+        const identity = r?.owner ?? r?.name ?? null;
         if (!own.has(identity)) own.set(identity, { r, names: [] });
         own.get(identity).names.push(i.name ?? '(unnamed)');
       }
       const advice = f.id === 'lane-devbox-imbalance' ? `mini lane p90 ${f.laneWaitP90Minutes} min; devbox occupancy ${f.devboxOccupancyPct}%; ${f.recommendation}; ` : '';
       for (const { r, names } of own.values()) push(r, `${f.id}: ${names.length} own items (${names.join(', ')}); ${advice}${f.evidence.join(', ')}`, f.id);
-    } else push(resolve(f.owner) ?? resolve(f.project) ?? routing, `${f.id}: ${f.value}; threshold ${f.comparison ?? ''} ${f.threshold ?? ''}; ${f.evidence.join(', ')}`, f.id);
+    } else push(ownerOf(f), `${f.id}: ${f.value}; threshold ${f.comparison ?? ''} ${f.threshold ?? ''}; ${f.evidence.join(', ')}`, f.id, f.ownerResolution);
   }
   for (const [index, a] of (notify.actions ?? []).entries()) {
     const drop = (reason, findingIds = a?.findingIds) => droppedActions.push({ index, recipient: a?.orchestrator ?? null, findingIds, reason });
     if (typeof a?.text !== 'string' || !a.text.trim()) { drop('model action requires concrete text'); continue; }
-    const recipient = resolve(a.orchestrator);
+    if (retiredOrchestratorTitle(a.orchestrator)) { drop('retired recipient'); continue; }
+    const candidates = matches(a.orchestrator);
+    if (candidates.length > 1) { drop('ambiguous recipient'); continue; }
+    const recipient = candidates[0];
     if (!recipient || !validOwner(recipient.owner)) { drop('unknown recipient'); continue; }
-    const ownedFindings = recipient ? result.findings.filter(f => f.class !== 'weekly' && !f.scriptOnly &&
-      (f.items?.length ? f.items.some(i => (resolve(i.owner) ?? resolve(i.project) ?? routing)?.owner === recipient.owner)
-        : (resolve(f.owner) ?? resolve(f.project) ?? routing)?.owner === recipient.owner)) : [];
+    const ownedFindings = result.findings.filter(f => f.class !== 'weekly' && !f.scriptOnly &&
+      (f.items?.length ? f.items : [f]).some(row => ownerOf(row)?.owner === recipient.owner));
     const weekly = result.findings.find(f => f.id === 'weekly-full-review');
     const evidence = typeof a.evidence === 'string' ? [a.evidence] : a.evidence;
     if (weekly && a.project && (sameProject(a.project, recipient?.project) || recipient?.projects?.some(slug => sameProject(slug, a.project))) && Array.isArray(evidence) && evidence.length

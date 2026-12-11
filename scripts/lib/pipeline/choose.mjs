@@ -3,7 +3,7 @@ import { unavailableDayQuota, previousReleaseFallback, releaseUnavailable, indep
 import { candidateParts } from './candidates.mjs';
 import { matchingApproval, needsReviewer } from './filters.mjs';
 import { companyServesInfraRetry, laneTransportDemoted, usesExclusiveInfraOverflow } from './estimate.mjs';
-import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels, traeStrongFallbackModel, traeSolPreferredModel, hardAstraQueueSol, QUEUE_NO_WORK_DEADLINE_MIN } from './policy.mjs';
+import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels, traeStrongFallbackModel, traeSolPreferredModel, hardAstraQueueSol, QUEUE_NO_WORK_DEADLINE_MIN, WATCHER_START_PREFERENCE_MIN } from './policy.mjs';
 import { personalLaunchChoice, personalLaunchExplanation } from '../personal-launch.mjs';
 import { companyRowCanServe, normalCompanyOrder, normalCompanyRank, normalCompanyCanServe, grantedAlternativeCanStart, measuredLowStart, unmeasuredLowProgress } from './company-service.mjs';
 export const prefersPersonalCodex = task => ['lookup','extract','analysis','implement','implement-hard','debug','science','review','draft','build-run','image-gen','second-opinion'].includes(task.category);
@@ -395,8 +395,32 @@ export function orderCandidates(task, snapshot, rows) {
       personalLaunchWhy:personalLaunchExplanation(launch,launch.open.find(r=>r.id===decorated[0]?.candidate.accountId)??null),
       policyLock: adversarial(task) ? 'kimi-deepseek-scoped-opus' : null, background: task.background } });
 }
-// Apply the standing preference only where it replaces a proper-tier personal pick.
 export function orderDispatch(task, snapshot, rows) {
+  const f = task.flags, priority = snapshot.personalPriority;
+  if (f.watcher && task.role === 'primary' && task.contentLabels.includes('ordinary')
+    && !isReview(task) && !task.reviewClass
+    && !(priority?.mode === 'prefer-first' && rows.some(r => r.predicates.some(p => p.personalFallback?.approvalRef === priority.userDecisionRef)))
+    && !['browser', 'ui-browser', 'computer-use', 'image-read', 'image-gen', 'claude-tools'].includes(task.category)
+    && !task.autoRerouteDepth && !task.queueOwnerChoice && !task.requirements.resetRedemption
+    && !f.signing && !f['needs-device'] && !task.deviceId && !f['device-lease'] && !f['shared-lock']
+    && known(snapshot.resources)?.held !== true) {
+    // Compare actual start delay: the normal comparator treats admitted queues as ready.
+    const serving = rows.filter(r => r.ok && normalCompanyCanServe(task, snapshot, r)
+      && !candidateParts(snapshot, r.candidate).account.fallbackUnavailable && !laneTransportDemoted(snapshot, r.candidate));
+    const delay = r => r.estimate.startDelayMin;
+    const short = serving.filter(r => Number.isFinite(delay(r)) && delay(r) <= WATCHER_START_PREFERENCE_MIN);
+    const preferred = short.length ? earliest(short, delay) : serving.filter(r => delay(r) === null);
+    if (preferred.length) {
+      const ranked = orderDispatchByLadder(task, snapshot, preferred);
+      return freeze({ ...ranked, terms: { ...ranked.terms, watcherStart: short.length ? 'measured' : 'unknown' } });
+    }
+  }
+  // No qualified fast company lane: preserve the normal queue and approval policy.
+  return orderDispatchByLadder(task, snapshot, rows);
+}
+
+// Apply the standing preference only where it replaces a proper-tier personal pick.
+function orderDispatchByLadder(task, snapshot, rows) {
   const baseline = orderCandidates(task, snapshot, rows);
   const selected = baseline.winner?.candidate;
   if (baseline.winner?.estimate.scarceLowPriority) return baseline;

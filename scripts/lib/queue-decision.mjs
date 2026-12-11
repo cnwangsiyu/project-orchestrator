@@ -48,7 +48,8 @@ const candidateReasons = (route,c) => {
   if(route?.signing)reasons.push('SIGNING_PROTECTED');
   if(route?.deferred||route?.deferUntil)reasons.push('DISPATCH_DEFERRED');
   if(route?.redeemFirst)reasons.push('REDEMPTION_REQUIRED');
-  if(route?.validation?.checks.some(p=>!p.ok))reasons.push('SCOPE_VALIDATION_FAILED');
+  if(route?.exclusionError)reasons.push(route.exclusionError);
+  for(const check of route?.validation?.checks??[]) if(!check.ok)reasons.push(check.reason?.code??check.ruleId);
   return [...new Set(reasons.length?reasons:['NO_EXECUTABLE_DISPATCH'])];
 };
 function capacitySkipReason(estimate) {
@@ -215,6 +216,13 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
 export const queueOptionDispatchable = (route, {allowApproval = false} = {}) => !!route
   && !route.exclusionError && !route.signing && !route.redeemFirst && !route.deferred && !route.deferUntil && !route.validation?.checks.some(p=>!p.ok)
   && (allowApproval && route.needsUserOK.length > 0 || !!route.pick?.command && !route.blocked && !route.needsUserOK.length);
+
+export function assertQueueOptionDispatchable(route, option, stage) {
+  if(queueOptionDispatchable(route)) return;
+  const reasons=candidateReasons(route,{id:option.candidateId});
+  const exitCode=route?.deferred||route?.deferUntil ? 9 : 8;
+  throw Object.assign(Error(`${stage}: ${option.lane} ${option.effort}: ${reasons.join('; ')}`),{exitCode});
+}
 
 export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteContext(row,launch,now),decisionId='queue-preview',policy=context.snapshot.personalFallback) {
   const eligibleRows=[], automaticRows=[], options=[], diagnostics=[], groups=new Map(), healthyCurrent=new Set();
@@ -479,6 +487,36 @@ export function noticeRow(noticeId, owner) {
   throw rejectChoice('stale',`stale notice: ${noticeId} is not recorded in ${dir}; use the command from the current notice`);
 }
 
+function choiceRecovery(state, requested, status) {
+  const {row, launch, noticeId}=state;
+  const retryCommand=status==='waiting' && requested ? command([process.execPath,`${root}/scripts/codex-worker.mjs`,
+    'queue-choice','--notice',noticeId,'--owner',row.owner,...(requested==='best'?['--best']:['--option',requested])]) : undefined;
+  try {
+    const defaults=launch?.defaults??{};
+    let args=queueSourceArgs(row,launch).args;
+    for(const flag of ['auto-reroute-depth','fresh','dry','table','json']) args=setRouteFlag(args,flag,null);
+    for(const flag of ['cwd','name','owner','project','task-dir']) {
+      const value=defaults[flag]??routeFlag(args,flag)??row[flag]??(flag==='task-dir'&&defaults.brief?path.dirname(defaults.brief):null);
+      if(value) args=setRouteFlag(args,flag,value);
+    }
+    return {retryCommand,relaunchCommand:command([process.execPath,`${root}/scripts/route.mjs`,...setRouteFlag(args,'worker',true)]),
+      relaunchInstructions:'Only if the task still needs work and every involved turn is confirmed terminal, run relaunchCommand to get a fresh, checked launch command.'};
+  } catch {
+    // A legacy notice without any recoverable routing scope cannot safely relaunch.
+    return {retryCommand};
+  }
+}
+
+export function queueChoiceRecovery(row, noticeId, requested) {
+  const state=read(queueDecisionFile(row));
+  if(state && state.noticeId===noticeId && state.row?.owner===row.owner) return choiceRecovery(state,requested,state.status);
+  return {};
+}
+
+export const choiceRecoveryText = ({retryCommand,relaunchCommand,relaunchInstructions}) =>
+  (retryCommand ? `\nRetry against this notice after resolving the refusal:\n${retryCommand}` : '')
+  + (relaunchCommand ? `\n${relaunchInstructions}\n${relaunchCommand}` : '');
+
 const matchesChoice = (choice, requested) => requested===choice.option?.id || requested===choice.requestedOptionId
   || requested==='best' && choice.decidedBy==='auto';
 const alreadyApplied = (choice, requested, status) => matchesChoice(choice,requested)
@@ -528,7 +566,8 @@ export function recoverQueueChoice(row,lockOptions,{checkUnclaimedAt}={}) {
     if (cutover && cutover.status!=='rolled-back' && (cutover.successor || cutover.starting || cutover.status==='blocked')) return state;
     const result={exitCode:7,applied:false,pending:false,reason:state.status==='waiting'
       ? 'no live follower remained to apply the choice; no replacement dispatched, choose again'
-      : 'choice controller exited before replacement acceptance; source retained, choose again'};
+      : 'choice controller exited before replacement acceptance; source retained, choose again',
+      ...choiceRecovery(state,state.choice.requestedOptionId,'waiting')};
     const choiceResults=state.choice?.id ? {...state.choiceResults,[state.choice.id]:result} : state.choiceResults;
     const next={...state,status:'waiting',choice:null,choicePid:null,choiceProcess:null,choiceCutoverId:null,choiceResults,
       choiceResultEvents:recordChoiceResultEvent(state,state.choice,result)};
@@ -674,7 +713,7 @@ function publishQueueChoiceEvents(file, state=read(file)) {
       severity:result.applied?'info':'risk',wake:true,choiceId,noticeId,
       text:result.applied
         ? `Queue choice applied: task=${task} source=${row.thread}/${row.turn}; replacement ${result.option?.lane??'selected'} thread=${result.successorThread??'unknown'} (choice ${choiceId}).`
-        : `Queue choice not applied: ${result.reason}; task=${task} thread=${row.thread} (choice ${choiceId}).`},
+        : `Queue choice not applied: ${result.reason}; task=${task} thread=${row.thread} (choice ${choiceId}).${choiceRecoveryText(result)}`},
     `queue-choice-result:${choiceId}`);
     if (event) ids.push(choiceId);
   }
@@ -712,7 +751,8 @@ export function settleQueueChoice(row,status,now=Date.now(),selected,failure,{ch
       || (!choiceId && status==='ended' && s.status!=='waiting') || ['selected','parked'].includes(s.status)) return null;
     const applied=['selected','parked'].includes(status), choice=s.choice;
     const result=applied ? {exitCode:0,applied:true,pending:false,option:selected??choice?.option,status,successorThread,relaunchCommand} : {
-      exitCode:failure?.exitCode??7,applied:false,pending:false,reason:failure?.reason??'source turn left the queue; no choice was applied' };
+      exitCode:failure?.exitCode??7,applied:false,pending:false,reason:failure?.reason??'source turn left the queue; no choice was applied',
+      ...(choice ? choiceRecovery(s,choice.requestedOptionId,status) : {}) };
     const choiceResults=choice?.id ? Object.fromEntries(Object.entries({...s.choiceResults,[choice.id]:result}).slice(-8)) : s.choiceResults;
     const autoFailures=(s.autoFailures??0)+(status==='waiting' && failure && choice?.decidedBy==='auto'?1:0);
     const retryAt = status==='waiting' && failure ? now + queueRetryDelayMs(autoFailures) : null;
@@ -725,6 +765,7 @@ export function settleQueueChoice(row,status,now=Date.now(),selected,failure,{ch
     try {publishQueueChoiceEvents(file);} catch { /* The watcher retries the durable result event. */ }
   } else if(settled && !settled.result.applied) appendEvent({...settled.row,event:'message',kind:'queue-choice-failed',severity:'risk',
     wake:settled.choice.decidedBy!=='auto'||(readQueueDecision(row)?.autoFailures??0)<=1,
-    text:`Queue choice not applied: ${settled.result.reason}; task=${settled.row.name} thread=${row.thread}.`,
+    text:`Queue choice not applied: ${settled.result.reason}; task=${settled.row.name} thread=${row.thread}.${choiceRecoveryText(settled.result)}`,
     noticeId:settled.noticeId,choiceId:settled.choice.id});
+  return settled?.result;
 }

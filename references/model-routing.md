@@ -262,6 +262,11 @@ the route and confirm the source interrupted with no tools running before
 starting a new thread in the same worktree with a handoff. Hard Astra with an
 unknown or longer-than-20-minute queue can continue on serving company Sol at
 the same or higher effort; prior genuine quality retries keep their floors.
+`queue-choice --best` records the ranked option and uses the same dispatch claim and
+cutover as an explicit option. A pending response includes `resultCommand` to read
+its durable result. A refusal names the failing check and prints the retry command
+when the notice is still actionable. The separate fresh-route relaunch command is
+for a task that still needs work after all involved turns are confirmed terminal.
 An explicit park may stop a safely paused turn and returns an exact relaunch command. Legacy fallback
 policy disabled or optimistic unknown-capacity routes use a bounded patience
 calculation with a **30-minute maximum**; it never extends the enabled initial

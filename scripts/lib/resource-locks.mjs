@@ -80,6 +80,11 @@ export function parseHeavyCheck(text, exitCode = 0) {
   if (![0, 5].includes(exitCode)) return unknown('heavy-check metrics unavailable (output omitted)');
   const number = '(\\d+(?:\\.\\d+)?)';
   let source = String(text).trim(), loadGate = 12, lanesHeld = null;
+  // Current controllers append cpu_summary diagnostics. Only remove that
+  // documented suffix; the preceding verdict and exit code still have to agree.
+  const metricText = '[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:e[+-]?\\d+)?';
+  const cpuSummary = new RegExp(` \\(idle_cores=${metricText} requested_cores=${metricText} margin_cores=${metricText}(?: available_cores=${metricText} reserved_cores=${metricText} starting_cores=${metricText} admitted_builds=\\d+)?(?: holders=\\[[^\\r\\n]*\\])?\\)$`, 'i');
+  source = source.replace(cpuSummary, '');
   const weighted = source.match(/^dynamic_gate=(OPEN|CLOSED) dynamic_reason=([a-z0-9-]+) dynamic_claims=(\d+) dynamic_reserved=(\S+) dynamic_memory_floor_gib=(\S+) dynamic_load5=(\S+) dynamic_available_gib=(\S+)$/);
   if (weighted) {
     const [, verdict, reason, claims, , floor, load, avail] = weighted;

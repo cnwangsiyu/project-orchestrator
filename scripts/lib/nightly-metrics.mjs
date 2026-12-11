@@ -1,8 +1,12 @@
 import { readProjectAliases } from './project-aliases.mjs';
+import { nightlyRecipients } from './nightly-delivery.mjs';
+import { retiredOrchestratorTitle } from './hook-context.mjs';
+import { normalizeOwners } from './worker-events.mjs';
 // Pure calculations over frozen collector output. No CLI, shared writes or model calls.
 import fs from 'node:fs';
 
 export const thresholds = JSON.parse(fs.readFileSync(new URL('./nightly-thresholds.json', import.meta.url), 'utf8'));
+const fullSessionId = id => typeof id === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
 const finite = v => typeof v === 'number' && Number.isFinite(v);
 const round = v => finite(v) ? +v.toFixed(2) : null;
 const entries = v => Object.entries(v ?? {});
@@ -68,14 +72,15 @@ export function resourceLogMetrics(logText, registryText, now = Date.now()) {
     topMiniProjects: [...projects].filter(([, ms]) => ms > 0).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([project, ms]) => ({ project, occupiedMinutes: ms / 60000 })) };
 }
 
-export function computeNightly({ day, review, resources, usage, resourceLog, resourceRegistry, previousUnknownClasses = [], evidence = {}, config = thresholds, now = Date.now() }) {
+export function computeNightly({ day, review, resources, usage, agents, roster, resourceLog, resourceRegistry, previousUnknownClasses = [], evidence = {}, config = thresholds, now = Date.now() }) {
   const metrics = [], findings = [], unknown = new Set();
   const pointer = (source, field) => `${evidence[source] ?? source}#${field}`;
-  const add = (id, value, limit, source, field, { project = null, owner = null, comparison = 'observe', unknownClass = id } = {}) => {
+  const add = (id, value, limit, source, field, { project = null, owner = null, ownerResolution, comparison = 'observe', unknownClass = id } = {}) => {
     const missing = value == null;
     if (missing) unknown.add(unknownClass);
     const triggered = !missing && (comparison === 'above' ? value > limit : comparison === 'below' ? value < limit : comparison === 'at-or-below' ? value <= limit : false);
     const row = { id, project, owner, value, threshold: limit, comparison, status: missing ? 'UNKNOWN' : triggered ? 'FINDING' : 'OK', evidence: [pointer(source, field)] };
+    if (ownerResolution) row.ownerResolution = ownerResolution;
     metrics.push(row);
     if (triggered) findings.push({ ...row, class: id.split('/')[0] });
   };
@@ -171,12 +176,24 @@ export function computeNightly({ day, review, resources, usage, resourceLog, res
     if (findings.at(-1)?.id === 'overdue-questions') findings.at(-1).items = review.overdueQuestions.map(q =>
       ({ name: q.name ?? q.questionId, owner: q.owner ?? null, project: q.project ?? null }));
   }
-  if (review?.catalog) add('catalog-changes', (review.catalog.codexAdded?.length ?? 0) + (review.catalog.codexRemoved?.length ?? 0), config.catalogChangesMax, 'review', 'catalog', {comparison: 'above'});
+  if (review?.catalog) add('catalog-changes', review.catalog.status === 'UNKNOWN' ? null : (review.catalog.codexAdded?.length ?? 0) + (review.catalog.codexRemoved?.length ?? 0), config.catalogChangesMax, 'review', 'catalog', {comparison: 'above'});
   if (usage === null) unknown.add('orchestrator-usage');
   if (usage) {
     if (!Array.isArray(usage.orchestrators)) unknown.add('orchestrator-usage');
-    for (const o of usage.orchestrators ?? []) for (const [key, limit] of entries(config.orchestratorUsage))
-      add(`usage-${key}/${o.name}`, finite(o[key]) ? o[key] : null, limit, 'usage', 'orchestrators', {owner: o.id, comparison: 'above', unknownClass: 'orchestrator-usage'});
+    const activeIds = nightlyRecipients(review, agents, roster).map(r => r.owner).filter(fullSessionId);
+    for (const o of Array.isArray(usage.orchestrators) ? usage.orchestrators : []) {
+      // The collector now supplies the session ID. Older snapshots only have the job ID;
+      // expand a legacy prefix against current recipients, never historical aliases or titles.
+      const raw = o.sessionId ?? o.id;
+      const legacy = o.sessionId == null && typeof raw === 'string' && /^[0-9a-f]{8}$/i.test(raw);
+      const identity = legacy ? normalizeOwners([{owner: raw}], activeIds)[0] : {owner: raw};
+      const retired = retiredOrchestratorTitle(o.name);
+      const owner = !retired && fullSessionId(identity.owner) ? identity.owner : null;
+      const ownerResolution = owner ? undefined : retired ? 'retired usage owner'
+        : identity.ownerResolution === 'ambiguous' ? 'ambiguous usage owner' : 'unmatched usage owner';
+      for (const [key, limit] of entries(config.orchestratorUsage))
+        add(`usage-${key}/${o.name}`, finite(o[key]) ? o[key] : null, limit, 'usage', 'orchestrators', {owner, ownerResolution, comparison: 'above', unknownClass: 'orchestrator-usage'});
+    }
   }
   const newUnknownClasses = [...unknown].filter(c => !previousUnknownClasses.includes(c)).sort();
   add('new-unknown-classes', newUnknownClasses.length, config.newUnknownClassesMax, 'review', 'UNKNOWN', { comparison: 'above' });
@@ -201,7 +218,7 @@ export function metricTable(result) {
 
 export function nightlyBrief(result, attemptDir) {
   result = { ...result, findings: result.findings.filter(f => !f.scriptOnly) };
-  return `Nightly review ${result.day}. Analyze only the following triggered findings and their evidence paths. Explain causes and propose concrete owner actions. Missing evidence remains UNKNOWN. No source edits, commits, push, policy changes, cleanup, logins, messaging or delegation. Write a concise analysis to ${attemptDir}/report.md and ${attemptDir}/notify.json as {"actions":[{"orchestrator":"<exact name or owner>","findingIds":["<id>"],"text":"<action>"}],"decisions":[{"id":"<id>","question":"<Chinese question>","options":[{"label":"<label>","description":"<effect>"}],"recommended":0,"default":"不回答则保持现状"}]}. Weekly actions also require project and evidence fields identifying only that recipient's project and one of the weekly evidence paths. Decisions require 2–4 options, recommendation, and an explicit default. No action is authorized by a proposal.\n${JSON.stringify(result.findings, null, 2)}\n`;
+  return `Nightly review ${result.day}. Analyze only the following triggered findings and their evidence paths. Explain causes and propose concrete owner actions. Missing evidence remains UNKNOWN. Use full owner IDs from the findings when available. Except for the weekly-full-review evidence, findings with no owner, project, items or ownerResolution are global: propose their actions only to 全局规则主对话. Do not propose actions for unresolved ownership (ownerResolution), or mix rules-wide and project work in a single action. No source edits, commits, push, policy changes, cleanup, logins, messaging or delegation. Write a concise analysis to ${attemptDir}/report.md and ${attemptDir}/notify.json as {"actions":[{"orchestrator":"<exact name or owner>","findingIds":["<id>"],"text":"<action>"}],"decisions":[{"id":"<id>","question":"<Chinese question>","options":[{"label":"<label>","description":"<effect>"}],"recommended":0,"default":"不回答则保持现状"}]}. Weekly actions also require project and evidence fields identifying only that recipient's project and one of the weekly evidence paths. Decisions require 2–4 options, recommendation, and an explicit default. No action is authorized by a proposal.\n${JSON.stringify(result.findings, null, 2)}\n`;
 }
 
 export function nightlyReport(result, analysis = '') {
