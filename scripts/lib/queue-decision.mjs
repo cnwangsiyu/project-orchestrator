@@ -521,7 +521,7 @@ console.log(await queueParkRelaunch({args,depth:Math.min(Number(d['auto-reroute-
 from:{account:s.row.account,model:s.row.model,effort:s.row.effort,threadId:s.row.thread,turnId:s.row.turn,
 workStarted:!!s.queue.workStarted,cancellationResult:s.queue.workStarted?'confirmed-interrupted':'confirmed-interrupted-no-work'},
 opts:{...d,owner:s.row.owner,name:s.row.name},prompt:'Read '+(d.brief??'the original task brief')+' and follow it; continue the existing work.',
-recordFile:process.argv[1]+'.manual-recovery.json'}));`;
+recordName:'queue-choice-recovery.'+s.noticeId+'.json'}));`;
       return {retryCommand,interruptCommand,relaunchCommand:command([process.execPath,'--input-type=module','-e',recovery,
         queueDecisionFile(row),noticeId,state.choiceCutoverId??'']),
         relaunchInstructions:'Manual fallback: run interruptCommand for the exact source turn. After it succeeds, run relaunchCommand to verify source/successor readback and print the route.mjs command with --exclude-lane, preserved history and a handoff; run that printed command only if the task still needs work.'};

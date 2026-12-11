@@ -14,10 +14,12 @@ export async function retryQueueControl(method, request, {timeoutMs = QUEUE_CONT
   for (let attempt = 1; attempt <= attempts; attempt++) {
     let timer;
     try {
-      return await Promise.race([Promise.resolve().then(request), new Promise((_, reject) => {
-        timer = setTimeout(() => reject(Object.assign(Error(`${method} timed out`), {code:'QUEUE_CONTROL_TIMEOUT'})), timeoutMs);
+      const attemptTimeoutMs=timeoutMs * Math.min(4,2 ** (attempt-1));
+      return await Promise.race([Promise.resolve().then(()=>request({timeoutMs:attemptTimeoutMs,attempt})), new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Object.assign(Error(`${method} timed out`), {code:'QUEUE_CONTROL_TIMEOUT'})), attemptTimeoutMs);
       })]);
     } catch (error) {
+      clearTimeout(timer);
       if (!transportTimeout(error) || error.rpcError) throw error;
       if (attempt === attempts) throw Object.assign(Error(`queue control RPC ${method} timed out after ${attempts} attempts; source/successor state must be read back before manual relaunch`),
         {code:'QUEUE_CONTROL_TIMEOUT', method, attempts, cause:error});

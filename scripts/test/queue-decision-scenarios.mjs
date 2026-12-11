@@ -686,7 +686,17 @@ try {
   const oldNotice=notifyQueueOwner(f.row,f.queue,f.launch,{now,policy,context:f.context,emit:e=>e});
   const oldChoice=requestQueueChoice(f.row,oldNotice.noticeId,'best',null,now);
   claimQueueChoice(f.row,{policy,since:f.queue.since,now});
-  settleQueueChoice(f.row,'ended',now,null,{exitCode:7,code:'QUEUE_CONTROL_TIMEOUT',reason:'queue control RPC thread/read timed out after 3 attempts'});
+  settleQueueChoice(f.row,'ended',now,null,{exitCode:7,code:'QUEUE_CONTROL_TIMEOUT',reason:'queue control RPC thread/read timed out after 3 attempts'},{choiceId:oldChoice.choiceId});
+  const failed=queueChoiceResult(f.row,oldChoice.choiceId);
+  const recoveryTransport=path.join(root,'scripts/test/fixtures/reroute-transport.mjs');
+  const recoveryRpc=path.join(tmp,'manual-recovery-rpc.log');
+  const recoverStatus=status=>spawnSync('/bin/sh',['-c',failed.relaunchCommand],{encoding:'utf8',timeout:15000,
+    env:{...process.env,NODE_OPTIONS:`--import=${recoveryTransport}`,REROUTE_FIXTURE:JSON.stringify({source:'no-worker',rpc:recoveryRpc,readStatus:status})}});
+  const activeRecovery=recoverStatus('inProgress');assert.notEqual(activeRecovery.status,0);assert.match(activeRecovery.stderr,/source interruption/);
+  const stoppedRecovery=recoverStatus('interrupted');assert.equal(stoppedRecovery.status,0,stoppedRecovery.stderr);
+  assert.match(stoppedRecovery.stdout,/route\.mjs.*--exclude-lane/);assert.match(stoppedRecovery.stdout,/queue-choice-recovery\..*\.json/);
+  assert.ok(!fs.readFileSync(recoveryRpc,'utf8').split('\n').filter(Boolean).map(JSON.parse).some(r=>r.method==='turn/start'),
+    'the recovery command prints a checked handoff launch after readback; it does not dispatch');
   const renewed=notifyQueueOwner(f.row,f.queue,f.launch,{now:now+11*min,policy,context:f.context,emit:e=>e});
   assert.ok(renewed&&renewed.noticeId!==oldNotice.noticeId);
   const reapplied=requestQueueChoice(f.row,oldNotice.noticeId,'best',null,now+11*min);
@@ -808,7 +818,7 @@ try {
     ['mid-complete-race',{id:'park'},false],
     ['dispatch-filter-rejected',{account:'ttadk'},true],['trae-resume',{model:TERRA},false],['ttadk',{account:'ttadk'},true],['best-second-hop',{account:'ttadk'},true],['personal',{account:'main',model:SOL},false],
     ['claude-approved',{model:'opus'},false],['cancel-silent',{id:'park'},false],['cancel-failed',{account:'ttadk'},true],['cancel-unverified-rollback',{account:'ttadk'},true],['cancel-unconfirmed',{account:'main',model:SOL},false],
-    ['rpc-read-once',{account:'ttadk'},true],['rpc-read-persistent',{account:'ttadk'},true],['rpc-interrupt-ack-lost',{account:'ttadk'},true],['rpc-interrupt-retry',{account:'ttadk'},true],['work-during-readback',{account:'ttadk'},true],['ready-notice-wait',{id:'wait'},true],['wait',{id:'wait'},false],['park',{id:'park'},false],['mid-note',null,false]]) {
+    ['rpc-read-delayed',{account:'ttadk'},true],['rpc-read-once',{account:'ttadk'},true],['rpc-read-persistent',{account:'ttadk'},true],['rpc-interrupt-ack-lost',{account:'ttadk'},true],['rpc-interrupt-retry',{account:'ttadk'},true],['work-during-readback',{account:'ttadk'},true],['ready-notice-wait',{id:'wait'},true],['wait',{id:'wait'},false],['park',{id:'park'},false],['mid-note',null,false]]) {
     if(contractsOnly)continue;
     if(batch&&episodeIndex++%4!==batchNumber-1)continue;
     const caseIndex=process.argv.indexOf('--case');if(caseIndex>=0&&label!==process.argv[caseIndex+1])continue;
@@ -922,7 +932,8 @@ try {
     if (label==='mid-no-fresh') config.noFreshQueue=true;
     if (label==='mid-ended-pending') config.endWithPending=true;
     if(label==='mid-complete-race')config.cancel='completed';
-    if(label.startsWith('rpc-read-'))config.queueReadTimeouts=label==='rpc-read-once'?1:3;
+    if(label==='rpc-read-delayed')config.queueReadDelayMs=3500;
+    else if(label.startsWith('rpc-read-'))config.queueReadTimeouts=label==='rpc-read-once'?1:3;
     if(label==='rpc-interrupt-ack-lost')config.queueInterruptTimeout='ack-lost';
     if(label==='rpc-interrupt-retry')config.queueInterruptTimeout='retry';
     if(label==='dispatch-filter-rejected'||bestRejected)config.rejectSelectedOptionBeforeInterrupt=true;

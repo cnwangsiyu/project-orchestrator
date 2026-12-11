@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { retryQueueControl, QUEUE_CONTROL_TIMEOUT_MS } from './lib/queue-control.mjs';
+import { retryQueueControl } from './lib/queue-control.mjs';
 import { claimResetRedemption, resetApprovalRef, resetCardHelp } from './lib/reset-redemption.mjs';
 import { taskWorkerSandbox, validateTaskContract, assertBriefTuple, assertArtifactContract, contractError, repairLaunch } from './lib/launch-contract.mjs';
 import { accountRegistryPath, configuredPersonalAccounts, readAccountRegistry } from './lib/personal-accounts.mjs';
@@ -2477,7 +2477,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
   let handingOff = false, reporting = false;
   let deferredCompletion = null;
   const queueControl = (method, params, controls = {}) => retryQueueControl(method,
-    () => call(method, params, {timeoutMs:QUEUE_CONTROL_TIMEOUT_MS}),
+    ({timeoutMs}) => call(method, params, {timeoutMs}),
     {...controls,onRetry:({method,attempt,attempts})=>console.error(`queue-control: ${method} transport timeout; retry ${attempt+1}/${attempts}`)});
   const readSourceTurn = async () => (await queueControl('thread/read',{threadId,includeTurns:true})).thread?.turns?.find(turn=>turn.id===turnId);
   const interruptSource = async ({onSent,started,midTurn=false,hasSuccessor=true}) => {

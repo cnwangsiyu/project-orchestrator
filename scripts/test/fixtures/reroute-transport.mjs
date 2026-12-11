@@ -163,7 +163,12 @@ if(claim){claim.release();process.exitCode=0;}else{console.error('task dispatch 
     } : replacementStarted ? callback=>setTimeout(callback,150)
       : m.method==='turn/interrupt' && source && config.sourceInterruptDelayMs
       ? callback=>setTimeout(callback,config.sourceInterruptDelayMs) : setImmediate;
-    schedule(() => {
+    const deliver=callback=>{
+      let decision;try{decision=JSON.parse(fs.readFileSync(queueDecisionFile({account,thread:threadId,turn:'turn'})));}catch{}
+      if(source&&config.queueReadDelayMs&&m.method==='thread/read'&&decision?.status==='choosing')setTimeout(callback,config.queueReadDelayMs);
+      else schedule(callback);
+    };
+    deliver(() => {
       if (config.cutoverStore && ['thread/read','turn/interrupt'].includes(m.method)) {
         const turns=JSON.parse(fs.readFileSync(config.cutoverStore));
         if (m.method==='turn/interrupt') {

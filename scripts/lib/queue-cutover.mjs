@@ -1,4 +1,4 @@
-import { retryQueueControl, QUEUE_CONTROL_TIMEOUT_MS } from './queue-control.mjs';
+import { retryQueueControl } from './queue-control.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -64,7 +64,7 @@ export function queueLateInterruptRefusal(record,turn,now=Date.now()) {
 export const readQueueCutoverTurns = async target => {
   const hub=workerHub(target);
   if(!hub) return null;
-  const result=await retryQueueControl('thread/read',()=>hubRPC(hub,'thread/read',{threadId:target.thread,includeTurns:true},QUEUE_CONTROL_TIMEOUT_MS));
+  const result=await retryQueueControl('thread/read',({timeoutMs})=>hubRPC(hub,'thread/read',{threadId:target.thread,includeTurns:true},timeoutMs));
   return result?.thread?.id===target.thread && Array.isArray(result.thread.turns) ? result.thread.turns : null;
 };
 export const readQueueCutoverTurn = async target => {
@@ -87,7 +87,7 @@ const stopNoWork = async target => {
   // Recheck immediately before interrupt; never target a replacement turn on the same thread.
   if (!idle(await read(target))) return false;
   recordTurnInterruptRequest(target.account,target.thread,target.turn,{kind:'reconcile-stop',at:Date.now()});
-  await retryQueueControl('turn/interrupt',()=>hubRPC(workerHub(target),'turn/interrupt',{threadId:target.thread,turnId:target.turn},QUEUE_CONTROL_TIMEOUT_MS),
+  await retryQueueControl('turn/interrupt',({timeoutMs})=>hubRPC(workerHub(target),'turn/interrupt',{threadId:target.thread,turnId:target.turn},timeoutMs),
     {beforeRetry:async()=>idle(await read(target))}).catch(()=>{});
   for (let i=0;i<3;i++) {
     const stopped=await read(target);
@@ -125,7 +125,7 @@ export async function stopQueueCutoverTurn(target,{readTurn=read,interrupt,inter
     try { process.kill(target.worker.pid,'SIGTERM'); } catch {}
   } else {
     await (interrupt ? interrupt(target) : retryQueueControl('turn/interrupt',
-      ()=>hubRPC(workerHub(target),'turn/interrupt',{threadId:target.thread,turnId:target.turn},QUEUE_CONTROL_TIMEOUT_MS),
+      ({timeoutMs})=>hubRPC(workerHub(target),'turn/interrupt',{threadId:target.thread,turnId:target.turn},timeoutMs),
       {beforeRetry:async()=>live(await readTurn(target))})).catch(()=>{});
   }
   const deadline=performance.now()+4000;
