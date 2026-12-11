@@ -13,6 +13,7 @@ import { addQuestion, updateQuestion, readQueue, queueFile, deliverAnswers } fro
 import { allStatusProjects, projectStatus, statusMismatches, parseResourceHolds } from '../lib/task-status.mjs';
 import { nudgeContinuation, readContinuation, continuationCounts } from '../lib/continuation.mjs';
 import { boardReadiness } from '../lib/task-readiness.mjs';
+import { readBoardSnapshot, readBoardSnapshotAsync } from '../lib/board-state.mjs';
 import { iso, maskSecrets } from '../lib/task-storage.mjs';
 import { saveLaunch, inheritedLaunch } from '../lib/worker-launch.mjs';
 import { appendEvent } from '../lib/worker-events.mjs';
@@ -401,6 +402,42 @@ try {
   const cached = (thread, state, eventAt) => ({ account: 'fixture', thread, runId: thread, state, eventAt,
     updatedAt: new Date(migrationAt).toISOString(), project: repo });
   const row = (id, workers, fields = {}) => ({ id, title: id, state: 'queued', next: '', blocker: '', deps: [], auto: { workers }, ...fields });
+  const stateOld = '2026-12-11T07:45:00.000Z', stateNew = '2026-12-11T07:49:00.000Z';
+  const cancelled = { state: 'cancelled', note: 'Cancelled at 07:49Z', next: 'Keep cancelled next', blocker: 'external:cancelled',
+    stateSource: 'orchestrator', stateUpdatedAt: stateNew, updatedAt: stateNew };
+  const queued = { state: 'queued', note: 'Older queued note', next: 'Older queued next', blocker: '',
+    stateSource: 'orchestrator', stateUpdatedAt: stateOld, updatedAt: '2026-12-11T08:05:00.000Z' };
+  for (const [label, current, incoming, expected] of [
+    ['newer-alias', queued, cancelled, cancelled],
+    ['newer-canonical', cancelled, queued, cancelled],
+    ['updatedAt-fallback', { ...queued, stateUpdatedAt: null, updatedAt: stateOld }, { ...cancelled, stateUpdatedAt: null }, cancelled],
+    ['mixed-timestamps', { ...queued, stateUpdatedAt: null, updatedAt: stateOld }, cancelled, cancelled],
+    ['newer-worker-state', queued, { ...cancelled, stateSource: 'worker' }, cancelled],
+    ['equal-timestamps', cancelled, { ...queued, stateUpdatedAt: stateNew }, cancelled],
+  ]) {
+    const caseRoot = path.join(tmp, `state-merge-${label}`);
+    const ids = ['routing-nightly-review-2026-11-18-attempt-1', 'routing-nightly-review-2026-11-19-attempt-1'];
+    for (const [project, fields] of [[primary, current], [repo, incoming]]) {
+      fs.mkdirSync(path.join(caseRoot, project), { recursive: true });
+      fs.writeFileSync(path.join(caseRoot, project, 'board.json'), JSON.stringify({ schemaVersion: 1, project,
+        tasks: ids.map(id => row(id, [], fields)) }));
+    }
+    const options = { root: caseRoot, shared }, snapshot = readBoardSnapshot(primary, options);
+    assert.deepEqual(await readBoardSnapshotAsync(repo, options), snapshot, `${label}: async reader agrees`);
+    assert.equal(snapshot.board.tasks.length, 2, `${label}: duplicate task ids collapse`);
+    for (const task of snapshot.board.tasks) assert.deepEqual([task.state, task.note, task.next, task.blocker],
+      [expected.state, expected.note, expected.next, expected.blocker], `${label}: state fields stay together`);
+    if (label === 'updatedAt-fallback') {
+      fs.writeFileSync(path.join(caseRoot, primary, 'board.json'), JSON.stringify(snapshot.board));
+      fs.mkdirSync(path.join(caseRoot, 'routing'));
+      fs.writeFileSync(path.join(caseRoot, 'routing/board.json'), JSON.stringify({ schemaVersion: 1, project: 'routing',
+        tasks: ids.map(id => row(id, [], { state: 'blocked', stateSource: 'orchestrator',
+          stateUpdatedAt: '2026-12-11T08:00:00.000Z' })) }));
+      assert.ok(readBoardSnapshot(primary, options).board.tasks.every(task => task.state === 'blocked'),
+        'combined activity updatedAt cannot hide a later state from another alias');
+    }
+  }
+  console.log('PASS duplicate alias tasks keep the newer state and owner fields with timestamp fallback');
   // A legacy owner judgement must also win when the canonical row only has worker facts.
   const ownerBoard = readBoard(primary);
   ownerBoard.tasks.push(row('legacy-owned', [cached('canonical-peer', 'finished', migrationAt - 50)],
@@ -416,7 +453,7 @@ try {
     row('legacy-dep', [], { deps: ['legacy-done'], next: 'Dispatch after migrated dependency' }),
     row('legacy-owned', [cached('legacy-peer', 'unknown', staleAt)], { title: 'Legacy owner title', state: 'blocked',
       stateSource: 'orchestrator', orchestratorUpdatedAt: new Date(staleAt).toISOString(),
-      stateUpdatedAt: new Date(staleAt).toISOString(), blocker: 'external:legacy owner judgement',
+      stateUpdatedAt: new Date(migrationAt - 40).toISOString(), blocker: 'external:legacy owner judgement',
       next: 'Keep legacy next', note: 'Keep legacy note', deps: ['legacy-done'] }),
   ] });
   fs.writeFileSync(legacyFile, legacy);
