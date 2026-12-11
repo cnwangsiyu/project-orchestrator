@@ -71,7 +71,7 @@ const options = {
   text: ['bundle', 'name', 'approved-card', 'selector', 'value', 'submit', 'task-dir', 'out', ...wdaOptions],
   terminate: ['bundle', 'name', 'approved-card', 'unattended-proof', 'replace-approved-by', 'reclaim-for'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
-  screenshot: ['bundle', 'name', 'out', 'approved-card', ...wdaOptions],
+  screenshot: ['bundle', 'name', 'out', 'approved-card', 'no-input', ...wdaOptions],
   screenrecord: ['bundle', 'name', 'out', 'approved-card', 'seconds'],
   ...observabilityOptions,
   'safe-state': ['snapshot', 'restore', 'preset', 'observe', 'receipt', 'wda-session', 'wda-bundle', 'wda-name', 'manual-readback', 'reason'],
@@ -111,7 +111,7 @@ function parse(verb, args, global = false, warn = console.error) {
       const flag = /^--[a-z][a-z0-9-]*$/.test(args[i]) ? ' ' + args[i] : '';
       fail('USAGE', `unknown option${flag} for ${verb}`);
     }
-    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'audio', 'perfetto', 'clear', 'reuse-only', 'dvt-url-argument'].includes(name)) {
+    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'audio', 'perfetto', 'clear', 'reuse-only', 'dvt-url-argument', 'no-input'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -2616,6 +2616,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         } });
     },
     screenshot: async opts => {
+      if (opts['no-input'] && (!device.ios || !opts.bundle || wdaOptions.some(name => opts[name] !== undefined))) {
+        fail('USAGE', '--no-input screenshot requires a scoped iOS app and no WDA options');
+      }
       const approvedAndroid = !device.ios && (!!opts['approved-card'] || profile.accountBundleNames?.includes(opts.bundle));
       (approvedAndroid ? taskOutputAvailable : outputAvailable)(opts.out);
       const scoped = opts.bundle || opts.name || opts['approved-card'];
@@ -2628,6 +2631,20 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           if (pids.length === 1) [pid] = pids;
         }
         checkLaunchOnlyClaim(app);
+      }
+      if (opts['no-input']) {
+        if (!pid) fail('APP_NOT_RUNNING', 'zero-input capture requires one owned app process');
+        const screen = await device.screen();
+        if (screen.locked !== false || screen.unlockedSinceBoot !== true) {
+          fail('SCREEN_LOCKED', 'zero-input capture requires an unlocked device', { screen });
+        }
+        const capture = await shot(opts.out, false);
+        checkLease();
+        checkLaunchOnlyClaim(app);
+        const pids = await device.pids(opts.bundle, app);
+        if (pids.length !== 1 || pids[0] !== pid) fail('APP_NOT_RUNNING', 'owned app process changed during zero-input capture');
+        return { ...capture, source: 'dvt', noInput: true, pids, foreground: UNKNOWN,
+          foregroundSource: device.legacy ? 'dvt-process' : 'coredevice-process', screen };
       }
       if (device.ios) return iosScreenshot(opts, app, pid);
       const screenReadiness = await androidScreenReady(sharedRead);

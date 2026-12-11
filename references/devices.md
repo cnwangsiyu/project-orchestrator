@@ -249,6 +249,10 @@ The owner build cannot fall below the original version/build (for a legacy loan,
 
 ## Observation paths and timings
 
+For an approved iOS flow that issues no tap, typing or alert click, use `screenshot ID --bundle BUNDLE --name NAME --no-input --out FILE` for a direct DVT capture. It requires the owned app's single PID to remain present and an unlocked device; it never starts or calls WDA. The receipt reports the native process source and leaves foreground `UNVERIFIED` when that backend cannot prove it. Best-effort black pixels are retained and labeled `image: black`; they are not visual readiness evidence. This flag is not accepted on input commands or together with WDA options.
+
+On iPhone 11, `open-url` already dispatches the URL through CoreDevice and verifies the owned app PID without WDA. `launch --no-auto-alerts` also uses native launch/readback only. `logs --seconds 60 --grep TEXT --out FILE` captures a process-filtered syslog window; repeated `--grep` values select matching messages. A zero-input observation does not satisfy the foreground/identity/alert guards needed for later input.
+
 Standalone iOS logs run for up to 7200 seconds within the lease and overlap warm bound WDA reads. The 60-second limit applies to `launch --out` console attachment.
 
 For iOS, discover a session on the registered runner with `res device wda-status ID --reuse-only`. This only reads runner identity/session settings over a serial-selected USB forward. It does not start XCTest, create a session, change settings, or leave a host daemon behind. Use `reusableSession.session` and `reusableSession.bundle` from its receipt. The regular `wda-status` can also return those fields when it used a runner that was already running; a runner started by that command is stopped and its receipt has no reusable session.
