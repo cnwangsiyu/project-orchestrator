@@ -69,6 +69,7 @@ const recheck = `${brief}\nBlocking findings to re-check: P1 total after reopeni
 const intent = { category: 'review', project: 'fixture', reviewClass: 'B', reviewReason: 'declared risk', reviewScope: scope,
   artifactRevision: 'build-1' };
 assert.equal(reviewLaunchProblem(intent, brief), null);
+assert.equal(reviewLaunchProblem(intent, undefined).code, 'REVIEW_TASK_DIR_REQUIRED');
 assert.equal(reviewLaunchProblem(intent, brief.replace('PASS', 'FAIL')).code, 'REVIEW_ACCEPTANCE_REQUIRED');
 assert.equal(reviewLaunchProblem(intent, brief.replace('build-1', 'different-build')).code, 'REVIEW_ACCEPTANCE_REQUIRED');
 assert.equal(reviewLaunchProblem(intent, brief.replace('cart/checkout.ts', '[path]')).code, 'REVIEW_ACCEPTANCE_REQUIRED');
@@ -90,6 +91,58 @@ const saved = (name, text, extra = {}) => ({ ...intent, kind: 'route', t: now - 
 const start = (route, name = route.name, role = 'primary') => auditLaunch({ name, project: 'fixture', ...pick, role, taskDir: tmp, cwd: tmp,
   seat: { routeId: route.routeId, name, project: 'fixture' }, log: records });
 try {
+  const missingDir = saved('missing-dir', brief);
+  append(missingDir);
+  const audit = (extra = {}) => auditLaunch({ name: missingDir.name, project: 'fixture', ...pick,
+    log: records, ...extra });
+  const directoryError = error => error.code === 'REVIEW_TASK_DIR_REQUIRED'
+    && /scripts\/route.mjs.*review.*--cwd.*--task-dir/.test(error.message)
+    && !/REVIEW_ACCEPTANCE_REQUIRED|launch: --route/.test(error.message);
+  assert.throws(() => audit({ cwd: tmp }), directoryError);
+  assert.throws(() => audit({ taskDir: tmp }), directoryError);
+  assert.throws(() => audit({ taskDir: path.join(tmp, 'no-brief'), cwd: tmp }), directoryError);
+  assert.equal(reviewLaunchHistory(read()).length, 0, 'missing paths must not consume a review pass');
+
+  const snapshot = path.join(tmp, 'snapshot.json');
+  const routing = JSON.parse(fs.readFileSync(new URL('./fixtures/free-trae-fresh-ttadk-2026-11-15.json', import.meta.url)));
+  fs.writeFileSync(snapshot, JSON.stringify(routing));
+  const cwdReview = path.join(tmp, 'review-worktree'); fs.mkdirSync(cwdReview);
+  const cli = args => spawnSync(process.execPath, [script, ...args, '--json'], { encoding: 'utf8',
+    env: { ...process.env, RULES_SHARED: tmp, ROUTE_SNAPSHOT_FILE: snapshot, ROUTE_LOG_FILE: path.join(tmp, 'cli-routes.jsonl'),
+      ROUTE_NOW: String(routing.decisionAt), ROUTE_LOG: '0' }, timeout: 15_000 });
+  for (const category of ['review', 'review-high', 'second-opinion']) {
+    const args = [category, '--review-class', 'B', '--review-reason', 'classified fixture risk',
+      '--review-scope', scope, '--artifact-ref', 'build-1', '--name', 'directory-fixture',
+      ...(category === 'second-opinion' ? ['--against', 'claude'] : [])];
+    const dir = path.join(tmp, category); fs.mkdirSync(dir);
+    for (const paths of [[], ['--cwd', cwdReview], ['--task-dir', dir], ['--cwd', cwdReview, '--task-dir', dir]]) {
+      const result = cli([...args, ...paths, '--dry']);
+      assert.equal(result.status, 2, result.stderr);
+      assert.match(result.stderr, /REVIEW_TASK_DIR_REQUIRED/);
+      assert.match(result.stderr, /scripts\/route.mjs.*--cwd.*--task-dir/);
+      assert.doesNotMatch(result.stderr, /REVIEW_ACCEPTANCE_REQUIRED/);
+    }
+    fs.writeFileSync(path.join(dir, 'brief.md'), brief);
+    const result = cli([...args, '--cwd', cwdReview, '--task-dir', dir]);
+    assert.equal(result.status, 0, result.stderr);
+    const view = JSON.parse(result.stdout);
+    assert.equal(view.executable, true, JSON.stringify(view.plan.reasons));
+    assert.equal(fs.realpathSync(view.launchContract.cwd), fs.realpathSync(cwdReview));
+    assert.equal(fs.realpathSync(view.launchContract.taskDir), fs.realpathSync(dir));
+    assert.ok(view.pick.command.includes('--cwd'));
+    assert.ok(view.pick.command.includes('--task-dir'));
+    fs.writeFileSync(path.join(dir, 'brief.md'), brief.replace('PASS', 'FAIL'));
+    const rejected = cli([...args, '--cwd', cwdReview, '--task-dir', dir, '--dry']);
+    assert.equal(rejected.status, 2, rejected.stderr);
+    assert.match(rejected.stderr, /REVIEW_ACCEPTANCE_REQUIRED/);
+  }
+  fs.writeFileSync(path.join(tmp, 'brief.md'), brief);
+  const contracted = saved('contracted', brief, { launchContract: { cwd: cwdReview, taskDir: tmp } });
+  const contractLog = path.join(tmp, 'contracted.jsonl');
+  fs.writeFileSync(contractLog, JSON.stringify(contracted) + '\n');
+  assert.equal(auditLaunch({ name: contracted.name, project: 'fixture', ...pick, log: contractLog }).routeId, contracted.routeId);
+  console.log('PASS missing review directories/briefs fail distinctly; valid review routes carry both launch paths');
+
   const one = saved('T101', brief, { second: pick });
   const two = saved('T205', recheck);
   const three = saved('T310', recheck);
@@ -121,7 +174,7 @@ try {
   assert.throws(() => start(handoff), { code: 'REVIEW_ROUND_CAP' });
   assert.equal(featureReviewPasses(reviewLaunchHistory(read()), intent).length, 3, 'a verified retry shares the original pass');
   for (const args of [['implement', '--impact', 'service'], ['review', '--review-scope', scope], ['second-opinion', '--against', 'claude']]) {
-    const r = spawnSync(process.execPath, [script, ...args, '--task-dir', tmp, '--dry', '--json'],
+    const r = spawnSync(process.execPath, [script, ...args, '--cwd', tmp, '--task-dir', tmp, '--dry', '--json'],
       { encoding: 'utf8', env: { ...process.env, RULES_SHARED: tmp } });
     assert.equal(r.status, 2, r.stderr);
     assert.match(r.stderr, /REVIEW_(?:CATEGORY|INTENT)_REQUIRED/);

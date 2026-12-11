@@ -28,7 +28,7 @@ const cli = (args, raw=startable, approve=false) => {
       lane.lowQueue = {position:lane.position.value,drainPerMin:lane.drainPerMin.value};
   }
   fs.writeFileSync(file, JSON.stringify(input));
-  return parseRouteJSON(execFileSync(process.execPath,[route,...fixtureExclusions(reviewArgs(args),tmp,Number(env.ROUTE_NOW)),'--dry','--json'],{env,encoding:'utf8',maxBuffer:16<<20}));
+  return parseRouteJSON(execFileSync(process.execPath,[route,...fixtureExclusions(reviewArgs(args, tmp),tmp,Number(env.ROUTE_NOW)),'--dry','--json'],{env,encoding:'utf8',maxBuffer:16<<20}));
 };
 // The CLI controls below exercise independent capabilities and gates on a startable lane.
 const startable = structuredClone(captured);
