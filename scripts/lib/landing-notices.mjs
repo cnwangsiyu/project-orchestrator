@@ -1,14 +1,11 @@
 import { createHash } from 'node:crypto';
-import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { projectStateRoot, readProjectAliases } from './project-aliases.mjs';
-import { readBoard } from './task-board.mjs';
+import { projectStateRoot } from './project-aliases.mjs';
+import { readBoardSnapshot } from './board-state.mjs';
 
 export function landingPriority(shared, { project, taskId }) {
-  const aliases = readProjectAliases(shared);
-  const directory = aliases.directory(project, slug => path.join(projectStateRoot(shared), slug));
-  return readBoard(project, path.join(directory, 'board.json')).tasks.some(row => row.id === taskId && row.landingPriority === true);
+  return readBoardSnapshot(project, { shared, root: projectStateRoot(shared) }).board.tasks.some(row => row.id === taskId && row.landingPriority === true);
 }
 
 function board(shared, project, id, fields) {

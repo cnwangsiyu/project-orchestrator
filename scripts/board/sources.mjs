@@ -1,5 +1,6 @@
 import { publicKitPath } from '../lib/is-main.mjs';
-import { readProjectAliases } from '../lib/project-aliases.mjs';
+import { boardProjectsConfig as projectSettings, boardTaskId, readBoardAliases } from '../lib/board-projects.mjs';
+import { readBoardSnapshotAsync } from '../lib/board-state.mjs';
 import { accountRegistryPath, configuredPersonalAccounts } from '../lib/personal-accounts.mjs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -19,14 +20,14 @@ import { readQuotaSnapshots } from './quota-history.mjs';
 import { companyLoginBanner } from '../lib/company-login.mjs';
 import { iso, ndjson } from './read-data.mjs';
 import { pendingNightItems } from '../lib/night-queue.mjs';
-import { readContinuation, continuationCounts, continuationActions } from '../lib/continuation.mjs';
-import { readWorkerItems, workerItemLine } from '../lib/worker-disposition.mjs';
+import { readContinuation, continuationCounts } from '../lib/continuation.mjs';
+import { timeOf } from '../lib/task-storage.mjs';
+import { readWorkerItems } from '../lib/worker-disposition.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
 
 export { defaultBoardData, iso };
 
-const projectSettings = JSON.parse(await fs.readFile(new URL('./projects.json', import.meta.url), 'utf8'));
-export const projects = Object.fromEntries(Object.entries(projectSettings).map(([id, row]) => [id, row.label]));
+export const projects = Object.fromEntries(Object.entries(projectSettings).filter(([, row]) => !row.retired).map(([id, row]) => [id, row.label]));
 const deviceNames = { iphone11: 'iPhone 11', iphone8: 'iPhone 8', s21: 'S21' };
 const bundledRes = fileURLToPath(new URL('../res/res', import.meta.url));
 const quotaScript = fileURLToPath(new URL('../quota.mjs', import.meta.url));
@@ -41,7 +42,7 @@ const object = (value) => value && typeof value === 'object' && !Array.isArray(v
 const number = (value) => typeof value === 'number' && Number.isFinite(value) ? value : null;
 const string = (value) => typeof value === 'string' ? value : '';
 const projectKey = (project, name, aliases) => key(aliases.resolve(project), aliases.hasAlias(project) ? aliases.bareTask(project, name) : name);
-const taskKey = ({ project, task }, aliases) => projectKey(project, task, aliases);
+const taskKey = ({ project, task }, aliases) => projectKey(project, boardTaskId(project, task, aliases), aliases);
 const nameKey = ({ project, name }, aliases) => projectKey(project, name, aliases);
 const episodeRef = (row, since) => row.account && row.thread && row.turn && Number.isFinite(since)
   ? key(row.owner, row.account, row.thread, row.turn, since) : null;
@@ -72,10 +73,11 @@ async function jsonFile(file, signal, { optional = false } = {}) {
   try { return JSON.parse(await fs.readFile(file, { encoding: 'utf8', signal })); }
   catch (error) { if (optional && error.code === 'ENOENT') return null; throw error; }
 }
-function worker(row, state, startedAt = row.startedAt, aliases = readProjectAliases()) {
+function worker(row, state, startedAt = row.startedAt, aliases = readBoardAliases()) {
   const project = aliases.resolve(string(row.project) || 'general');
-  const task = string(row.task) || string(row.name) || '未命名任务';
-  const name = string(row.name) || task;
+  const rawTask = string(row.task) || string(row.name) || '未命名任务';
+  const task = boardTaskId(project, rawTask, aliases);
+  const name = string(row.name) || rawTask;
   const account = string(row.account);
   const queue = row.queue ?? {};
   return {
@@ -93,8 +95,8 @@ function worker(row, state, startedAt = row.startedAt, aliases = readProjectAlia
     finishedNotExited: object(row.finishedNotExited) ? row.finishedNotExited : null,
   };
 }
-export function parseWorkers(data, aliases = readProjectAliases()) {
-  return rows(data?.threads, 'worker').map((row) => worker(row,
+export function parseWorkers(data, aliases = readBoardAliases()) {
+  return rows(data?.threads, 'worker').filter(row => !aliases.isRetired(row.project)).map((row) => worker(row,
     ['queued', 'waiting'].includes(row.queue?.state) ? 'queued' : 'running', undefined, aliases));
 }
 
@@ -390,7 +392,7 @@ async function quotaHistory(data, signal, now) {
 }
 
 async function activityState(shared, rulesFile, signal, now, readRoutes) {
-  const { resolve } = readProjectAliases(shared);
+  const aliases = readBoardAliases(shared), { resolve } = aliases;
   const personal = personalFor(shared);
   const laneLabel = id => id === 'ttadk' || id === 'trae' ? id.toUpperCase() : personal.includes(id) ? `个人 ${id}` : string(id) || '其他通道';
   const cutoff = now - 12 * 3600_000;
@@ -398,8 +400,8 @@ async function activityState(shared, rulesFile, signal, now, readRoutes) {
   const rerouted = new Set();
   await ndjson(path.join(shared, 'worker-events.jsonl'), signal, (row) => {
     const at = iso(row.t);
-    if (!at || Date.parse(at) < cutoff || !row.project || !(row.task || row.name)) return;
-    const task = string(row.task) || string(row.name);
+    if (!at || Date.parse(at) < cutoff || !row.project || aliases.isRetired(row.project) || !(row.task || row.name)) return;
+    const task = boardTaskId(row.project, string(row.task) || string(row.name), aliases);
     if (row.event === 'finished') events.push({ at, project: resolve(string(row.project)), text: `${task} 已完成`, tone: 'ok' });
     else if (row.event === 'incomplete-report') events.push({ at, project: resolve(string(row.project)), text: `${task} 报告不完整（INCOMPLETE-REPORT）`, tone: 'warn' });
     else if (row.event === 'failed') events.push({ at, project: resolve(string(row.project)),
@@ -436,10 +438,36 @@ async function activityState(shared, rulesFile, signal, now, readRoutes) {
   return events;
 }
 
+function followUpItems(project, issues, tasks, results, nudges, aliases, now) {
+  const byTask = new Map(tasks.map(task => [task.id, task]));
+  const since = (...values) => values.map(timeOf).find(at => at > 0 && at <= now) ?? null;
+  const taskItems = issues.map(issue => {
+    const { task } = issue;
+    const row = byTask.get(task);
+    const kind = issue.items.length ? 'needs-card'
+      : issue.invalidBlocker || issue.parkedReasonMissing ? 'unclear-blocker'
+        : issue.reconcileRunning ? 'running-without-worker' : issue.review ? 'review'
+          : issue.ready ? 'ready-not-started' : 'unclear-next';
+    const nudge = nudges[task];
+    const at = since(issue.readySince, kind === 'needs-card' ? row?.queueWait?.since ?? row?.userWaitSince : null,
+      row?.stateUpdatedAt, nudge?.revision === issue.revision ? nudge?.firstAt : null, row?.orchestratorUpdatedAt, row?.updatedAt);
+    return { task, title: row?.title, kind, at };
+  });
+  const resultItems = results.map(row => {
+    const task = boardTaskId(project, row.task, aliases);
+    const kind = ['needs-user', 'failed', 'finished', 'question', 'incomplete-report', 'truncated'].includes(row.event)
+      ? row.event : 'result-pending';
+    return { task, title: byTask.get(task)?.title, kind, at: since(row.at), result: true };
+  });
+  return [...taskItems, ...resultItems];
+}
+
 export function makeSources({ data, shared = sharedDirectory(), home = os.homedir(), command = run, labels, now,
   sampleFile = path.join(shared, 'host-samples/latest.json'), sourcePaths = {}, quotaSource = makeQuotaSource({ shared, command }), routeFeed = makeRouteFeed() }) {
-  const aliases = readProjectAliases(shared);
+  const aliases = readBoardAliases(shared);
   const idsForTabs = [...new Set(Object.keys(projects).map(aliases.resolve))];
+  const root = path.join(home, '.claude/orchestrator');
+  const activeProjectRow = row => !aliases.isRetired(row.project);
   const projectRow = row => row.project ? { ...row, project: aliases.resolve(row.project) } : row;
   const resourceTool = publicKitPath(bundledRes) === bundledRes ? path.join(shared, 'res') : bundledRes;
   const res = (...args) => command(resourceTool, args.slice(1), args[0]);
@@ -461,34 +489,34 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
   const sources = {
     modelCooldowns: () => activeModelCooldowns(shared, now),
     continuation: async (signal) => {
-      const root = path.join(home, '.claude/orchestrator');
       const entries = await fs.readdir(root, { withFileTypes: true }).catch(error => {
         if (error.code === 'ENOENT') return [];
         throw error;
       });
       const ids = new Set([...idsForTabs, ...entries.filter(entry => entry.isDirectory() &&
         /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/.test(entry.name)).map(entry => aliases.resolve(entry.name))]);
-      const workerItems = await readWorkerItems({ shared, signal });
+      const workerItems = (await readWorkerItems({ shared, signal })).filter(activeProjectRow);
       for (const item of workerItems) if (item.project) ids.add(aliases.resolve(item.project));
       let cardLog;
-      const summarize = items => items.map(item => ({ at: item.at, label: `${workerItemLine({ ...item, resultFile: null }, now, { showId: false })}; owner ${item.owner}` }));
-      const rows = await Promise.all([...ids].map(async project => {
-        const items = workerItems.filter(item => aliases.same(item.project, project));
-        const results = items.length ? { workerItems: summarize(items) } : {};
+      const resultRow = (project, results) => ({ project,
+        items: followUpItems(project, [], [], results, {}, aliases, now) });
+      const rows = await Promise.all([...ids].filter(project => !aliases.isRetired(project)).map(async project => {
+        const results = workerItems.filter(item => aliases.same(item.project, project));
         try {
-          const file = path.join(aliases.directory(project, slug => path.join(root, slug)), 'board.json');
-          if (!items.length) await fs.access(file);
+          const snapshot = await readBoardSnapshotAsync(project, { shared, root, withArchive: true, signal });
+          if (!results.length && !snapshot.exists) return idsForTabs.includes(project) ? { project, unavailable: true } : null;
           cardLog ??= readCardLog(data, now, signal);
-          const snapshot = await readContinuation(project, { shared, now, file, signal, cardLog, workerItems: items });
-          const actions = continuationActions(snapshot.issues);
-          return { project, ...continuationCounts(snapshot), ...(actions.length && { actions }), ...results };
+          const continuation = await readContinuation(project, { shared, now, signal, cardLog, workerItems: results, snapshot });
+          const { issues, nudges } = continuation;
+          return { project, ...continuationCounts(continuation),
+            items: followUpItems(project, issues, snapshot.board.tasks, results, nudges, aliases, now) };
         } catch (error) {
-          return error.code === 'ENOENT' && !idsForTabs.includes(project) && !items.length ? null
-            : { project, unavailable: true, ...results };
+          return error.code === 'ENOENT' && !idsForTabs.includes(project) && !results.length ? null
+            : { ...resultRow(project, results), unavailable: true };
         }
       }));
       const unassigned = workerItems.filter(item => !item.project);
-      if (unassigned.length) rows.push({ project: null, workerItems: summarize(unassigned) });
+      if (unassigned.length) rows.push(resultRow(null, unassigned));
       return rows.filter(Boolean);
     },
     sessionHealth: async (signal) => {
@@ -499,7 +527,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       const { at, sessions } = record(JSON.parse(raw), '主对话健康');
       const age = now - Date.parse(at);
       if (!Number.isFinite(age) || age < 0 || age > 12 * 60_000) throw boardError('健康检查超过 12 分钟未更新');
-      return rows(sessions, '主对话健康').map(projectRow);
+      return rows(sessions, '主对话健康').filter(activeProjectRow).map(projectRow);
     },
     workers: (signal) => quota(signal, '--running', '--json').then(data => parseWorkers(data, aliases)),
     quota: (signal) => quotaSource(signal, now),
@@ -571,15 +599,15 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       const state = await readCardLog(data, now, signal), queue = [];
       await ndjson(path.join(data, 'night-queue.ndjson'), signal, row => queue.push(row), { optional: true });
       const { open, recent, timeline, ...rest } = summarizeCards(state, now);
-      const nightDeferred = pendingNightItems(queue, state.cards, now).map(({ project, task, title, readyAt, id }) =>
+      const nightDeferred = pendingNightItems(queue, state.cards, now).filter(activeProjectRow).map(({ project, task, title, readyAt, id }) =>
         ({ project: sanitize(aliases.resolve(project)), task: task ? sanitize(task) : null, title: sanitize(title), readyAt: iso(readyAt), id: sanitize(id), blocker: 'night-deferred' }));
-      return { ...rest, nightDeferred, open: open.map(projectRow), recent: recent.map(projectRow), timeline: timeline.map(projectRow) };
+      return { ...rest, nightDeferred, open: open.filter(activeProjectRow).map(projectRow), recent: recent.filter(activeProjectRow).map(projectRow), timeline: timeline.filter(activeProjectRow).map(projectRow) };
     },
     notes: async (signal, workers) => {
       const notes = new Map(), lifecycle = new Map(), notices = new Map(), rerouted = new Map();
       const episodes = new Set(workers.map(row => row.queueEpisodeRef).filter(Boolean));
       await ndjson(path.join(shared, 'worker-events.jsonl'), signal, (row) => {
-        if (!row.project || !(row.task || row.name)) return;
+        if (!row.project || aliases.isRetired(row.project) || !(row.task || row.name)) return;
         if (row.event === 'message' && typeof row.text === 'string') {
           const id = taskKey({ ...row, task: row.task || row.name }, aliases);
           if (['queue-stalled','queue-waiting'].includes(row.kind)) {
@@ -606,7 +634,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
         }
       });
       const failed = [...lifecycle.values()].filter((row) => row.event === 'failed')
-        .map((row) => worker(row, row.status === 'interrupted' ? 'interrupted' : 'failed', row.startedAt ?? row.t));
+        .map((row) => worker(row, row.status === 'interrupted' ? 'interrupted' : 'failed', row.startedAt ?? row.t, aliases));
       const wanted = new Set([...workers, ...failed].map((row) => row.taskRef));
       const last = Object.fromEntries([...notes].filter(([k]) => wanted.has(k)).map(([k, list]) => [k,
         list.sort((a, b) => b.t - a.t).slice(0, 3).map((row) => row.text)]));
@@ -641,9 +669,10 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
   for (const project of idsForTabs) sources[`tasks:${project}`] = async (signal, workers) => {
     const target = workers.filter((w) => w.project === project);
     if (!target.length) return {};
-    const dir = aliases.directory(project, slug => path.join(home, '.claude/orchestrator', slug));
-    const board = await jsonFile(path.join(dir, 'board.json'), signal, { optional: true });
-    const entries = new Map((board ? rows(board.tasks, '项目任务板') : []).map((r) => [r.id, r]));
+    signal?.throwIfAborted();
+    const dir = aliases.directory(project, slug => path.join(root, slug));
+    const { board } = await readBoardSnapshotAsync(project, { shared, root, signal });
+    const entries = new Map(board.tasks.map(r => [r.id, r]));
     const briefRoot = path.join(aliases.directory(project, slug => path.join(home, 'code/.claude-data/orchestrator', slug)), 'tasks');
     return Object.fromEntries(await Promise.all(target.map(async ({ task, taskRef }) => {
       const item = entries.get(task) ?? entries.get(ticket(task));
