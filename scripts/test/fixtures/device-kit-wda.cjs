@@ -65,7 +65,7 @@ module.exports = ({ port, bundle, s }) => {
     } else if (route === '/element/active') value = element(state.interactionField ? 'approved-control' : 'field');
     else if (route === '/element/field/attribute/type') value = s.wdaFieldType ?? 'XCUIElementTypeTextField';
     else if (route === '/element/field/attribute/name' || route === '/element/field/attribute/label') value = s.wdaFieldLabel ?? 'Fixture input';
-    else if (route === '/wda/alert/buttons') { if (s.wdaNoButtonsEndpoint) response.statusCode = 404; else value = scene?.buttons ?? [];
+    else if (route === '/wda/alert/buttons') { if (s.wdaNoButtonsEndpoint) response.statusCode = 404; else value = scene?.reportedButtons ?? scene?.buttons ?? [];
     } else if (route === '/window/size') value = { width: s.wdaWidth ?? (s.wdaDvt ? 375 : 414), height: s.wdaHeight ?? (s.wdaDvt ? 667 : 896) };
     else if (route === '/appium/settings' && state.wdaStaleSession) {
       response.statusCode = 404; value = { error: 'invalid session id' };
@@ -107,7 +107,8 @@ module.exports = ({ port, bundle, s }) => {
     else if (state.interactionXml && route === '/element/approved-control/attribute/type') value = 'XCUIElementTypeTextField';
     else if (route === '/source' && scene) {
       const sourceMessage = scene.sourceMessage ?? message;
-      value = '<AppiumAUT><XCUIElementTypeApplication name="' + (scene.appOwned || (s.wdaDvt && scene.appAlsoForeground && defaultApp !== 'auto') ? 'Device Fixture' : 'SpringBoard') +
+      const sourceApp = scene.sourceApp ?? (scene.appOwned || (s.wdaDvt && scene.appAlsoForeground && defaultApp !== 'auto') ? 'Device Fixture' : 'SpringBoard');
+      value = '<AppiumAUT><XCUIElementTypeApplication name="' + escape(sourceApp) +
         '"><XCUIElementTypeAlert visible="true"><XCUIElementTypeStaticText visible="true" label="' +
         escape(scene.title) + '"/>' + (sourceMessage ? '<XCUIElementTypeStaticText visible="true" label="' +
         escape(sourceMessage) + '"/>' : '') + scene.buttons.map(label =>
@@ -120,7 +121,7 @@ module.exports = ({ port, bundle, s }) => {
       Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001080200000000000000' + (s.wdaBlack ? '00' : 'ff'), 'hex').toString('base64');
     else if (route === '/screenshot') value = 'iVBORw0KGgo=';
     else if (route === '/elements' && request.method === 'POST' && body.using === 'xpath' && scene) {
-      require('node:assert/strict').match(body.value, /^\/\/XCUIElementTypeApplication\[@name='SpringBoard'\]\/\/XCUIElementTypeAlert/);
+      require('node:assert/strict').ok(body.value.startsWith(`//XCUIElementTypeApplication[@name='${scene.sourceApp ?? 'SpringBoard'}']//XCUIElementTypeAlert`));
       preciseSwitch = body.value.includes('//XCUIElementTypeSwitch');
       value = [element('system-alert-' + (state.wdaSystemAlertIndex ?? 0))];
     } else if (route.startsWith('/element/system-alert-') && scene) {
