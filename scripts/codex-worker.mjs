@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { retryQueueControl } from './lib/queue-control.mjs';
 import { claimResetRedemption, resetApprovalRef, resetCardHelp } from './lib/reset-redemption.mjs';
 import { taskWorkerSandbox, validateTaskContract, assertBriefTuple, assertArtifactContract, contractError, repairLaunch } from './lib/launch-contract.mjs';
 import { accountRegistryPath, configuredPersonalAccounts, readAccountRegistry } from './lib/personal-accounts.mjs';
@@ -197,11 +198,11 @@ if (argv[0] === 'queue-choice') {
   const respond = result => {
     const { exitCode, option, applied = false, pending = false, reason } = result;
     const recovery=!applied&&!pending&&row ? {...queueChoiceRecovery(row,earlyOpts.notice,requested),...result} : result;
-    const {retryCommand,relaunchCommand,relaunchInstructions}=recovery;
+    const {retryCommand,interruptCommand,relaunchCommand,relaunchInstructions}=recovery;
     const details=exitCode===QUEUE_CHOICE_REJECTION.noEligible ? [...new Set(result.optionDiagnostics?.flatMap(d=>d.reasons??[])??[])] : [];
     if (reason) process.stderr.write(`queue-choice: ${reason}${details.length?` (${details.join('; ')})`:''}${!applied?choiceRecoveryText(recovery):''}\n`);
     process.stdout.write(JSON.stringify({ exitCode, applied, pending, reason, requested,
-      retryCommand,relaunchCommand,relaunchInstructions,
+      retryCommand,interruptCommand,relaunchCommand,relaunchInstructions,
       option, choiceId:result.choiceId, successorThread:result.successorThread, resultFile:pending?result.resultFile:undefined,
       resultCommand:pending?result.resultCommand:undefined,resultInstructions:pending?result.resultInstructions:undefined,
       reasonCode:result.reasonCode, optionDiagnostics:result.optionDiagnostics,currentOptions:result.currentOptions,availableActions:result.availableActions,needsUserOK:result.route?.needsUserOK })+'\n');
@@ -1956,6 +1957,10 @@ ws.onerror = () => connectionLost(`cannot reach the hub at ${hub}; probe with co
 ws.onmessage = (ev) => {
   const line = String(ev.data);
   let m; try { m = JSON.parse(line); } catch { return; }
+  if(m.id!==undefined&&!m.method&&!pending.has(m.id)) {
+    if(logFile)try {appendWorkerLog(JSON.stringify({rpc:'late-reply',id:m.id,at:Date.now()})+'\n');}catch{}
+    return; // An expired reply cannot affect observation or dump its payload.
+  }
   browserStartup.observe(m);
   if (m.id !== undefined && pending.has(m.id) && !m.method) {
     const p = pending.get(m.id); pending.delete(m.id);
@@ -2475,16 +2480,17 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
   let patienceSamples = [];
   let handingOff = false, reporting = false;
   let deferredCompletion = null;
-  const queueControl = async promise => {
-    let timer;
-    try { return await Promise.race([promise,new Promise((_,reject)=>{
-      timer=setTimeout(()=>reject(Error('queue control RPC timed out')),3000);
-    })]); } finally { clearTimeout(timer); }
-  };
-  const readSourceTurn = async () => (await queueControl(readTurns(threadId))).find(turn=>turn.id===turnId);
+  const queueControl = (method, params, controls = {}) => retryQueueControl(method,
+    ({timeoutMs}) => call(method, params, {timeoutMs}),
+    {...controls,onRetry:({method,attempt,attempts})=>console.error(`queue-control: ${method} transport timeout; retry ${attempt+1}/${attempts}`)});
+  const readSourceTurn = async () => (await queueControl('thread/read',{threadId,includeTurns:true})).thread?.turns?.find(turn=>turn.id===turnId);
   const interruptSource = async ({onSent,started,midTurn=false,hasSuccessor=true}) => {
     onSent();
-    await queueControl(call('turn/interrupt',{threadId,turnId})).catch(()=>{});
+    await queueControl('turn/interrupt',{threadId,turnId},{beforeRetry:async()=>{
+      const turn=deferredCompletion?.turn??await readSourceTurn();
+      return turn?.status==='inProgress' && Array.isArray(turn.items) && !started()
+        && !runningTools.size && !turnHasRunningTools(turn) && (midTurn || !turnHasWork(turn));
+    }}).catch(()=>{});
     const deadline=performance.now()+4000;
     let after;
     do {
@@ -2507,7 +2513,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     queueCompletedWorkRevision:()=>queueCompletedWorkRevision,
     stopQueueCutoverTurn:(target,controls={})=>stopQueueCutoverTurn(target,{...controls,readTurn:overlapOptions.readQueueCutoverTurn,
       ...(target.account===(account??'main')&&target.thread===threadId&&target.turn===turnId
-        ? {interrupt:()=>queueControl(call('turn/interrupt',{threadId,turnId}))}: {})}),
+        ? {interrupt:()=>queueControl('turn/interrupt',{threadId,turnId},{beforeRetry:async()=>(await readSourceTurn())?.status==='inProgress'})}: {})}),
   };
   let workedMs = previousQueue?.turnId === turnId ? (previousQueue.workedMinutesBefore ?? 0) * 60000 : 0;
   const previousWork = previousQueue?.turnId === turnId && previousQueue.workStarted
@@ -2681,7 +2687,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       terminalTurn ??= e.sourceTurn ?? deferredCompletion?.turn;
       const failChoice = status => {
         const result=settleQueueChoice(ownerRow,e.rollbackUnconfirmed?'blocked':status,Date.now(),null,
-          {exitCode:e.exitCode??7,reason:e.message},{choiceId:state.choice.id});
+          {exitCode:e.exitCode??7,reason:e.message,code:e.code},{choiceId:state.choice.id});
         const label=terminalTurn?.status==='completed'?'queue-choice-not-applied':'queue-choice-blocked';
         console.error(`${label}: ${e.message}${result?choiceRecoveryText(result):''}`);
       };
@@ -2808,12 +2814,6 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       predictedStartMin: predicted == null ? null : Math.round(predicted), waitedMin, patienceMin, alt, at: t } }) + '\n'); } catch {}
     const cancel = async () => {
       let cancellationSent = false, cancellationConfirmed = false, cutoverResult = null, claimAt = null, replacementStarting = false, replacementRollbackVerified=false;
-      const rpc = async (fn) => {
-        let timer;
-        try { return await Promise.race([fn(), new Promise((_, reject) => {
-          timer=setTimeout(() => reject(Error('queue control RPC timed out')),3000);
-        })]); } finally { clearTimeout(timer); }
-      };
       const interrupt = async (checkSuccessor = () => {}, markInterrupting = () => {}) => {
         await checkSuccessor();
         const before=await readSourceTurn();
@@ -2834,7 +2834,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         return cutoverResult;
       };
       try {
-        const before = (await rpc(() => readTurns(threadId))).find(turn=>turn.id===turnId);
+        const before = await readSourceTurn();
         if (!before || !Array.isArray(before.items) || before.status!=='inProgress' || turnHasWork(before) || workStarted || runningTools.size)
           throw Error('source turn started work or its status is unconfirmed');
         if (STRONG_QUEUE && !claimWorkerHandoff(account,threadId,turnId,opts)) {
