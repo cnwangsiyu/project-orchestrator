@@ -2688,7 +2688,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         { timeout: 240_000, operation: true }), 'own-build reinstall');
       const actual = await device.installed(opts.bundle, { fresh: true });
       const actualIdentity = actual && installedProofIdentity(actual, await device.signingIdentity(actual));
-      const differingFields = ['bundle', 'name', 'version', 'team', 'applicationId'].filter(field => actualIdentity?.[field] !== candidate[field]);
+      const differingFields = ['bundle', 'version', 'team', 'applicationId'].filter(field => actualIdentity?.[field] !== candidate[field]);
+      // Installed display labels are observed metadata (including localization),
+      // not an artifact pin. Record the live label after verifying build/signing.
+      if (!textLine(actualIdentity?.name)) differingFields.push('name');
       const stagedDigestVerified = await device.hash(installPath) === appSha256;
       if (!actualIdentity || !verifiableInstallIdentity(actualIdentity) || differingFields.length || !stagedDigestVerified) {
         fail('INSTALL_UNVERIFIED', 'post-install identity does not match the pinned input; later steps cancelled', {

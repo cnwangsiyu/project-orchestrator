@@ -68,7 +68,8 @@ withDeviceFixture(({ res, env, dir, by, project, task, lease, register, update, 
   assert.equal(inventory('native-fresh')[0].url, freshURL);
   assert.equal(row().returnedLoan.installProof.identity.url, oldURL, 'native reinstall leaves the registry proof stale');
   register('iphone11', owner, '47.0.0/470000', ownerTask, { returnedLoan: row().returnedLoan });
-  update({ coreName: 'TikTok stale inventory', coreVersion: '47.0.0/470000',
+  const installedLabel = 'TikTok T-Staff (device label)';
+  update({ coreName: 'TikTok stale inventory', coreVersion: '47.0.0/470000', coreNameAfterInstall: installedLabel,
     coreAppURLAfterInstall: finalURL, iosContainerAfterInstall: container('reproved') });
   const start = calls().length;
   const reproved = pass('reprove-own-build', 'iphone11', ...flags, ...consent);
@@ -76,11 +77,11 @@ withDeviceFixture(({ res, env, dir, by, project, task, lease, register, update, 
   assert.equal(reproved.previousIdentity.container, container('native-fresh'));
   assert.equal(reproved.installProof.identity.url, finalURL);
   assert.equal(reproved.installProof.identity.container, container('reproved'));
-  assert.equal(reproved.installProof.identity.name, 'TikTok T-Staff');
+  assert.equal(reproved.installProof.identity.name, installedLabel);
   assert.equal(reproved.installProof.identity.version, '48.1.0/481000');
   assert.equal(reproved.installProof.appSha256, appPin);
   assert.equal(reproved.dataContainerPreserved, false, 'in-place reproof accepts and reports a changed container');
-  assert.equal(row().name, 'TikTok T-Staff');
+  assert.equal(row().name, installedLabel);
   assert.equal(row().version, '48.1.0/481000');
   assert.equal(row().iosInstallPending, undefined);
   assert.ok(!calls().slice(start).some(call => call.args.includes('uninstall') || call.args.includes('launch')));
