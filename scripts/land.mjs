@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { git, gitRun, ancestor } from './lib/landing-git.mjs';
+import { git, gitRun, ancestor, pushLandingMain } from './lib/landing-git.mjs';
+import { prePushHook } from './lib/tool-guard-git.mjs';
 import { landedTaskCheck, recordLandingPublication } from './lib/landing-equivalence.mjs';
 import { currentRelease, prepareRelease, activateRelease, installation } from './lib/kit-releases.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -142,18 +143,10 @@ function cloneForLanding(source, target, useHooks) {
   return head(target, mainRef);
 }
 
-function installPushHint(root) {
+function installPushGuard(root, shared) {
   fs.mkdirSync(root, { mode: 0o700 });
-  fs.writeFileSync(path.join(root, 'pre-push'), `#!/bin/sh
-[ "$1" = origin ] && [ "$KIT_LAND" != 1 ] || exit 0
-while read -r local_ref local_oid remote_ref remote_oid; do
-  if [ "$remote_ref" = refs/heads/main ]; then
-    printf '%s\\n' 'WARN: use scripts/land.mjs to land on main.' >&2
-    break
-  fi
-done
-exit 0
-`, { mode: 0o755 });
+  const adapter = fileURLToPath(new URL('./hooks/tool-guard.mjs', import.meta.url));
+  fs.writeFileSync(path.join(root, 'pre-push'), prePushHook(adapter, { shared }), { mode: 0o755, flag: 'wx' });
 }
 
 function integrate(integration, base, sha) {
@@ -502,7 +495,7 @@ function publishSkillsPin(parent, live, tip, integration, run, hooks, message) {
     if (pin === tip) break;
     git(tree, 'update-index', '--cacheinfo', `160000,${tip},${rel}`);
     git(tree, 'commit', '--quiet', '--no-gpg-sign', '-m', message);
-    const pushed = gitRun(tree, ['push', '--quiet', 'origin', 'HEAD:refs/heads/main'], { KIT_LAND: '1' });
+    const pushed = pushLandingMain(tree);
     if (pushed.status === 0) { base = head(tree); break; }
     git(tree, ...fetchMain);
     const fresh = head(tree, mainRef);
@@ -633,7 +626,7 @@ export async function land(opts, { signal = new AbortController().signal, live, 
     run = fs.mkdtempSync(path.join(state, `${taskId}-`));
     const integration = path.join(run, 'integration');
     const hooks = path.join(run, 'hooks');
-    installPushHint(hooks);
+    installPushGuard(hooks, shared);
     let base = cloneForLanding(git(live, 'rev-parse', '--show-toplevel'), integration, hooks);
     for (const item of items) git(integration, 'fetch', '--quiet', '--no-tags', '--', item.tree, item.sha);
     let previous = head(live), tip, gateRound = 0, qualifiedExpected;
@@ -735,7 +728,7 @@ export async function land(opts, { signal = new AbortController().signal, live, 
         requireClean(live, previous);
         replaceRegularFile(hold, JSON.stringify({ task: taskId, previous, revision: tip, integration }) + '\n');
       }
-      const r = gitRun(integration, ['push', '--quiet', 'origin', 'HEAD:refs/heads/main'], { KIT_LAND: '1' });
+      const r = pushLandingMain(integration);
       pushAttempted = true;
       if (r.status === 0) { pushed = tip; result(step, 'OK', tip); break; }
       // Non-force push is still the final guard if main moved after the fetch.
@@ -839,7 +832,7 @@ export async function preflight(opts, { signal = new AbortController().signal,
   const run = fs.mkdtempSync(path.join(state, `preflight-${publicId(task, 'task')}-`));
   const integration = path.join(run, 'integration');
   const hooks = path.join(run, 'hooks');
-  installPushHint(hooks);
+  installPushGuard(hooks, shared);
   const base = cloneForLanding(tree, integration, hooks);
   const tip = integrate(integration, base, sha);
   const changed = delta(integration, base, tip);

@@ -7,6 +7,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { migrate, currentRelease, installation, undoPlan, undo } from '../lib/kit-releases.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { land, landingRulesMode } from '../land.mjs';
+import { git as landingGit } from '../lib/landing-git.mjs';
 import { devboxSuitePlan, admittedSuiteSlots } from '../lib/suite-placement.mjs';
 import { recordWorkerItem, readWorkerItems } from '../lib/worker-disposition.mjs';
 import { landingHoldFile } from '../skill-autoupdate.mjs';
@@ -488,11 +489,21 @@ exit 1
   assert.equal(g(brokenReadbacks.live, 'rev-parse', 'HEAD'), brokenReadbacks.previous);
   assert.equal(JSON.parse(fs.readFileSync(landingHoldFile(brokenReadbacks.shared, brokenReadbacks.live))).revision, brokenReadbacks.sha);
   assert.equal(log(brokenReadbacks.dir, 'board-log'), '');
-  const manual = spawnSync(path.join(normal.shared, 'kit-landings', fs.readdirSync(path.join(normal.shared, 'kit-landings'))[0], 'hooks/pre-push'), ['origin'], {
-    input: 'HEAD abc refs/heads/main def\n', env: { ...process.env, KIT_LAND: '' }, stdio: ['pipe', 'ignore', 'pipe'], encoding: 'utf8',
+  const integrationRoot = path.join(normal.shared, 'kit-landings', fs.readdirSync(path.join(normal.shared, 'kit-landings')).find(name => name.startsWith('R-short-sha-')));
+  const integration = path.join(integrationRoot, 'integration');
+  // Use the landing Git environment, not the remote suite runner's hook override.
+  const hook = landingGit(integration, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks/pre-push');
+  assert.equal(hook, path.join(integrationRoot, 'hooks/pre-push'));
+  const manual = spawnSync(hook, ['origin'], {
+    cwd: integration, input: `HEAD ${'a'.repeat(40)} refs/heads/main ${'b'.repeat(40)}\n`,
+    env: { ...process.env, KIT_LAND: '', TOOL_GUARD_SELF_TEST: '1' }, encoding: 'utf8',
   });
-  assert.equal(manual.status, 0);
-  assert.match(manual.stderr, /WARN: use scripts\/land\.mjs/);
+  assert.equal(manual.status, 0, manual.stderr);
+  assert.equal(manual.stderr, '');
+  const guardReceipt = JSON.parse(log(normal.shared, 'tool-guard-events.ndjson').trim().split('\n').at(-1));
+  assert.equal(guardReceipt.surface, 'git-pre-push');
+  assert.equal(guardReceipt.reasonCode, 'not-kit', 'synthetic landing repo is outside the H2 pilot');
+  assert.equal(guardReceipt.selfTest, true);
   console.log('PASS land: dry-run, short SHA, conflict, suite/receipt failure, both kinds of main movement and live rollback');
 } finally {
   // Generated release directories are intentionally read-only.
