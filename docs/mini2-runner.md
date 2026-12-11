@@ -8,23 +8,13 @@ Every operation resolves `Bytedances-Mac-mini.local` again, preserves the IPv6 z
 
 FileVault is **Off**, and decryption is complete. Mini2's disk is unencrypted: it must never receive signing material, keychains, tokens, keys, sessions or any other secrets. `--allowlist` is mandatory and contains exact regular tracked source paths. The runner rejects private configuration and key-material paths, symlinks, unlisted paths, submodules and untracked inputs. Sensitive words in the basename require a source or structured-document extension, and cookie names and known credential stores are refused. The content scan also rejects likely binary stores under sensitive basenames. The runner checks file contents in the finished bundle history and worktree patch for credential markers before upload, in addition to the existing snapshot checks. Repositories containing excluded files must be materialized into a new, reviewed source-only snapshot; adding an excluded path to the list cannot override the path check. Machine configuration, credentials and local application data are never copied.
 
-## Process budget
+## Admission and process isolation
 
-The leased core count (an integer, at least one) is the default worker count.
-The runner sets its environment **after** the account's toolchain setup. Call
-Xcode and Ninja through the per-run PATH; absolute executable paths, explicit
-unsupported flags and independent pools are not an OS-wide core limit.
-
-| Tool or runtime | Runner setting | What it does not limit |
-| --- | --- | --- |
-| Xcode | `-jobs N`, preserving a lower caller value; remove `-parallelizeTargets`; Swift `-j1 -num-threads 1` per job | Compiler and linker internal pools, Xcode script phases, launch services. No host-wide Xcode defaults writes. |
-| XCTest on a simulator lease | `-parallel-testing-enabled NO`, `-maximum-concurrent-test-simulator-destinations` from the lease | Background services inside one simulator. |
-| CMake / Make / Ninja | `CMAKE_BUILD_PARALLEL_LEVEL=N`, `MAKEFLAGS=-jN`, `NINJAFLAGS=-jN`, PATH Ninja wrapper clamps real `-j` | Explicit CMake/Make overrides; stock Ninja ignores `NINJAFLAGS`, so direct absolute Ninja needs an explicit cap. |
-| Node / npm / Jest / Vitest | `UV_THREADPOOL_SIZE=N`, `npm_config_jobs=N`, `NODE_TEST_WORKERS=N`, `JEST_WORKERS=N`, `VITEST_MAX_THREADS=N` | libuv is not a JS worker cap; npm config covers consumers that read it; pass `--maxWorkers "$MINI2_JOBS"` to Metro/Jest (or configure the project) and cap custom `worker_threads` pools. |
-| Gradle | Append `-Dorg.gradle.workers.max=N` in `GRADLE_OPTS` | Caller overrides, JVM GC and uncooperative child pools. |
-| Rust / Go / SwiftPM | `RAYON_NUM_THREADS`, `CARGO_BUILD_JOBS`, `GOMAXPROCS`, `SWIFTPM_MAX_CONCURRENT_OPERATIONS` | Toolchain-specific pools; pass SwiftPM `-j "$MINI2_JOBS"` for a direct SwiftPM build. |
-| OpenMP / BLAS / numerical workers | `OMP_NUM_THREADS`, `OMP_THREAD_LIMIT`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`, `NUMEXPR_NUM_THREADS` | Arbitrary threads, Python multiprocessing and Node processes spawned manually. |
-| clang / ld, lipo, codesign, Ruby, Hermes | No universal portable environment cap; inherit caps where they invoke a supported scheduler/runtime. | Clang modules, ThinLTO, and script-created work may need toolchain-specific flags in the project. |
+Core weights are reservations for admission, not limits on jobs or thread
+pools. The runner leaves tool defaults and caller options (including Xcode
+`-jobs`/`-parallelizeTargets`, Swift flags and Ninja `-j`) intact. Keep Xcode on
+the run's PATH for private DerivedData and module caches and unsigned settings.
+The runner does not change host-wide Xcode defaults.
 
 Every launched run records its PID, PGID and session at spawn. Generation
 proof is still required to signal PID-only descendants. An unreadable process
@@ -37,35 +27,39 @@ process group would delay non-CPU work too, miss external services and can
 hit the command's wall timeout. The fixture-safety `--idle-only` mode requires
 an empty queue, claims without waiting, and yields to a competing mini2 claimant.
 
-Simulator boot phases serialize the shared CoreSimulator service on this dedicated
-runner account; don't manually boot a simulator while one is held. The limit
-is one newly booted UDID per priced simulator lease; inventory includes
-Booting/Booted/Shutting Down. The monitor maps booted devices to `launchd_sim`
-via the device path or that simulator's service PID table and follows host
-PPIDs, not the build PGID. Unmapped UDIDs are explicit in the receipt; their CPU
-is not guessed. A count above the lease budget cancels the build and the runner
-shuts down only its observed new UDIDs, never a baseline device or an unproved
-post-run boot. Exit and shutdown readback are required for release.
+Simulator leases allow one active device, including Booting and Shutting
+Down. Telemetry maps each owned UDID to its `launchd_sim` process family and
+reports host-side simulator CPU and RSS separately. An unmapped device is
+reported explicitly, not assigned an estimate. Legacy Xcode test leases keep
+XCTest parallel destinations disabled to enforce the device-count limit.
 
-## Simulator boot pricing and retained devices
+## Private simulator runs and legacy retained devices
 
-`scripts/res/simulator-costs.json` is the shared policy for Mini2 and the main
-mini. Warm boot reserves the host's cores for 300 seconds, then uses the
-declared CPU/memory/disk weights. Cold creation reserves the host until a
-matching settled receipt is accepted or the run exits with verified shutdown.
-Admission requires room for eight cores (or all cores on a smaller host), an
-empty host for a new boot, and the usual memory/disk/pressure/freshness gates.
-An active boot excludes other compute; after the warm window, ordinary compute
-can use measured headroom. Starting another simulator boot still requires an
-empty host. The measured rationale and uncertainty are in
+Use `mini2-run.mjs --isolated-simulators` for a dynamically admitted run that
+controls its own simulator through `xcrun simctl` on PATH. The wrapper fixes
+`--set` to the run UUID directory `MINI2_SIM_DEVICE_SET`; name new devices with
+`MINI2_SIM_NAME` and address them by the returned UDID. Do not use absolute
+`xcrun`, a caller-selected device set, the default set, or Xcode's XCTest
+destination discovery in that mode. Use OS-assigned loopback ports where a
+fixture needs a host listener; fixed ports, WDA, host defaults and shared
+DerivedData are not part of the isolated contract. Cleanup reads only the
+run's set, shuts down and deletes its devices, verifies the empty set, and
+then removes the scratch directory. Unverified cleanup retains the lease.
+
+The initial private-set reservation uses the cold boot price (eight cores
+or the size of a smaller host), at least 8 GiB memory and 16 GiB disk, through
+verified cleanup. It has no separate exclusivity flag: a lightweight run
+can overlap, or another private simulator lease can fit on a larger eligible
+host. Multiple fresh boots do not fit on the current 10-core Mini2. The
+prior boot spikes do not justify a cheaper cold CPU price; see
 [`references/resources.md`](../references/resources.md#simulator-boot-costs).
 
-`xcode-ios-sim-compile` conservatively carries a pending warm price by default.
-Use `--sim-boot none` for work that only compiles. An explicit `warm` or `cold`
-starts the phase just before execution, after upload; an implicit pending
-phase keeps the host reserved until it is explicitly started or returned.
-Compile first, then run simulator tests so dependency installation and builds
-do not consume the boot settle window.
+`xcode-ios-sim-compile --sim-boot none` is for compile-only work. For
+compatibility, the capability alone still selects the legacy shared-set
+lease. Legacy/default-set and retained project simulator runs remain host
+exclusive through cleanup because they use shared identifiers and an
+exclusive host lock. The warm/cold prices still apply there; a warm-price
+expiry does not unlock shared state. The main mini policy is unchanged.
 
 ```sh
 # Create and prewarm once; subsequent calls return the same host/project UDID.
@@ -110,7 +104,7 @@ The shared controller serializes config, FIFO admission and one-slot acquisition
 
 If the capacity sample is at least one 300-second monitor interval old (or absent), a claimant runs the existing cable-only host sampler once with an eight-second probe deadline, outside the lease guard. Valid samples remain usable for at least two monitor intervals. If no valid sample remains after the probe, the refusal gives the old sample age and the refresh error. This does not refresh or bypass a down/stale link, maintenance or tool facts; status and audit still do not contact Mini2.
 
-Builds use the integer worker count admitted by the lease (four by default for a heavy claim). Xcode schedules at most that many jobs; each Swift driver and frontend uses one worker, preserving inherited or explicit Swift flags. The fixture suite also caps requested parallelism to `MINI2_JOBS`. Every run owns a UUID directory under `~/mac-build-runner`. The controller uploads only the listed, hashed Git bundle/patch, verifies named regular artifacts, masks downloaded logs and requires a matching clean receipt before returning the resource. The Darwin supervisor records boot identity, PID/start identity, original-parent generations, process group, metrics and sampled process-tree RSS. It watches its SSH parent through connection termination, handles timeout/signals, and signals only recorded unchanged owned identities. Independent browser/indexing activity is ignored and counted; unknown attribution or any process with the workspace open retains the slot. No personal processes are terminated.
+Every run owns a UUID directory under `~/mac-build-runner`. The controller uploads only the listed, hashed Git bundle/patch, verifies named regular artifacts, masks downloaded logs and requires a matching clean receipt before returning the resource. The Darwin supervisor records boot identity, PID/start identity, original-parent generations, process group, metrics and sampled process-tree RSS. It watches its SSH parent through connection termination, handles timeout/signals, and signals only recorded unchanged owned identities. Independent browser/indexing activity is ignored and counted; unknown attribution or any process with the workspace open retains the slot. No personal processes are terminated.
 
 Clean completion removes the run's source workspace, uploaded bundle and cache while retaining receipts/logs. Transport loss, surviving descendants, unreadable attribution or incomplete artifact retention fail closed. The resource is not reclaimed merely because its local PID died. `reconcile` rechecks unchanged identities and open files, verifies retained artifacts, removes only owned scratch, and returns the matching lease. A changed boot or missing evidence requires investigation; do not manually delete the hold.
 

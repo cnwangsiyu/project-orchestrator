@@ -120,7 +120,8 @@ else:
 
 GIB = 1024 ** 3
 ROOT = Path.home() / "mac-build-runner"
-SCRATCH = ("work", "cache", "home", "tmp", "DerivedData", "ModuleCache", "bin")
+SIMULATOR_SET = "simulators.noindex"
+SCRATCH = ("work", "cache", "home", "tmp", "DerivedData", "ModuleCache", "bin", SIMULATOR_SET)
 
 
 def command(args, **kwargs):
@@ -448,7 +449,7 @@ def prepare(data):
 def receive(data):
     run = location(data["runId"],create=False)
     intent = run_file(run,"intent.json")
-    with execution_guard(run,intent.get("dynamic",False) and not intent.get("maxBootedSimulators")):
+    with execution_guard(run,shared_execution(intent)):
         if os.path.lexists(run/"clean.json") or os.path.lexists(run/"launched"):
             raise RuntimeError("upload refused after launch or cleanup")
         receive_owned(run,intent,data)
@@ -478,18 +479,8 @@ def receive_owned(run,intent,data):
 
 
 
-def parallel_env(jobs):
-    return {**dict.fromkeys(("MINI2_JOBS", "CMAKE_BUILD_PARALLEL_LEVEL", "UV_THREADPOOL_SIZE",
-                            "npm_config_jobs", "NODE_TEST_WORKERS", "JEST_WORKERS", "VITEST_MAX_THREADS",
-                            "RAYON_NUM_THREADS", "GOMAXPROCS", "OMP_NUM_THREADS", "OMP_THREAD_LIMIT",
-                            "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
-                            "NUMEXPR_NUM_THREADS", "CARGO_BUILD_JOBS", "SWIFTPM_MAX_CONCURRENT_OPERATIONS"), jobs),
-            "MAKEFLAGS": "-j" + jobs, "NINJAFLAGS": "-j" + jobs}
-
-
-def isolation(run, cores, offline=False, *, build_settings=None):
-    """All writable compiler caches and default outputs are per run UUID."""
-    jobs = str(max(1,math.floor(cores)))
+def isolation(run, offline=False, *, build_settings=None, isolated_simulators=False):
+    """Keep writable compiler caches and outputs private; leave CPU jobs to the tools."""
     paths = {name:run/name for name in ("home","tmp","cache","DerivedData","ModuleCache","bin")}
     for folder in paths.values(): folder.mkdir(mode=0o700,exist_ok=True)
     if "SIM_DEVICE_SOURCE" in globals():
@@ -501,7 +492,6 @@ passthrough=0
 list=0
 scheme=0
 testing=0
-swift_flags='$(inherited)'
 for arg in "$@"; do
     case "$arg" in
         -runFirstLaunch|-runFirstLaunch=*|-license|-license=*)
@@ -510,7 +500,6 @@ for arg in "$@"; do
             ;;
         -scheme|-scheme=*) scheme=1 ;;
         test|test-without-building) testing=1 ;;
-        OTHER_SWIFT_FLAGS=*) swift_flags="${arg#OTHER_SWIFT_FLAGS=}" ;;
         -list) list=1 ;;
         -version|-showsdks|-downloadPlatform|-downloadAllPlatforms|-importPlatform|-checkFirstLaunchStatus)
             passthrough=1 ;;
@@ -519,18 +508,14 @@ done
 if [[ "$passthrough" == 1 || ( "$list" == 1 && "$scheme" == 0 ) ]]; then
     exec /usr/bin/xcodebuild "$@"
 fi
+if ((testing)) && [[ -n "${MINI2_SIM_DEVICE_SET:-}" ]]; then
+    printf 'mini2 xcodebuild: isolated simulator runs must use simctl, not Xcode XCTest destinations\\n' >&2
+    exit 64
+fi
 if [[ "${MINI2_MAX_BOOTED_SIMULATORS:-0}" == 0 ]]; then testing=0; fi
 args=()
-jobs=$MINI2_JOBS
-trim_jobs() {
-    [[ "$1" =~ ^[0-9]{1,6}$ ]] && ((10#$1 > 0)) || exit 64
-    if ((10#$1 < jobs)); then jobs=$((10#$1)); fi
-}
 while (($#)); do
     case "$1" in
-        -jobs) trim_jobs "$2"; shift ;;
-        -jobs=*) trim_jobs "${1#*=}" ;;
-        -parallelizeTargets) ;;
         -parallel-testing-enabled|-parallel-testing-worker-count|-maximum-parallel-testing-workers|-maximum-concurrent-test-simulator-destinations)
             if ((testing)); then [[ $# -ge 2 ]] || exit 64; shift; else args+=("$1"); fi ;;
         -parallel-testing-enabled=*|-parallel-testing-worker-count=*|-maximum-parallel-testing-workers=*|-maximum-concurrent-test-simulator-destinations=*)
@@ -545,44 +530,36 @@ fi
 exec /usr/bin/xcodebuild "${args[@]}"'''
     if build_settings:
         script += " " + shlex.join(f"{name}={value}" for name, value in build_settings.items())
-    script += ' -derivedDataPath "$MINI2_DERIVED_DATA" -jobs "$jobs" CLANG_MODULE_CACHE_PATH="$MINI2_MODULE_CACHE"'
-    # Xcode's target scheduler and Swift's driver have separate job limits.
-    # One Swift worker per scheduled target keeps their product within -jobs.
-    script += ' "OTHER_SWIFT_FLAGS=$swift_flags -j1 -num-threads 1"'
+    script += ' -derivedDataPath "$MINI2_DERIVED_DATA" CLANG_MODULE_CACHE_PATH="$MINI2_MODULE_CACHE"'
     if offline:
         # Keep the enforced unsigned settings last in the real build invocation.
         script += (" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="
                    " PROVISIONING_PROFILE= PROVISIONING_PROFILE_SPECIFIER=")
     wrapper.write_text(script + "\n")
     wrapper.chmod(0o700)
-    # Stock Ninja ignores NINJAFLAGS. Put the limit on its actual CLI.
-    ninja = paths["bin"]/"ninja"
-    ninja.write_text('''#!/bin/bash
-self="${0%/*}"
-ninja_bin=$(PATH="${PATH#"$self:"}" command -v ninja) || exit 127
-args=()
-jobs=$MINI2_JOBS
-trim_jobs() {
-    [[ "$1" =~ ^[0-9]{1,6}$ ]] || exit 64
-    if ((10#$1 > 0 && 10#$1 < jobs)); then jobs=$((10#$1)); fi
-}
-while (($#)); do
-    case "$1" in
-        -j) trim_jobs "$2"; shift ;;
-        -j[0-9]*) trim_jobs "${1#-j}" ;;
-        --) args+=("$@"); break ;;
-        *) args+=("$1") ;;
-    esac
+    if isolated_simulators:
+        xcrun = paths["bin"]/"xcrun"
+        xcrun.write_text('''#!/bin/bash
+if [[ "${1:-}" == simctl ]]; then
     shift
-done
-exec "$ninja_bin" -j "$jobs" "${args[@]}"
+    for arg in "$@"; do
+        case "$arg" in --set|--set=*) exit 64 ;; esac
+    done
+    exec /usr/bin/xcrun simctl --set "$MINI2_SIM_DEVICE_SET" "$@"
+fi
+exec /usr/bin/xcrun "$@"
 ''')
-    ninja.chmod(0o700)
-    return dict(parallel_env(jobs), MINI2_TASK_HOME=str(paths["home"]),TMPDIR=str(paths["tmp"])+"/",
+        xcrun.chmod(0o700)
+    return dict(MINI2_TASK_HOME=str(paths["home"]),TMPDIR=str(paths["tmp"])+"/",
                 CCACHE_DIR=str(paths["cache"]),CCACHE_BASEDIR=str(run/"work"),
                 MINI2_DERIVED_DATA=str(paths["DerivedData"]),MINI2_MODULE_CACHE=str(paths["ModuleCache"]),
                 CLANG_MODULE_CACHE_PATH=str(paths["ModuleCache"]),SWIFT_MODULECACHE_PATH=str(paths["ModuleCache"]),
                 XDG_CACHE_HOME=str(paths["cache"]),MINI2_TASK_BIN=str(paths["bin"]))
+
+
+def shared_execution(intent):
+    return bool(intent.get("dynamic") and not intent.get("idleOnly") and
+                (not intent.get("maxBootedSimulators") or intent.get("isolatedSimulators") is True))
 
 
 @contextmanager
@@ -597,7 +574,7 @@ def execution_guard(run,dynamic):
 
 def execute(data):
     run = location(data["runId"])
-    with execution_guard(run,data.get("dynamic",False) and not data.get("maxBootedSimulators")):
+    with execution_guard(run,shared_execution(data)):
         execute_owned(data)
 
 
@@ -688,7 +665,7 @@ def active_simulators(project=None):
     return active
 
 
-def simulator_families(rows, own, known, project=None):
+def simulator_families(rows, own, known, project=None, *, device_set=None):
     """Map a simulator UDID to its launchd_sim, then walk host PPIDs."""
     candidates = {pid for pid, row in rows.items() if row["command"] == "launchd_sim"}
     if not candidates:
@@ -712,7 +689,7 @@ def simulator_families(rows, own, known, project=None):
         # PIDs via this exact device's launchctl domain (no labels or args kept).
         try:
             managed=[row for row in managed_simulators(project) if row["udid"].upper()==udid] if project else []
-            prefix=["--set",managed[0]["set"]] if managed else []
+            prefix=["--set",str(device_set)] if device_set else ["--set",managed[0]["set"]] if managed else []
             labels = command(["/usr/bin/xcrun", "simctl", *prefix, "spawn", udid, "/bin/launchctl", "list"], timeout=2)
         except (OSError, subprocess.SubprocessError):
             continue
@@ -740,10 +717,13 @@ def simulator_families(rows, own, known, project=None):
 
 
 class RunSimulators:
-    def __init__(self, run, limit, project=None):
+    def __init__(self, run, limit, project=None, *, isolated=False):
         self.run, self.limit = run, limit
-        self.project=project
-        self.baseline = active_simulators(project) if limit and project else active_simulators() if limit else set()
+        self.project = project
+        self.isolated = isolated
+        self.baseline = set() if isolated else self.inventory()
+        if isolated and private_simulators(self.run):
+            raise RuntimeError("new simulator set is not empty")
         self.owned = set()
         self.active = set()
         self.unmapped = set()
@@ -751,8 +731,15 @@ class RunSimulators:
         if limit:
             self.record()
 
+    def inventory(self):
+        if self.isolated:
+            return set(private_simulators(self.run, active_only=True))
+        if self.limit:
+            return active_simulators(self.project) if self.project else active_simulators()
+        return set()
+
     def refresh(self):
-        self.active = ((active_simulators(self.project) if self.project else active_simulators()) - self.baseline) if self.limit else set()
+        self.active = self.inventory() - self.baseline
         new = self.active - self.owned
         self.owned.update(new)
         self.roots = {udid: pid for udid, pid in self.roots.items() if udid in self.active}
@@ -762,11 +749,45 @@ class RunSimulators:
 
     def record(self):
         atomic(self.run/"simulators.json", dict(limit=self.limit, baseline=sorted(self.baseline), owned=sorted(self.owned),
-               **({"managedProject":self.project} if self.project else {})))
+               **({"managedProject":self.project} if self.project else {}),
+                **({"isolated":True} if self.isolated else {})))
 
     def summary(self):
         return dict(limit=self.limit, baseline=sorted(self.baseline), owned=sorted(self.owned),
                     unattributed=sorted(self.unmapped))
+
+
+def private_sim_command(run, *args, timeout=8):
+    device_set = run/SIMULATOR_SET
+    if device_set.is_symlink() or not device_set.is_dir():
+        raise CleanupUnproved("private simulator set missing or replaced; retained")
+    return command(["/usr/bin/xcrun", "simctl", "--set", str(device_set), *args], timeout=timeout)
+
+
+def private_simulators(run, *, active_only=False):
+    groups = json.loads(private_sim_command(run, "list", "devices", "--json"))["devices"]
+    return {str(uuid.UUID(device["udid"])).upper() for devices in groups.values() for device in devices
+            if not active_only or device["state"] != "Shutdown"}
+
+
+def clean_private_simulators(run):
+    # A fresh UUID-owned set has no baseline. Read back in that exact set even
+    # if the payload exited before the supervisor first saw its device boot.
+    requested = sorted(private_simulators(run, active_only=True))
+    for udid in requested:
+        try: private_sim_command(run, "shutdown", udid)
+        except subprocess.SubprocessError: pass  # Exact readback decides.
+    deadline = time.monotonic() + 12
+    while private_simulators(run, active_only=True):
+        if time.monotonic() >= deadline:
+            raise CleanupUnproved("private simulator shutdown unverified; retained")
+        time.sleep(0.5)
+    devices = sorted(private_simulators(run))
+    for udid in devices:
+        private_sim_command(run, "delete", udid)
+    if private_simulators(run):
+        raise CleanupUnproved("private simulator removal unverified; retained")
+    return dict(limit=1, shutdownRequested=requested, deleted=devices, remaining=[], isolated=True)
 
 
 def clean_simulators(run):
@@ -846,9 +867,16 @@ def execute_owned(data):
     peak_tree_rss = 0
     build_settings = data.get("buildSettings")
     cores = data.get("cores", 4)
-    task_env = isolation(run, cores, offline=bool(snapshot), build_settings=build_settings)
+    isolated = data.get("isolatedSimulators") is True
+    task_env = isolation(run, offline=bool(snapshot), build_settings=build_settings, isolated_simulators=isolated)
+    if isolated:
+        if not data.get("dynamic") or data.get("maxBootedSimulators") != 1 or data.get("simProject") or data.get("simManagedProject"):
+            raise RuntimeError("invalid isolated simulator intent")
+        (run/SIMULATOR_SET).mkdir(mode=0o700, exist_ok=False)
+        task_env["MINI2_SIM_DEVICE_SET"] = str(run/SIMULATOR_SET)
+        task_env["MINI2_SIM_NAME"] = "kit-" + run.name
     managed_project=data.get("simProject") or data.get("simManagedProject")
-    simulators = RunSimulators(run, data.get("maxBootedSimulators", 0),managed_project)
+    simulators = RunSimulators(run, data.get("maxBootedSimulators", 0), managed_project, isolated=isolated)
     task_env["MINI2_MAX_BOOTED_SIMULATORS"] = str(simulators.limit)
     priced={"simBoot":data["simBoot"]} if data.get("simBoot") else {}
     if priced and data.get("simBootStartsOnExecute"):
@@ -919,7 +947,7 @@ def execute_owned(data):
                     table = tree_ps()
                     active = simulators.refresh()
                     simulator_over = len(active) > simulators.limit
-                    sim_family, matched = simulator_families(table, active, simulators.roots,managed_project) if active else (set(), set())
+                    sim_family, matched = simulator_families(table, active, simulators.roots,managed_project,device_set=run/SIMULATOR_SET if isolated else None) if active else (set(), set())
                     simulators.unmapped.update(active - matched)
                     reused = leader and child.pid in table and child.poll() is not None
                     group = {pid for pid, row in table.items() if not reused and row["pgid"] == spawn["pgid"]}
@@ -1118,7 +1146,7 @@ def clean(data):
     intent = run_file(run, "intent.json")
     if intent.get("runId") != data["runId"] or ("slot" in data and intent.get("slot") != data["slot"]):
         raise RuntimeError("remote run identity mismatch")
-    with execution_guard(run,intent.get("dynamic",False) and not intent.get("maxBootedSimulators")):
+    with execution_guard(run,shared_execution(intent)):
         if data.get("neverLaunchedOnly") and os.path.lexists(run/"launched"):
             raise RuntimeError("launched run requires terminal evidence")
         print(json.dumps(clean_owned(data)))
@@ -1134,7 +1162,8 @@ def owned_uploads(intent):
 def clean_owned(data, *, reconciled=False, attempts=None, waiver=None):
     run = location(data["runId"], create=False)
     if not run.exists(): raise RuntimeError("run evidence missing")
-    uploads = owned_uploads(run_file(run,"intent.json"))
+    intent = run_file(run,"intent.json")
+    uploads = owned_uploads(intent)
     if (run/"work").is_symlink(): raise RuntimeError("workspace was replaced")
     if not os.path.lexists(run/"launched"):
         # The cleaner itself holds execution.lock; inspect only paths it may delete.
@@ -1161,8 +1190,10 @@ def clean_owned(data, *, reconciled=False, attempts=None, waiver=None):
             raise CleanupUnproved("recorded process is present; retained")
     # Scan every writable scratch tree, excluding the guard and evidence files.
     if waiver is None and data.get("artifactsVerified") is not True: raise RuntimeError("artifact retention not confirmed")
+    simulator_cleanup = clean_private_simulators(run) if intent.get("isolatedSimulators") is True else None
     prove_no_open_files(run, attempts, retry=attempts is not None and not reconciled, uploads=uploads)
-    simulator_cleanup = clean_simulators(run)
+    if not simulator_cleanup:
+        simulator_cleanup = clean_simulators(run)
     for name in SCRATCH:
         file = run/name
         if file.is_symlink(): raise RuntimeError("owned scratch replaced")
@@ -1183,7 +1214,7 @@ def finish(data):
         raise RuntimeError("artifact retention not confirmed")
     run = location(data["runId"])
     intent = json.loads((run/"intent.json").read_text())
-    with execution_guard(run, intent.get("dynamic", False) and not intent.get("maxBootedSimulators")):
+    with execution_guard(run, shared_execution(intent)):
         done = run/"clean.json"
         if done.exists():
             print(json.dumps(clean_receipt(done, data["runId"])))
@@ -1271,7 +1302,7 @@ def reconcile(data):
     if data.get("automatic") is True and not done.exists():
         reconciliation_baseline(run)  # Never compare process identity across boots.
         require_automatic_absence(run,data)
-    with execution_guard(run,intent.get("dynamic",False) and not intent.get("maxBootedSimulators")):
+    with execution_guard(run,shared_execution(intent)):
         if not data.get("inspect") and done.exists():
             print(json.dumps(clean_receipt(done,data["runId"]))); return
         print(json.dumps(reconcile_owned(data)))
@@ -1343,7 +1374,7 @@ def waive_cleanup(data):
     intent=run_file(run,"intent.json")
     if intent.get("runId") != run_id or intent.get("slot") != slot or waiver.get("runId") != run_id or waiver.get("slot") != slot:
         raise RuntimeError("remote run identity mismatch")
-    with execution_guard(run,intent.get("dynamic",False) and not intent.get("maxBootedSimulators")):
+    with execution_guard(run,shared_execution(intent)):
         terminal=run_file(run,"receipt.json")
         boot=reconciliation_baseline(run)["boot"]
         if (not os.path.lexists(run/"launched") or terminal.get("runId") != run_id or terminal.get("boot") != boot
@@ -1447,7 +1478,7 @@ def recover_aborted(data):
     if (run/"receipt.json").exists() or not (run/"launched").exists():
         raise RuntimeError("aborted recovery requires a launched run without a terminal receipt")
     aborted_run_absence(run, data["runId"])
-    with execution_guard(run, intent.get("dynamic", False)):
+    with execution_guard(run, shared_execution(intent)):
         done = run_file(run, "clean.json", optional=True)
         if done is not None:
             if done.get("runId") != data["runId"] or done.get("abortedWithoutTerminal") is not True:
@@ -1455,6 +1486,7 @@ def recover_aborted(data):
             print(json.dumps(done)); return
         baseline = aborted_run_absence(run, data["runId"])
         uploads = owned_uploads(intent)
+        simulator_cleanup = clean_private_simulators(run) if intent.get("isolatedSimulators") is True else None
         prove_no_open_files(run, None, False, uploads=uploads)
         for name in SCRATCH: remove_owned_scratch(run, name)
         for name in uploads: (run/name).unlink(missing_ok=True)

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { releaseHasTurns } from './kit-turn-pins.mjs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { git, gitRun } from './landing-git.mjs';
@@ -293,6 +294,7 @@ export function collect(i, hours = 48, dryRun = true) {
     const sha = name.replace(/\.json$/, '');
     if (!oid.test(sha) || name !== sha + '.json' || sha === live || sha === previous || sha === i.original) continue;
     const record = json(recordFile(i, sha));
+    if (releaseHasTurns(i.store, sha)) { results.push(`retain (running or unconfirmed turns) ${sha}`); continue; }
     if (!Number.isSafeInteger(record.lastUse) || now - record.lastUse < hours * 3600000 || !boot || !bootFormat.test(record.boot) || record.boot.toLowerCase() === boot) continue;
     const dir = verified(i, sha);
     const views = [];

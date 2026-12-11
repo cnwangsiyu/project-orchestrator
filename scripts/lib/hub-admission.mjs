@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { hubDirectory } from './hub-revision.mjs';
 import { readRegularFile, replaceRegularFile } from './shared-file.mjs';
 import { processAlive } from './process-identity.mjs';
+import { pinKitTurn, settleKitTurn } from './kit-turn-pins.mjs';
 
 // Use the local port, not the account alias. Unmanaged/non-local endpoints cannot be reloaded.
 function admissionDir(home, hub) {
@@ -63,12 +64,15 @@ export function readHubStarts(home, hub, startedTick) {
     try {
       const row = JSON.parse(readRegularFile(file));
       if (typeof row.tick !== 'string' || !/^\d+$/.test(row.tick) || typeof row.threadId !== 'string') throw Error('invalid hub turn receipt');
-      return BigInt(row.tick) >= BigInt(startedTick) ? [{ ...row, clear: () => remove(file) }] : [];
+      return BigInt(row.tick) >= BigInt(startedTick) ? [{ ...row, clear: () => {
+        if (row.turnId) settleKitTurn(row.script, row.threadId, row.turnId);
+        remove(file);
+      } }] : [];
     } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
   });
 }
 
-export async function admitHubTurn(home, hub, threadId, submit, remember) {
+export async function admitHubTurn(home, hub, threadId, submit, remember, script) {
   const location = admissionDir(home, hub);
   if (!location) return submit();
   fs.mkdirSync(location, { recursive: true, mode: 0o700 });
@@ -76,21 +80,26 @@ export async function admitHubTurn(home, hub, threadId, submit, remember) {
   const receipt = path.join(dir, `start-${process.pid}-${randomUUID()}.json`);
   // Publish before checking the flag. Either the start sees the flag, or the reloader
   // sees the receipt. Keep it through terminal confirmation, even after the start ack.
-  const row = { tick: process.hrtime.bigint().toString(), threadId };
+  const row = { tick: process.hrtime.bigint().toString(), threadId, script };
   replaceRegularFile(receipt, JSON.stringify(row), { exclusive: true });
-  const clear = () => remove(receipt);
+  let pin;
+  let submitted = false;
+  const clear = () => { pin?.clear(); remove(receipt); };
   try {
+    pin = pinKitTurn(script, threadId);
     if (readActiveDrain(dir)) throw Object.assign(Error('hub is draining for a code reload; retry the turn once the hub is healthy'), { code: 'HUB_DRAINING' });
+    submitted = true;
     const result = await submit();
     const turnId = result?.turn?.id ?? result?.turnId;
     if (typeof turnId === 'string' && turnId) {
+      pin?.acknowledge(turnId);
       replaceRegularFile(receipt, JSON.stringify({ ...row, turnId }));
       remember(turnId, clear);
     }
     return result;
   } catch (error) {
     // A dropped connection (or crashed launcher) does not prove the start was rejected.
-    if (error.code === 'HUB_DRAINING' || error.rpcError) clear();
+    if (!submitted || error.code === 'HUB_DRAINING' || error.rpcError) clear();
     throw error;
   }
 }

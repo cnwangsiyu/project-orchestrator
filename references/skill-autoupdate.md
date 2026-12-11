@@ -41,11 +41,12 @@ untracked files, and changed submodules all count as dirty. Parents are consider
 first so a new gitlink can be followed by a detached submodule update. A parent
 already dirty from an independently advanced submodule remains skipped.
 
-The rules owner's explicit live-switch script also has a post-switch step: after
-verifying the installed HEAD, call `codex-worker.mjs hub-reload --all --background`
-from the installed skill path. See [Reload hubs after a live switch](rules-enforcement.md#reload-hubs-after-a-live-switch)
-for the exact command, health readback, and one-time adoption. The SessionStart
-coordinator does not run launchd operations.
+`land.mjs` publishes hub dispatch automatically after verifying the atomic SWITCH.
+Running turns retain their immutable code tree; new `start` and `turn` calls
+select the current physical worker entry even when invoked by an older launcher.
+The provider app-server and its running turns remain alive. See
+[Hub dispatch after a live switch](rules-enforcement.md#reload-hubs-after-a-live-switch).
+The SessionStart coordinator does not run launchd operations.
 
 The mini's live landing checkout is eligible when clean on `main`. The updater
 owns `<shared>/autoupdate/<checkout-id>.lock` across fetch/apply, checks Git's
@@ -62,7 +63,7 @@ and last result. It does not fetch or apply. The small rotating
 JSON stamps retain the latest result and fetch time. Running without `--status`
 performs the same local update/fetch scheduling as the hook and prints results.
 
-Verify with `node scripts/test/skill-autoupdate-scenarios.mjs`. Fixtures use only
+Verify through `node scripts/test/run-all.mjs --on devbox --shards 1 --files skill-autoupdate-scenarios.mjs`. Fixtures use only
 temporary homes, bare file remotes and synthetic shared directories.
 
 For a versioned kit installation, SessionStart observes but does not fast-forward the managed kit **or its parent skills checkout**. `land.mjs` owns that pair so neither an unverified commit nor a mismatched parent pin can be installed by a hook. Other discovered checkouts retain their normal update policy. See [landing and migration](landing.md).
