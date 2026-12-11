@@ -697,10 +697,14 @@ try {
   assert.match(stoppedRecovery.stdout,/route\.mjs.*--exclude-lane/);assert.match(stoppedRecovery.stdout,/queue-choice-recovery\..*\.json/);
   assert.ok(!fs.readFileSync(recoveryRpc,'utf8').split('\n').filter(Boolean).map(JSON.parse).some(r=>r.method==='turn/start'),
     'the recovery command prints a checked handoff launch after readback; it does not dispatch');
+  const renewalAt=now+11*min;
+  const renewedFacts={...f.raw,collectedFrom:renewalAt,collectedThrough:renewalAt,decisionAt:renewalAt};
+  fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(renewedFacts));
+  f.context.snapshot=createSnapshot(renewedFacts);
   const renewed=notifyQueueOwner(f.row,f.queue,f.launch,{now:now+11*min,policy,context:f.context,emit:e=>e});
   assert.ok(renewed&&renewed.noticeId!==oldNotice.noticeId);
   const reapplied=requestQueueChoice(f.row,oldNotice.noticeId,'best',null,now+11*min);
-  assert.equal(reapplied.pending,true);assert.notEqual(reapplied.choiceId,oldChoice.choiceId);
+  assert.equal(reapplied.pending,true,reapplied.reason);assert.notEqual(reapplied.choiceId,oldChoice.choiceId);
   assert.equal(requestQueueChoice(f.row,renewed.noticeId,'best',null,now+11*min).choiceId,reapplied.choiceId);
   assert.equal(JSON.parse(fs.readFileSync(queueDecisionFile(f.row))).retryAt,null);
   claimQueueChoice(f.row,{policy,since:f.queue.since,now:now+11*min});
