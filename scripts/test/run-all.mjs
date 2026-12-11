@@ -8,14 +8,13 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { assignUnits } from '../devbox-run.mjs';
 import { fileURLToPath } from 'node:url';
 import { RES_TEST_BUDGET_MS, RES_SUITE_TIMEOUTS } from '../res/test/run.mjs';
-import { suiteRegistry } from '../lib/suite-registry.mjs';
+import { landingSuites, suiteRegistry } from '../lib/suite-registry.mjs';
 import { redactLogFile } from '../lib/log-redaction.mjs';
-import { suiteTarget, mini2SuiteSource, suiteParallelism, devboxSuitePlan, openSuiteHosts } from '../lib/suite-placement.mjs';
-import { selectChangedSuites } from '../lib/suite-selection.mjs';
+import { suiteTarget, mini2SuiteSource, suiteParallelism, devboxSuitePlan, openSuiteHosts, suiteCpuReason } from '../lib/suite-placement.mjs';
 import { guardedSuiteCommand } from '../lib/suite-admission.mjs';
 import { suiteBroker, suiteCancellation } from '../lib/suite-lifecycle.mjs';
 import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts } from '../lib/suite-receipts.mjs';
-import { suiteMemoryGiB, saveSuiteMemory } from '../lib/suite-memory.mjs';
+import { suiteCpuProfile, suiteMemoryGiB, saveSuiteUsage } from '../lib/suite-memory.mjs';
 const coordinator = path.dirname(path.dirname(path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)))));
 const watchLand = process.env.SUITE_LAND_GATE === '1';
 const root = watchLand && process.connected && process.env.SUITE_GATE_SOURCE
@@ -23,9 +22,10 @@ const root = watchLand && process.connected && process.env.SUITE_GATE_SOURCE
 const base = path.join(root, 'scripts/test');
 const memoryHistory = path.join(process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared'), 'suite-memory');
 const args = process.argv.slice(2), listFailing = args.includes('--list-failing'), stopOnFailure = args.includes('--stop-on-failure');
-const usage = 'usage: run-all.mjs [--list-suites] [--list-failing] [--stop-on-failure] [--no-claim] [--no-local-retry] [--on local|devbox] [--files NAME,... | --changed [--base REF]] [--report FILE] [--shards N] [--parallel N] [--receipt-dir DIR]';
+const usage = 'usage: run-all.mjs [--list-suites] [--list-failing] [--stop-on-failure] [--no-claim] [--no-local-retry] [--priority] [--on local|devbox] [--files NAME,... | --changed [--base REF]] [--report FILE] [--shards N] [--parallel N] [--receipt-dir DIR]';
 if (args.includes('--help') || args.includes('-h')) { console.log(usage); process.exit(0); }
 const noLocalRetry = args.includes('--no-local-retry');
+const priority = args.includes('--priority');
 const registry = suiteRegistry(root, RES_SUITE_TIMEOUTS);
 if (args.length === 1 && args[0] === '--list-suites') { console.log(registry.map(s => s.name).join('\n')); process.exit(0); }
 const noClaim = args.includes('--no-claim');
@@ -51,7 +51,7 @@ if (receiptAt >= 0 && (!receiptDir || receiptDir.startsWith('--'))) throw Error(
 if (reportAt >= 0 && (!report || report.startsWith('--'))) throw Error('--report needs a new JSON file');
 if (report && fs.existsSync(report)) throw Error('--report refuses to overwrite an existing file');
 if (onAt >= 0 && !['local', 'devbox'].includes(onArg)) throw Error('--on needs local or devbox');
-if (args.some((arg, index) => !['--list-failing', '--stop-on-failure', '--no-claim', '--no-local-retry', '--files', '--report', '--on', '--shards', '--parallel', '--changed', '--base', '--receipt-dir'].includes(arg) && ![filesAt, reportAt, onAt, shardsAt, parallelAt, baseAt, receiptAt].some(at => at >= 0 && index === at + 1))) throw Error(usage);
+if (args.some((arg, index) => !['--list-failing', '--stop-on-failure', '--no-claim', '--no-local-retry', '--files', '--report', '--on', '--shards', '--parallel', '--changed', '--base', '--receipt-dir', '--priority'].includes(arg) && ![filesAt, reportAt, onAt, shardsAt, parallelAt, baseAt, receiptAt].some(at => at >= 0 && index === at + 1))) throw Error(usage);
 if (report) fs.mkdirSync(path.dirname(path.resolve(report)), { recursive: true });
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'project-orchestrator-tests-'));
 const fixtureEnv = directory => {
@@ -104,7 +104,7 @@ if (changed) {
   const fork = git('merge-base', base, 'HEAD');
   const files = [...git('diff', '--name-only', '-z', fork, '--').split('\0'),
     ...git('ls-files', '--others', '--exclude-standard', '-z').split('\0')].filter(Boolean);
-  selected = selectChangedSuites(fs.realpathSync(root), suites.map(suite => suite.name), files);
+  selected = landingSuites(registry, files, root) ?? suites.map(suite => suite.name);
   console.log(`Changed-suite selection (${fork.slice(0, 12)}): ${selected.join(', ') || 'none'}`);
 }
 if (selected) {
@@ -159,19 +159,21 @@ const execute = (exe, argv, options) => new Promise(resolve => {
 });
 
 const suiteHostCounts = new Map();
-function devboxLayout(count, names) {
-  const livePlan = () => devboxSuitePlan(count, cores => {
-    const memory = suiteMemoryGiB(memoryHistory, 'devbox', names, cores);
+function devboxLayout(names) {
+  const count = names.length;
+  const cpu = suiteCpuProfile(memoryHistory, 'devbox', names);
+  const livePlan = () => devboxSuitePlan(count, (cores, parallel) => {
+    const memory = suiteMemoryGiB(memoryHistory, 'devbox', names, parallel);
     const key = `${cores}:${memory}`;
     if (!suiteHostCounts.has(key)) suiteHostCounts.set(key, openSuiteHosts(res, cores, memory));
     return suiteHostCounts.get(key);
-  });
+  }, cpu);
   if (!requestedShards && !requestedParallel) return livePlan();
   const planned = requestedParallel ? null : livePlan();
   const workers = requestedParallel ?? planned.shards * planned.parallel;
   const shards = Math.min(requestedShards ?? 1, count);
   return { shards, parallel: requestedParallel ?? Math.max(1, Math.floor(workers / shards)),
-    reason: requestedParallel ? 'explicit parallel width; runner rechecks live CPU/memory admission'
+    reason: requestedParallel ? `explicit parallel width; runner rechecks live CPU/memory admission; ${suiteCpuReason(cpu)}`
       : `explicit shard count; ${planned.reason}` };
 }
 
@@ -207,7 +209,7 @@ function readRemoteBatch(place, names, output, status) {
 
 async function runRemote(place, remoteSuites) {
   const names = remoteSuites.map(suite => suite.name);
-  let { shards, parallel, reason } = place === 'devbox' ? devboxLayout(names.length, names) : { shards: 1, parallel: 1 };
+  let { shards, parallel, reason } = place === 'devbox' ? devboxLayout(names) : { shards: 1, parallel: 1 };
   const splitRes = shards * parallel > 1 && names.includes(resName);
   const split = new Map();
   if (splitRes) split.set(resName, Object.keys(resParts));
@@ -215,7 +217,7 @@ async function runRemote(place, remoteSuites) {
   // Four bounded batches avoid the single 600-second serial fixture watchdog.
   if (names.includes(queueName)) split.set(queueName, Object.keys(queueParts));
   const units = names.flatMap(name => split.get(name) ?? [name]);
-  if (place === 'devbox') ({ shards, parallel, reason } = devboxLayout(units.length, names));
+  if (place === 'devbox') ({ shards, parallel, reason } = devboxLayout(units));
   // There is no shared queue across devboxes. In fail-fast mode dispatch only
   // at most one suite per worker in each wave, then check all receipts
   // before dispatching again. A single slot can refill its own queue directly.
@@ -243,11 +245,13 @@ async function runRemote(place, remoteSuites) {
     const parts = partNames.map(name => results.get(name));
     const verdict = parts.find(isFailure) ?? parts.find(part => !part.pass) ?? parts[0];
     results.set(name, { ...verdict, file: name,
+      peakRssBytes: Math.max(...parts.map(part => part.peakRssBytes ?? 0)),
+      cpuCores: Math.max(...parts.map(part => part.cpuCores ?? 0)),
       durationSec: parts.reduce((sum, part) => sum + part.durationSec, 0), parts });
   }
   const fallback = remoteSuites.filter(({ name }) => missing.has(name) || (split.has(name) && !results.has(name)));
   const finished = names.filter(name => results.has(name)).map(name => results.get(name));
-  saveSuiteMemory(memoryHistory, place, finished);
+  saveSuiteUsage(memoryHistory, place, results.values());
   for (const result of finished.filter(result => !isFailure(result) || strictRemote))
     printResult(result, place, undefined, false);
   return { finished, fallback };
@@ -260,23 +264,12 @@ async function runMini2(names, out, command) {
   const timeout = Number(process.env.SUITE_MINI2_ADMISSION_TIMEOUT_MS ?? 30 * 60_000);
   if (!Number.isFinite(timeout) || timeout < 0 || timeout > 60 * 60_000) throw Error('invalid Mini2 admission timeout');
   const deadline = performance.now() + timeout;
-  const busy = async () => {
-    const probe = await execute(res, ['status', 'mini2', '--json'], { cwd: root, signal, timeout: 2000, maxBuffer: 1024 * 1024 });
-    if (probe.status !== 0) return false;
-    // Status is advisory: only the runner's atomic idle-only claim can admit work.
-    try {
-      const state = JSON.parse(probe.stdout);
-      return mini2Contention.has(state?.reason) || ['held', 'pending', 'queued'].some(field => state?.[field] > 0);
-    } catch { return false; }
-  };
   const unavailable = (reason, run = {}) => ({ ...run, infrastructure: reason });
   const bin = process.env.SUITE_MINI2_RUN_BIN || path.join(coordinator, 'scripts/mini2-run.mjs');
   let source, attempts = 0, linkFailures = 0, waiting = false, reason, attemptOut = out;
   for (;;) {
     signal.throwIfAborted();
-    if (await busy()) reason = 'resource-busy';
-    else {
-      signal.throwIfAborted();
+    {
       source ??= await mini2SuiteSource(root, remoteHead, path.join(tmp, 'mini2-source'));
       attemptOut = ++attempts === 1 ? out : `${out}-attempt-${attempts}`;
       const by = `suite-mini2-${process.pid}-${Date.now()}-${attempts}`;
@@ -284,7 +277,8 @@ async function runMini2(names, out, command) {
       const run = await broker.run(process.execPath, [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--by', by,
         '--repo', source.repo, '--ref', source.ref, '--allowlist', source.allowlist, '--out', attemptOut,
         '--profile', 'light', '--need', 'cmake-native', '--cores', '1', '--mem-gib', suiteMemoryGiB(memoryHistory, 'mini2', names), '--disk-gib', '2',
-        '--timeout', '120', '--claim-timeout', '0', '--idle-only', '--watch-pid', String(process.pid), '--', command],
+        '--timeout', '120', '--claim-timeout', String(Math.max(0, deadline - performance.now()) / 60_000),
+        ...(priority ? ['--priority'] : []), '--watch-pid', String(process.pid), '--', command],
         { cwd: root, timeout: 3 * 60 * 60 * 1000, maxBuffer: 32 * 2 ** 20 }, { place: 'mini2', out: attemptOut, by });
       signal.throwIfAborted();
       const refusal = run.stderr?.match(/mini2 admission closed: ([a-z0-9-]+)/)?.[1];
@@ -317,12 +311,13 @@ async function runRemoteGroups(place, groups, parallel, out, reason) {
     let transportArgs;
     if (place === 'devbox') {
       const bin = process.env.SUITE_DEVBOX_RUN_BIN || path.join(coordinator, 'scripts/devbox-run.mjs');
-      const cores = Math.min(parallel, Math.max(...groups.map(group => group.length)));
-      console.log(`Devbox fixture plan: ${shards} slot(s), up to ${cores} worker(s) per slot; width=${Math.min(names.length, shards * cores)}; ${reason}`);
+      const workers = Math.min(parallel, Math.max(...groups.map(group => group.length)));
+      const cores = suiteCpuProfile(memoryHistory, place, names).cores(workers);
+      console.log(`Devbox fixture plan: ${shards} slot(s), up to ${workers} worker(s) per slot; width=${Math.min(names.length, shards * workers)}; reserve=${cores} core(s) per slot; ${reason}`);
       transportArgs = [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--repo', root, '--ref', remoteHead,
         '--pool', 'devbox-cn', '--need', 'node', '--shards', String(shards), '--cores', String(cores),
-        '--mem-gib', suiteMemoryGiB(memoryHistory, place, names, cores), '--disk-gib', '2', '--out', out,
-        '--timeout', '120', '--queue-timeout', process.env.SUITE_DEVBOX_QUEUE_TIMEOUT_MIN ?? '30', '--watch-pid', String(process.pid), '--', command];
+        '--mem-gib', suiteMemoryGiB(memoryHistory, place, names, workers), '--disk-gib', '2', '--out', out,
+        '--timeout', '120', '--queue-timeout', process.env.SUITE_DEVBOX_QUEUE_TIMEOUT_MIN ?? '30', ...(priority ? ['--priority'] : []), '--watch-pid', String(process.pid), '--', command];
       console.log(`${place} fixture evidence: ${out}`);
       run = await broker.run(process.execPath, transportArgs,
         { cwd: root, timeout: 3 * 60 * 60 * 1000, maxBuffer: 32 * 2 ** 20 }, { place, out });
@@ -471,9 +466,9 @@ async function runAll() {
     fs.writeFileSync(log, output, { mode: 0o600 });
     redactLogFile(log, { force: true });
     const usage = [...(r.stdout ?? '').matchAll(/^SUITE_USAGE_JSON=(.+)$/gm)].at(-1);
-    let peakRssBytes;
-    try { peakRssBytes = JSON.parse(usage?.[1]).peakRssBytes; } catch { /* Failed setup has no measurement. */ }
-    return { file: suite.name, peakRssBytes, pass: r.status === 0 && !r.error, exit: r.status, error: r.error?.code ?? null,
+    let peakRssBytes, cpuCores;
+    try { ({ peakRssBytes, cpuCores } = JSON.parse(usage?.[1])); } catch { /* Failed setup has no measurement. */ }
+    return { file: suite.name, peakRssBytes, cpuCores, pass: r.status === 0 && !r.error, exit: r.status, error: r.error?.code ?? null,
       durationSec: (performance.now() - started) / 1000, log };
   };
   const parallelism = process.env.SUITE_REMOTE_CHILD && ['devbox','mini2'].includes(location)
@@ -502,11 +497,11 @@ async function runAll() {
     if (report) fs.writeFileSync(report, JSON.stringify({ platform: process.platform, node: process.version, revision: receiptRevision, results }, null, 2) + '\n', { mode: 0o600 });
   };
   let failed = results.filter(isFailure).length;
-  saveSuiteMemory(memoryHistory, location, results.filter(row => row.place === location));
+  saveSuiteUsage(memoryHistory, location, results.filter(row => row.place === location));
   writeResults();
   const record = result => {
     result.place = location;
-    saveSuiteMemory(memoryHistory, location, [result]);
+    saveSuiteUsage(memoryHistory, location, [result]);
     results.push(result);
     if (isFailure(result)) failed++;
     writeResults();

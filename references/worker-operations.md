@@ -106,7 +106,15 @@ notice ID for its exact lane, a worker failure receipt from the controller, or a
 scoped repair code from a launch error. An approved board card may explicitly
 list selectors (for example `routeExclusions: ["exclude-lane:trae:gpt-6.2-sol"]`
 on the card), or the recorded approved choice can name the flags and values.
-None of these refs replace any personal-quota or launch approval.
+Browser routes also accept `capability:browser-host-proof` for account/lane
+selectors whose runtime cannot prove the requested `--browser-host`, or
+`capability:browser-runtime` for account/lane selectors with a current negative
+runtime observation. They do not cover a ready runtime in an unbound task, an
+unknown runtime, or a broad `--exclude-model`. For a terminal environment
+block in a routed browser turn, use the controller's `capability:<uuid>`
+receipt as printed: it covers only the exact lane, project, task, owner and
+browser category for up to 60 minutes. Do not broaden it into an account-wide
+exclusion. None of these refs replace any personal-quota or launch approval.
 
 Missing, unrecognized or older-than-60-minute refs trigger a fresh provider and
 queue check. If a restored lane would actually be selected and has a confirmed

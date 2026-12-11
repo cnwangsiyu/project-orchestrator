@@ -374,15 +374,15 @@ with patch.object(pathlib.Path,'resolve',resolve):
   assert.equal(hash(remoteScripts['inputs-ready']), '177b0879df75553c261f896d019574b2aa52289945e55402890b7bbca7a45272', 'input preparation shares archive verification and guarded path-map publication');
   assert.equal(hash(remoteScripts.seed), 'ede91105682880df3e735876db2dcb39b16fc369fb2fe894d39f219297f200cd', 'seed reports progress from receive start and verifies bytes before atomic publication');
   assert.equal(hash(remoteScripts['upload-probe']), '5e1ac7cf0d4c313e44b0f93516aae35b34189035242a45fd97e4163ad8b5f95a', 'upload probe measures receive/write/sync and cleans its owned UUID scratch directory');
-  assert.equal(hash(remoteScripts.units), '4b47f9baa802ffcce878a2da07ff64160c2b8b4ea38323f5bcc5effa648274f2', 'serial unit entry incorporates the shared worker CPU-sharing module');
+  assert.equal(hash(remoteScripts.units), 'e1f1489dfac303f265a4c3a8219976426d4a82a07ad0c7842c95dcea22d39a27', 'serial unit entry incorporates the shared worker resource-readback module');
   assert.equal(hash(remoteScripts.probe), '266f43d35379eb247cf9c12b961594fd7a9b69818ebcbb6d664a8b37f9c878a6', 'hardware probe measures the registered root and reports OS/architecture for placement');
   assert.equal(hash(remoteScripts['input-exists']), 'b75a5826d9cce657b80642fcfe268406c6dcc9ba0a16e8049f4b98df2086f046', 'input creation diagnostic uses validated paths and stat-only existence checks');
   assert.equal(hash(remoteScripts.inspect), '171a3a72fd8f2620d6b00450cac2ddbbd1e871d1569126531401273c7a08d937', 'inspect wire snapshot includes workspace ownership and recursive slot hygiene');
   assert.equal(hash(remoteScripts.checkout), '72fb5ec6fc93aa6fa5461d443b771b27638aa1ff0d2ce06f50ae39fe143babd3', 'checkout wire snapshot includes workspace ownership and recursive slot hygiene');
   assert.equal(hash(remoteScripts.submodule), '6e429f7f9f3ccd75488950fdce9e0db7c58da2905f50695a284d49ae80742f8a', 'submodule wire snapshot includes workspace ownership and recursive slot hygiene');
-  assert.equal(hash(remoteScripts.run), 'ad85e97912e355eeff1cc0166a37c4f322f883af95edd44299112340736eed17', 'run wire snapshot includes shared memory supervision and the leased VAK install check');
-  assert.equal(hash(remoteScripts.cleanup), '3136aefe64ad220eff3bae5b7fc07eb9c5080247c812efbc3679041ec9c06ac4', 'cleanup wire snapshot includes guarded read-only owned-tree TMPDIR removal');
-  assert.equal(hash(remoteScripts.reconnect), 'f295dcd2e9b544f8880451391c4eb59e36748e9be32410c200ea986482b09a73', 'reconnect wire snapshot includes guarded read-only owned-tree TMPDIR recovery');
+  assert.equal(hash(remoteScripts.run), '5fd73972129782ff864b381bfe54803a0203d909f410388c3b63ce7c32496887', 'run wire snapshot includes fractional scope weight and resource readback');
+  assert.equal(hash(remoteScripts.cleanup), '8ed4801237e3b7ac66149ced5fc2164c3a6ce5586a82877daec2b97f90e98b55', 'cleanup emits optional resource readback on stderr after guarded TMPDIR removal');
+  assert.equal(hash(remoteScripts.reconnect), '2e6ca4dd47e3526482bdfabbab1c612b726fa9998e3df0d0abc28c210c92dd1a', 'reconnect emits optional resource readback on stderr after guarded TMPDIR recovery');
   for (const [operation, source] of Object.entries(remoteScripts)) assert.equal(treeScript(operation, source, '', {}), source, 'legacy script unchanged: ' + operation);
   const scripts = fileURLToPath(new URL('../', import.meta.url));
   for (const operation of ['inspect', 'checkout', 'run', 'input-map', 'inputs-ready', 'dead-slot']) {

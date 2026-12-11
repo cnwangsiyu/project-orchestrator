@@ -13,6 +13,7 @@ import { actionOptions, bundlePattern, evidencePath, grant, idPattern, inspectPr
 import { beginAndroidQuarantine, openAndroidQuarantine, requireNoQuarantine } from './dora-android-quarantine.mjs';
 
 import { doraObserveGeneration, doraObserveOptions, doraObserveRecord } from '../lib/device-observe-dora.mjs';
+import { doraAutoRenew } from './dora-official.mjs';
 
 const handlePattern = /^[a-f0-9]{32}$/;
 const serialPattern = /^[A-Za-z0-9-]{4,80}$/;
@@ -25,7 +26,7 @@ const clean = value => String(value).trim();
 const writeJson = (file, data) => writeNew(file, JSON.stringify(data, null, 2) + '\n');
 const boundedModel = model => typeof model === 'string' && model.length >= 2 && model.length <= 40 && doraModelPattern.test(model);
 
-const leaseOptions = ['model', 'sdk', 'os', 'task-dir', 'minutes', 'approved-card', 'bundle', 'sha256'];
+const leaseOptions = ['model', 'sdk', 'os', 'task-dir', 'minutes', 'auto-renew-max-minutes', 'approved-card', 'bundle', 'sha256'];
 const allowedOptions = {
   'dora-lease': leaseOptions,
   'dora-reconcile': ['prior', 'receipt', 'task-dir'],
@@ -142,7 +143,7 @@ function transmit(socket, message) { socket.end(JSON.stringify(message) + '\n');
 
 // A single owner process holds the host lock and private ADB for the entire
 // generation. The socket exposes only typed, app-scoped verbs, never ADB.
-export async function serveProjectLease({ socketFile, context, ops, execute, authorizeRenew, assertRunning, publish, finalized }) {
+export async function serveProjectLease({ socketFile, context, ops, execute, authorizeRenew, assertRunning, publish, finalized, autoRenew }) {
   let close, busy = false, closing = false, interrupted, server;
   const complete = new Promise((resolve, reject) => { close = error => error ? reject(error) : resolve(); });
   const halt = error => {
@@ -175,6 +176,8 @@ export async function serveProjectLease({ socketFile, context, ops, execute, aut
       } else if (verb === 'dora-renew') {
         need(Object.keys(opts).length === 1, 'invalid Dora renewal options');
         const seconds = minutes(opts.minutes, 1);
+        if (autoRenew) need(ops.deadline() + seconds * 1000 + 15_000 <= autoRenew.deadline,
+          'Dora renewal would exceed the requested total cap');
         await authorizeRenew();
         ops.assertBudget();
         await ops.renew(seconds);
@@ -210,10 +213,20 @@ export async function serveProjectLease({ socketFile, context, ops, execute, aut
     server.once('error', reject);
     server.listen(socketFile, resolve);
   });
-  const monitor = setInterval(() => {
+  const monitor = setInterval(async () => {
     try { assertRunning(); }
     catch (error) { interrupted = error; if (!busy) halt(error); }
-    if (!busy && ops.remaining() <= ops.reserve()) halt(interrupted);
+    if (closing || busy) return;
+    if (ops.remaining() <= ops.reserve()) { halt(interrupted); return; }
+    const seconds = autoRenew && doraAutoRenew(autoRenew.deadline, autoRenew.seconds, ops.deadline(), ops.reserve());
+    if (!seconds) return;
+    busy = true;
+    try {
+      await authorizeRenew();
+      await ops.renew(seconds);
+      assertRunning();
+    } catch (error) { halt(error); }
+    finally { busy = false; }
   }, 250);
   try {
     fs.chmodSync(socketFile, 0o600);
@@ -354,6 +367,10 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
     return requestProjectLease(socketPath(generation), { context, options: { verb, generation, ...opts } });
   }
   const seconds = minutes(opts.minutes ?? '30', 1);
+  const totalSeconds = opts['auto-renew-max-minutes'] ? minutes(opts['auto-renew-max-minutes'], 1) : null;
+  need(totalSeconds === null || !operate && seconds >= 600 && totalSeconds > seconds && totalSeconds <= profile.maxLeaseSec,
+    'Dora auto-renew requires a controller lease of at least 10 minutes and a larger total cap within the profile limit');
+  const autoRenew = totalSeconds === null ? null : { seconds, deadline: Date.now() + totalSeconds * 1000 };
   const bundle = opts.bundle, sha256 = opts.sha256, cardId = opts['approved-card'];
   need(!bundle || bundlePattern.test(bundle), 'invalid Dora package');
   need(!sha256 || shaPattern.test(sha256), 'invalid Dora artifact SHA-256');
@@ -391,7 +408,7 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
         if (operate) return operate(execute, leaseEvidence(owner, ops));
         return serveProjectLease({ socketFile, context: owner, ops, execute, assertRunning, finalized,
           publish: row => emit({ status: 'LEASED', receipt: receiptPath, ...row }),
-           authorizeRenew: () => requireProjectRenewal(checkCard, fixture) });
+          authorizeRenew: () => requireProjectRenewal(checkCard, fixture), autoRenew });
       } };
       let result = { status: 'UNVERIFIED', failure: 'Dora lifecycle did not return verified cleanup' };
       try {

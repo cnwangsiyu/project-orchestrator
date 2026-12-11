@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { acquireLock, readRegularFile, replaceRegularFile } from './shared-file.mjs';
 import { processIdentity, processIdentityActive, sameProcessIdentity } from './process-identity.mjs';
+import { landingFailure } from './landing-notices.mjs';
 import { suiteCancellation } from './suite-lifecycle.mjs';
 
 const read = file => JSON.parse(readRegularFile(file));
@@ -14,7 +15,7 @@ export const landingChainFile = (shared, request) => path.join(shared, 'kit-land
 // The launcher follows a durable owner, without an IPC/parent lifetime link.
 // A terminal state is never implicitly retried; a dead owner is retained for
 // inspection because it may already have published or left transport cleanup.
-export async function followLandingChain(file, request, script, { cancel = false, retry = false, signal } = {}) {
+export async function followLandingChain(file, request, script, { cancel = false, retry = false, signal, notices = [] } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const release = acquireLock(file, { ownerPid: true });
   if (!release) throw Error(`landing launch lock busy: ${file}`);
@@ -23,6 +24,7 @@ export async function followLandingChain(file, request, script, { cancel = false
     if (fs.existsSync(file)) {
       const previous = read(file);
       if (JSON.stringify(previous.request) !== JSON.stringify(request)) throw Error('landing chain request does not match');
+      if (previous.status === 'orphaned') throw Error(previous.error);
       if (['done', 'failed'].includes(previous.status)) {
         if (retry && !cancel) {
           const archive = file.slice(0, -5) + `.attempt-${randomUUID()}`;
@@ -35,10 +37,15 @@ export async function followLandingChain(file, request, script, { cancel = false
     }
     if (!fs.existsSync(file)) {
       if (cancel) throw Error('no landing chain to cancel');
-      replaceRegularFile(file, JSON.stringify({ version: 1, status: 'starting', request, retry, createdAt: Date.now() }) + '\n', { exclusive: true });
+      const attempt = randomUUID();
+      replaceRegularFile(file, JSON.stringify({ version: 1, attempt, status: 'starting', request, notices, retry, createdAt: Date.now() }) + '\n', { exclusive: true });
       const log = file.slice(0, -5) + '.log';
       const fd = fs.openSync(log, 'ax', 0o600);
       try {
+        const watch = spawn(process.execPath, [script, '--chain-watch', file, attempt],
+          { cwd: request.tree, detached: true, stdio: ['ignore', fd, fd], env: process.env });
+        await new Promise((resolve, reject) => { watch.once('spawn', resolve); watch.once('error', reject); });
+        watch.unref();
         const child = spawn(process.execPath, [script, '--chain-owner', file],
           { cwd: request.tree, detached: true, stdio: ['ignore', fd, fd], env: process.env });
         await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
@@ -82,7 +89,7 @@ export async function followLandingChain(file, request, script, { cancel = false
     const state = read(file);
     printLog();
     if (state.status === 'done') return state.revision;
-    if (state.status === 'failed') throw Object.assign(Error(state.error), { exitCode: state.exitCode });
+    if (state.status === 'failed' || state.status === 'orphaned') throw Object.assign(Error(state.error), { exitCode: state.exitCode });
     if (state.status === 'running' && !processIdentityActive(state.owner)) {
       // The owner can publish its terminal receipt after our read and exit
       // before the identity probe finishes. Confirm against the latest receipt.
@@ -113,7 +120,31 @@ export async function ownLandingChain(file, execute) {
   } catch (error) {
     const failure = signal.aborted ? signal.reason : error;
     replaceRegularFile(file, JSON.stringify({ ...state, status: 'failed', error: failure.message,
-      revision: error.published ?? null, exitCode: failure.exitCode ?? 1, finishedAt: Date.now() }) + '\n');
+      revision: error.published ?? null, noticed: Boolean(error.noticed), exitCode: failure.exitCode ?? 1, finishedAt: Date.now() }) + '\n');
     throw failure;
   } finally { dispose(); }
+}
+
+// A separate watcher survives both an interrupted follower and a hard-killed
+// owner. An orphan is not an automatic retry: main or leases may have changed.
+export async function watchLandingChain(file, attempt, { pause = 500 } = {}) {
+  for (;;) {
+    const state = read(file);
+    if (state.attempt !== attempt || state.status === 'done' || state.status === 'orphaned') return;
+    if (state.status === 'failed') {
+      if (!state.noticed && state.notices?.length) landingFailure(state.request.shared, state.notices,
+        { receipt: file, published: state.revision });
+      return;
+    }
+    const gone = state.status === 'running' && !processIdentityActive(state.owner);
+    const neverStarted = state.status === 'starting' && Date.now() - state.createdAt > 30_000;
+    const latest = gone || neverStarted ? read(file) : null;
+    if (latest?.attempt === attempt && latest.status === state.status) {
+      const error = `landing owner exited without a terminal receipt; inspect ${file}; do not relaunch over unfinished work`;
+      const noticed = !state.notices?.length || landingFailure(state.request.shared, state.notices, { receipt: file, killed: true });
+      replaceRegularFile(file, JSON.stringify({ ...state, status: 'orphaned', error, noticed, finishedAt: Date.now() }) + '\n');
+      return;
+    }
+    await sleep(pause);
+  }
 }

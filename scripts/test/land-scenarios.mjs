@@ -65,6 +65,7 @@ function fixture(name, behavior = '', location = 'task.txt', content, extraFiles
     return g(cwd, 'rev-parse', 'HEAD');
   };
   write(live, 'task.txt', initial);
+  write(live, 'scripts/landing-cli.json', JSON.stringify(Object.fromEntries(['scripts/good.mjs','scripts/crash.mjs','scripts/exit.mjs','scripts/res/res'].map(file => [file, ['--help']]))));
   write(live, 'scripts/lib/kit-releases.mjs', '// fixture deployment protocol\n');
   write(live, 'scripts/codex-worker.mjs', '// fixture provider dispatcher\n');
   write(live, 'references/global-rules.md', '# Legacy digest\n' + 'legacy '.repeat(70) + '\n');
@@ -319,6 +320,16 @@ console.log('usage: good');
   assert.equal(flakeRows[0].status, 'FLAKE'); assert.equal(flakeRows[0].originalFailure.pass, false);
   assert.equal(JSON.parse(fs.readFileSync(flakeRows[0].isolationReceipt)).results[0].pass, true);
   assert.equal(fs.readdirSync(path.join(flake.shared, 'kit-landings/receipts')).length, 0, 'flakes never supply reusable passing receipts');
+  assert.equal(fs.readdirSync(path.join(flake.shared, 'kit-landings/flakes')).length, 1);
+  const flakeBoard = JSON.parse(fs.readFileSync(path.join(flake.shared, 'projects/orchestrator/board.json')));
+  assert.ok(flakeBoard.tasks.some(row => row.id === 'landing-flake-pipeline-invariants.mjs' && row.state === 'queued'));
+  g(path.join(flake.dir, 'bare.git'), 'update-ref', 'refs/heads/main', flake.previous, flake.sha);
+  // Clear the fixture's first-run marker while keeping the baseline proof.
+  fs.unlinkSync(path.join(flake.dir, 'gate-log'));
+  const again = await flake.invoke({ 'no-switch': true });
+  assert.equal(again.error, undefined, again.lines);
+  assert.match(again.lines, /BASELINE REUSED pipeline-invariants.mjs/);
+  assert.equal(log(flake.dir, 'gate-log'), 'gate\ngate\n');
   const stoppedFlake = fixture('R-flake-stop', 'flake-stop');
   const continuedFlake = await stoppedFlake.invoke({ suites: 'pipeline-invariants.mjs,other-scenarios.mjs' });
   assert.equal(continuedFlake.error, undefined, continuedFlake.lines);
@@ -371,15 +382,18 @@ console.log('usage: good');
     const failing = fixture(keepGoing ? 'R-keep-going' : 'R-parallel-fail-fast', 'pre-existing');
     const bad = await failing.invoke({ suites: parallelSuites.join(','), 'keep-going': keepGoing });
     assert.match(bad.lines, /GATE FAIL/);
-    const [candidate, baseline, ...more] = log(failing.dir, 'gate-args').trim().split('\n').map(JSON.parse);
-    assert.equal(more.length, 0);
-    for (const args of [candidate, baseline]) {
-      assert.equal(args[args.indexOf('--files') + 1], parallelSuites.join(','));
-      assert.equal(args[args.indexOf('--shards') + 1], '2');
-      assert.equal(args[args.indexOf('--parallel') + 1], '2');
+    const [candidate, ...baselines] = log(failing.dir, 'gate-args').trim().split('\n').map(JSON.parse);
+    const suites = args => args[args.indexOf('--files') + 1];
+    assert.equal(suites(candidate), parallelSuites.join(','));
+    assert.equal(candidate[candidate.indexOf('--shards') + 1], '2');
+    assert.equal(candidate[candidate.indexOf('--parallel') + 1], '2');
+    assert.deepEqual(baselines.map(suites), parallelSuites);
+    for (const args of baselines) {
+      assert.equal(args[args.indexOf('--shards') + 1], '1');
+      assert.equal(args[args.indexOf('--parallel') + 1], '1');
+      assert.ok(!args.includes('--stop-on-failure'));
     }
     assert.equal(candidate.includes('--stop-on-failure'), !keepGoing);
-    assert.ok(!baseline.includes('--stop-on-failure'), 'compare every observed failure on the clean base');
     assert.equal(failing.remoteHead(), failing.previous);
   }
   for (const accepted of [undefined,'pipeline-invariants.mjs','mini2-scenarios.mjs']) {
@@ -450,6 +464,13 @@ console.log('usage: good');
   assert.equal(g(broken.live, 'rev-parse', 'HEAD'), broken.previous);
   assert.equal(log(broken.dir, 'board-log'), '');
 
+  const helper = fixture('R-smoke-helper', '', 'scripts/res/internal-helper.py', 'raise RuntimeError("not a CLI")\n');
+  const helperDone = await helper.invoke({ 'no-switch': true });
+  assert.equal(helperDone.error, undefined, helperDone.lines);
+  assert.match(helperDone.lines, /SMOKE_PRECHECK SKIP no changed entries/);
+  const failureBoard = JSON.parse(fs.readFileSync(path.join(broken.shared, 'projects/orchestrator/board.json')));
+  assert.ok(failureBoard.tasks.some(row => row.id === 'R-smoke-precheck-landing-failed' && row.state === 'blocked'));
+
   const brokenReadbacks = fixture('R-smoke-readbacks', '', 'scripts/res/res', String.raw`#!/bin/sh
 if [ "$1" = --help ]; then exit 0; fi
 printf 'usage: fixture readback %s\n' "$1"
@@ -462,6 +483,9 @@ exit 1
   assert.match(rollback.lines, /ROLLBACK OK live unchanged.*candidate never exposed/);
   assert.match(rollback.lines, /ORIGIN_MAIN PUBLISHED/);
   assert.equal(brokenReadbacks.remoteHead(), brokenReadbacks.sha);
+  const rollbackLedger = log(brokenReadbacks.shared, 'rules-owner-ledger.md');
+  assert.ok(rollbackLedger.includes(`published ${brokenReadbacks.sha} (orchestrator/R-smoke-readbacks) from ${brokenReadbacks.sha}.`));
+  assert.doesNotMatch(rollbackLedger, /live smoke passed/);
   assert.equal(g(brokenReadbacks.live, 'rev-parse', 'HEAD'), brokenReadbacks.previous);
   assert.equal(JSON.parse(fs.readFileSync(landingHoldFile(brokenReadbacks.shared, brokenReadbacks.live))).revision, brokenReadbacks.sha);
   assert.equal(log(brokenReadbacks.dir, 'board-log'), '');

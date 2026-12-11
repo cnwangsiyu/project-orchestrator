@@ -117,7 +117,7 @@ try {
     f.bdc.openUrl = async () => { assert(!running); opens++; running = true; checks.push('open'); };
     const opts = { bundle, url: 'fixturescheme://studio/create?sticker_id=123', 'cold-start': 'true',
       'alert-proof': path.join(dir, 'cold-prompt.json') };
-    await assert.rejects(f.actions['open-url'](opts), /recent verified termination/);
+    await assert.rejects(f.actions['open-url'](opts), /not verified absent/);
     await f.actions.terminate({ bundle });
     running = true;
     await assert.rejects(f.actions['open-url'](opts), /not verified absent/);
@@ -309,13 +309,48 @@ try {
     let afterTap = false;
     f.bdc.alert = async () => afterTap ? modal : { text: '', buttons: [] };
     f.bdc.tap = async () => { afterTap = true; };
+    const originalForeground = f.bdc.foreground;
+    f.bdc.foreground = async (...args) => !afterTap && originalForeground(...args);
     f.bdc.acceptAlert = async () => assert.fail('capture-only tap must not accept alerts');
     const step = await f.actions.tap({ bundle, 'alert-proof': path.join(dir, 'tap-proof.json') });
     assert(step.tapped && afterTap);
-    assert.equal(JSON.parse(fs.readFileSync(step.prompt.proof)).title, modal.text);
+    assert.equal(step.prompt, undefined);
     const pre = await f.actions.tap({ bundle, 'alert-proof': path.join(dir, 'pre-tap-proof.json') });
     assert.equal(pre.tapped, false);
+    assert.equal(JSON.parse(fs.readFileSync(pre.prompt.proof)).title, modal.text);
     assert(fs.existsSync(pre.prompt.screenshot.path));
+    await f.clean();
+  }
+  {
+    const f = fixture();
+    await f.actions.install(appOpts);
+    await f.actions.launch({ bundle });
+    const phases = [];
+    const checkApp = f.bdc.app;
+    f.bdc.app = async (...args) => { phases.push('app'); return checkApp(...args); };
+    f.bdc.alert = async () => assert.fail('healthy tap must not poll alerts');
+    f.bdc.foreground = async () => { phases.push('foreground'); return true; };
+    f.bdc.tap = async () => phases.push('tap');
+    const opts = { bundle, x: '12', y: '34' };
+    assert((await f.actions.tap(opts)).tapped);
+    assert((await f.actions.tap(opts)).tapped);
+    assert.deepEqual(phases, ['app', 'foreground', 'tap', 'foreground', 'tap']);
+    await f.clean();
+  }
+  {
+    const f = fixture();
+    const stage = f.bdc.stage;
+    f.bdc.stage = async (...args) => ({ ...await stage(...args), urlSchemes: ['fixturescheme'] });
+    await f.actions.install(appOpts);
+    let calls = 0;
+    f.bdc.processExists = async () => false;
+    f.bdc.openUrl = async () => { calls++; };
+    f.bdc.foreground = async () => calls > 0;
+    const result = await f.actions['open-url']({ bundle, url: 'fixturescheme://studio/create?sticker_id=123',
+      'cold-start': 'true', 'alert-proof': path.join(dir, 'fresh-cold.json') });
+    assert.equal(calls, 1);
+    assert.deepEqual(result.coldStart, { bundle, freshInstall: true, processAbsent: true,
+      dispatchAcknowledged: true, finalForeground: true });
     await f.clean();
   }
   {

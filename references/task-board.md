@@ -236,3 +236,7 @@ A task ready over 10 minutes with a nonstale capacity block at most five minutes
 receive an earlier reminder, within the two-per-hour bound. Unknown capacity or a task
 without a declared pool cannot support the free-capacity claim. Executors still perform
 claim admission. Device and user blockers remain on their own path.
+
+Use `board.mjs set TASK --project PROJECT --landing-priority` for a kit peer request
+that others are waiting on. The lander reads `landingPriority` at submission. Clear
+it with `--normal-landing`. See [landing priority](landing.md#worker-preflight-and-priority-requests).

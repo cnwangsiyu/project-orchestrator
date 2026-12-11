@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { parseUiSelector } from '../board/card-approval.mjs';
 import { readDoraGrant, writeNew } from './dora-lease-common.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
-import { androidCommandRejected, androidProcessIds, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
+import { androidCommandRejected, androidLauncherComponent, androidProcessIds, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
 import { ownedUrlScheme } from './device-url.mjs';
 import { command, DoraError, need } from './dora-common.mjs';
 
@@ -22,11 +22,11 @@ export const actionOptions = {
   'open-url': ['bundle', 'name', 'approved-card', 'url', 'receipt'],
   keyevent: ['bundle', 'name', 'approved-card', 'key'],
   'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir'],
-  tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', 'x', 'y'],
-  text: ['bundle', 'name', 'approved-card', 'value', 'element-id', 'task-dir'],
-  swipe: ['bundle', 'name', 'approved-card', 'from-x', 'from-y', 'to-x', 'to-y', 'duration-ms'],
+  tap: ['bundle', 'name', 'approved-card', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', 'x', 'y', 'transport'],
+  text: ['bundle', 'name', 'approved-card', 'value', 'element-id', 'task-dir', 'transport'],
+  swipe: ['bundle', 'name', 'approved-card', 'from-x', 'from-y', 'to-x', 'to-y', 'duration-ms', 'transport'],
   alert: ['bundle', 'name', 'approved-card', 'button'],
-  screenshot: ['bundle', 'name', 'approved-card', 'out'],
+  screenshot: ['bundle', 'name', 'approved-card', 'out', 'transport'],
   logs: ['bundle', 'name', 'approved-card', 'out', 'tag'],
   dumpsys: ['bundle', 'name', 'approved-card', 'out', 'service'],
 };
@@ -123,7 +123,7 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     const window = await probe('uiautomator-foreground-before', () => ops.foreground(bundle, true, sameWindow));
     const data = await readHierarchy(() => probe('uiautomator-dump', () => ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], 18_000)), retry);
     const parsed = spawnSync('python3', ['-I', '-B', parser, bundle, mode, JSON.stringify(selection)],
-      { input: data, timeout: 4000, maxBuffer: 4 * 1024 * 1024 });
+      { input: data, timeout: 15_000, maxBuffer: 32 * 1024 * 1024 });
     if (parsed.status !== 0) {
       const outcome = parsed.error?.code === 'ETIMEDOUT' ? 'TIMEOUT' : hierarchyFailure(data);
       failProbe('Dora UIAutomator hierarchy could not be verified', {
@@ -158,9 +158,10 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     need(/^[1-9]\d*$/.test(p), 'Dora app PID is unverified');
     return p;
   };
-  const shot = async (bundle, out, window) => {
+  const shot = async (bundle, out, window, native = false) => {
     window = await ops.foreground(bundle, true, window);
-    const png = await probe('screencap', () => ops.device(['exec-out', 'screencap', '-p'], 15_000, { operation: true }));
+    const png = native ? await probe('dora-native-screen', () => ops.nativeScreen())
+      : await probe('screencap', () => ops.device(['exec-out', 'screencap', '-p'], 15_000, { operation: true }));
     await ops.foreground(bundle, true, window);
     const capture = capturePng(png);
     await ops.checkpoint();
@@ -176,6 +177,10 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     let name = opts.name;
     need(Object.hasOwn(actionOptions, action) && Object.entries(opts).every(([k, value]) => actionOptions[action].includes(k)
       && typeof value === 'string' && value.length > 0 && value.length <= 4096 && !/[\r\n\t\0]/.test(value)), 'invalid or forbidden Dora action options');
+    need(opts.transport === undefined || opts.transport === 'native', 'unsupported Dora Android transport');
+    const native = opts.transport === 'native';
+    const dispatch = native ? (args, before) => probe(`dora-native-${args[0]}`, () => ops.nativeInput(args, before)) : input;
+    const delivery = native ? { transport: 'native', deliveryStatus: 'sent', inputAcknowledged: false } : {};
     need(bundlePattern.test(bundle ?? '') && (!name || name.length <= 240), 'Dora requires a valid app package');
     if (opts['task-dir']) need(fs.realpathSync(opts['task-dir']) === dir, 'Dora evidence directory does not match the lease task');
     const out = opts.out ? evidencePath(dir, opts.out) : undefined;
@@ -235,7 +240,7 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     // evidence write also has a fresh provider-generation check.
     const retry = { available: true }; // At most one extra hierarchy read per action.
     ops.assertBudget(['tap', 'text'].includes(action) ? 155_000 + splitWindowsTransportMs - windowTransportMs
-      : action === 'ui-dump' ? 90_000 : 65_000);
+      : action === 'ui-dump' ? 90_000 : action === 'logs' ? 170_000 : 65_000);
     const app = await ops.verify(bundle);
     name ??= app.name;
     need(app.name === name, 'Dora app name differs from the install claim');
@@ -250,15 +255,26 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
         : ['-a', 'android.intent.action.VIEW', '-d', opts.url, '-p', bundle];
       const fixture = action === 'launch' && isFixture(profile, bundle, app.sha256, cardId);
       const resolved = fixture ? null : await shell(['cmd', 'package', 'resolve-activity', '--brief', '--query-flags', '65536', '--user', '0', ...intent]);
-      const component = fixture ? `${bundle}/${profile.fixture.activity}`
+      let component = fixture ? `${bundle}/${profile.fixture.activity}`
         : !androidCommandRejected(resolved) && androidResolvedComponent(resolved.stdout.toString(), bundle);
+      if (!component && !fixture && action === 'launch') {
+        const listed = await shell(['cmd', 'package', 'query-activities', '--brief', '--user', '0', ...intent]);
+        component = !androidCommandRejected(listed) && androidLauncherComponent(listed.stdout.toString(), bundle);
+      }
       need(component && activityPattern.test(component.split('/')[1]), 'Dora could not resolve a unique approved app activity');
       await ops.prepareScreen();
       const since = await ops.shell('date', '+%s.%N');
       need(clockPattern.test(since), 'Dora Android log window clock is unverified');
       const started = await shell(['am', 'start', '-W', '--user', '0', ...(fixture ? [] : intent), '-n', component], 20_000, true);
       need(!androidCommandRejected(started) && /^Status:\s+ok\s*$/m.test(started.stdout.toString()), 'Dora app launch was not confirmed');
-      const alerts = await androidAlerts(ops, bundle, name, retry);
+      // The post-launch prompt sweep is best-effort: an unparseable hierarchy must not
+      // hide the launch result. Foreground and PID readbacks below still prove the app.
+      let alerts;
+      try { alerts = await androidAlerts(ops, bundle, name, retry); }
+      catch (error) {
+        if (!/UI observation could not be parsed/.test(error?.message ?? '')) throw error;
+        alerts = 'UNVERIFIED';
+      }
       const window = await ops.foreground(bundle, true);
       const process = await pid(bundle);
       runs.set(bundle, { since, pid: process });
@@ -286,9 +302,9 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
       }
       const duration = opts['duration-ms'] ?? '300';
       need(/^\d{1,4}$/.test(duration) && Number(duration) > 0 && Number(duration) <= 5000, 'invalid swipe duration');
-      await input([action, ...coordinates, ...(action === 'swipe' ? [duration] : [])]);
+      await dispatch([action, ...coordinates, ...(action === 'swipe' ? [duration] : [])]);
       await ops.foreground(bundle, true);
-      result = { [action === 'tap' ? 'tapped' : 'swiped']: true, foreground: true };
+      result = { ...(!native && { [action === 'tap' ? 'tapped' : 'swiped']: true }), ...delivery, foreground: true };
     } else if (action === 'tap' || action === 'text') {
       const fixtureProbe = action === 'tap' && isFixture(profile, bundle, app.sha256, cardId) && selector === 'text:Dora Trial Fixture';
       const mode = action === 'text' ? 'ui-field' : fixtureProbe ? 'ui-fixture-tap' : 'ui-tap';
@@ -309,24 +325,25 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
         if (field && current.scope.textField) need(current.scope.textField === field, 'Dora text field changed before input');
       };
       if (action === 'tap') {
-        await input(['tap', ...point], beforeDispatch);
+        await dispatch(['tap', ...point], beforeDispatch);
         try {
-          const capture = await probe('post-tap-screenshot', () => shot(bundle, evidencePath(dir, path.join(dir, `dora-tap-${randomUUID()}.png`))));
-          result = { tapped: true, foreground: true, bounds: first.target.bounds, capture };
+          const capture = await probe('post-tap-screenshot', () => shot(bundle,
+            evidencePath(dir, path.join(dir, `dora-tap-${randomUUID()}.png`)), first.window, native));
+          result = { ...(!native && { tapped: true }), ...delivery, foreground: true, bounds: first.target.bounds, capture };
         } catch (error) {
-          if (error instanceof DoraError) error.doraEvidence = { ...error.doraEvidence, tapDispatch: 'INPUT_CONFIRMED' };
+          if (error instanceof DoraError) error.doraEvidence = { ...error.doraEvidence, tapDispatch: native ? 'SENT' : 'INPUT_CONFIRMED' };
           throw error;
         }
       } else {
-        await input(['text', opts.value.replaceAll(' ', '%s')], beforeDispatch);
+        await dispatch(['text', native ? opts.value : opts.value.replaceAll(' ', '%s')], beforeDispatch);
         const after = await readView(bundle, mode, selection, first.window, retry);
         const [l, t, r, b] = first.target.bounds, [l2, t2, r2, b2] = after.target?.bounds ?? [];
         need(after.target && equal(after.target.node, first.target.node) && l === l2 && t === t2 && b === b2 && r2 <= r && r2 > l2,
           'Dora editable field could not be reverified after input');
-        result = { textSent: true, foreground: true, submitted: false, bounds: first.target.bounds, afterBounds: after.target.bounds };
+        result = { textSent: true, ...delivery, foreground: true, submitted: false, bounds: first.target.bounds, afterBounds: after.target.bounds };
       }
     } else if (action === 'screenshot') {
-      result = { ...await shot(bundle, out), foreground: true };
+      result = { ...await shot(bundle, out, undefined, native), ...(native && { transport: 'native' }), foreground: true };
     } else if (action === 'keyevent') {
       const before = await ops.foreground(bundle, true);
       if (opts.key === 'POWER') ops.markPower(await ops.screenState());
@@ -349,7 +366,8 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
       const run = runs.get(bundle), process = await pid(bundle);
       need(run?.pid === process, 'Dora logs require a launch in this lease and an unchanged app PID');
       const output = await ops.device(['logcat', '-d', `--pid=${process}`, '-T', run.since, '-v', 'threadtime',
-        ...(opts.tag ? [`${opts.tag}:V`, '*:S'] : ['*:V'])], 15_000, { operation: true });
+        // Busy apps (TikTok) log MBs per minute and the private ADB stream is ~0.2 MiB/s.
+        ...(opts.tag ? [`${opts.tag}:V`, '*:S'] : ['*:V'])], 120_000, { operation: true });
       need(await pid(bundle) === process, 'Dora app PID changed during log capture');
       const lines = output.toString().split(/\r?\n/).filter(line => /^\d\d-\d\d\s+\d\d:\d\d:\d\d\.\d+\s+(\d+)\s+\d+\s+[VDIWEFA]\s/.exec(line)?.[1] === process);
       await ops.checkpoint();
