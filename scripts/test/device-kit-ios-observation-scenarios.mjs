@@ -57,15 +57,31 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
   try {
     for (const id of ['iphone8', 'iphone11']) {
       lease(id); register(id);
-      const registry = JSON.parse(fs.readFileSync(registryPath));
-      registry.devices[id][runner] = { project: 'shared', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
-      fs.writeFileSync(registryPath, JSON.stringify(registry));
       update({ wdaLegacy: id === 'iphone8', wdaTap: true, wdaObservation: true, wdaBundle: runner, wdaRunnerPid: 201,
         wdaCreated: true, iosPID: 200, legacyPID: 200, dvtScreenshotDelayMs: 1200, interactionXml: tree, ...home });
       const coldStart = calls().length;
       const cold = timed(() => pass('screenshot', id, '--out', path.join(dir, id + '-dvt.png')));
       assert.equal(cold.source, 'dvt');
       assert.equal(calls().slice(coldStart).filter(row => row.tool === 'pymobiledevice3' && row.args.includes('screenshot')).length, 1);
+      if (id === 'iphone11') {
+        const nearBlack = path.join(dir, 'home-indicator-only.png');
+        // T505: 828×1792, 2,948 lit pixels in a 296×10 box at (266,1766).
+        update({ dvtScreenshotDelayMs: 0, dvtPixels: { width: 828, height: 1792, lit: 2948, bright: 255, x: 266, y: 1766, span: 296 } });
+        const rejected = JSON.parse(blocked('CAPTURE_BLACK', 'screenshot', id, '--out', nearBlack).stdout);
+        assert.equal(rejected.details.source, 'dvt');
+        assert.equal(rejected.details.darkPixelsPercent.toFixed(5), '99.80132');
+        assert.ok(!fs.existsSync(nearBlack));
+        for (const [lit, bright] of [[100, 8], [1, 9]]) {
+          update({ dvtPixels: { width: 10, height: 10, dark: 8, lit, bright } });
+          blocked('CAPTURE_BLACK', 'screenshot', id, '--out', nearBlack);
+        }
+        update({ dvtPixels: { width: 10, height: 10, dark: 8, lit: 2, bright: 9 } });
+        assert.equal(pass('screenshot', id, '--out', path.join(dir, 'dark-but-visible.png')).image, 'visible');
+        update({ dvtPixels: undefined });
+      }
+      const registry = JSON.parse(fs.readFileSync(registryPath));
+      registry.devices[id][runner] = { project: 'shared', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
+      fs.writeFileSync(registryPath, JSON.stringify(registry));
       const warmStart = calls().length;
       const warm = timed(() => pass('screenshot', id, ...wda, '--out', path.join(dir, id + '-wda.png')));
       assert.equal(warm.source, 'bound-wda');
@@ -114,6 +130,33 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
     const beforeCold = calls().length;
     blocked('WDA_UNAVAILABLE', 'wda-status', id, '--reuse-only');
     assert.ok(!calls().slice(beforeCold).some(({ args }) => args.includes('xcuitest')));
+    update(home);
+    const managedStart = calls().length;
+    const managed = pass('screenshot', id, '--out', path.join(dir, 'cold-wda.png'));
+    assert.equal(managed.source, 'wda');
+    assert.equal(managed.image, 'visible');
+    assert.equal(read().wdaRunnerPid, 0, 'managed runner is cleaned up');
+    const trace = calls().slice(managedStart);
+    assert.ok(trace.some(({ args }) => args.includes('xcuitest')));
+    assert.ok(trace.some(({ tool, args }) => tool === 'wda' && args[1] === '/screenshot'));
+    assert.ok(!trace.some(({ tool, args }) => tool === 'pymobiledevice3' && args.includes('screenshot')));
+
+    update({ wdaRunnerPid: 201, wdaBlack: true, dvtScreenshotDelayMs: 0 });
+    const fallbackStart = calls().length;
+    const fallback = pass('screenshot', id, '--out', path.join(dir, 'fallback.png'));
+    assert.equal(fallback.source, 'dvt');
+    assert.deepEqual(fallback.wdaFallback, { status: 'CAPTURE_BLACK' });
+    const captures = calls().slice(fallbackStart).filter(({ args }) => args.includes('/screenshot') || args.includes('screenshot'));
+    assert.deepEqual(captures.map(({ tool }) => tool), ['wda', 'pymobiledevice3']);
+    update({ dvtBlack: true });
+    const bothBlack = JSON.parse(blocked('CAPTURE_BLACK', 'screenshot', id, '--out', bad).stdout);
+    assert.equal(bothBlack.details.source, 'dvt');
+    assert.equal(bothBlack.details.wdaFallback.status, 'CAPTURE_BLACK');
+    assert.ok(!fs.existsSync(bad));
+    update({ wdaBlack: false, dvtBlack: false, wdaMissing: true });
+    assert.equal(pass('screenshot', id, '--out', path.join(dir, 'missing-runner.png')).wdaFallback.status, 'RUNNER_MISSING');
+    blocked('RUNNER_MISSING', 'screenshot', id, '--wda-bundle', runner, '--out', bad);
+    update({ wdaMissing: false, wdaCreated: false, wdaRunnerPid: 0, wdaForeground: bundle, wdaForegroundPid: 200 });
     const coldDump = timed(() => pass('ui-dump', id, ...app, '--task-dir', taskDir, '--out', path.join(taskDir, 'cold-ui.json')));
     assert.equal(coldDump.source, 'wda');
     assert.equal(read().wdaRunnerPid, 0);
@@ -121,7 +164,7 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
     update({ wdaRunnerPid: 201 });
     const refuse = (kind, state) => {
       update({ ...home, wdaStatusBuild: undefined, wdaMissing: false, wdaLocked: false, wdaWrongSession: false,
-        wdaStaleSession: false, wdaBadImage: false, ...state });
+        wdaStaleSession: false, wdaBadImage: false, wdaBlack: false, ...state });
       const offset = calls().length;
       blocked(kind, 'screenshot', id, ...wda, '--out', bad);
       assert.ok(!fs.existsSync(bad));
@@ -134,6 +177,11 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
     refuse('FOREGROUND_MISMATCH', { wdaForeground: bundle });
     refuse('FOREGROUND_MISMATCH', { wdaLocked: true });
     refuse('UNVERIFIED_CAPTURE', { wdaBadImage: true });
+    refuse('CAPTURE_BLACK', { wdaBlack: true });
+    update({ wdaBlack: false, wdaForeground: bundle });
+    const mismatchStart = calls().length;
+    blocked('FOREGROUND_MISMATCH', 'screenshot', id, '--out', bad);
+    assert.ok(!calls().slice(mismatchStart).some(({ tool, args }) => tool === 'pymobiledevice3' && args.includes('screenshot')));
     update({ ...home, wdaForeground: undefined, wdaSwitchAt: 2, wdaBadImage: false });
     const switchStart = calls().length;
     blocked('FOREGROUND_MISMATCH', 'screenshot', id, ...app, ...wda, '--out', bad);
@@ -147,7 +195,8 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
     cancelled.child.kill('SIGINT');
     assert.equal(JSON.parse((await cancelled.done).stdout).status, 'CANCELLED');
     assert.ok(!fs.existsSync(log));
-    assert.equal(pass('screenshot', id, '--out', path.join(dir, 'after-cancel.png')).source, 'dvt');
+    update({ ...home, wdaSwitchAt: undefined });
+    assert.equal(pass('screenshot', id, '--out', path.join(dir, 'after-cancel.png')).source, 'wda');
     blocked('USAGE', 'logs', id, ...app, '--seconds', '7201', '--out', log);
     lease(id, { until: '+1m' });
     blocked('USAGE', 'logs', id, ...app, '--seconds', '90', '--out', log);

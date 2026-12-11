@@ -532,12 +532,13 @@ function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
-function screenCapture(buffer) {
+function screenCapture(buffer, rejectNearBlack = false) {
   if (buffer.length < 33 || buffer.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a'
     || buffer.subarray(12, 16).toString() !== 'IHDR') fail('UNVERIFIED_CAPTURE', 'screenshot is not PNG');
   const image = { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20), image: UNKNOWN };
+  if (!image.width || !image.height) return image;
   // sips is available on macOS. Keep the exact captured PNG and use a
-  // private BMP conversion solely to distinguish all-black from visible.
+  // private BMP conversion solely to distinguish unusable black frames from visible ones.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'device-screen-'));
   try {
     const png = path.join(tmp, 'screen.png'), bmp = path.join(tmp, 'screen.bmp');
@@ -549,14 +550,20 @@ function screenCapture(buffer) {
     const offset = bytes.readUInt32LE(10), depth = bytes.readUInt16LE(28) / 8;
     const stride = Math.ceil(image.width * depth / 4) * 4;
     if (![3, 4].includes(depth) || offset + stride * image.height > bytes.length) return image;
-    image.image = 'black';
+    const pixels = image.width * image.height;
+    // A Home indicator alone is not evidence of an otherwise usable screen.
+    const minLitPixels = rejectNearBlack ? Math.ceil(pixels / 50) : 1;
+    let lit = 0;
     for (let row = 0; row < image.height; row++) {
       for (let col = 0; col < image.width; col++) {
         const at = offset + row * stride + col * depth;
-        if (bytes[at] || bytes[at + 1] || bytes[at + 2]) return { ...image, image: 'visible' };
+        const b = bytes[at], g = bytes[at + 1], r = bytes[at + 2];
+        // Approximate Rec. 709 luma on the 8-bit BMP channels.
+        const bright = rejectNearBlack ? 54 * r + 183 * g + 19 * b > 8 * 256 : b || g || r;
+        if (bright && ++lit >= minLitPixels) return { ...image, image: 'visible' };
       }
     }
-    return image;
+    return { ...image, image: 'black', ...(rejectNearBlack && { darkPixelsPercent: 100 * (pixels - lit) / pixels }) };
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
 
@@ -978,8 +985,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     const accountHost = isAccountHost(bundle, name);
     const interactive = ['wake', 'launch', 'open-url', 'tap', 'text', 'alert', 'screenshot'].includes(action);
-    const separatelyProtected = profile.protectedApps.includes(bundle) || /^com\.apple\./i.test(bundle)
-      || !interactive && action !== 'verify-developer' && matchesProtectedBundle(bundle);
+    // The registered kit diagnostic target permits lifecycle checks only, not Settings input or package operations.
+    const settingsLifecycle = id === 'iphone11' && bundle === 'com.apple.Preferences' && name === 'Settings'
+      && context.project === 'orchestrator' && ['launch', 'terminate'].includes(action)
+      && !opts.arg && !opts.env && !opts.out && !opts['approved-card'] && !opts['auto-alerts']
+      && registryRow(bundle)?.project === 'orchestrator';
+    const separatelyProtected = !settingsLifecycle && (profile.protectedApps.includes(bundle) || /^com\.apple\./i.test(bundle)
+      || !interactive && action !== 'verify-developer' && matchesProtectedBundle(bundle));
     const protectedApp = accountHost || separatelyProtected;
     const leaseUi = interactive && accountHost && !opts['approved-card'];
     const ownUi = ['tap', 'text', 'alert'].includes(action) && (!protectedApp || leaseUi)
@@ -1078,7 +1090,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       fail('OWNER_UNVERIFIED', 'UI input requires an owned test app registration, not a pending or card-scoped transfer');
     }
     const app = await device.installed(bundle, { fresh: !!launchOnly || packageOperation || !!stopTest || action === 'screenrecord', allowMissingVersion,
-      knownApks: registeredApks(bundle, replacement?.row ?? row), requireSigners: packageOperation });
+      includeSystemApp: settingsLifecycle, knownApks: registeredApks(bundle, replacement?.row ?? row), requireSigners: packageOperation });
     const removedBorrower = replacement?.reclaim?.removedBorrower && !app;
     const retryReclaim = replacement?.reclaimFor && reclaimArtifactObserved(app, bundle, replacement.reclaim);
     const pendingTest = pendingRestore || stopTest;
@@ -1104,6 +1116,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         { expectedUser: 0, installedUsers, foreground: UNKNOWN });
     }
     let actualVersion = app?.version ?? '-';
+    // This system-app registration records CFBundleShortVersionString only.
+    if (settingsLifecycle && /^file:\/\/\/Applications\/Preferences\.app\/?$/.test(app?.url ?? '')) {
+      actualVersion = actualVersion.split('/')[0];
+    }
     if (app?.incomplete) {
       if (row?.project !== context.project || row.name !== name || app.name !== name
         || !(row.version === actualVersion || row.version === 'unknown' && actualVersion === '-/-')) {
@@ -1195,11 +1211,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   function wdaHelper({ wda, source, toolLookup }, session, details = {}) {
     const alerts = fs.readFileSync(path.join(here, 'res/device-wda-alerts.py'), 'utf8');
-    return async (mode, request) => {
+    return async (mode, request, readBudgetMs) => {
       const extra = ['interaction', 'observe'].includes(mode) ? fs.readFileSync(path.join(here, 'res/device-interaction.py'), 'utf8') : '';
       const result = await invoke('python3', ['-B', '-c', extra + '\n' + alerts + '\n' + source,
         lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, toolLookup, ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode],
-      { timeout: mode === 'observe' ? 20_000 : mode === 'tap' && request.kind === 'text' ? 90_000 : 55_000, operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
+      { timeout: readBudgetMs ?? (mode === 'observe' ? 20_000 : mode === 'tap' && request.kind === 'text' ? 90_000 : 55_000), operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
+      if (readBudgetMs !== undefined && result.timedOut) return { status: 'FOREGROUND_SETTLE_TIMEOUT' };
       const unverified = mode === 'observe' ? ({ tree: 'UI_DUMP_UNAVAILABLE', status: 'WDA_UNAVAILABLE' }[request.op] ?? 'UNVERIFIED_CAPTURE')
         : mode === 'interaction' ? 'INTERACTION_UNVERIFIED' : mode === 'tap' ? 'TAP_UNVERIFIED' : 'ALERT_UNVERIFIED';
       if (result.code !== 0 || result.timedOut) {
@@ -1340,14 +1357,23 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return Buffer.from(view.png, 'base64');
   }
 
-  function iosAlerts(opts, app, pid, wda, verifyForeground = false) {
+  function iosForegroundEvidence(view) {
+    const readback = view.foregroundReadback;
+    if (!readback) return {};
+    const { alert, ...foreground } = readback;
+    return { foregroundReadback: { ...foreground, alert: { ...alert, ...(alert.buttons && { buttons: alert.buttons.map(masked) }) } },
+      elapsedSinceLaunchMs: view.elapsedSinceLaunchMs };
+  }
+
+  function iosAlerts(opts, app, pid, wda, launchReadback) {
     const handled = [], handledProofs = new Set();
     const dismiss = opts.dismiss === true;
     const cardId = opts['approved-card'];
     const out = opts.out && path.resolve(opts.out);
     const paths = out && Array.from({ length: alertLimit }, (_, index) => out + '.alert-' + (index + 1) + '.png');
     if (paths) paths.forEach(taskOutputAvailable);
-    const base = { bundle: app.bundle, name: app.name, pid, button: opts.button, dismiss, verifyForeground,
+    const base = { bundle: app.bundle, name: app.name, pid, button: opts.button, dismiss, verifyForeground: !!launchReadback,
+      ...(launchReadback && { launchedAtMs: launchReadback.launchedAtMs }),
       ...(opts['check-alerts-only'] && { checkOnly: true }) };
     const verifyOpenIn = async () => {
       try { return await device.hasUniqueIOSDisplayName(app.bundle, app.name); }
@@ -1362,24 +1388,47 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       alertText: masked(result.alertText ?? result.alertTitle ?? ''), buttons: (result.buttons ?? []).map(masked),
       ...(result.reason && { reason: result.reason }),
       handled,
+      ...iosForegroundEvidence(result),
     });
     return {
       handled,
       async drain(once = false) {
+        const refuseForeground = view => fail('FOREGROUND_MISMATCH', 'launched iOS app is not verified in the foreground', {
+          handled, ...iosForegroundEvidence(view),
+        });
+        const refuseReadback = (probe, phase) => fail('IOS_TAP_UNAVAILABLE', `could not verify the bound iOS ${phase} readback`,
+          { probeStatus: probe.status, ...(probe.lastReadback && { lastReadback: probe.lastReadback }), handled });
+        if (launchReadback) {
+          let mismatch;
+          const expired = () => {
+            if (mismatch) refuseForeground(mismatch);
+            refuseReadback({ status: 'FOREGROUND_SETTLE_TIMEOUT' }, 'foreground');
+          };
+          for (;;) {
+            const remaining = Math.ceil(launchReadback.deadline - performance.now());
+            if (remaining <= 0) expired();
+            const probe = await wda('alert', { ...base, foregroundOnly: true }, remaining);
+            if (probe.status === 'FOREGROUND_SETTLE_TIMEOUT') expired();
+            if (probe.status === 'FOREGROUND_READY') break;
+            if (probe.status !== 'FOREGROUND_MISMATCH') refuseReadback(probe, 'foreground');
+            mismatch = probe;
+            // Let a just-launched app settle without opening or handling any alert.
+            if (launchReadback.deadline - performance.now() <= 500 || probe.foregroundReadback?.locked !== false) refuseForeground(probe);
+            await delay(500);
+          }
+        }
         for (let unreadable = 0; ;) {
           const probe = await wda('alert', { ...base, screenshot: !!paths && handled.length < alertLimit,
             openInTargetVerified: false });
-          // A transient WDA read error (busy app UI, slow accessibility tree)
-          // gets one fresh probe before the launch is refused.
+          // A transient WDA read error gets one fresh probe before refusal.
           if (probe.status === 'IOS_TAP_UNAVAILABLE' && unreadable++ < 1) { await delay(1000); continue; }
-          if (probe.status === 'CLEAR') return;
-          if (probe.status === 'FOREGROUND_MISMATCH') fail('FOREGROUND_MISMATCH', 'launched iOS app is not verified in the foreground', { handled });
+          if (probe.status === 'CLEAR') return iosForegroundEvidence(probe);
+          if (probe.status === 'FOREGROUND_MISMATCH') refuseForeground(probe);
           if (opts['check-alerts-only'] && ['READY', 'ALERT_PRESENT'].includes(probe.status)) refuse(probe);
           if (probe.status === 'ALERT_PRESENT' || probe.status === 'READY'
             && (handled.length >= alertLimit || handledProofs.has(probe.proof))) refuse(probe);
           if (probe.status !== 'READY' || !provenancePattern.test(probe.proof) || !textLine(probe.button) || !textLine(probe.kind)) {
-            fail('IOS_TAP_UNAVAILABLE', 'could not verify the bound SpringBoard alert readback',
-              { probeStatus: probe.status, ...(probe.lastReadback && { lastReadback: probe.lastReadback }), handled });
+            refuseReadback(probe, 'alert');
           }
           if (probe.kind === 'open-in' && !await verifyOpenIn()) refuse({ ...probe, reason: 'open-in destination not verified by installed-app inventory' });
           const screenshot = paths?.[handled.length];
@@ -1403,6 +1452,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
               status = 'REFUSED';
               refuse(click);
             }
+            if (click.status === 'FOREGROUND_MISMATCH') refuseForeground(click);
             if (click.status !== 'HANDLED' || click.proof !== probe.proof) fail('ALERT_UNVERIFIED', 'alert click not verified; do not retry blindly');
             status = 'HANDLED';
             handledProofs.add(probe.proof);
@@ -1413,6 +1463,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           if (once) {
             const after = await wda('alert', base);
             if (after.status === 'CLEAR') return;
+            if (after.status === 'FOREGROUND_MISMATCH') refuseForeground(after);
             if (after.status === 'READY' || after.status === 'ALERT_PRESENT') refuse(after);
             fail('ALERT_UNVERIFIED', 'could not read back the alert after the click', { handled });
           }
@@ -1451,6 +1502,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           'UI_TARGET_CHANGED', 'TAP_UNVERIFIED'].includes(view.status)) fail('TAP_UNVERIFIED', 'invalid WDA tap result');
         fail(view.status, 'iOS tap stopped: ' + view.status, {
           ...(view.lastReadback && { lastReadback: view.lastReadback }),
+          ...iosForegroundEvidence(view),
           ...(view.status === 'UI_TARGET_UNRESOLVED' && { reasonCode: view.reasonCode, nextCommand: `res device tap ${id} --bundle ${app.bundle} --x X --y Y --by ${context.by} --project ${context.project} --task ${context.task}` }),
           ...(view.status === 'ALERT_PRESENT' && { alertKind: view.alertKind, alertTitle: masked(view.alertTitle), alertText: masked(view.alertText ?? view.alertTitle), buttons: view.buttons ?? [] }),
         });
@@ -1559,7 +1611,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   function requireVisibleIOSCapture(evidence, source) {
-    if (evidence.image === 'black') fail('CAPTURE_BLACK', 'iOS capture was all black; verify the display is awake and unlocked, then retry or use a bound WDA session',
+    if (evidence.image === 'black') fail('CAPTURE_BLACK', 'iOS capture was black or nearly black; verify the display is awake and unlocked before retrying',
       { ...evidence, source });
     if (evidence.image !== 'visible') fail('UNVERIFIED_CAPTURE', 'could not verify iOS capture pixels', { ...evidence, source });
   }
@@ -1568,10 +1620,50 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (out) outputAvailable(out);
     const result = await device.screenshot(operation, captureOptions);
     requireResult(result, 'screenshot');
-    const evidence = screenCapture(result.stdout);
+    const evidence = screenCapture(result.stdout, ios);
     if (visibleSource) requireVisibleIOSCapture(evidence, visibleSource);
     if (out) writeNew(out, result.stdout);
     return { ...evidence, ...(out && { out: path.resolve(out) }) };
+  }
+
+  async function iosScreenshot(opts, app, pid) {
+    const explicit = opts['wda-session'] !== undefined;
+    const requireWda = explicit || opts['wda-bundle'] !== undefined || opts['wda-name'] !== undefined;
+    const runners = !explicit && profile.wda ? registeredRunners().filter(row => row.bundle !== app?.bundle) : [];
+    let wdaFallback;
+    if (requireWda || runners.length) {
+      const source = explicit ? 'bound-wda' : 'wda';
+      let png, evidence;
+      try {
+        const backend = explicit ? await boundWda(opts, app?.bundle) : await iosWda(opts, app?.bundle, runners);
+        if (app) checkLaunchOnlyClaim(app);
+        png = await wdaShot(backend, app?.bundle ?? 'com.apple.springboard', pid);
+        evidence = screenCapture(png, ios);
+        requireVisibleIOSCapture(evidence, source);
+      } catch (error) {
+        // DVT is not foreground-bound. Do not use it to bypass a negative
+        // foreground or identity readback, or an explicitly bound session.
+        if (requireWda || !['RUNNER_MISSING', 'WDA_START_FAILED', 'WDA_UNAVAILABLE', 'WDA_SESSION_UNAVAILABLE',
+          'UNVERIFIED_CAPTURE', 'CAPTURE_BLACK'].includes(error.kind)
+          || error.details?.reasonCode === 'RUNNER_IDENTITY_MISMATCH'
+          || error.details?.reasonCode === 'RUNNER_CLEANUP_UNVERIFIED') throw error;
+        wdaFallback = { status: error.kind, ...(error.details?.reasonCode && { reasonCode: error.details.reasonCode }) };
+      }
+      if (!wdaFallback) {
+        checkLease();
+        if (app) checkLaunchOnlyClaim(app);
+        writeNew(opts.out, png);
+        return { ...evidence, out: path.resolve(opts.out), source };
+      }
+      await releaseIosWda();
+    }
+    try {
+      if (app) checkLaunchOnlyClaim(app);
+      return { ...await shot(opts.out, true, undefined, 'dvt'), source: 'dvt', ...(wdaFallback && { wdaFallback }) };
+    } catch (error) {
+      if (wdaFallback) error.details = { ...error.details, wdaFallback };
+      throw error;
+    }
   }
 
   async function androidPackageQuery(argv, label) {
@@ -1906,7 +1998,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   async function launchTest(opts, action) {
-    const readOnly = opts['check-alerts-only'];
+    const readOnly = opts['check-alerts-only'] || device.ios && opts.bundle === 'com.apple.Preferences' && !opts['no-auto-alerts'];
     if (readOnly && !device.ios) fail('USAGE', '--check-alerts-only applies only to iOS launch');
     const app = await owned(opts, action);
     await trustPreflight(app, action, opts);
@@ -1937,12 +2029,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     checkLease();
     const launched = await launch(opts, app);
     if (!wda) return { ...launched, alertsUnavailable };
-    if (launched.pids.length !== 1) fail('FOREGROUND_MISMATCH', 'expected one owned app PID');
-    let alerts = iosAlerts(opts, app, launched.pids[0], wda, true);
-    let alertRecovery;
+    const launchedAtMs = Date.parse(timestamp().executedAt);
+    // An intentional console attachment can outlast the foreground wait.
+    const elapsed = opts.out ? 0 : Math.max(0, Date.now() - launchedAtMs);
+    const launchReadback = { launchedAtMs, deadline: performance.now() + Math.max(0, 40_000 - elapsed) };
+    if (launched.pids.length !== 1) fail('LAUNCH_UNVERIFIED', 'expected one owned app PID', { pids: launched.pids });
+    const alertOpts = readOnly ? { ...opts, 'check-alerts-only': true } : opts;
+    let alerts = iosAlerts(alertOpts, app, launched.pids[0], wda, launchReadback);
+    let foregroundEvidence, alertRecovery;
     try {
-      await alerts.drain();
+      foregroundEvidence = await alerts.drain();
     } catch (error) {
+      error.details = { ...error.details, pids: launched.pids };
       const readback = error.details?.lastReadback;
       if (error.kind !== 'IOS_TAP_UNAVAILABLE' || alerts.handled.length || readback?.stage !== 'alert-readback'
         || !['ENDPOINT_TIMEOUT', 'ENDPOINT_UNREACHABLE', 'SESSION_STALE'].includes(readback.lastReadback?.reasonCode ?? readback.reasonCode)) throw error;
@@ -1950,15 +2048,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       alertRecovery = { lastReadback: readback };
       try {
         wda = await wda.rebind(opts, app.bundle);
-        alerts = iosAlerts(opts, app, launched.pids[0], wda, true);
-        await alerts.drain();
+        alerts = iosAlerts(alertOpts, app, launched.pids[0], wda, launchReadback);
+        foregroundEvidence = await alerts.drain();
       } catch (retryError) {
-        retryError.details = { ...retryError.details, alertRecovery };
+        retryError.details = { ...retryError.details, pids: launched.pids, alertRecovery };
         throw retryError;
       }
     }
-    return { ...launched, foreground: true, alerts: alerts.handled, ...(readOnly && { alertReadback: 'CLEAR' }),
-      ...(alertRecovery && { alertRecovery }) };
+    return { ...launched, foreground: true, ...foregroundEvidence, alerts: alerts.handled,
+      ...(readOnly && { alertReadback: 'CLEAR' }), ...(alertRecovery && { alertRecovery }) };
   }
 
   async function wake(opts, unlock, guardedApp) {
@@ -2511,21 +2609,17 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const approvedAndroid = !device.ios && (!!opts['approved-card'] || profile.accountBundleNames?.includes(opts.bundle));
       (approvedAndroid ? taskOutputAvailable : outputAvailable)(opts.out);
       const scoped = opts.bundle || opts.name || opts['approved-card'];
-      if (device.ios && opts['wda-session'] !== undefined) {
-        const app = scoped && await owned(opts, 'screenshot');
-        checkLaunchOnlyClaim(app || {});
-        const png = await wdaShot(await boundWda(opts, app?.bundle), app?.bundle ?? 'com.apple.springboard');
-        const evidence = screenCapture(png);
-        requireVisibleIOSCapture(evidence, 'bound-wda');
-        writeNew(opts.out, png);
-        return { ...evidence, out: path.resolve(opts.out), source: 'bound-wda' };
-      }
-      if (scoped) {
-        const app = await owned(opts, 'screenshot');
-        if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'launch the exact owned app before capture');
+      const app = scoped ? await owned(opts, 'screenshot') : undefined;
+      let pid;
+      if (app) {
+        if (!device.ios || opts['wda-session'] === undefined) {
+          const pids = await device.pids(opts.bundle, app);
+          if (!pids.length) fail('APP_NOT_RUNNING', 'launch the exact owned app before capture');
+          if (pids.length === 1) [pid] = pids;
+        }
         checkLaunchOnlyClaim(app);
       }
-      if (device.ios) return { ...await shot(opts.out, true, undefined, 'dvt'), source: 'dvt' };
+      if (device.ios) return iosScreenshot(opts, app, pid);
       const screenReadiness = await androidScreenReady(sharedRead);
       let screenBeforeScreenshot = screenReadiness.after;
       if (approvedAndroid) {
@@ -3668,7 +3762,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (['screenshot', 'ui-dump'].includes(action)) {
         const hasWdaFlag = wdaOptions.some(name => opts[name] !== undefined);
         if (hasWdaFlag && !device.ios) fail('USAGE', 'WDA flags apply only to iOS');
-        if (hasWdaFlag && !namePattern.test(opts['wda-session'] ?? '')) fail('USAGE', 'WDA capture requires a valid --wda-session');
+        if ((opts['wda-session'] !== undefined || action === 'ui-dump' && hasWdaFlag)
+          && !namePattern.test(opts['wda-session'] ?? '')) fail('USAGE', 'WDA capture requires a valid --wda-session');
       }
       if (!device.ios && ['tap', 'text', 'keyevent'].includes(action)) {
         const unsupported = wdaOptions.find(name => opts[name] !== undefined);

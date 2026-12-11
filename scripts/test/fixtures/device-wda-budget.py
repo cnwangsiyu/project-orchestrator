@@ -81,4 +81,49 @@ assert not requests and 12 <= elapsed < 13
 
 result, probes, requests, elapsed = scenario(bootstrap=True)
 assert result['status'] == 'PASS' and not requests
-print('offline WDA acquisition and calibration budgets passed')
+# Multiple XCTest-active apps are only disambiguated for launch, and only
+# by the automatic selector corroborated against the launched bundle and PID.
+target = {'bundleId': 'com.example.test', 'pid': 200}
+foreign = {'bundleId': 'com.apple.Preferences', 'pid': 444}
+request = dict(bundle=target['bundleId'], pid=target['pid'], name='Test', verifyForeground=True)
+
+
+def clear_launch(apps, active, *, default='auto', locked=False):
+    client = wda.SystemAlert(None, 0, 'fixture', 414, 896)
+    values = {'/appium/settings': dict(defaultActiveApplication=default, autoClickAlertSelector='', defaultAlertAction=''),
+              '/alert/text': wda.no_alert, '/wda/apps/list': apps, '/wda/locked': locked, '/wda/activeAppInfo': active}
+
+    def call(route, **kwargs):
+        if isinstance(values[route], Exception):
+            raise values[route]
+        return values[route]
+
+    client.call = Mock(side_effect=call)
+    try:
+        result = client.sample_alert(request)
+    except wda.TapRefused as error:
+        result = error.result
+    return result, [call.args[0] for call in client.call.call_args_list]
+
+
+result, routes = clear_launch([foreign, target], target)
+assert result['status'] == 'CLEAR' and result['foregroundReadback']['activeAppInfo'] == target
+assert result['foregroundReadback']['source'] == 'wda-active-app-info'
+result, routes = clear_launch([foreign, target], foreign)
+assert result['status'] == 'FOREGROUND_MISMATCH' and result['foregroundReadback']['frontmost']['bundle'] == foreign['bundleId']
+for apps, active, options, selector_called in [
+    ([foreign, target], {**target, 'pid': 888}, {}, True),
+    ([foreign, target], {'bundleId': target['bundleId']}, {}, True),
+    ([foreign, target], wda.ReadbackError('unsupported', 'WDA_HTTP_404'), {}, True),
+    ([foreign, target], target, {'default': target['bundleId']}, False),
+    ([foreign, target], target, {'locked': True}, False),
+    ([foreign, {**target, 'pid': 888}], target, {}, False),
+    ([foreign, target, {**target, 'pid': 888}], target, {}, False),
+    ([{**foreign, 'pid': target['pid']}, target], target, {}, False),
+    ([foreign, target, None], target, {}, False),
+]:
+    result, routes = clear_launch(apps, active, **options)
+    assert result['status'] == 'FOREGROUND_MISMATCH', result
+    assert ('/wda/activeAppInfo' in routes) == selector_called, routes
+
+print('offline WDA acquisition, calibration and launch evidence passed')

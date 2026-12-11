@@ -64,9 +64,15 @@ module.exports = ({ port, bundle, s }) => {
       guard++;
       const foreground = state.wdaForeground ?? (guard >= (s.wdaSwitchAt ?? Infinity) ? 'com.apple.springboard' : bundle);
       value = [{ bundleId: foreground, pid: s.wdaForegroundPid ?? s.iosPID }];
+      if (state.wdaSpringboardSamples > 0) {
+        update({ wdaSpringboardSamples: state.wdaSpringboardSamples - 1 });
+        value = [springboard];
+      }
       if (scene && !scene.appOwned) value = scene.activeApps ?? [springboard, ...value];
       if (s.wdaAmbiguousForeground) value.push({ bundleId: 'com.example.overlay', pid: 999 });
-    } else if (route === '/wda/locked') value = s.wdaLocked ?? false;
+      if (s.wdaBackgroundApps) value.unshift(...s.wdaBackgroundApps);
+    } else if (route === '/wda/activeAppInfo' && s.wdaActiveAppInfo !== undefined) value = s.wdaActiveAppInfo;
+    else if (route === '/wda/locked') value = s.wdaLocked ?? false;
     else if (route === '/alert/text') {
       if (scene) value = [scene.title, message].filter(Boolean).join('\n');
       else if (s.wdaAlert && guard >= (s.wdaAlertAt ?? 1)) value = s.wdaAlert;
@@ -94,7 +100,7 @@ module.exports = ({ port, bundle, s }) => {
         '</XCUIElementTypeAlert></XCUIElementTypeApplication></AppiumAUT>';
     } else if (route === '/screenshot' && scene) value = 'iVBORw0KGgo=';
     else if (route === '/screenshot' && (s.wdaObservation || state.interactionXml)) value = s.wdaBadImage ? 'not png' :
-      Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001080200000000000000', 'hex').toString('base64');
+      Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001080200000000000000' + (s.wdaBlack ? '00' : 'ff'), 'hex').toString('base64');
     else if (route === '/screenshot') value = 'iVBORw0KGgo=';
     else if (route === '/elements' && request.method === 'POST' && body.using === 'xpath' && scene) {
       require('node:assert/strict').match(body.value, /^\/\/XCUIElementTypeApplication\[@name='SpringBoard'\]\/\/XCUIElementTypeAlert/);
