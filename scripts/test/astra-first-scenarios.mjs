@@ -33,7 +33,7 @@ const measured = raw => {
 };
 const cli = (args, s = base) => {
   fs.writeFileSync(env.ROUTE_SNAPSHOT_FILE, JSON.stringify(measured(s)));
-  return JSON.parse(execFileSync(process.execPath, [route, ...fixtureExclusions(reviewArgs(args),tmp,now), '--dry', '--json'], { env, encoding: 'utf8', maxBuffer: 16 << 20 }));
+  return JSON.parse(execFileSync(process.execPath, [route, ...fixtureExclusions(reviewArgs(args, tmp),tmp,now), '--dry', '--json'], { env, encoding: 'utf8', maxBuffer: 16 << 20 }));
 };
 const hard = ['implement-hard', '--impact', 'service'];
 let checks = 0;

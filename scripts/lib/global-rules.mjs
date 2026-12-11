@@ -10,7 +10,7 @@ import { modelFamily } from './worker-model.mjs';
 import { assertExclusiveNewThread } from './personal-launch-admission.mjs';
 import { withLock } from './shared-file.mjs';
 import { featureReviewPasses, REVIEW_CATEGORIES, reviewLaunchHistory, reviewRoundProblem } from './review-policy-data.mjs';
-import { readReviewReport, reviewBriefHash, reviewLaunchProblem } from './review-contract.mjs';
+import { readReviewReport, reviewBriefHash, reviewLaunchProblem, reviewTaskDirProblem } from './review-contract.mjs';
 import { acceptedSource, checkReviewGrowth } from './review-growth.mjs';
 
 export const SKILL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -112,6 +112,8 @@ export const auditLaunch = ({ name, project, account, model, effort, vendor = 'c
     const dir = decision?.launchContract?.taskDir ?? taskDir;
     const worktree = decision?.launchContract?.cwd ?? cwd;
     const brief = !blocked && dir ? readBriefContract(dir).text : undefined;
+    const dirProblem = !blocked && reviewTaskDirProblem(scope.category, { cwd: worktree, taskDir: dir, brief });
+    if (dirProblem) throw contractError(dirProblem.code, dirProblem.text);
     const report = !blocked && dir ? readReviewReport(dir, role === 'second' ? 'report-second.md' : 'report.md') : '';
     const append = () => {
       let growth, baseline, samePass;

@@ -153,14 +153,14 @@ try {
     PERSONAL_FALLBACK_FILE: fallback, ROUTE_NOW: String(now), ROUTE_LOG: '0', QUOTA_LOG: '0', TRAE_PROBE: '0',
     ROUTE_LOG_FILE: path.join(tmp, 'routes.jsonl'), ORCHESTRATOR_OWNER: '' };
   const script = new URL('../route.mjs', import.meta.url).pathname;
-  const run = args => JSON.parse(execFileSync(process.execPath, [script, ...reviewArgs(args), '--json'], { env, encoding: 'utf8', timeout: 15000 }));
+  const run = args => JSON.parse(execFileSync(process.execPath, [script, ...reviewArgs(args, tmp), '--json'], { env, encoding: 'utf8', timeout: 15000 }));
   const args = ['review', '--review-class', 'B', '--review-reason', 'x', '--author', 'codex'];
   checkClaude(run(args));
   assert.equal(run(['review', '--author', 'codex']).pick.model, FLASH);
   assert.notEqual(run(['review', '--review-class', 'B', '--review-reason', 'x', '--author', 'claude']).pick.vendor, 'claude');
   const missingReason = spawnSync(process.execPath, [script, 'review', '--review-class', 'B', '--author', 'claude'], { env, encoding: 'utf8' });
   assert.equal(missingReason.status, 2); assert.match(missingReason.stderr, /review-reason/);
-  const approved = JSON.parse(routeFixture(script, reviewArgs(['review', '--author', 'codex', '--exclude-model', FLASH, '--json']),
+  const approved = JSON.parse(routeFixture(script, reviewArgs(['review', '--author', 'codex', '--exclude-model', FLASH, '--json'], tmp),
     { env, dir: tmp, approve: true, timeout: 15000 }));
   assert.equal(approved.pick.launcher, run(args).pick.launcher);
   assert.match(approved.pick.command, /launch-claude-worker\.mjs/);

@@ -2,6 +2,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { readRegularFile } from './shared-file.mjs';
 import { REVIEW_CATEGORIES, reviewEligibility, reviewScope } from './review-policy-data.mjs';
+import { shellQuote } from './pipeline/presentation.mjs';
 
 const lineText = line => line.trim().replace(/^(?:#{1,6}\s+|[-*]\s+)/, '').replaceAll('**', '').replaceAll('`', '');
 const lines = text => (text ?? '').split(/\r?\n/).map(lineText);
@@ -32,10 +33,18 @@ export const readReviewReport = (taskDir, name = 'report.md') => {
   catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
 };
 
+export function reviewTaskDirProblem(category, { cwd, taskDir, brief } = {}) {
+  if (!REVIEW_CATEGORIES.includes(category) || cwd && taskDir && typeof brief === 'string') return null;
+  const command = ['node', 'scripts/route.mjs', category, '--cwd', cwd || '<worktree>',
+    '--task-dir', taskDir || '<task-directory>'].map(shellQuote).join(' ');
+  return { code: 'REVIEW_TASK_DIR_REQUIRED', text: `Review routing requires --cwd and --task-dir, with brief.md in the task directory. Re-route with: ${command} [original review options]` };
+}
+
 export function reviewLaunchProblem(t, brief, report = '', { priorPasses = 0 } = {}) {
   const category = REVIEW_CATEGORIES.includes(t.category);
   if (!category && !(reviewBrief(brief) || parseReviewVerdict(report).declared)) return null;
   if (!category) return { code: 'REVIEW_CATEGORY_REQUIRED', text: 'Brief or report identifies independent review work; route it as review, review-high or second-opinion.' };
+  if (typeof brief !== 'string') return reviewTaskDirProblem(t.category, { cwd: t.cwd, taskDir: t.taskDir, brief });
   const eligibility = reviewEligibility(t);
   if (eligibility) return eligibility;
   const statedScope = reviewField(brief, 'Review scope');

@@ -319,7 +319,7 @@ async function runRemoteGroups(place, groups, parallel, out, reason, mini2Mode) 
       transportArgs = [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--repo', root, '--ref', remoteHead,
         '--pool', 'devbox-cn', '--need', 'node', '--shards', String(shards), '--cores', String(cores),
         '--mem-gib', suiteMemoryGiB(memoryHistory, place, names, workers), '--disk-gib', '2', '--out', out,
-        '--timeout', '120', '--queue-timeout', process.env.SUITE_DEVBOX_QUEUE_TIMEOUT_MIN ?? '30', ...(priority ? ['--priority'] : []), '--watch-pid', String(process.pid), '--', command];
+        '--timeout', '120', '--queue-timeout', process.env.SUITE_DEVBOX_QUEUE_TIMEOUT_MIN ?? '30', ...(priority ? ['--priority', 'high', '--for', 'release:project-orchestrator'] : []), '--watch-pid', String(process.pid), '--', command];
       console.log(`${place} fixture evidence: ${out}`);
       run = await broker.run(process.execPath, transportArgs,
         { cwd: root, timeout: 3 * 60 * 60 * 1000, maxBuffer: 32 * 2 ** 20 }, { place, out });

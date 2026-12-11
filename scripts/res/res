@@ -1023,7 +1023,7 @@ res take <id> --by <session> --project <slug> --for "<purpose>" [--task <id>] [-
 res wait <id> --by <session> --project <slug> --for "<purpose>" --timeout <minutes> [--disk-gib <GiB>] [--disk-gib-file <JSON>] [--placement-file <JSON>] [--maintenance] [take options]
                                       retry held resources; heavy-* waits also enforce the gate
                                       --pid names the long-lived holder (default: caller PID)
-res wait-pool <prefix> --by <session> --project <slug> --for "<purpose>" --timeout <minutes> [--need <cap,cap>] [--prefer-host <ip>] [--prefer-slot <id>] [--exclude-slot <id,...>] [--exclude-host <ip,...>] [--exclude-reason <text>] [--hard-exclude-slot <id,...>] [--hard-exclude-host <ip,...>] [--disk-gib <GiB>] [--disk-gib-file <JSON>] [--placement-file <JSON>] [--batch-file <JSON>] [--expected-seconds N] [--cores N] [--mem-gib GiB] [--maintenance] [--priority] [take options]
+res wait-pool <prefix> --by <session> --project <slug> --for "<purpose>" --timeout <minutes> [--need <cap,cap>] [--prefer-host <ip>] [--prefer-slot <id>] [--exclude-slot <id,...>] [--exclude-host <ip,...>] [--exclude-reason <text>] [--hard-exclude-slot <id,...>] [--hard-exclude-host <ip,...>] [--disk-gib <GiB>] [--disk-gib-file <JSON>] [--placement-file <JSON>] [--batch-file <JSON>] [--expected-seconds N] [--cores N] [--mem-gib GiB] [--maintenance] [--priority high] [take options]
 res slot-host <id>                    resolve a current or legacy devbox lease as JSON
 res devbox-registry                   expanded devbox host/lease catalog as JSON
                                       FIFO wait for a compatible remote lease; prints slot=<id>
@@ -2941,6 +2941,31 @@ def print_build_capacity():
             count, checkout = build_probe(value)
             if count: print('  %s STALE-PID (build alive) holder=%s under %s: %d' % (name, value.get('by', '?'), checkout, count))
             elif count is None: print('  %s STALE-PID (build probe unavailable)' % name)
+DEVBOX_POOLS = ('devbox-cn', 'devbox-cn-light')
+HIGH_ADMISSIONS_BEFORE_NORMAL = 3
+PRIORITY_CALLERS = {
+    ('video-agent', 'vak-ppe-release'): 'release:video-agent',
+    ('video-agent', 'vak-web-nightly'): 'nightly:video-agent',
+    ('project-orchestrator', 'full-suite'): 'release:project-orchestrator',
+}
+def priority_epoch_file(pool):
+    scope = 'devbox' if host_registry_present else pool
+    return os.path.join(root, 'pool-waiters', '.high-admissions-' + scope + '.json')
+def priority_epoch(pool):
+    if pool not in DEVBOX_POOLS: return 0
+    try:
+        with open(priority_epoch_file(pool)) as stream: return int(json.load(stream))
+    except FileNotFoundError: return 0
+def priority_rank(value, epoch):
+    if value.get('priority') == 'high' and PRIORITY_CALLERS.get((value.get('project'), value.get('task'))) == value.get('for', ''):
+        return 1
+    # Normal waiters keep FIFO order while gaining protection after a burst.
+    return 0 if epoch - int(value.get('high_epoch', epoch)) >= HIGH_ADMISSIONS_BEFORE_NORMAL else 2
+def record_high_admission():
+    # Called only at successful commit, under the same guard as both queues on
+    # measured hosts. A batch is one admission; retries do not consume budget.
+    if priority == 'high':
+        machine_helpers['atomic_json'](priority_epoch_file(request), priority_epoch(request) + 1)
 def bypass_file(value):
     identity=value.get('pool_controller') or '|'.join(value.get(field,'') for field in ('order','holder','host','pid'))
     return os.path.join(root,'pool-bypasses',hashlib.sha256(identity.encode()).hexdigest()+'.json')
@@ -3024,6 +3049,8 @@ try:
                     if hold.get('pool_controller') == controller_key and hold.get('by') == by and hold.get('pid') == str(pid) and hold.get('host') == host:
                         created = (directory, os.open(directory, os.O_RDONLY | os.O_DIRECTORY)); rollback()
         remove_waiter(); sys.exit(0)
+    if action == 'wait' and priority == 'high' and (request not in DEVBOX_POOLS or PRIORITY_CALLERS.get((project, task)) != purpose or maintenance):
+        raise ValueError('--priority high requires a registered release/nightly project, task and --for reason on a devbox pool (not maintenance); see res-contract.md')
     batch = None
     if batch_file and action == 'wait':
         from placement import batch_layout, read_batch
@@ -3783,8 +3810,16 @@ try:
                 if values:
                     print('\nWaiting ' + label + ':')
                     print('%-24s %-24s %-16s %s' % ('HOLDER', 'PROJECT/TASK', 'SINCE', 'BLOCKED'))
-                    for value in sorted(values, key=lambda v: (v.get('priority') != '1', v.get('order', ''))):
+                    pool = os.path.basename(directory) if category == 'pool' else ''
+                    epoch = priority_epoch(pool)
+                    def status_rank(value):
+                        return priority_rank(value, epoch) if pool in DEVBOX_POOLS else value.get('priority') != '1'
+                    for value in sorted(values, key=lambda v: (status_rank(v), v.get('order', ''))):
                         blocked = value.get('blocked', '?'); blocked = ('blocked=load' + (' waiting for load, head override 20 min after %s' % time.strftime('%H:%M', time.localtime(int(value['head_since']))) if label == 'builds' and value.get('head_since', '0').isdigit() and value.get('head_since', '0') != '0' else '')) if blocked == 'load' else blocked
+                        if pool in DEVBOX_POOLS:
+                            rank = status_rank(value)
+                            if rank == 1: blocked += ' priority=high reason=' + value['for']
+                            if rank == 0: blocked += ' priority=normal (burst protection)'
                         if value.get('self_restricted'):
                             blocked += ' self_restricted reason=%s free_hosts=%s' % (
                                 value.get('restriction_reason', '?'), value['self_restricted'])
@@ -3828,12 +3863,13 @@ try:
             hold = info(os.path.join(locks, id + '.d'))
             if not batch and hold.get('by') == by and hold.get('pid') == str(pid) and hold.get('host') == host:
                 print('slot=' + id); committed = True; sys.exit(0)
-        if not own:
+        joining = not own
+        if joining:
             own = dict(holder=by, project=project, task=task, pid=str(pid), host=host,
                        since=datetime.datetime.now().strftime('%Y-%m-%d %H:%M'), start=str(int(stamp)),
-                       started_at=str(stamp), order='%020d' % time.time_ns(), gate_streak='0', lane='', lane3='CLOSED', controller_pid=controller)
-            log('waiter-start', request + '-any', by + ' (' + project + ('/' + task if task else '') + ')', 'pid=' + str(pid))
+                       started_at=str(stamp), gate_streak='0', lane='', lane3='CLOSED', controller_pid=controller)
         own.update(pool_controller=controller_key, heartbeat=str(int(stamp)), blocked='slot', need=need, priority=priority,
+                   **{'for': purpose},
                    claim_kind='LIGHT' if request == 'devbox-cn-light' else 'HEAVY', claim_cores=claim_cores, claim_mem=claim_mem, claim_disk=disk_gib,
                    exclude_slots=','.join(sorted(excluded)), exclude_hosts=','.join(sorted(excluded_boxes)),
                    exclude_reason=exclude_reason, worker_thread=os.environ.get('CODEX_WORKER_THREAD') or os.environ.get('CODEX_THREAD_ID') or os.environ.get('TRAECLI_THREAD_ID', ''),
@@ -3846,7 +3882,13 @@ try:
         if host_rows:
             weights = {id:list(gate(remote[id][1],own['claim_kind'],dynamic.get(remote[id][1]),time.time(),True,id=id)[3]) for id in members if id in dynamic_ids}
             own['claim_weights']=json.dumps(weights,separators=(',',':'))
-        refresh_waiter()
+        if joining:
+            with admission():
+                own.update(order='%020d' % time.time_ns(), high_epoch=str(priority_epoch(request)))
+                log('waiter-start', request + '-any', by + ' (' + project + ('/' + task if task else '') + ')',
+                    'pid=' + str(pid) + (' priority=high reason=' + purpose if priority == 'high' else ''))
+                refresh_waiter()
+        else: refresh_waiter()
     elif action == 'retain-remote':
         if request not in remote or not slot_type(request): raise ValueError('expected a registered devbox slot')
         queue = release_queue(request)
@@ -3919,7 +3961,7 @@ try:
     state = health()
     def current_waiter(directory, value):
         return bool(waiter and (directory == waiter or all(value.get(key) == own.get(key) for key in ('order', 'holder', 'pid', 'host'))))
-    def waiting_one():
+    def waiting_one(epoch):
         heads = []
         if queue and os.path.isdir(queue):
             for name in os.listdir(queue):
@@ -3944,15 +3986,16 @@ try:
                     continue
                 try: streak = int(value.get('gate_streak', '0'))
                 except ValueError: streak = 0
-                if host_rows or streak < 3: heads.append(((value.get('priority') != '1', value.get('order', value.get('start', ''))), directory, value))
+                if host_rows or streak < 3: heads.append(((priority_rank(value, epoch), value.get('order', value.get('start', ''))), directory, value))
         return sorted(heads)
     def waiting():
         global queue
-        if not host_rows or not request.startswith('devbox-cn'): return waiting_one()
-        original = queue; heads = []
+        if not host_rows or not request.startswith('devbox-cn'):
+            return waiting_one(priority_epoch(os.path.basename(queue)) if queue else 0)
+        original = queue; heads = []; epoch = priority_epoch(DEVBOX_POOLS[0])
         try:
-            for pool in ('devbox-cn', 'devbox-cn-light'):
-                queue = os.path.join(root, 'pool-waiters', pool); heads.extend(waiting_one())
+            for pool in DEVBOX_POOLS:
+                queue = os.path.join(root, 'pool-waiters', pool); heads.extend(waiting_one(epoch))
         finally: queue = original
         return sorted(heads)
     def older_options(heads, available, claims):
@@ -4011,7 +4054,7 @@ try:
         if id in dynamic_ids:
             box = remote[id][1]; settings = dynamic.get(box)
             if not settings: return False
-            for _, directory, value in heads:
+            for (rank, _), directory, value in heads:
                 if current_waiter(directory, value): break
                 owned=[]
                 if value.get('pool_controller'):
@@ -4052,7 +4095,7 @@ try:
                 # MAX_BYPASS successful small admissions, drain for this head.
                 own_kind = 'LIGHT' if request == 'devbox-cn-light' else 'HEAVY'
                 own_weights = batch_weights or (float(claim_cores or settings[own_kind+'_CORES']), float(claim_mem or settings[own_kind+'_GIB']))
-                if (gate_open(reason) or bypass_count(value) >= int(settings['MAX_BYPASS'])
+                if ((priority == 'high' and rank == 0) or gate_open(reason) or bypass_count(value) >= int(settings['MAX_BYPASS'])
                         or reason not in ('load','memory','disk') or not (own_weights[0] < weights[0] or own_weights[1] < weights[1])): return False
                 bypass_pending.append((directory, value))
             return True
@@ -4390,6 +4433,7 @@ try:
                 if own.get('soft_exclusions_dropped'): decision['softExclusionsDropped'] = json.loads(own['soft_exclusions_dropped'])
                 decision['leases'] = leases
                 log('batch-placement', request, holder, json.dumps(decision,separators=(',',':')))
+                record_high_admission()
                 remove_waiter()
                 print('batch='+json.dumps(decision,separators=(',',':')), flush=True)
             except BaseException:
@@ -4552,6 +4596,7 @@ try:
                     if rollbacks >= 3:
                         last_order = max((int(order) for (_, order), _, _ in waiting() if order.isdecimal()), default=0)
                         own['order'] = '%020d' % max(time.time_ns(), last_order + 1)
+                        own['high_epoch'] = str(priority_epoch(request))
                         own['blocked'] = 'rollback'; refresh_waiter()
                         log('waiter-yield', request + '-any', by + ' (' + project + ('/' + task if task else '') + ')', 'rollbacks=3')
                         print("res: yielding pool '%s' (FIFO) after 3 candidate rollbacks" % request, file=sys.stderr)
@@ -4578,12 +4623,15 @@ try:
                             latest['bypasses'] = str(count); publish(directory, latest)
                             log('waiter-bypass', id, by, 'older=' + latest.get('holder','?') + ' count=' + latest['bypasses'])
                     if cost or floating(id): log('gate-admit', id, holder, 'reason=' + reason + ' ' + detail)
+                if action == 'wait':
+                    record_high_admission()
+                    remove_waiter()
             log('take', id, by + ' (' + project + ('/' + task if task else '') + ')', purpose + (' · until ' + until if until else ''))
             print('took ' + id)
             print_notes(id)
             if action == 'wait':
                 log('waiter-acquire', request + '-any', by + ' (' + project + ('/' + task if task else '') + ')', 'slot=' + id)
-                remove_waiter(); print('slot=' + id)
+                print('slot=' + id)
             committed = True; sys.exit(0)
     if not gate_reasons and not batch:
         for slot in members:
@@ -4669,7 +4717,10 @@ cmd_wait_pool() {
         esac; shift 2 ;;
       --by|--project|--for|--task|--until|--note|--pid|--disk-gib|--disk-gib-file|--placement-file|--extra-disk-gib|--cores|--mem-gib)
         [ $# -ge 2 ] || die "$1 needs a value"; args+=("$1" "$2"); shift 2 ;;
-      --priority) pool_priority=1; shift ;;
+      --priority)
+        [ "${2:-}" = high ] || die '--priority requires high for devbox pool waits'
+        [ "$pool_priority" = 0 ] || die 'duplicate --priority'
+        pool_priority=high; shift 2 ;;
       --force|--offline|--maintenance) args+=("$1"); shift ;;
       *) die "unknown option '$1'" ;;
     esac

@@ -28,7 +28,7 @@ const cli = (args, raw=startable, approve=false) => {
       lane.lowQueue = {position:lane.position.value,drainPerMin:lane.drainPerMin.value};
   }
   fs.writeFileSync(file, JSON.stringify(input));
-  return parseRouteJSON(execFileSync(process.execPath,[route,...fixtureExclusions(reviewArgs(args),tmp,Number(env.ROUTE_NOW)),'--dry','--json'],{env,encoding:'utf8',maxBuffer:16<<20}));
+  return parseRouteJSON(execFileSync(process.execPath,[route,...fixtureExclusions(reviewArgs(args, tmp),tmp,Number(env.ROUTE_NOW)),'--dry','--json'],{env,encoding:'utf8',maxBuffer:16<<20}));
 };
 // The CLI controls below exercise independent capabilities and gates on a startable lane.
 const startable = structuredClone(captured);
@@ -128,7 +128,9 @@ try {
   const personalOnly=copy();personalOnly.accounts=personalOnly.accounts.filter(a=>!['ttadk','trae'].includes(a.kind));
   personalOnly.lanes=personalOnly.lanes.filter(l=>personalOnly.accounts.some(a=>a.id===l.accountId));
   personalOnly.resources.value={held:false,ownedReturned:true,registeredResources:[],signingRegistry:false};
-  const personalReview=cli(['review-high','--review-class','B','--review-reason','permission logic'],personalOnly);assert.ok(personalReview.pick.command.includes('<workspace>'));
+  const personalReview=cli(['review-high','--review-class','B','--review-reason','permission logic'],personalOnly);
+  assert.ok(!personalReview.pick.command.includes('<workspace>'));
+  assert.equal(personalReview.pick.workerArgs[personalReview.pick.workerArgs.indexOf('--cwd')+1],personalReview.plan.task.cwd);
   assert.equal(personalReview.secondOpinion.command,null);assert.ok(personalReview.plan.gates.some(g=>g.kind==='personal-quota'),'Claude second still asks on a personal-only device');
   const noResources=cli(['implement','--impact','service'],personalOnly).allNotes.join('\n');
   assert.doesNotMatch(noResources,/A queued TRAE|on TTADK:|DeepSeek:|identities\.json|iphone8\/iphone11\/s21|registered shared test phones/);
