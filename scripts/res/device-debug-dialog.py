@@ -177,6 +177,37 @@ def permission_message(root, package):
     return None
 
 
+def transfer_permission_controls(nodes, package, selection, message, result):
+    name = re.escape(selection['name'])
+    # GrantPermissionsActivity and the permission message ID are verified by
+    # the caller. Only these permission groups and actual controller buttons
+    # can use a cross-project approval.
+    if not re.fullmatch(r'Allow (?:[“"]' + name + r'[”"]|' + name + r') to (?:'
+                        r'take pictures and record video|record audio|send you notifications|'
+                        r'access photos and videos on this device|access photos, videos, music, and audio on this device)\?',
+                        message, re.I):
+        return result
+    allow = ('permission_allow_button', 'permission_allow_foreground_only_button', 'permission_allow_one_time_button')
+    deny = 'permission_deny_button'
+    grant_labels = ('allow', 'allow all', 'allow full access', 'while using the app', 'while using this app', 'only this time')
+    deny_labels = ("don't allow", 'don’t allow')
+    namespaces = {package, 'com.android.permissioncontroller', 'com.google.android.permissioncontroller'}
+    requested = selection.get('button')
+    for control in (*allow, deny) if requested else allow:
+        ids = {f'{p}:id/{control}' for p in namespaces}
+        labels = deny_labels if control == deny else grant_labels
+        matches = [(label, bounds(n)) for n in nodes if n.get('package') == package
+                   and n.get('resource-id') in ids and n.get('class') == 'android.widget.Button'
+                   and n.get('enabled') == 'true' and n.get('clickable') == 'true' and bounds(n)
+                   and (label := n.get('text', '')).casefold() in labels and (not requested or label == requested)]
+        if len(matches) > 1:
+            return result
+        if matches:
+            (button, (x1, y1, x2, y2)), = matches
+            return dict(result, button=button, point=[(x1+x2)//2, (y1+y2)//2])
+    return result
+
+
 def permission_controls(root, package, selection):
     message = permission_message(root, package)
     if not message:
@@ -186,6 +217,8 @@ def permission_controls(root, package, selection):
                if n.get('enabled') == 'true' and n.get('clickable') == 'true' and bounds(n)]
     buttons = [label for label, _ in choices if label]
     result = dict(text=message, buttons=buttons)
+    if selection.get('transferPermission'):
+        return transfer_permission_controls(nodes, package, selection, message, result)
     # The permission controller, not the app, supplies this interpolated title.
     name = re.escape(selection['name'])
     if not re.search(r'^(?:(?:Allow|Choose whether to allow)\s+[“"]?' + name + r'[”"]?\s+to\b'
