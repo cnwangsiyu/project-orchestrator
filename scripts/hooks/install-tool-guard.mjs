@@ -8,13 +8,13 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { readRegularFile, withLock } from '../lib/shared-file.mjs';
+import { prePushHook } from '../lib/tool-guard-git.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const fragment = JSON.parse(readRegularFile(path.join(root, 'templates/tool-guard-hooks.json')));
 const settingsFile = path.join(os.homedir(), '.claude/settings.json');
 const gitPath = args => path.resolve(root, execFileSync('git', ['-C', root, 'rev-parse', ...args], { encoding: 'utf8' }).trim());
-const shellQuote = s => "'" + s.replaceAll("'", "'\\''") + "'";
-const hookText = `#!/bin/sh\n# project-orchestrator tool-guard H2\n${shellQuote(process.execPath)} ${shellQuote(path.join(root, 'scripts/hooks/tool-guard.mjs'))} --pre-push "$1"\n[ "$?" != 2 ]\n`;
+const hookText = prePushHook(path.join(root, 'scripts/hooks/tool-guard.mjs'));
 const readOptional = file => { try { return readRegularFile(file).toString(); } catch (e) { if (e.code === 'ENOENT') return null; throw e; } };
 
 function merge(settings, uninstall) {
