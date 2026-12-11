@@ -1,0 +1,71 @@
+{
+  "agents": [
+    {"name": "Video Agent Kit 主对话", "prefix": "10000001"},
+    {"name": "Webview 问题跟进主对话", "prefix": "20000002"},
+    {"name": "Lynx Game 主对话", "prefix": "30000003", "project": "lynx-view"},
+    {"name": "全局规则主对话", "prefix": "40000004"}
+  ],
+  "historicalAcknowledgements": [
+    {"orchestrator": "Webview 问题跟进主对话", "prefix": "20000000", "at": 1},
+    {"orchestrator": "Video Agent Kit 主对话", "prefix": "10000000", "at": 1}
+  ],
+  "snapshots": [
+    {
+      "day": "2026-12-08",
+      "usage": [
+        {"id": "10000001", "name": "Video Agent Kit 主对话", "ownKB": 230, "browserCalls": 0, "imageReads": 0, "compactions": 3, "sleepPolls": 0, "edits": 0, "testsBuilds": 0, "toolCalls": 444, "blockedMinutes": 100.38},
+        {"id": "20000002", "name": "Webview 问题跟进主对话", "ownKB": 97, "browserCalls": 0, "imageReads": 1, "compactions": 2, "sleepPolls": 5, "edits": 0, "testsBuilds": 0, "toolCalls": 171, "blockedMinutes": 60.31},
+        {"id": "40000004", "name": "全局规则主对话", "ownKB": 335, "browserCalls": 0, "imageReads": 0, "compactions": 6, "sleepPolls": 0, "edits": 0, "testsBuilds": 0, "toolCalls": 627, "blockedMinutes": 24.24},
+        {"id": "30000003", "name": "Lynx Game 主对话", "ownKB": 262, "browserCalls": 0, "imageReads": 9, "compactions": 2, "sleepPolls": 0, "edits": 0, "testsBuilds": 0, "toolCalls": 442, "blockedMinutes": 100.95}
+      ],
+      "otherFindings": [
+        {"id": "inbox-p90/20000000", "value": 38.452466666666666, "ownerPrefix": "20000000"},
+        {"id": "resource-over-gate-hours", "value": 4.4868},
+        {"id": "overdue-questions", "value": 27, "itemCounts": {"40000004": 2, "20000000": 24, "10000000": 1}},
+        {"id": "catalog-changes", "value": 4},
+        {"id": "new-unknown-classes", "value": 3}
+      ],
+      "actions": [
+        ["20000000", "inbox-p90/20000000", "overdue-questions"],
+        ["40000004", "overdue-questions"],
+        ["10000000", "overdue-questions"],
+        ["全局规则主对话", "resource-over-gate-hours"],
+        ["全局规则主对话", "catalog-changes"],
+        ["Video Agent Kit 主对话", "usage-compactions/Video Agent Kit 主对话", "usage-blockedMinutes/Video Agent Kit 主对话"],
+        ["Webview 问题跟进主对话", "usage-compactions/Webview 问题跟进主对话", "usage-blockedMinutes/Webview 问题跟进主对话"],
+        ["全局规则主对话", "usage-compactions/全局规则主对话", "usage-toolCalls/全局规则主对话"],
+        ["Lynx Game 主对话", "usage-compactions/Lynx Game 主对话", "usage-blockedMinutes/Lynx Game 主对话"],
+        ["全局规则主对话", "new-unknown-classes"]
+      ]
+    },
+    {
+      "day": "2026-12-09",
+      "usage": [
+        {"id": "10000001", "name": "Video Agent Kit 主对话", "ownKB": 337, "browserCalls": 0, "imageReads": 2, "compactions": 8, "sleepPolls": 3, "edits": 0, "testsBuilds": 0, "toolCalls": 833, "blockedMinutes": 6.02},
+        {"id": "20000002", "name": "Webview 问题跟进主对话", "ownKB": 115, "browserCalls": 0, "imageReads": 0, "compactions": 2, "sleepPolls": 0, "edits": 0, "testsBuilds": 0, "toolCalls": 216, "blockedMinutes": 15.81},
+        {"id": "30000003", "name": "Lynx Game 主对话", "ownKB": 316, "browserCalls": 0, "imageReads": 14, "compactions": 5, "sleepPolls": 0, "edits": 0, "testsBuilds": 0, "toolCalls": 543, "blockedMinutes": 60.23},
+        {"id": "40000004", "name": "全局规则主对话", "ownKB": 753, "browserCalls": 0, "imageReads": 0, "compactions": 10, "sleepPolls": 3, "edits": 0, "testsBuilds": 1, "toolCalls": 1108, "blockedMinutes": 16.3}
+      ],
+      "otherFindings": [
+        {"id": "inbox-p90/20000000", "value": 94.59618333333333, "ownerPrefix": "20000000"},
+        {"id": "inbox-p90/10000001", "value": 218.81838333333334, "ownerPrefix": "10000001"},
+        {"id": "inbox-p90/20000002", "value": 281.49781666666667, "ownerPrefix": "20000002"},
+        {"id": "resource-over-gate-hours", "value": 2.4561},
+        {"id": "overdue-questions", "value": 28, "itemCounts": {"40000004": 2, "20000000": 24, "10000000": 1, "30000003": 1}},
+        {"id": "catalog-changes", "value": 4}
+      ],
+      "actions": [
+        ["20000000", "inbox-p90/20000000", "overdue-questions"],
+        ["Video Agent Kit 主对话", "inbox-p90/10000001", "usage-compactions/Video Agent Kit 主对话", "usage-toolCalls/Video Agent Kit 主对话"],
+        ["Webview 问题跟进主对话", "inbox-p90/20000002", "usage-compactions/Webview 问题跟进主对话"],
+        ["全局规则主对话", "resource-over-gate-hours"],
+        ["Video Agent Kit 主对话", "resource-over-gate-hours"],
+        ["全局规则主对话", "overdue-questions"],
+        ["10000000", "overdue-questions"],
+        ["Lynx Game 主对话", "overdue-questions", "usage-imageReads/Lynx Game 主对话", "usage-compactions/Lynx Game 主对话", "usage-toolCalls/Lynx Game 主对话", "usage-blockedMinutes/Lynx Game 主对话"],
+        ["全局规则主对话", "catalog-changes"],
+        ["全局规则主对话", "usage-ownKB/全局规则主对话", "usage-compactions/全局规则主对话", "usage-toolCalls/全局规则主对话", "usage-compactions/Video Agent Kit 主对话", "usage-compactions/Webview 问题跟进主对话", "usage-compactions/Lynx Game 主对话"]
+      ]
+    }
+  ]
+}

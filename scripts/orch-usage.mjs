@@ -22,8 +22,8 @@ import { nodeCliCommand, nodeCliEnv } from './lib/node-cli-env.mjs';
 const argv = process.argv.slice(2);
 const opt = (k) => { const i = argv.indexOf(`--${k}`); return i < 0 ? null : argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : true; };
 const H = Number(opt('hours') ?? 24), since = Date.now() - H * 3600000;
-// Per orchestrator per 24h (scaled by --hours). Above any of these, the orchestrator is doing work a worker should do.
-const LIMITS = { ownKB: 500, browserCalls: 20, imageReads: 10, compactions: 2, sleepPolls: 10, edits: 5, testsBuilds: 3, toolCalls: 500, blockedMinutes: 30 };
+// Per orchestrator per 24h (scaled by --hours except for compactions).
+const LIMITS = JSON.parse(fs.readFileSync(new URL('./lib/nightly-thresholds.json', import.meta.url), 'utf8')).orchestratorUsage;
 const scale = H / 24;
 
 const BUCKETS = [
@@ -258,7 +258,7 @@ const analyse = async (file, jobDir, rulesOwner = false) => {
   if (ownKB > LIMITS.ownKB * scale) flags.push(`${Math.round(ownKB)} KB of its own tool output (limit ${Math.round(LIMITS.ownKB * scale)})`);
   if (browserCalls > LIMITS.browserCalls * scale) flags.push(`${browserCalls} browser/computer-use calls — route that work to a worker`);
   if (imageReads > LIMITS.imageReads * scale) flags.push(`${imageReads} screenshots read — have a worker judge them`);
-  if (compactions >= LIMITS.compactions) flags.push(`${compactions} context compactions`);
+  if (compactions > LIMITS.compactions) flags.push(`${compactions} context compactions`);
   if (sleepPolls > LIMITS.sleepPolls * scale) flags.push(`${sleepPolls} sleep/poll loops — wait on notifications instead`);
   if (edits > LIMITS.edits * scale) flags.push(`edits source files itself: ${edits} calls (${editedPaths.map((x) => `${x.calls} ${x.path}`).join('; ')}) - route that work as a task through route.mjs`);
   if (sharedSkillEdits) flags.push(`edited the shared skill directly: ${sharedSkillEdits} calls (${sharedSkillEditedPaths.map((x) => `${x.calls} ${x.path}`).join('; ')}) - send the change to the global-rules orchestrator`);
@@ -276,7 +276,7 @@ for (const a of orchs) {
   const jobDir = path.join(os.homedir(), '.claude', 'jobs', a.id ?? a.sessionId.slice(0, 8));
   const rulesOwner = rulesOwnerNames.has(a.name) || a.name === process.env.GLOBAL_RULES_ORCHESTRATOR_SESSION
     || /global[- ]rules|routing.*(?:主对话|orchestrator)/i.test(a.name ?? '');
-  results.push({ name: a.name, id: a.id, ...(f ? await analyse(f, jobDir, rulesOwner) : { error: 'transcript not found' }) });
+  results.push({ name: a.name, id: a.id, sessionId: a.sessionId, ...(f ? await analyse(f, jobDir, rulesOwner) : { error: 'transcript not found' }) });
 }
 if (opt('json')) { console.log(JSON.stringify({ hours: H, limits: LIMITS, orchestrators: results }, null, 1)); process.exit(0); }
 console.log(`orchestrator context use — last ${H}h (limits per 24h: ${JSON.stringify(LIMITS)})`);

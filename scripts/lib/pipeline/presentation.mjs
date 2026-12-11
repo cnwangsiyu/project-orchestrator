@@ -16,7 +16,7 @@ import { quotaHeadroomText } from './quota-headroom.mjs';
 import { normalCompanyOrder, normalCompanyRank, normalCompanyCanServe } from './company-service.mjs';
 import { modelPreference, normalTierOverflow, companyDowngrade, tierDecision,
   mandatoryClaudeReview, mandatoryClaudeSeat, mandatoryClaudeApprovalRef, traeStrongSince, traeStrongDecision, QUEUE_NO_WORK_DEADLINE_MIN, traeStrongRetry,
-  traeSolPreferredModel, traeStrongFallbackModel, traeSolOrderDecision } from './policy.mjs';
+  traeSolPreferredModel, traeStrongFallbackModel, traeSolOrderDecision, WATCHER_START_PREFERENCE_MIN } from './policy.mjs';
 import { addExclusionRefs, exclusionRefs, exclusionSelectors, flagArgs, queueExclusionRefPlaceholder } from '../route-args.mjs';
 import { personalPriorityGuard } from './personal-priority.mjs';
 import { transportLaneFailures } from '../worker-completion.mjs';
@@ -105,11 +105,16 @@ export function presentRoute(plan, view, context) {
     && t.previousAttempts.some(a => a.state === 'cancelled-no-work' && a.rerouteReason === 'queue-too-slow');
   const strongDeadline = plan.kind === 'launch' && (plan.trace?.comparator?.traeStrongDeadline || seat?.estimate.scarceLowPriority || queueSuccessor
     || normalCompanyOrder(t) && c && company(candidateParts(snapshot, c).account));
+  const watcherStart = plan.trace?.comparator?.watcherStart;
+  if (watcherStart) why.push(watcherStart === 'measured'
+    ? `Watcher dispatch: shortest qualified company start within ${WATCHER_START_PREFERENCE_MIN} min; normal ladder breaks ties.`
+    : `Watcher dispatch: no measured company start within ${WATCHER_START_PREFERENCE_MIN} min; using admitted company capacity without a known long queue.`);
   const ownerQueue = snapshot.personalFallback?.enabled;
   if (strongDeadline) {
     const i = notes.findIndex(line => line.startsWith('Queue patience:'));
     if (i >= 0) notes.splice(i, 1);
-    const subject = normalCompanyOrder(t) && !['gpt-6.2-sol', 'gpt-6.1-sol'].includes(c.modelId)
+    const subject = watcherStart ? `Watcher company lane ${c.accountId}/${c.modelId}`
+      : normalCompanyOrder(t) && !['gpt-6.2-sol', 'gpt-6.1-sol'].includes(c.modelId)
       ? `NORMAL company ${c.accountId}/${c.modelId} under the routing decision 2026-12-07`
       : `${candidateParts(snapshot,c).account.kind.toUpperCase()} ${c.modelId} first under user decision ${traeStrongSince} (${traeStrongDecision})`;
     if (seat.estimate.scarceLowPriority) why.push(`TRAE low-priority capacity (including depleted buckets): selected the best measured start among qualified lanes. After ${QUEUE_NO_WORK_DEADLINE_MIN} min without work, keep this queue unless a qualified replacement has measurably better start evidence.`);
@@ -342,7 +347,9 @@ export function presentRoute(plan, view, context) {
       ...(window !== undefined ? { contextWindow: window, autoCompactTokenLimit: contextPolicy.model_auto_compact_token_limit } : {})};
     if (executable && s.personalFallback) out.personalFallback = s.personalFallback;
     if(!executable) return out;
-    const prompt=`${primary?'':`Act as the independent ${s.role} reviewer of artifact ${task.artifactRevision}. `}Read ${paths.brief} and follow it.${isBrowserLane(task.category) && task.readOnlyByInstruction ? ` ${browserReadOnly}` : ''}${task.browserKind === 'poll' ? ' Browser kind: poll. Only re-read the page and report status changes.' : ''}`;
+    const watcherPrompt = primary && f.watcher
+      ? ' Observe the existing run only; do not start, replace or interrupt it. Prefer event-driven waits. If polling is necessary, default to 30–60 seconds unless a stage or deadline needs faster checks; keep safety and cleanup checks unchanged.' : '';
+    const prompt=`${primary?'':`Act as the independent ${s.role} reviewer of artifact ${task.artifactRevision}. `}Read ${paths.brief} and follow it.${isBrowserLane(task.category) && task.readOnlyByInstruction ? ` ${browserReadOnly}` : ''}${task.browserKind === 'poll' ? ' Browser kind: poll. Only re-read the page and report status changes.' : ''}${watcherPrompt}`;
     const routed={name,project:task.project,category:task.category,tier:task.tier,role:s.role,account:an,model:c.modelId,effort:c.effort,sandbox:launchSandbox,
       company:company(a),routeId:plan.routeId,approvalRef:out.approvalRef,exclusions,
       ...(task.flags['needs-git-write'] ? { needsGitWrite: true } : {})};
@@ -411,7 +418,7 @@ export function presentRoute(plan, view, context) {
       why.push(`no company account on this device: personal ChatGPT account ${account.id} is the default lane`);
     const releaseFallback = previousReleaseFallback(t, snapshot, c);
     if (releaseFallback) why.push(releaseFallback.text);
-    if (plan.kind === 'launch' && account.kind === 'trae' && [traeSolPreferredModel, traeStrongFallbackModel].includes(c.modelId)
+    if (!watcherStart && plan.kind === 'launch' && account.kind === 'trae' && [traeSolPreferredModel, traeStrongFallbackModel].includes(c.modelId)
       && [traeSolPreferredModel, traeStrongFallbackModel].every(id => snapshot.accounts.some(a => a.kind === 'trae' && known(a.catalog)?.includes(id)))) {
       const preference = `${traeSolPreferredModel} preferred over ${traeStrongFallbackModel} on TRAE (user decision ${traeSolOrderDecision})`;
       if (c.modelId === traeSolPreferredModel) why.push(`${preference}; an earlier finish or expiring 6.1 bucket does not change the order.`);
