@@ -291,7 +291,7 @@ test('actual health storage rejects old success and superseded probe claims', ()
   try {
     const now=NOW, day=(Math.floor(now/86400000)+1)*86400000;
     noteFailure(tmp,'Model access temporarily restricted (983)',now,SOL);
-    for(const m of [SOL,FLASH,null]) noteSuccess(tmp,m);
+    for(const m of [SOL,FLASH,null]) noteSuccess(tmp,m,now);
     assert.ok(readPoolPauses(tmp,now).gpt);
     assert.equal(claimProbes(tmp,day-1).length,0);
     const [first]=claimProbes(tmp,day),[second]=claimProbes(tmp,day+11*60000);
