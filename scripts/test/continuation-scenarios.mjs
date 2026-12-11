@@ -46,7 +46,8 @@ assert.deepEqual(issues([
   task('external', { blocker: 'external:QA approval' }),
 ]).filter(row => row.ready).map(row => row.task), ['queued']);
 const week = 7 * 24 * HOUR;
-const autoOnly = (state, age) => ({ next: '', auto: { workers: [{ state, eventAt: now - age, updatedAt: iso(now) }] } });
+const autoOnly = (state, age) => ({ next: '', orchestratorUpdatedAt: null,
+  auto: { workers: [{ state, eventAt: now - age, updatedAt: iso(now) }] } });
 assert.deepEqual(issues([
   task('old-unknown', autoOnly('unknown', week + 1)), task('old-finished', autoOnly('finished', week + 1)),
   task('exactly-a-week', autoOnly('unknown', week)),
