@@ -341,11 +341,12 @@ withDeviceFixture(({ res, env, dir, by, project, task, lease, register, update, 
   const native = (...args) => {
     const got = spawnSync('xcrun', ['devicectl', 'device', ...args], { env, encoding: 'utf8' });
     assert.equal(got.status, 0, got.stderr);
+    return got.stdout;
   };
   const inventory = name => {
-    const out = path.join(dir, name + '.json');
-    native('info', 'apps', '--device', 'FAKEIOS11', '--json-output', out);
-    return JSON.parse(fs.readFileSync(out)).result.apps.filter(app => app.bundleIdentifier === bundle);
+    const output = native('info', 'apps', '--device', 'FAKEIOS11');
+    fs.writeFileSync(path.join(dir, name + '.json'), output);
+    return JSON.parse(output).result.apps.filter(app => app.bundleIdentifier === bundle);
   };
   // Raw native operations are confined to this fixture's fake tools and state.
   native('uninstall', 'app', '--device', 'FAKEIOS11', bundle);
