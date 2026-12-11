@@ -929,13 +929,13 @@ WebSocket.prototype.send=function(raw){
     // of how long the preceding scenarios took to run.
     saveQueue(f.profiles.trae.home,'fixture',{...f.queue,since:episodeNow-age*min,lastAdvanceAt:episodeNow-age*min});
     fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify(label==='legacy-disabled'?{...policy,enabled:false}:['deadline-first-auto','depleted-first-auto','dispatch-rejected','thread-dispatch-rejected','accepted-dispatch-rejected'].includes(label)?{...policy,queueAutoChoiceAfterNotices:99}:!firstAuto&&!midAuto?{...policy,queueAutoChoiceAfterNotices:0}:policy));
-    const depletedBucket={used:100,limit:100,remaining:0,depleted:true,resetsAt:now+60*min};
+    const depletedBucket={used:100,limit:100,remaining:0,depleted:true,resetsAt:episodeNow+60*min};
     if(label==='depleted-first-auto') {
       f.raw.accounts.find(a=>a.id==='trae').quota=[{bucketId:SOL,priority:'depleted',usage:depletedBucket}];
       fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(f.raw));
     }
     fs.writeFileSync(process.env.QUOTA_CACHE,JSON.stringify(label==='depleted-first-auto'||label==='continued'
-      ? {codexAccounts:[{name:'trae',quota:{sampledAt:now,daily:{[SOL]:depletedBucket}}}]} : {}));
+      ? {codexAccounts:[{name:'trae',quota:{sampledAt:episodeNow,daily:{[SOL]:depletedBucket}}}]} : {}));
     const args=['--import',transport,path.join(root,'scripts/codex-worker.mjs'),'--account','trae',label==='continued'?'turn':'start',
       ...(label==='continued'?['--thread','fixture']:[]),'--cwd',tmp,'--model',sourceModel,
       '--effort',sourceEffort,'--sandbox','workspace-write','--name','queue-test','--owner',owner,'--project','fixture','--task-dir',taskDir,
@@ -995,11 +995,14 @@ WebSocket.prototype.send=function(raw){
       try {state=JSON.parse(fs.readFileSync(queueDecisionFile(f.row)));} catch {}
       try {dispatch=JSON.parse(fs.readFileSync(rerouteFile));} catch {}
       if(dispatch?.t<episodeNow)dispatch=undefined;
+      const {readQueueCutover}=await import('../lib/queue-cutover.mjs');
+      const cutover=dispatch?.queueCutoverId&&readQueueCutover(owner,dispatch.queueCutoverId);
+      console.error(`${label} state notice=${state?.status} dispatch=${dispatch?.status} cutover=${cutover?.status}`);
       console.error(`${label} watchdog: ${JSON.stringify({notice:state?.status, auto:state?.autoOption?.id,
         options:state?.options?.map(option=>option.id), dispatch:dispatch?.status, error:dispatch?.error?.message})}`);
     }
     if(label==='depleted-first-auto'||label==='continued') assert.match(r.stderr,/lane-depleted: trae:gpt-6.1-sol.*--exclude-lane trae:gpt-6.1-sol/);
-    assert.equal(r.error,undefined,`${label}: ${r.error?.message??''}\n${r.stderr??''}\n${r.stdout?.slice(-3500)??''}`);assert.equal(r.status,label==='late-interrupt-unavailable'||noRecovery||sourceFailed?1:0,r.stderr+r.stdout);
+    assert.equal(r.error===undefined,true,`${label}: ${r.error?.message??''}\n${r.stderr??''}\n${r.stdout?.slice(-3500)??''}`);assert.equal(r.status,label==='late-interrupt-unavailable'||noRecovery||sourceFailed?1:0,r.stderr+r.stdout);
     const calls=fs.readFileSync(rpc,'utf8').trim().split('\n').map(JSON.parse);
     const interrupts=calls.filter(c=>c.method==='turn/interrupt');
     const suppressed=['legacy-disabled','mid-tool-running','mid-note','mid-stale','work-started'].includes(label);
@@ -1337,12 +1340,6 @@ WebSocket.prototype.send=function(raw){
   }
   }
 } finally {
-  // Detached choice callers can still be closing task-owned fixture files.
-  for(let attempt=0;;attempt++) {
-    try {fs.rmSync(tmp,{recursive:true,force:true,maxRetries:2,retryDelay:50});break;}
-    catch(error) {
-      if(error.code!=='ENOTEMPTY'||attempt===9)throw error;
-      await new Promise(resolve=>setTimeout(resolve,50));
-    }
-  }
+  // Rescan after late choice callers finish writing, as in the outcome suites.
+  await fs.promises.rm(tmp,{recursive:true,force:true,maxRetries:10,retryDelay:100});
 }
