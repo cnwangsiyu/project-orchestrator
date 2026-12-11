@@ -16,14 +16,16 @@ const home = path.join(tmp, 'home'), cwd = path.join(tmp, 'repo'), bin = path.jo
 const projects = path.join(home, '.claude', 'projects', 'fixture'), now = Date.now(), h = 3600000;
 for (const dir of [projects, bin]) fs.mkdirSync(dir, { recursive: true });
 fs.writeFileSync(path.join(bin, 'claude'), '#!/usr/bin/env node\nconsole.log(process.env.ORCH_TEST_AGENTS);\n', { mode: 0o755 });
+const jobId = '12345678';
+const sessionId = `${jobId}-0000-4000-8000-000000000000`;
 const env = { ...process.env, HOME: home, PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`,
-  ORCH_TEST_AGENTS: JSON.stringify([{ id: 'fixture', sessionId: 'fixture', name: 'Usage fixture \u4e3b\u5bf9\u8bdd' }]) };
+  ORCH_TEST_AGENTS: JSON.stringify([{ id: jobId, sessionId, name: 'Usage fixture \u4e3b\u5bf9\u8bdd' }]) };
 let id = 0;
 const call = (name, input = {}, extra = {}) => ({ type: 'assistant', timestamp: new Date(now - h).toISOString(), cwd,
   message: { content: [{ type: 'tool_use', id: `call-${id++}`, name, input }] }, ...extra });
 const result = (use, content, extra = {}) => ({ type: 'user', timestamp: use.timestamp,
   message: { content: [{ type: 'tool_result', tool_use_id: use.message.content[0].id, content }] }, ...extra });
-const transcript = (entries) => fs.writeFileSync(path.join(projects, 'fixture.jsonl'), ['not json', ...entries.map((e) => JSON.stringify(e))].join('\n') + '\n');
+const transcript = (entries) => fs.writeFileSync(path.join(projects, `${sessionId}.jsonl`), ['not json', ...entries.map((e) => JSON.stringify(e))].join('\n') + '\n');
 const run = (...args) => execFileSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', env });
 const json = (hours = 24) => JSON.parse(run('--hours', String(hours), '--json'));
 const analyse = (hours = 24) => json(hours).orchestrators[0];
@@ -101,7 +103,7 @@ try {
 
   // Source must be in a project checkout outside ~/.claude. Job worktrees, memory, briefs and ledgers remain data even
   // when a .git marker appears above them (the real false-positive paths from review-policy item 7).
-  const job = path.join(home, '.claude', 'jobs', 'fixture'), work = path.join(job, 'tmp', 'po-wt-file'), repo = path.join(job, 'tmp', 'po-wt-dir');
+  const job = path.join(home, '.claude', 'jobs', jobId), work = path.join(job, 'tmp', 'po-wt-file'), repo = path.join(job, 'tmp', 'po-wt-dir');
   const projectWork = path.join(tmp, 'project-worktree');
   fs.mkdirSync(path.join(work, 'scripts'), { recursive: true }); fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
   fs.mkdirSync(path.join(projectWork, 'scripts'), { recursive: true });
@@ -245,7 +247,18 @@ try {
   assert.ok(has(many, 'many tool calls')); assert.match(many.flags.join('\n'), /493 Read.*route\.mjs/);
   console.log('ok   thresholds, scaled windows and calls without results');
 
-  // Existing output buckets/exemptions and flags must remain unchanged.
+  // Compactions are an unscaled strict >2 check; the job ID is not the session ID.
+  const compaction = { type: 'system', subtype: 'compact_boundary', timestamp: new Date(now - h).toISOString() };
+  assert.equal(json().limits.compactions, 2);
+  transcript([compaction, compaction]);
+  const twice = analyse();
+  assert.equal(twice.id, jobId); assert.equal(twice.sessionId, sessionId);
+  assert.equal(twice.compactions, 2); assert.ok(!has(twice, '2 context compactions'));
+  transcript([compaction, compaction, compaction]);
+  const thrice = analyse();
+  assert.equal(thrice.compactions, 3); assert.ok(has(thrice, '3 context compactions'));
+
+  // Existing output buckets and exemptions must remain unchanged.
   const read = call('Read', { file_path: 'source.js' }), route = call('Bash', { command: 'node scripts/route.mjs implement' });
   const legacy = [read, result(read, 'x'.repeat(501 * 1024)), route, result(route, 'x'.repeat(50 * 1024)),
     ...Array.from({ length: 21 }, () => call('mcp__claude-in-chrome__read_page')),
@@ -256,7 +269,7 @@ try {
   const unchanged = analyse();
   assert.deepEqual([unchanged.ownKB, unchanged.browserCalls, unchanged.imageReads, unchanged.sleepPolls, unchanged.subagents, unchanged.compactions], [501, 21, 11, 11, 1, 2]);
   assert.deepEqual(unchanged.kinds, { Read: { calls: 1, kb: 501 }, 'shell: routing/quota': { calls: 1, kb: 50 } });
-  assert.equal(unchanged.flags.length, 5); assert.deepEqual([unchanged.edits, unchanged.testsBuilds], [0, 0]);
+  assert.equal(unchanged.flags.length, 4); assert.deepEqual([unchanged.edits, unchanged.testsBuilds], [0, 0]);
   console.log('ok   existing KB accounting and flags');
   console.log('\nall pass');
 } finally {
