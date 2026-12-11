@@ -147,7 +147,7 @@ try {
   const route = (args) => { const r = spawnSync(process.execPath, [path.join(root, 'route.mjs'), ...fixtureExclusions(args,tmp,now), '--json'], { env: fixtureEnv, encoding: 'utf8', timeout: 5000 }); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout); };
   writeCache();
   for (const args of [['analysis', '--background'], ['lookup'], ['review', '--background']]) {
-    const r = route(reviewArgs([...args, '--exclude-account', 'trae'])); assert.equal(r.pick.account, 'ttadk'); assert.ok(r.why.some(line => /^TTADK quota expiring unused:/.test(line))); assert.ok(r.quota.some(line => /^TTADK quota expiring unused:/.test(line)));
+    const r = route(reviewArgs([...args, '--exclude-account', 'trae'], tmp)); assert.equal(r.pick.account, 'ttadk'); assert.ok(r.why.some(line => /^TTADK quota expiring unused:/.test(line))); assert.ok(r.quota.some(line => /^TTADK quota expiring unused:/.test(line)));
   }
   assert.equal(route(['analysis', '--background', '--exclude-account', 'ttadk']).pick.account, 'trae');
   fs.writeFileSync(historyFile, '');

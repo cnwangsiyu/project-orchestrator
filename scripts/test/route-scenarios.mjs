@@ -625,9 +625,17 @@ for (const [sc, args, want] of [
 for (const [sc, args] of [['quiet', ['lookup']], ['ttSearch', ['lookup']], ['quiet', ['draft']], ['quiet', ['second-opinion', '--against', 'claude']]]) {
   let ok = false;
   try {
-    const printed = parseRouteJSON(run(sc,args,{TEST_APPROVE:true})).pick?.command;
+    const routed = parseRouteJSON(run(sc,args,{TEST_APPROVE:true}));
+    const printed = routed.pick?.command;
     const inner = printed.match(/-- (?:\/bin\/)?sh -c (.*)$/);
-    if(!inner) {assert.ok(parseRouteJSON(run(sc,args,{TEST_APPROVE:true})).allNotes.some(n=>n===`Global worker rules ${loadDigest().version}: ${loadDigest().coreWorker}`));ok=true;continue;}
+    if (!inner) {
+      const digest = loadDigest(), prefix = `Global worker rules ${digest.version}: `;
+      const rule = routed.allNotes.find(n => n.startsWith(prefix))?.slice(prefix.length);
+      assert.ok(rule?.includes('never read, copy, load or inject LOGIN'));
+      assert.ok(rule.split('\n').every(line => digest.coreWorker.includes(line)), 'displayed rules must come from the current digest');
+      ok = true;
+      continue;
+    }
     const command = execFileSync('/bin/sh', ['-c', `printf '%s' ${inner[1]}`], { encoding: 'utf8' });
     assert.match(printed, /--inject-rules on /);
     const quoted = command.match(/ -c ("\$ORCHESTRATOR_WORKER_RULES_CONFIG") --json/)[1];

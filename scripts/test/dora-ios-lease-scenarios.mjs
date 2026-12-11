@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { iosQuarantines } from '../res/dora-ios-quarantine.mjs';
+import { beginIosQuarantine, iosQuarantines } from '../res/dora-ios-quarantine.mjs';
 import { approveInstall, doraLeaseCli, leaseActions, routesDoraIos } from '../res/dora-ios-lease.mjs';
 import { classifyInstallReply, privateBdc, runDoraIosLease } from '../res/dora-ios.mjs';
 import { verifyApp } from '../res/dora-ios-app.mjs';
@@ -778,6 +778,59 @@ with zipfile.ZipFile(filename, 'w') as z:
   assert.equal(recoveredStale.reconciliation.foreignOccupation.id, 'foreign-generation');
   assert(Number.isFinite(Date.parse(recoveredStale.reconciliation.foreignOccupation.observedAt)));
   assert.deepEqual(JSON.parse(fs.readFileSync(newReceipt)), recoveredStale);
+  assert.equal(iosQuarantines(root).length, 0);
+
+  // T506 v2 had a pre-dispatch Edge journal and a release-only UNVERIFIED
+  // receipt; the new occupation's public detail has a blank session_id.
+  const oldReceipt = path.join(dir, 'old-edge-release.json'), resultFile = path.join(dir, 'reconciled-old-edge.json');
+  const old = beginIosQuarantine(root, { serial, model, osVersion }, oldReceipt, context);
+  const currentTime = Math.floor(Date.now() / 1000);
+  const providerGeneration = 'old-edge-generation';
+  old.recordLease({ providerGeneration, expiresAt: new Date((currentTime - 120) * 1000).toISOString() });
+  const oldApp = { ...identity, version: '48.1.0', build: '481000', inputSha256: sha256, baselineAbsent: true,
+    transport: 'dora-edge-resign', outcome: 'UNVERIFIED', edge: { providerGeneration } };
+  old.recordInstall(oldApp);
+  const edge = { providerGeneration, taskId: 'edge-task-fixture' };
+  old.recordEdgeTask(bundle, edge);
+  const prior = { ...context, kind: 'dora-ios', serial, model, os: osVersion, leaseVerified: true, status: 'UNVERIFIED',
+    failure: 'private BDC: timed out', cleanup: { apps: 'verified', disconnect: 'disconnected', client: 'removed',
+      release: 'UNVERIFIED', registration: 'deregistered' },
+    installs: [{ ...oldApp, edge, outcome: 'CONFIRMED', edgeStatus: 'succeeded', cleanup: 'uninstalled; absence verified' }] };
+  fs.writeFileSync(oldReceipt, JSON.stringify(prior), { flag: 'wx', mode: 0o600 });
+  const foreignSession = { id: 701, serial, usage: 2, session_id: '', occupier: 'foreign-owner',
+    occupied_at: currentTime - 60, to_release_at: currentTime + 900, updated_at: currentTime - 60 };
+  const recoverEdge = (session, rows = []) => doraLeaseCli('dora-cleanup', ['--prior', oldReceipt, '--receipt', resultFile, ...args], {
+    ...config,
+    checkClient: () => assert.fail('read-only reconciliation must not start BDC'),
+    runLease: () => assert.fail('read-only reconciliation must not touch the phone'),
+    call: async (verb, ...opts) => {
+      if (verb === 'get') {
+        assert.deepEqual(opts, ['--serial', serial]);
+        return { device_info: { device: row, device_state: { state: 2 }, device_usage_session: session } };
+      }
+      assert.equal(verb, 'list');
+      assert.equal(opts[1], 'occupied');
+      return { devices: rows, total: rows.length, page: 1, page_size: 24 };
+    },
+  });
+  for (const delta of [{ occupied_at: currentTime - 180 }, { to_release_at: currentTime - 1 }, { id: 0 }, { serial: otherSerial }]) {
+    await assert.rejects(recoverEdge({ ...foreignSession, ...delta }), /in use by another occupation/);
+  }
+  await assert.rejects(recoverEdge(foreignSession, [{ serial, sessionUsage: 2, sessionOccupier: 'fixture-owner' }]), /in use by another occupation/);
+  fs.writeFileSync(oldReceipt, JSON.stringify({ ...prior, installs: [{ ...prior.installs[0], cleanup: 'UNVERIFIED' }] }));
+  await assert.rejects(recoverEdge(foreignSession), /does not verify absence of each journaled app/);
+  assert(!fs.existsSync(resultFile));
+  assert.equal(iosQuarantines(root).length, 1);
+  fs.writeFileSync(oldReceipt, JSON.stringify(prior));
+  const edgeReconciled = await recoverEdge(foreignSession);
+  assert.equal(edgeReconciled.status, 'PASS');
+  assert.equal(edgeReconciled.cleanup.release, 'generation absent');
+  assert.equal(edgeReconciled.reconciliation.prior, oldReceipt);
+  assert.equal(edgeReconciled.reconciliation.priorGeneration, providerGeneration);
+  assert.deepEqual(edgeReconciled.reconciliation.foreignOccupation, { id: 701, idSource: 'provider-record-id',
+    occupiedAt: new Date(foreignSession.occupied_at * 1000).toISOString(),
+    observedAt: edgeReconciled.reconciliation.foreignOccupation.observedAt });
+  assert(Number.isFinite(Date.parse(edgeReconciled.reconciliation.foreignOccupation.observedAt)));
   assert.equal(iosQuarantines(root).length, 0);
 
   let durationSeen;

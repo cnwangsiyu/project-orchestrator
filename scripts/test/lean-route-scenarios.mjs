@@ -19,7 +19,7 @@ const raw=JSON.parse(fs.readFileSync(new URL('./fixtures/free-trae-fresh-ttadk-2
 const snapshot=path.join(dir,'snapshot.json'),bin=path.join(dir,'bin'),capture=path.join(dir,'capture.json');
 fs.mkdirSync(bin);
 const env={...process.env,HOME:dir,RULES_SHARED:dir,CODEX_ACCOUNTS:path.join(dir,'accounts.json'),QUOTA_CACHE:path.join(dir,'quota.json'),ROUTE_SNAPSHOT_FILE:snapshot,ROUTE_LOG_FILE:path.join(dir,'routes.jsonl'),ROUTE_LOG:'0',ROUTE_NOW:String(raw.decisionAt),ROUTE_REQUEST_ID:'lean-route',PATH:`${bin}:${process.env.PATH}`,CAPTURE:capture};
-const cli=(args, dry = true)=>execFileSync(process.execPath,[path.join(scripts,'route.mjs'),...fixtureExclusions(reviewArgs(args),dir,Number(env.ROUTE_NOW)),...(dry ? ['--dry'] : [])],
+const cli=(args, dry = true)=>execFileSync(process.execPath,[path.join(scripts,'route.mjs'),...fixtureExclusions(reviewArgs(args, dir),dir,Number(env.ROUTE_NOW)),...(dry ? ['--dry'] : [])],
   {env: dry ? env : { ...env, ROUTE_LOG: '1' },encoding:'utf8',maxBuffer:16<<20});
 try {
   fs.writeFileSync(snapshot,JSON.stringify(raw));

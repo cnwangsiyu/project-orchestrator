@@ -4,6 +4,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { addExclusionRefs, exclusionFlags, exclusionSelectors } from '../../lib/route-args.mjs';
+import { reviewArgs } from './review-intent.mjs';
 
 // Legacy selector cases test ranking after the exclusion is accepted, not
 // evidence admission. Seed a real-shaped receipt in each suite's scratch store.
@@ -23,6 +24,7 @@ export function fixtureExclusions(args, shared, now = Date.now()) {
 }
 
 export function routeFixture(route, args, {env, dir, approve = false, seedExclusions = true, ...options}) {
+  args = reviewArgs(args, dir);
   // Routing-policy fixtures have an explicit synthetic site. Scope validation
   // tests invoke the CLI directly so missing origins remain a real usage error.
   if (['browser', 'ui-browser'].includes(args[0]) && !args.includes('--origins') && !args.includes('--browser-origins'))

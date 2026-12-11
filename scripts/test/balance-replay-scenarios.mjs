@@ -171,7 +171,7 @@ try {
     if (row.impact) args.push('--impact', row.impact);
     if (row.security) args.push('--security');
     // Hold review eligibility constant when comparing historical lane choices.
-    const r = run(reviewArgs(args), { t, daily: b.remainingShare === null && !b.bucketFree && !b.load ? null : daily,
+    const r = run(reviewArgs(args, tmp), { t, daily: b.remainingShare === null && !b.bucketFree && !b.load ? null : daily,
       loads, ttShare: b.ttadkRemainingShare, burn: b.burn, projected: b.burn?.beforeReset === true,
       queue: b.queue ? { [b.family]: b.queue } : {} });
     if (r.pick.account === 'ttadk') ttadkRows.push(row.row);

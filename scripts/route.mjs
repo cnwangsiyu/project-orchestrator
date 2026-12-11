@@ -13,7 +13,7 @@ import { withLock } from './lib/shared-file.mjs';
 import { acquireDispatchRoute, taskContext } from './lib/route-data.mjs';
 import { loadDigest } from './lib/global-rules.mjs';
 import { featureReviewPasses, REVIEW_CATEGORIES, reviewRetrySource } from './lib/review-policy-data.mjs';
-import { readReviewReport, reviewBriefHash, reviewLaunchProblem } from './lib/review-contract.mjs';
+import { readReviewReport, reviewBriefHash, reviewLaunchProblem, reviewTaskDirProblem } from './lib/review-contract.mjs';
 import { launcherIdentity, validOwner } from './lib/worker-events.mjs';
 import { taskLaunchPaths } from './lib/launch-paths.mjs';
 import { validateResTaskDir } from './lib/worker-launch.mjs';
@@ -57,9 +57,12 @@ try {
       throw Object.assign(Error(`usage: route.mjs ${task.category} --browser-origins <comma list> [options]; name the allowed sites explicitly`), { code: 'BROWSER_ORIGINS_REQUIRED', exitCode: 2 });
     if (task.flags.owner !== undefined && !validOwner(task.flags.owner)) throw Error('--owner needs a public session ID');
     const reviewRun = REVIEW_CATEGORIES.includes(task.category);
+    const reviewBrief = reviewRun && task.flags['task-dir'] ? readBriefContract(task.taskDir).text : undefined;
+    const dirProblem = reviewTaskDirProblem(task.category, { cwd: task.flags.cwd, taskDir: task.flags['task-dir'], brief: reviewBrief });
+    if (dirProblem) throw contractError(dirProblem.code, dirProblem.text);
     let reviewHash;
     if (task.flags['task-dir']) {
-      const { text } = readBriefContract(task.taskDir);
+      const text = reviewRun ? reviewBrief : readBriefContract(task.taskDir).text;
       if (reviewRun) {
         reviewHash = reviewBriefHash(text);
         task = createTaskSpec({ ...task, briefHash: reviewHash });
