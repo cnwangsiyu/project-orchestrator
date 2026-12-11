@@ -373,8 +373,8 @@ ${cleanupShield}`));
     reviewClass:'B',reviewReason:'fixture classified risk',reviewScope:fixtureScope,artifactRevision:fixtureArtifact,
     pick:{vendor:'codex',account:'trae',model:'gpt-6.1-sol',effort:'high',sandbox:'read-only'},
     second:{vendor:'claude',account:'claude',model:'opus',effort:'high',sandbox:'read-only'}});
-  cli('launch-audit.mjs',['--name','two-seats','--project','p','--vendor','codex','--account','trae','--model','gpt-6.1-sol','--effort','high','--sandbox','read-only','--task-dir',pairedDir]);
-  cli('launch-audit.mjs',['--name','two-seats-second','--project','p','--role','second','--vendor','claude','--account','claude','--model','opus','--effort','high','--sandbox','read-only','--task-dir',pairedDir]);
+  cli('launch-audit.mjs',['--name','two-seats','--project','p','--vendor','codex','--account','trae','--model','gpt-6.1-sol','--effort','high','--sandbox','read-only','--task-dir',pairedDir,'--cwd',tmp]);
+  cli('launch-audit.mjs',['--name','two-seats-second','--project','p','--role','second','--vendor','claude','--account','claude','--model','opus','--effort','high','--sandbox','read-only','--task-dir',pairedDir,'--cwd',tmp]);
   assert.equal(rows().at(-1).routed.model,'opus','second reviewer cross-checks its own seat');
   const bin = path.join(tmp, 'bin'); fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, 'codex'), '#!/bin/sh\nprintf \'{"models":[]}\\n\'\n', { mode: 0o755 });

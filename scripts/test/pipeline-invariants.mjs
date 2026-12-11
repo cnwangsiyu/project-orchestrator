@@ -242,7 +242,7 @@ test('real CLI uses the same immutable pipeline and never launches a blocked pro
     const file=path.join(tmp,'snapshot.json'), route=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../route.mjs');
     const env={...process.env,HOME:tmp,RULES_SHARED:tmp,CODEX_ACCOUNTS:path.join(tmp,'registry.json'),QUOTA_CACHE:path.join(tmp,'cache.json'),
       ROUTE_LOG:'0',ROUTE_LOG_FILE:path.join(tmp,'routes.jsonl'),QUOTA_LOG_FILE:path.join(tmp,'quota.jsonl'),ROUTE_NOW:String(NOW),ROUTE_REQUEST_ID:'cli-1',ROUTE_SNAPSHOT_FILE:file};
-    const cli=(args,raw)=>{fs.writeFileSync(file,JSON.stringify(raw));return JSON.parse(execFileSync(process.execPath,[route,...reviewArgs(args),'--dry','--json'],{env,encoding:'utf8',maxBuffer:8<<20}));};
+    const cli=(args,raw)=>{fs.writeFileSync(file,JSON.stringify(raw));return JSON.parse(execFileSync(process.execPath,[route,...reviewArgs(args, tmp),'--dry','--json'],{env,encoding:'utf8',maxBuffer:8<<20}));};
     for(const args of [['analysis'],['debug','--impact','service'],['lookup'],['research'],['review']]) {
       const raw=fixture(),o=cli(args,raw),p=routePure(o.plan.task,createSnapshot(raw));
       assert.equal(o.plan.planHash,p.planHash);assert.equal(o.kind,'launch');assert.ok(o.pick.command);assert.ok(o.why.length);

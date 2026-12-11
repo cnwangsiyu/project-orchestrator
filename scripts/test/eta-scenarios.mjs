@@ -2,6 +2,7 @@
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 import { fixtureExclusions } from './helpers/route-fixture.mjs';
+import { reviewArgs } from './helpers/review-intent.mjs';
 // ETA acceptance against synthetic lanes and the real route/review-data CLIs. No provider or device access.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -45,7 +46,7 @@ const route = ({lanes={}, familyQueue={}, queueStatus={}, probe=null, load={}, r
   fs.writeFileSync(cache,JSON.stringify({checkedAt:now,claude:[{label:'week',used:10,resetsAt:now+120*60*min,windowMins:10080}],
     codexAccounts:[tt,tr],errors:{},history:{}}));
   const flags = ['implement-hard','implement','debug','science'].includes(args[0]) ? ['--impact','service'] : [];
-  const raw = execFileSync(process.execPath,[path.join(scripts,'route.mjs'),...fixtureExclusions(args,tmp,now),...flags,...(allowQueue?['--allow-low-priority-queue']:[]),'--dry','--json'],
+  const raw = execFileSync(process.execPath,[path.join(scripts,'route.mjs'),...fixtureExclusions(reviewArgs(args,tmp),tmp,now),...flags,...(allowQueue?['--allow-low-priority-queue']:[]),'--dry','--json'],
     {env,encoding:'utf8',stdio:['ignore','pipe','pipe']});
   assert.equal(raw.trim().split('\n').length,1,'dry JSON stdout is a single document');
   return JSON.parse(raw);
