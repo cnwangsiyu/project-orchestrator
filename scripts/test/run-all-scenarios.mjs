@@ -56,7 +56,8 @@ case "$1" in
     else
       printf '%s\\n' '{"held":0,"pending":0,"queued":0,"reason":"open","link":"UP"}'
     fi ;;
-  pool-capacity) printf '{"fixture":{"claims":0,"gate":"%s"}}\\n' "\${FAKE_RES_GATE:-headroom}" ;;
+  place) printf '%s\\n' '{"candidates":[{"machine":"devbox:fixture","eligible":true,"reason":"open","spareCores":48}]}' ;;
+  pool-capacity) printf '{"fixture":{"claims":48,"gate":"%s"}}\\n' "\${FAKE_RES_GATE:-headroom}" ;;
   wait-lane)
     if [ "\${FAKE_RES_BUSY:-0}" = 1 ]; then
       printf 'res local: local admission busy: load (idle_cores=1 requested_cores=1 margin_cores=1 holders=[])\\n' >&2; exit 2
@@ -159,7 +160,7 @@ process.exitCode = Number(process.env.FAKE_MINI2_EXIT || 0);
 const repeated = Array(9).fill('resource-scenarios.mjs').join(',');
 const runEnv = env => ({ ...process.env, RULES_SHARED: fs.mkdtempSync(path.join(tmp, 'runner-state-')), SUITE_RES_BIN: fake, SUITE_MINI2_RUN_BIN: fakeMini2, SUITE_MINI2_ADMISSION_TIMEOUT_MS: '0', SUITE_NO_CLAIM_REASON: '', SUITE_REMOTE_CHILD: '', SUITE_LOCATION: '', SUITE_RESULT_STDOUT: '', SUITE_ON: '', SUITE_LAND_GATE: '', ...env });
 const run = (extra = [], env = {}, imports = []) => spawnSync(process.execPath, [...imports.flatMap(file => ['--import', file]), runner, ...extra], { cwd: root, env: runEnv(env), encoding: 'utf8', timeout: 30000 });
-const mainClaims = () => fs.readFileSync(calls, 'utf8').split('\n').filter(line => line && !line.startsWith('status mini2') && !line.startsWith('place '));
+const mainClaims = () => fs.readFileSync(calls, 'utf8').split('\n').filter(line => line && !line.startsWith('status mini2') && !line.startsWith('place ') && !line.startsWith('pool-capacity '));
 
 let result = run(['--on', 'local', '--files', repeated]);
 assert.equal(result.status, 0, result.stderr);
@@ -247,7 +248,13 @@ const measuredPlannerEnv = { RULES_SHARED: plannerState, SUITE_RES_BIN: liveRes,
 result = run(['--on', 'devbox', '--files', parallelFiles, '--shards', '1', '--parallel', '2'],
   { ...measuredPlannerEnv, FAKE_CPU_CORES: '0.7' });
 assert.equal(result.status, 0, result.stderr);
-assert.match(result.stdout, /reserve=2 core\(s\) per slot;.*CPU history unavailable/);
+assert.match(result.stdout, /width=1; reserve=1 core\(s\) per slot;.*CPU history unavailable/);
+// Repeat the explicit request: the first one-worker wave measured each suite,
+// so the same live headroom now admits both workers at 1.5 cores in total.
+result = run(['--on', 'devbox', '--files', parallelFiles, '--shards', '1', '--parallel', '2'],
+  { ...measuredPlannerEnv, FAKE_CPU_CORES: '0.7' });
+assert.equal(result.status, 0, result.stderr);
+assert.match(result.stdout, /width=2; reserve=1.5 core\(s\) per slot;.*measured suite CPU/);
 result = run(['--on', 'devbox', '--files', parallelFiles], measuredPlannerEnv);
 assert.equal(result.status, 0, result.stderr);
 assert.match(result.stdout, /1 slot\(s\), up to 2 worker\(s\) per slot; width=2; reserve=1.5 core\(s\) per slot;.*measured suite CPU \(2\/2\)/);

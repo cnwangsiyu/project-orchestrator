@@ -331,7 +331,7 @@ function planGate(root, run, base, tip, opts, evidence) {
     if (proof?.fingerprint === snapshot.fingerprint) reused.set(name, { ...proof.row,
       status: ['FLAKE', 'NOT RUN'].includes(proof.row.status) ? proof.row.status : 'REUSED', reusedFrom: proof.report, durationSec: 0 });
   }
-  if (!opts['fresh-gate'] && expected.some(name => !reused.has(name))) {
+  if (expected.some(name => !reused.has(name))) {
     const missing = new Map([...snapshots].filter(([name]) => !reused.has(name)));
     // Accept a preflight for an ancestor of the current task commit too. The
     // candidate still has to contain that revision and match each input set.
@@ -366,7 +366,10 @@ async function runGate(root, live, run, base, tip, opts, round, signal, plan, ev
   if (!executed || !executed.every(row => expectedExecution.delete(row.file)) || expectedExecution.size) throw retryableGate(`run-all returned a missing or invalid suite receipt (expected a results array; exit ${r.status ?? r.signal ?? 'unknown'}): ${report}`);
   const rows = [...reused.values(), ...executed];
   fs.writeFileSync(report, JSON.stringify({ revision: tip, results: rows }, null, 2) + '\n', { mode: 0o600 });
-  if (!r.error && !r.signal && (r.status === 0 || r.status === 1 && rows.some(ranAndFailed)) && head(root) === tip && !git(root, 'status', '--porcelain'))
+  // A complete aggregate report can contain verified passes alongside infra
+  // skips. Preserve those passes before returning the retryable failure.
+  if (!r.error && !r.signal && (r.status === 0 || r.status === 1 || r.status === 75 && infraDetail(rows))
+      && head(root) === tip && !git(root, 'status', '--porcelain'))
     saveSuiteReceipts(receipts, tip, snapshots, rows, opts.subjects);
   const explain = opts['no-explain-failures'] !== true && opts['explain-failures'] !== false;
   const compare = async (failures, gateRound) => {
@@ -885,8 +888,8 @@ export function parseLandingOptions(argv) {
 async function main(argv) {
   if (argv.length === 3 && argv[0] === '--chain-watch') { await watchLandingChain(argv[1], argv[2]); return; }
   if (argv.length === 2 && argv[0] === '--chain-owner') {
-    await ownLandingChain(argv[1], (request, signal, attempt) => land({ ...request.opts,
-      'fresh-gate': attempt.retry }, { live: request.live, shared: request.shared, signal }));
+    await ownLandingChain(argv[1], (request, signal) => land(request.opts,
+      { live: request.live, shared: request.shared, signal }));
     return;
   }
   if (!argv.length || argv.includes('--help') || argv.includes('-h')) { console.log(usage); return; }

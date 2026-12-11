@@ -54,8 +54,11 @@ while(fs.existsSync(holdFile)) await sleep(25);
 fs.appendFileSync(${JSON.stringify(path.join(dir, 'gate-finishes'))},JSON.stringify({names,finished:Date.now()})+'\\n');
 const results=names.map(file=>({file,place:file==='mini2-scenarios.mjs'?'mini2':'devbox',pass:!file.startsWith('alpha') || !fs.existsSync('bad-present.json'),exit:0,error:null,durationSec:0.01}));
 for(const row of results) if(!row.pass) row.exit=1;
+const infraFile=${JSON.stringify(path.join(dir, 'infra'))};
+const infra=fs.existsSync(infraFile)?fs.readFileSync(infraFile,'utf8'):'';
+for(const row of results) if(infra && row.place==='mini2') Object.assign(row,{pass:false,exit:null,status:'INFRA RETRYABLE',reason:'resource-busy',error:'REMOTE_UNAVAILABLE'});
 fs.writeFileSync(args[args.indexOf('--report')+1],JSON.stringify({results}));
-if(results.some(row=>!row.pass))process.exitCode=1;
+if(results.some(row=>!row.pass))process.exitCode=infra?Number(infra):1;
 `);
   const previous = commit(live, 'baseline'); git(live, 'push', 'origin', 'HEAD:main'); git(live, 'checkout', '--detach', previous);
   const task = (id, file, value, suites) => {
@@ -366,9 +369,39 @@ await followLandingChain(${JSON.stringify(stateFile)},${JSON.stringify(request)}
   const retried = launch(true);
   assert.deepEqual(await retried.ended, {status:0,signal:null}, retried.output());
   assert.match(retried.output(), /CHAIN RETRY previous receipt/);
-  assert.equal(durable.gates().length, 2, '--retry starts a new chain and fresh gate despite reusable receipts');
+  assert.equal(durable.gates().length, 1, '--retry starts a new chain and reuses passing receipts');
   assert.equal(fs.readdirSync(path.dirname(stateFile)).filter(name => name.includes('.attempt-') && name.endsWith('.json')).length, 1);
   assert.equal(fs.existsSync(path.join(durable.shared, 'kit-landings/queue.lock')), false);
+  // A complete infra-incomplete gate must retain every verified pass. Exercise
+  // the actual detached --retry path, including a different private merge SHA
+  // when unrelated main content advances and a dependency change on main.
+  for (const [label, infraExit, upstreamFile, pending] of [
+    ['same-inputs', 75, null, ['mini2-scenarios.mjs']],
+    ['unrelated-main', 1, 'unrelated.md', ['mini2-scenarios.mjs']],
+    ['changed-dependency', 75, 'scripts/alpha-dep.mjs', ['alpha-scenarios.mjs','mini2-scenarios.mjs']],
+  ]) {
+    const partial = fixture('retry-' + label);
+    const work = partial.task('partial-task', 'task.md', 'task', 'alpha-scenarios.mjs,beta-scenarios.mjs,mini2-scenarios.mjs');
+    const upstream = upstreamFile ? partial.task('upstream', upstreamFile, 'export const dep = 2;') : null;
+    const partialRequest = { tree: work.tree, live: partial.live, shared: partial.shared, opts: work.opts };
+    const partialChain = landingChainFile(partial.shared, partialRequest);
+    const retryProgram = `import {followLandingChain} from ${JSON.stringify(new URL('../lib/landing-chain.mjs', import.meta.url).href)};
+await followLandingChain(${JSON.stringify(partialChain)},${JSON.stringify(partialRequest)},${JSON.stringify(new URL('../land.mjs', import.meta.url).pathname)},{retry:process.argv.includes('--retry')});`;
+    const run = retry => spawnSync(process.execPath, ['--input-type=module','-e',retryProgram,...(retry?['--','--retry']:[])], {encoding:'utf8',timeout:30_000});
+    write(partial.dir, 'infra', String(infraExit));
+    const failed = run(false);
+    assert.equal(failed.status, 75, failed.stdout + failed.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(partialChain)).status, 'failed');
+    assert.equal(fs.readdirSync(path.join(partial.shared,'kit-landings/receipts')).length, 2, 'infra-only failure saves both passing Linux receipts');
+    if (upstream) git(upstream.tree, 'push', 'origin', 'HEAD:main');
+    fs.unlinkSync(path.join(partial.dir, 'infra'));
+    const passed = run(true);
+    assert.equal(passed.status, 0, passed.stdout + passed.stderr);
+    assert.match(passed.stdout, /CHAIN RETRY previous receipt/);
+    assert.deepEqual(partial.gates().map(row=>row.names), [
+      ['alpha-scenarios.mjs','beta-scenarios.mjs','mini2-scenarios.mjs'], pending,
+    ], 'retry dispatches only incomplete or changed suite inputs');
+  }
   // Publish the terminal receipt between a follower's running-state read and
   // its dead-owner probe. The owner must not be mistaken for an abandoned run.
   const terminal = JSON.parse(fs.readFileSync(stateFile));

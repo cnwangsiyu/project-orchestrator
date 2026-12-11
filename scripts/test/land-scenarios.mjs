@@ -11,8 +11,8 @@ import { devboxSuitePlan, admittedSuiteSlots } from '../lib/suite-placement.mjs'
 import { recordWorkerItem, readWorkerItems } from '../lib/worker-disposition.mjs';
 import { landingHoldFile } from '../skill-autoupdate.mjs';
 
-function assertPlan(count, hosts, expected) {
-  const { reason, ...plan } = devboxSuitePlan(count, hosts);
+function assertPlan(count, hosts, expected, cpu, limits) {
+  const { reason, ...plan } = devboxSuitePlan(count, hosts, cpu, limits);
   assert.deepEqual(plan, expected);
   assert.ok(reason.length);
   assert.ok(plan.shards * plan.parallel <= Math.max(1, count));
@@ -30,6 +30,14 @@ assertPlan(5, () => 10, { shards: 1, parallel: 5 });
 // CPU permits 36 workers, but available memory admits only ten reservations.
 assertPlan(230, cores => cores <= 36 && 2 * cores <= 20 ? 1 : 0, { shards: 1, parallel: 10 });
 assertPlan(230, () => 0, { shards: 1, parallel: 1 });
+// A previously planned width of 21 reserves 54.75 measured cores, but each
+// host can admit only 20. Both automatic and explicit layouts must shrink.
+const expensiveCpu = { measured: 230, total: 230, cores: workers => workers * 2.5 + 2.25 };
+assertPlan(230, cores => cores <= 20 ? 3 : 0, { shards: 3, parallel: 7 }, expensiveCpu);
+assertPlan(230, cores => cores <= 20 ? 3 : 0, { shards: 1, parallel: 7 }, expensiveCpu, { shards: 1, parallel: 21 });
+assertPlan(230, cores => cores <= 16 ? 3 : 0, { shards: 2, parallel: 16 }, undefined, { shards: 2 });
+assertPlan(230, cores => cores <= 16 ? 3 : 0, { shards: 1, parallel: 16 }, undefined, { parallel: 48 });
+assertPlan(1, () => null, { shards: 1, parallel: 1 });
 const candidates = ['large', 'small'].map(host => ({ machine: `devbox:${host}`, eligible: true, reason: 'open', spareCores: 1 }));
 assertPlan(230, cores => admittedSuiteSlots(candidates, {
   large: { gate: 'headroom', claims: Math.floor(36 / cores) },
