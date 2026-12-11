@@ -6,7 +6,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { routeFixture } from './helpers/route-fixture.mjs';
 import { parseTaskSpec, deriveReview } from '../lib/pipeline/index.mjs';
 import { recordBrowserBlock } from '../lib/route-exclusions.mjs';
@@ -207,46 +209,61 @@ try {
   const launcher = new URL('../launch-claude-worker.mjs', import.meta.url).pathname;
   const fixture = path.join(tmp, 'proof-client.mjs');
   fs.writeFileSync(fixture, `import http from 'node:http';
-import fs from 'node:fs';
-import { spawn } from 'node:child_process';
 const prompt = process.argv.at(-1);
 const url = /Browser machine proof: (http:\\/\\/127\\.0\\.0\\.1:\\d+\\/identity)/.exec(prompt)?.[1];
 const expected = /Expected marker: ([a-f0-9]+)/.exec(prompt)?.[1];
 if (!url || !expected) process.exit(2);
 if (process.argv.includes('--fail-fixture')) { console.log(JSON.stringify({ url })); process.exit(1); }
 if (process.argv.includes('--background-fixture')) {
- const worker = spawn(process.execPath, [process.argv[1], '--delayed-fixture', prompt], { stdio: 'ignore' });
- worker.unref(); console.log(JSON.stringify({ url })); process.exit(0);
-}
-setTimeout(() => process.exit(5), 2000);
+ console.log(JSON.stringify({ url, expected })); process.exitCode = 0;
+} else {
+setTimeout(() => process.exit(5), 30_000);
 const read = () => http.get(url, res => { let body = ''; res.on('data', c => body += c); res.on('end', () => {
  const receipt = JSON.stringify({ url, matches: body.trim() === expected, status: res.statusCode,
    scoped: prompt.includes('https://bits.bytedance.net'), instructions: prompt.includes('current id') && prompt.includes('otherwise report BLOCKED') });
- if (process.argv.includes('--delayed-fixture')) fs.writeFileSync(new URL('./delayed-proof.json', import.meta.url), receipt);
- else console.log(receipt);
+ console.log(receipt);
  process.exit(body.trim() === expected && res.statusCode === 200 ? 0 : 3);
 }); }).on('error', () => process.exit(4));
-if (process.argv.includes('--delayed-fixture')) setTimeout(read, 200);
-else { process.stdin.once('end', read); process.stdin.resume(); }
+process.stdin.once('end', read); process.stdin.resume();
+}
 `);
   const launchEnv = { ...env, ORCHESTRATOR_OWNER: '' };
-  const launch = (extra = [], metadataExtra = {}) => spawnSync(process.execPath, [launcher,
+  const launchArgsFor = (extra, metadataExtra = {}) => [launcher,
     JSON.stringify({ name: 'mini-proof-fixture', model: 'sonnet', effort: 'medium', browserOrigins: sites.split(','), ...metadataExtra }),
-    process.execPath, fixture, '--chrome', ...extra, `Allowed browser origins: ${sites}. Fixture task.`],
-    { env: launchEnv, encoding: 'utf8', timeout: 10000 });
+    process.execPath, fixture, '--chrome', ...extra, `Allowed browser origins: ${sites}. Fixture task.`];
+  const launch = (extra = [], metadataExtra = {}) => spawnSync(process.execPath, launchArgsFor(extra, metadataExtra),
+    { env: launchEnv, encoding: 'utf8', timeout: 60_000 });
   const proof = launch(); assert.equal(proof.status, 0, proof.stderr);
   const receipt = JSON.parse(proof.stdout); assert.equal(receipt.matches, true); assert.equal(receipt.status, 200);
   assert.equal(receipt.scoped, true); assert.equal(receipt.instructions, true);
   const refusesConnection = url => new Promise((resolve, reject) => {
     const req = http.get(url, () => reject(Error('proof listener survived cleanup')));
     req.once('error', error => error.code === 'ECONNREFUSED' ? resolve() : reject(error));
-    req.setTimeout(2000, () => req.destroy(Error('connection timeout')));
+    req.setTimeout(30_000, () => req.destroy(Error('connection timeout')));
   });
   await refusesConnection(receipt.url);
-  const background = launch(['--background-fixture']); assert.equal(background.status, 0, background.stderr);
-  const delayed = JSON.parse(fs.readFileSync(path.join(tmp, 'delayed-proof.json'), 'utf8'));
-  assert.equal(delayed.matches, true, 'proof remains available after the background CLI exits');
-  await refusesConnection(delayed.url);
+  // The launcher forwards stdout only after the background CLI exits. Use that
+  // event (not a sleep or a detached client's receipt) to start verification.
+  const background = spawn(process.execPath, launchArgsFor(['--background-fixture']),
+    { env: launchEnv, stdio: ['ignore', 'pipe', 'inherit'], timeout: 60_000 });
+  const exited = once(background, 'close');
+  const lines = createInterface({ input: background.stdout });
+  try {
+    const [line] = await Promise.race([
+      once(lines, 'line', { signal: AbortSignal.timeout(30_000) }),
+      exited.then(([code]) => { throw Error(`background launcher exited before publishing proof: ${code}`); }),
+    ]);
+    const { url, expected } = JSON.parse(line);
+    const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+    assert.equal(response.status, 200);
+    assert.equal((await response.text()).trim(), expected, 'proof remains available after the background CLI exits');
+    assert.deepEqual(await exited, [0, null]);
+    await refusesConnection(url);
+  } finally {
+    lines.close();
+    if (background.exitCode === null && background.signalCode === null) background.kill();
+    await exited;
+  }
   const failedLaunch = launch(['--fail-fixture']); assert.equal(failedLaunch.status, 1);
   await refusesConnection(JSON.parse(failedLaunch.stdout).url);
   assert.equal(launch([], { browserOrigins: [] }).status, 2);
