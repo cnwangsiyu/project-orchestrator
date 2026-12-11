@@ -7,6 +7,7 @@ import { queueDecisionFile, notifyQueueOwner } from '../../lib/queue-decision.mj
 import { readQueueCutover } from '../../lib/queue-cutover.mjs';
 import { saveQueue, readQueue, queueHome } from '../../lib/worker-queue.mjs';
 import { savedLaunch, markOwnerInterrupt, recordTurnInterruptRequest } from '../../lib/worker-launch.mjs';
+import { withLock, writeJson } from '../../lib/shared-file.mjs';
 const config = JSON.parse(process.env.REROUTE_FIXTURE);
 const fixtureQueueSuccessor=!!process.env.WORKER_QUEUE_SUCCESSOR;
 let cutoverAcknowledged=false,emitAfterCutover;
@@ -76,8 +77,13 @@ if(!source&&config.lateInterruptRecovery) {
 const fail = source || config.everyHop || config.queueAccounts?.includes(account);
 const fixtureTurnFile=config.rpc+'.turns.json';
 const readFixtureTurn=thread=>{try{return JSON.parse(fs.readFileSync(fixtureTurnFile))[thread];}catch{return null;}};
-const saveFixtureTurn=(thread,turn)=>{let turns;try{turns=JSON.parse(fs.readFileSync(fixtureTurnFile));}catch{turns={};}
-  turns[thread]=turn;fs.writeFileSync(fixtureTurnFile,JSON.stringify(turns));};
+// Source, successor, and readback clients share this synthetic hub store.
+// Publish whole snapshots and serialize updates so a late source interrupt
+// cannot erase a successor's completed turn or expose a truncated JSON file.
+const saveFixtureTurn=(thread,turn)=>withLock(fixtureTurnFile,()=>{
+  let turns;try{turns=JSON.parse(fs.readFileSync(fixtureTurnFile));}catch{turns={};}
+  turns[thread]=turn;writeJson(fixtureTurnFile,turns);
+});
 
 globalThis.WebSocket = class {
   constructor() { this.choiceReads=0;setImmediate(() => this.onopen()); }
@@ -226,7 +232,10 @@ if(claim){claim.release();process.exitCode=0;}else{console.error('task dispatch 
       if(m.method==='turn/start'){this.ownedThread=m.params.threadId??threadId;saveFixtureTurn(this.ownedThread,turn);}
       if(m.method==='turn/interrupt'){
         const stored=readFixtureTurn(m.params.threadId);
-        if(stored)saveFixtureTurn(m.params.threadId,{...stored,status:config.rollbackUnconfirmed&&(!source||m.params.threadId!==threadId)?'inProgress':turn.status});
+        // A readback client must not turn an already completed successor into
+        // an interrupted turn merely because it received a rollback request.
+        if(stored&&!['completed','failed','interrupted','cancelled'].includes(stored.status))
+          saveFixtureTurn(m.params.threadId,{...stored,status:config.rollbackUnconfirmed&&(!source||m.params.threadId!==threadId)?'inProgress':turn.status});
       }
       const externalTurn=m.method==='thread/read' && !this.ownedThread ? readFixtureTurn(m.params.threadId) : null;
       const result = m.method === 'account/rateLimits/read' ? config.usage ?? {}
