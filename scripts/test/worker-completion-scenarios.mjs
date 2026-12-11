@@ -13,11 +13,13 @@ import { classifyCompletion, completionEvidence, completionLeases, TRUNCATED_EXI
 import { resolveTurnState } from '../lib/worker-turn.mjs';
 import { terminalWorker, trackedWorkers } from '../lib/worker-running.mjs';
 import { readEventHistory, eventLine, hookEventLine } from '../lib/worker-events.mjs';
+import { clockArgs, DAYTIME } from './fixtures/fixture-clock.mjs';
 
 const scripts = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-completion-'));
 const owner = '053283ad-1bc8-5a31-ad44-d68e6b199eb6';
 const final = 'DONE synthetic work.';
+const workerWatchdogMs = 20_000;
 const item = (text = final, phase = 'final_answer') => ({ id: 'final-item', type: 'agentMessage', phase, text });
 const completed = { id: 'guard-turn', status: 'completed', items: [item()] };
 const messages = [{ method: 'item/completed', params: { threadId: 'guard-thread', turnId: 'guard-turn', item: item() } }];
@@ -26,6 +28,12 @@ let serial = 0;
 function run(config = {}, options = {}) {
   const dir = path.join(tmp, String(++serial)), home = path.join(dir, 'account'); fs.mkdirSync(home, { recursive: true });
   const profiles = path.join(dir, 'accounts.json'), out = path.join(dir, 'last.md'), rpc = path.join(dir, 'rpc.log');
+  const reportFile = options.report === 'final' ? out : path.join(dir, 'report.md');
+  if (options.staleReport) {
+    fs.writeFileSync(reportFile, options.staleReport);
+    const stale = DAYTIME / 1000 - 60;
+    fs.utimesSync(reportFile, stale, stale);
+  }
   fs.writeFileSync(profiles, JSON.stringify({ fixture: { kind: 'trae', home, hub: 'ws://127.0.0.1:1', modelIds: { 'gpt-6.1-sol': 'GPT-6.1-Sol' } } }));
   if (options.previousFinal) fs.writeFileSync(out, options.previousFinal);
   if (options.quarantineCollision) fs.mkdirSync(path.join(dir, 'last.incoherent.md'));
@@ -43,14 +51,16 @@ function run(config = {}, options = {}) {
     PERSONAL_FALLBACK_FILE: path.join(dir, 'fallback.json'), NODE_OPTIONS: '', ORCHESTRATOR_OWNER: '',
     CLAUDE_JOB_DIR: '', CLAUDECODE: '', CODEX_WORKER_PERIODIC_MS: '30',
     WORKER_GUARDS_FIXTURE: JSON.stringify({ thread: 'guard-thread', rpc, final, messages, ...config }) };
-  const args = ['--import', path.join(scripts, 'test/fixtures/worker-completion-transport.mjs'), path.join(scripts, 'codex-worker.mjs'),
+  // Keep the attempt start away from the kernel's report mtime boundary.
+  const args = [...(options.report ? clockArgs() : []),
+    '--import', path.join(scripts, 'test/fixtures/worker-completion-transport.mjs'), path.join(scripts, 'codex-worker.mjs'),
     '--account', 'fixture', options.wait ? 'wait' : 'start', '--thread', 'guard-thread',
     ...(options.wait ? [] : ['--cwd', dir, '--sandbox', 'read-only', '--model', 'gpt-6.1-sol', '--effort', 'high']),
     '--owner', owner, '--name', 'fixture', ...(options.noOut ? [] : ['--out', out]), '--by', 'worker-holder',
-    ...(options.report ? ['--report-file', options.report === 'final' ? out : path.join(dir, 'report.md')] : []),
+    ...(options.report ? ['--report-file', reportFile] : []),
     ...(options.wait ? [] : ['Complete the synthetic brief.'])];
-  const result = spawnSync(process.execPath, args, { env, encoding: 'utf8', timeout: 7000 });
-  assert.equal(result.error, undefined, result.stderr + result.stdout);
+  const result = spawnSync(process.execPath, args, { env, encoding: 'utf8', timeout: workerWatchdogMs });
+  assert.ok(!result.error, `worker fixture ${serial}: ${result.error?.message ?? ''}\n${result.stderr}${result.stdout}`);
   return { ...result, dir, env, out, events: records(path.join(dir, 'worker-events.jsonl')), rpc: records(rpc) };
 }
 const truncated = result => {
@@ -71,7 +81,9 @@ try {
   }
   console.log('PASS transport stop reasons produce TRUNCATED exit 11, preserve output, wake owner, and never auto-continue');
 
-  const missing = run({ omitCompletion: true, disconnect: true, messages: [{ method: 'item/agentMessage/delta',
+  const missing = run({ omitCompletion: true, disconnect: true,
+    // A dropped stream does not make the still-running turn idle for redaction.
+    listData: [{ id: 'guard-thread', status: { type: 'active' } }], messages: [{ method: 'item/agentMessage/delta',
     params: { threadId: 'guard-thread', turnId: 'guard-turn', itemId: 'final-item', delta: 'The controller is' } }] });
   const missingEvent = truncated(missing); assert.match(missingEvent.reason, /without turn-completed/);
   assert.equal(missingEvent.mayRun, true); assert.equal(fs.readFileSync(missing.out, 'utf8').trim(), 'The controller is');
@@ -144,17 +156,22 @@ try {
   assert.ok(missingArtifact.events.at(-1).dispositionId);
   const malformed = run({}, { report: 'final' });
   assert.equal(malformed.events.at(-1).event, 'incomplete-report');
+  assert.match(malformed.events.at(-1).reason, /expected DONE or BLOCKED/);
+  const staleReport = run({}, { report: 'separate', staleReport: 'DONE\n\n## Summary\n\nValid report from a prior attempt.' });
+  assert.equal(staleReport.events.at(-1).event, 'incomplete-report');
+  assert.match(staleReport.stderr, /report predates this attempt/);
   for (const [status, event] of [['DONE', 'finished'], ['BLOCKED', 'needs-user']]) {
     const summary = `${status}\n\n## Summary\n\nConfirmed synthetic report schema.`;
     const result = run({ final: summary, messages: [], terminal: { items: [item(summary)] } }, { report: 'final' });
     assert.equal(result.events.at(-1).event, event, result.stderr + result.stdout);
     assert.equal(result.events.at(-1).reportStatus, status);
+    assert.equal(result.events.at(-1).reportSince, DAYTIME);
   }
   const blocked = 'BLOCKED\n\nWORKER-RESULT: blocked-environment';
   const blockedWithoutArtifact = run({ final: blocked, messages: [], terminal: { items: [item(blocked)] } }, { report: 'separate' });
   assert.equal(blockedWithoutArtifact.events.at(-1).event, 'needs-user', 'an environment blocker is not a report quality failure');
   assert.equal(blockedWithoutArtifact.events.at(-1).reportProblem, 'report artifact missing');
-  console.log('PASS completion verifies the artifact, and read-only reports use the final output schema');
+  console.log('PASS completion verifies artifact schema and freshness, and read-only reports use the final output schema');
   const legacy = run({ messages: [], terminal: { items: [{ type: 'agentMessage', text: final }] } });
   assert.equal(legacy.status, 0, legacy.stderr + legacy.stdout);
   const reattach = run({ status: 'completed' }, { wait: true }); assert.equal(reattach.status, 0, reattach.stderr + reattach.stdout);

@@ -18,7 +18,10 @@ const start = (...args) => {
   const child = spawn(...args); children.add(child); child.once('close', () => children.delete(child)); return child;
 };
 const source = fileURLToPath(new URL('../res', import.meta.url));
-const env = { ...process.env, RES_DIR: root, RULES_SHARED: root, RES_TEST_POOL_FAST_POLL: '1' };
+// Like pool-surplus, keep live waiters on the production expiry while the
+// fixture's parallel controllers publish and contend under load.
+const env = { ...process.env, RES_DIR: root, RULES_SHARED: root, RES_TEST_POOL_FAST_POLL: '1',
+  RES_WAITER_STALE_SECONDS: '300' };
 const host = '192.0.2.1', lease = n => `devbox-cn-fixture-${n}`;
 fs.mkdirSync(path.join(root, 'devbox-metrics'));
 fs.writeFileSync(path.join(root, 'resources.tsv'), `devbox-host-fixture\tremote\topen\t-\trunner@${host} caps=node root=/tmp/runner\n`);
