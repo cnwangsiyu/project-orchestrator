@@ -268,6 +268,16 @@ try {
     { id: 'legacy-withdrawal', state: 'waiting-user' },
     { id: 'review', state: 'review', auto: { workers: [{ state: 'finished', finishedAt: new Date(now - 500).toISOString() }] } },
   ] }));
+  for (const [slug, tasks] of Object.entries({
+    orchestrator: [{ id: 'rule-work', title: 'Real task', state: 'queued', next: 'dispatch', stateSource: 'orchestrator' }],
+    'project-orchestrator': [{ id: 'old-probe', state: 'queued', auto: { workers: [{ state: 'unknown', eventAt: now - 8 * 86400000 }] } }],
+    routing: [1, 2].map(i => ({ id: `routing-nightly-review-2026-12-08-attempt-${i}`, state: 'queued', next: 'dispatch', auto: { workers: [] } })),
+    secretary: [{ id: 'ignored', state: 'queued', next: 'must not show' }],
+  })) {
+    const dir = path.join(root, '.claude/orchestrator', slug);
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, 'board.json'), JSON.stringify({ project: slug, schemaVersion: 1, tasks }));
+  }
   await fs.writeFile(path.join(briefRoot, 'brief.md'), '# 旧任务标题\n\n正文不可见\n');
   await fs.writeFile(path.join(vakRoot, 'ppe-state.json'), JSON.stringify({
     mainPpe: { version: '1.0.0.201', scm: 176799342, deployedAt: new Date(now - 30 * 60_000).toISOString() },
@@ -411,6 +421,9 @@ try {
     workerItems: [{ at: aged, label: `oldest — finished (>2h) (account=fixture, thread=-); owner ${itemOwner}` },
       { at: now - 1000, label: `newer — finished (account=fixture, thread=-); owner ${itemOwner}` }],
   });
+  assert.ok(!first.continuation.some(row => ['project-orchestrator', 'routing', 'secretary'].includes(row.project)));
+  assert.deepEqual(first.continuation.find(row => row.project === 'orchestrator').readyTasks.map(row => row.task),
+    ['rule-work', 'nightly-review-2026-12-08']);
   assert.equal(first.cardMalformed, 1);
   const cardsCli = fileURLToPath(new URL('../board/cards.mjs', import.meta.url));
   const listed = JSON.parse(execFileSync(process.execPath, [cardsCli, '--data', data], { encoding: 'utf8' }));

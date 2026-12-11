@@ -45,6 +45,13 @@ assert.deepEqual(issues([
   task('running', active), task('unmet', { deps: ['missing'] }), task('device', { blocker: 'device:iphone11' }),
   task('external', { blocker: 'external:QA approval' }),
 ]).filter(row => row.ready).map(row => row.task), ['queued']);
+const week = 7 * 24 * HOUR;
+const autoOnly = (state, age) => ({ next: '', auto: { workers: [{ state, eventAt: now - age, updatedAt: iso(now) }] } });
+assert.deepEqual(issues([
+  task('old-unknown', autoOnly('unknown', week + 1)), task('old-finished', autoOnly('finished', week + 1)),
+  task('exactly-a-week', autoOnly('unknown', week)),
+  task('owner', { ...autoOnly('unknown', week + 1), orchestratorUpdatedAt: iso(now - week - 1) }),
+]).map(row => [row.task, row.ready]), [['exactly-a-week', true], ['owner', true]], 'stale automatic rows produce no board nudge');
 assert.deepEqual(issues([task('incomplete', { ...active, state: 'running', next: '' })]), []);
 assert.equal(issues([task('unlinked', { state: 'running' })])[0].reconcileRunning, true);
 assert.equal(issues([task('review-needed', { state: 'review' })])[0].review, true);
