@@ -166,21 +166,25 @@ try {
   sample({cores:8});
   const blockers=[wait('blocker-0'),wait('blocker-1')];for(const r of blockers)assert.equal(r.status,0,r.stderr);
   const headPaused = path.join(root, 'large-live-waiting');
+  const headRefreshed = path.join(root, 'large-live-refreshed');
   const large=new Promise(resolve=>{
     const child=start(source,['wait-pool','devbox-cn',...args('large-live'),'--cores','7','--disk-gib','2','--timeout','2'],
-      {env:{...env,PAUSE_MARK:headPaused}});
+      {env:{...env,PAUSE_MARK:headPaused,SECOND_MARK:headRefreshed}});
     let stdout='',stderr='';child.stdout.on('data',x=>stdout+=x);child.stderr.on('data',x=>stderr+=x);child.on('close',status=>resolve({status,stdout,stderr}));
   });
-  // Keep the published head in the same retry while the three younger claims
-  // commit. Claim completion (not an extra heartbeat or a sleep) is the fence.
-  await until(() => fs.existsSync(headPaused), 'large live waiter did not block and publish');
+  // Wait for publication, commit three bypasses, then fence on the next
+  // heartbeat. The drain check must see the count survive a head refresh.
   try {
+    await until(() => fs.existsSync(headPaused), 'large live waiter did not block and publish');
     const smallLive=[];for(let i=0;i<3;i++){const r=wait('small-live-'+i);assert.equal(r.status,0,r.stderr);smallLive.push(r);}
+    fs.writeFileSync(headPaused + '.release', '');
+    await until(() => fs.existsSync(headRefreshed), 'large live waiter did not refresh after three bypasses');
     const drain = wait('drain-head'); assert.equal(drain.status, 2, drain.stderr);
     for(let i=0;i<blockers.length;i++)release(slot(blockers[i]),'blocker-'+i);
     for(let i=0;i<smallLive.length;i++)release(slot(smallLive[i]),'small-live-'+i);
   } finally {
     fs.writeFileSync(headPaused + '.release', '');
+    fs.writeFileSync(headRefreshed + '.release', '');
   }
   const admittedLarge=await large;assert.equal(admittedLarge.status,0,admittedLarge.stderr);release(slot(admittedLarge),'large-live');
   sample();
