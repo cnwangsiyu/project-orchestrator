@@ -30,7 +30,9 @@ try {
   assert.equal(digestText.match(/^version:/gm)?.length, 1, 'integration must publish one digest version');
   assert.equal(digestText.match(/^## Changes In This Version$/gm)?.length, 1);
   assert.ok(digestText.split('\n').length<=62,'digest line budget');
-  assert.equal(digest.version, '2026-12-10.2');
+  // Version follows the published digest; pin format and consistency, not a literal that breaks every rules bump.
+  assert.match(digest.version, /^\d{4}-\d{2}-\d{2}\.\d+$/);
+  assert.equal(digest.version, digestText.match(/^version: (.+)$/m)?.[1]);
   assert.match(digest.worker, /Bundle IDs protected on local phones .* only as unattended\/no-login test builds .*; com\.apple\.\* stays refused\./);
   assert.match(digest.worker, /For locally protected Android packages, verify the compiled unattended BuildConfig marker on the exact staged APK SHA-256 before install; Android platform and vendor system packages stay refused\./);
   assert.match(digest.worker, /Never overwrite an existing app or uninstall anything other than this lease's own journaled test install\./);
