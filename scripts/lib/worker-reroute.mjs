@@ -181,7 +181,7 @@ async function startQueueSuccessor(script, args, beforeCutover, cutoverIdentity,
   } finally { clearTimeout(timer); }
 }
 
-export async function queueParkRelaunch({args, depth, from, opts, turn, prompt}) {
+export async function queueParkRelaunch({args, depth, from, opts, turn, prompt, recordName}) {
   const cwd=path.resolve(opts.cwd??routeFlag(args,'cwd')??'.');
   const taskDir=checkedMaskPath(queueDispatchTaskDir({taskDir:opts['task-dir']??routeFlag(args,'task-dir'),cwd,name:opts.name}));
   let routeArgs=addExclusionRefs(nextRouteArgs(args,{...from,queueSourceFromReceipt:true},depth),
@@ -193,7 +193,8 @@ export async function queueParkRelaunch({args, depth, from, opts, turn, prompt})
   const continuationPrompt=[successorPreamble({name:opts.name,taskDir,brief:opts.brief??routeFlag(args,'brief'),out:opts.out,
     from,reason,sameProvider:false,queueHandoff:from.workStarted?{cwd,turn}:null}),maskSuccessorMessage(prompt)].join('\n\n');
   const scripts=fileURLToPath(new URL('../',import.meta.url));
-  const recordFile=path.join(taskDir,'reroute.json');
+  if(recordName&&path.basename(recordName)!==recordName)throw Error('recovery record must be a task-local filename');
+  const recordFile=path.join(taskDir,recordName??'reroute.json');
   const launch=`const fs=require('node:fs'),cp=require('node:child_process');
 const route=JSON.parse(fs.readFileSync(0,'utf8'));
 if(route.blocked||route.deferred||route.needsUserOK?.length||route.redeemFirst||!route.pick?.workerArgs)throw Error('route did not return a runnable worker: '+(route.needsUserOK?.join('; ')||route.why||route.kind||'unavailable'));

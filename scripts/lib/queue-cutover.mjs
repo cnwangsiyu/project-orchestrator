@@ -1,3 +1,4 @@
+import { retryQueueControl } from './queue-control.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -63,7 +64,7 @@ export function queueLateInterruptRefusal(record,turn,now=Date.now()) {
 export const readQueueCutoverTurns = async target => {
   const hub=workerHub(target);
   if(!hub) return null;
-  const result=await hubRPC(hub,'thread/read',{threadId:target.thread,includeTurns:true},3000);
+  const result=await retryQueueControl('thread/read',({timeoutMs})=>hubRPC(hub,'thread/read',{threadId:target.thread,includeTurns:true},timeoutMs));
   return result?.thread?.id===target.thread && Array.isArray(result.thread.turns) ? result.thread.turns : null;
 };
 export const readQueueCutoverTurn = async target => {
@@ -86,7 +87,8 @@ const stopNoWork = async target => {
   // Recheck immediately before interrupt; never target a replacement turn on the same thread.
   if (!idle(await read(target))) return false;
   recordTurnInterruptRequest(target.account,target.thread,target.turn,{kind:'reconcile-stop',at:Date.now()});
-  await hubRPC(workerHub(target),'turn/interrupt',{threadId:target.thread,turnId:target.turn},3000).catch(()=>{});
+  await retryQueueControl('turn/interrupt',({timeoutMs})=>hubRPC(workerHub(target),'turn/interrupt',{threadId:target.thread,turnId:target.turn},timeoutMs),
+    {beforeRetry:async()=>idle(await read(target))}).catch(()=>{});
   for (let i=0;i<3;i++) {
     const stopped=await read(target);
     if (['interrupted','cancelled'].includes(stopped?.status)) {
@@ -122,7 +124,9 @@ export async function stopQueueCutoverTurn(target,{readTurn=read,interrupt,inter
     if (!target.worker?.pidIdentity || !sameProcessIdentity(target.worker.pidIdentity)) return null;
     try { process.kill(target.worker.pid,'SIGTERM'); } catch {}
   } else {
-    await (interrupt ? interrupt(target) : hubRPC(workerHub(target),'turn/interrupt',{threadId:target.thread,turnId:target.turn},3000)).catch(()=>{});
+    await (interrupt ? interrupt(target) : retryQueueControl('turn/interrupt',
+      ({timeoutMs})=>hubRPC(workerHub(target),'turn/interrupt',{threadId:target.thread,turnId:target.turn},timeoutMs),
+      {beforeRetry:async()=>live(await readTurn(target))})).catch(()=>{});
   }
   const deadline=performance.now()+4000;
   do {

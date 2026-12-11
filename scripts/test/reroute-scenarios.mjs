@@ -855,7 +855,10 @@ try {
   assert.equal(noReplacement.calls.length,0,'preflight refuses before a turn can start');
   for (const cancel of ['silent', 'unconfirmed']) {
     const r = run(`cancel-${cancel}`, { cancel }); assert.equal(r.status, 0, r.stderr + r.stdout);
-    assert.equal(r.rows.find(row=>row.kind==='reroute')?.cancellationResult,'confirmed-after-reconciliation');
+    // A lost interrupt acknowledgement now retries after exact-turn readback,
+    // so it can finish before the later cutover reconciliation path.
+    assert.equal(r.rows.find(row=>row.kind==='reroute')?.cancellationResult,
+      cancel==='silent'?'confirmed-interrupted-no-work':'confirmed-after-reconciliation');
     assert.ok(r.calls.filter(call=>call.method==='turn/interrupt'&&call.params.threadId==='fixture').length>=2);
   }
   const held = run('held-wrapper', { complete:true,completeDelayMs:500 }, ['--shared-lock'], { hold: true });
