@@ -32,12 +32,12 @@ export async function taskWorkerState(scope, { rows = readEvents(), probe = runn
   // RPCs before the existing handoff/denial/dispatch gates.
   if (!scope.name || scope.replace) return { live: [], prior: null };
   const candidates = trackedWorkers(rows).filter(row => matches(row, scope));
-  const live = [], idle = [];
+  const live = [], idle = [], confirmedIdle = new Set();
   for (const row of candidates) {
     if (terminalWorker(row)) { idle.push(row); continue; }
     const status = await probe(row, { claudeWorkers, terminalThreadWins: true });
     if (status.running !== false) live.push(row);
-    else idle.push(row);
+    else { idle.push(row); confirmedIdle.add(row); }
   }
   if (live.length) return { live, prior: null };
   // A prior thread is a suggestion only; turn itself still verifies idle state.
@@ -51,11 +51,13 @@ export async function taskWorkerState(scope, { rows = readEvents(), probe = runn
   for (const row of idle.sort((a, b) => (b.t ?? 0) - (a.t ?? 0))) {
     const profile = profiles[row.account] ?? (row.account === 'main' ? { ...MAIN_PROFILE, kind: 'chatgpt' } : null);
     if (!row.thread || !profile || !['trae', 'ttadk', 'chatgpt'].includes(profile.kind)) continue;
-    const status = await probe(row, { claudeWorkers, terminalThreadWins: true });
-    if (status.running !== false) continue;
     const usage = await size(profile.home, row.thread);
     const limit = sizeLimits({}, {}, usage.contextWindow, workerContextPolicy(profile.kind, row.model));
     if (usage.tokens === undefined || usage.tokens >= limit.tokens || usage.bytes >= limit.bytes) continue;
+    if (!confirmedIdle.has(row)) {
+      const status = await probe(row, { claudeWorkers, terminalThreadWins: true });
+      if (status.running !== false) continue;
+    }
     prior = { account: row.account, thread: row.thread, context: usage.tokens,
       suggestion: `Prior idle thread for ${projectName(scope)}/${scope.name} is below the context cap; use codex-worker --account ${shellQuote(row.account)} turn --thread ${shellQuote(row.thread)} with the follow-up prompt.` };
     break;

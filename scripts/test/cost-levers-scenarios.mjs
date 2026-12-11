@@ -95,8 +95,16 @@ try {
     const corrupt = await taskWorkerState(scope, { ...options, profiles: undefined,
       loadProfiles: () => { throw Error('malformed fixture registry'); }, probe: async () => ({ running: false }) });
     assert.equal(corrupt.prior, null); assert.equal(corrupt.live.length, 0);
-    const state = await taskWorkerState(scope, { ...options, probe: async () => ({ running: false }) });
+    let idleReads = 0;
+    const state = await taskWorkerState(scope, { ...options, probe: async () => { idleReads++; return { running: false }; } });
     assert.equal(state.live.length, 0); assert.match(state.prior.suggestion, /turn --thread prior/);
+    assert.equal(idleReads, 1, 'reuse the idle status already confirmed while checking live workers');
+    const finished = { ...row, event: 'finished', mayRun: false, settled: true };
+    for (const tokens of [undefined, 240000]) {
+      const ineligible = await taskWorkerState(scope, { ...options, rows: [finished],
+        size: async () => ({ tokens, bytes: 100 }), probe: async () => { throw Error('ineligible history must not be probed for a hint'); } });
+      assert.equal(ineligible.prior, null);
+    }
     const main = await taskWorkerState(scope, { ...options, rows: [{ ...row, account: 'main' }], profiles: {}, probe: async () => ({ running: false }) });
     assert.match(main.prior.suggestion, /--account main turn --thread prior/);
     assert.equal((await taskWorkerState(scope, { ...options, probe: async () => ({ running: false }), size: async () => ({ tokens: 240000, bytes: 100 }) })).prior, null);
