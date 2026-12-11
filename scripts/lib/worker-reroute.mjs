@@ -258,6 +258,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     && from.workStarted === false && !routeFlag(args, 'signing');
   const queueSourceFromReceipt = reason === 'queue-too-slow' && typeof from.workStarted === 'boolean';
   let next = nextRouteArgs(args, { ...from, queueSourceFromReceipt }, depth, policy, alternative);
+  // This is the existing checked replacement path, including managed queue cutovers.
+  if (!next.includes('--replace')) next.push('--replace');
   if (sourceKind === 'cursor' && opts.sandbox) next = setRouteFlag(next, 'sandbox', opts.sandbox);
   if (sizeHandoff) next = setRouteFlag(next, 'exclude-lane', routeFlag(args, 'exclude-lane'));
   const usageLimit = companyDenial || cursorDenial || reason === 'cursor-quota-before-work' || reason === 'provider-quota-denied';
@@ -651,7 +653,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     const workspace = route.plan.task.cwd ?? opts.cwd;
     const review = /^(?:review(?:-high)?|second-opinion)$/.test(route.category);
     const reportFile = review ? path.join(taskDir, 'report.md') : null;
-    const metadata={name:opts.name,model:pick.model,effort:pick.effort,project:routeFlag(args,'project'),owner:selection.owner,thread:randomUUID(),
+    const metadata={name:opts.name,model:pick.model,effort:pick.effort,project:routeFlag(args,'project'),owner:selection.owner,thread:randomUUID(),replace:true,
       ...(reportFile && { reportFile }) };
     const claudeArgs=[JSON.stringify(metadata),'claude','--bg','--remote-control',
       '--permission-mode','bypassPermissions','-n',opts.name,'--model',pick.model,'--effort',pick.effort];
@@ -688,6 +690,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     return launched.code;
   }
   const childArgs = [...pick.workerArgs];
+  if (!childArgs.includes('--replace')) childArgs.push('--replace');
   if(selection?.resume) {
     childArgs[childArgs.indexOf('start')]='turn';
     childArgs.push('--thread',from.threadId);

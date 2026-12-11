@@ -10,7 +10,7 @@ export const CATEGORIES = Object.freeze(['lookup', 'extract', 'analysis', 'resea
   'debug', 'review', 'review-high', 'design', 'docs', 'draft', 'build-run', 'browser', 'computer-use', 'claude-tools', 'science', 'image-gen', 'image-read', 'second-opinion']);
 export const isBrowserLane = category => ['browser', 'ui-browser', 'computer-use'].includes(category);
 const BOOLEANS = new Set(['allow-low-priority-queue', 'watcher', 'auto-check', 'writes', 'read-only', 'runs-tests', 'signing', 'fresh', 'json', 'verbose', 'table', 'no-redeem', 'dry',
-  'urgent', 'security', 'adversarial', 'defensive', 'background', 'device-lease', 'shared-lock', 'no-local-build', 'worker', 'installed', 'no-browser-preflight', 'no-auto-continue', 'needs-res', 'needs-device', 'needs-steering', 'needs-git-write']);
+  'urgent', 'security', 'adversarial', 'defensive', 'background', 'device-lease', 'shared-lock', 'no-local-build', 'worker', 'installed', 'no-browser-preflight', 'no-auto-continue', 'needs-res', 'needs-device', 'needs-steering', 'needs-git-write', 'replace']);
 const VALUES = new Set(['stakes', 'failures', 'against', 'author', 'impact', 'env', 'exclude-account', 'exclude-model', 'origins', 'mode',
   'sandbox', 'cwd', 'task-dir', 'task', 'name', 'project', 'apps', 'browser-origins', 'browser-kind', 'browser-host', 'computer-use-apps', 'user-ok', 'auto-reroute-depth', 'previous-attempt', 'execution', 'actual',
   'owner', 'failure-kind', 'trusted-cwd', 'exclude-lane', 'exclude-reason', 'review-override', 'review-required', 'profile-override', 'artifact-ref', 'network', 'review-class', 'review-reason', 'review-scope', 'user-requested-review', 'needs-cli', 'context']);

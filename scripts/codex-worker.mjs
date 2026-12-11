@@ -119,6 +119,7 @@ import { maskPasswordStyleValues } from './lib/nightly-audit.mjs';
 import { canonicalPathOptions, canonicalBriefPrompt } from './lib/launch-paths.mjs';
 import { CONTEXT_MODES, supportsLegacyLargeContext } from './lib/trae-context.mjs';
 import { workerContextPolicy } from './lib/worker-context-policy.mjs';
+import { acquireWorkerStart } from './lib/worker-start-guard.mjs';
 import { compactWorkerThread } from './lib/worker-compaction.mjs';
 import { requestBoardRefresh } from './lib/board-refresh.mjs';
 import { processAlive, sameProcessIdentity } from './lib/process-identity.mjs';
@@ -176,7 +177,7 @@ const account = ai >= 0 ? argv.splice(ai, 2)[1] : ['note', 'ask'].includes(argv[
 // Parse and validate public launch identifiers before any tracker or hub access.
 const earlyOpts = {};
 for (let i = 1; i < argv.length; i++) if (argv[i].startsWith('--')) {
-  if (['--no-auto-continue', '--no-auto-handoff', '--once'].includes(argv[i])) { earlyOpts[argv[i].slice(2)] = true; continue; }
+  if (['--no-auto-continue', '--no-auto-handoff', '--once', '--replace'].includes(argv[i])) { earlyOpts[argv[i].slice(2)] = true; continue; }
   const key = argv[i].slice(2);
   earlyOpts[key] = key === 'force-large' || key === 'needs-res' || key === 'background' || key === 'no-browser-preflight' || key === 'headless-playwright' || key === 'no-headless-playwright' || (key === 'require-model' && !['on', 'off'].includes(argv[i + 1]))
     || argv[i + 1] === undefined || argv[i + 1].startsWith('--') ? true : argv[++i];
@@ -315,6 +316,12 @@ try {
   let seat = {}; try { seat = JSON.parse(earlyOpts['routed-seat'] ?? '{}'); } catch {}
   if (earlyOpts['report-file'] !== undefined && typeof earlyOpts['report-file'] !== 'string') throw Error('--report-file needs a report path');
   earlyOpts.project ??= routeFlag(routeArgs, 'project') ?? seat.project ?? process.env.ORCHESTRATOR_PROJECT;
+  if (argv[0] === 'start') {
+    const start = await acquireWorkerStart({ project: earlyOpts.project, name: earlyOpts.name ?? earlyOpts.task,
+      replace: !!earlyOpts.replace });
+    process.once('exit', start.release);
+    if (start.prior) console.error(start.prior.suggestion);
+  }
   tracker = ['start', 'turn', 'wait'].includes(argv[0]) ? lifecycle({ owner: earlyOpts.owner, followerCommand: account === 'cursor' ? 'cursor' : argv[0],
     project: earlyOpts.project ?? null, task: earlyOpts.task ?? earlyOpts.name ?? null,
     name: earlyOpts.name ?? earlyOpts.thread ?? 'unnamed', thread: argv[0]==='turn' ? null : earlyOpts.thread ?? null,
@@ -425,7 +432,7 @@ for (let i = 0; i < rest.length; i++) {
   else if (rest[i] === '--force-large') opts['force-large'] = true;
   else if (rest[i] === '--needs-res') opts['needs-res'] = true;
   else if (rest[i] === '--background') opts.background = true;
-  else if (['--no-auto-continue', '--no-auto-handoff', '--once'].includes(rest[i])) opts[rest[i].slice(2)] = true;
+  else if (['--no-auto-continue', '--no-auto-handoff', '--once', '--replace'].includes(rest[i])) opts[rest[i].slice(2)] = true;
   else if (rest[i] === '--require-model' && !['on', 'off'].includes(rest[i + 1])) opts['require-model'] = true;
   else if (rest[i].startsWith('--')) opts[rest[i].slice(2)] = rest[i + 1]?.startsWith('--') || rest[i + 1] === undefined ? true : rest[++i];
   else pos.push(rest[i]);
