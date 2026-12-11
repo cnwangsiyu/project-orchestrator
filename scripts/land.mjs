@@ -368,9 +368,12 @@ async function runGate(root, live, run, base, tip, opts, round, signal, plan, ev
   fs.writeFileSync(report, JSON.stringify({ revision: tip, results: rows }, null, 2) + '\n', { mode: 0o600 });
   // A complete aggregate report can contain verified passes alongside infra
   // skips. Preserve those passes before returning the retryable failure.
-  if (!r.error && !r.signal && (r.status === 0 || r.status === 1 || r.status === 75 && infraDetail(rows))
-      && head(root) === tip && !git(root, 'status', '--porcelain'))
-    saveSuiteReceipts(receipts, tip, snapshots, rows, opts.subjects);
+  const preservePasses = outcome => {
+    if (!outcome.error && !outcome.signal && (outcome.status === 0 || outcome.status === 1 || outcome.status === 75 && infraDetail(rows))
+        && head(root) === tip && !git(root, 'status', '--porcelain'))
+      saveSuiteReceipts(receipts, tip, snapshots, rows, opts.subjects);
+  };
+  preservePasses(r);
   const explain = opts['no-explain-failures'] !== true && opts['explain-failures'] !== false;
   const compare = async (failures, gateRound) => {
     await explainGateFailures({ root, run, base, tip, rows: failures, env, round: gateRound, signal, opts, shared: opts.shared });
@@ -400,6 +403,7 @@ async function runGate(root, live, run, base, tip, opts, round, signal, plan, ev
       const hadFailures = remaining.some(ranAndFailed);
       for (const row of remaining) rows[rows.findIndex(previous => previous.file === row.file)] = row;
       gateStatus = continued.status;
+      preservePasses(continued);
       if (explain && continued.status === 1 && hadFailures) {
         await compare(remaining, `${round}-continuation`);
       }
