@@ -480,6 +480,14 @@ export function requireResult(result, verb) {
   return result.stdout.toString().trim();
 }
 
+// Inventory and registry labels may include the exact installed version/build;
+// the system permission title uses just the application display name.
+export function iosAlertDisplayName(name, version) {
+  const suffix = ' ' + version;
+  return typeof name === 'string' && /^\d+(?:\.\d+)*\/\d+(?:\.\d+)*$/.test(version ?? '')
+    && name.length > suffix.length && name.endsWith(suffix) ? name.slice(0, -suffix.length) : name;
+}
+
 export function androidCommandRejected(result) {
   if (result.code !== 0 || result.timedOut) return true;
   const output = result.stdout.toString() + '\n' + result.stderr.toString();
@@ -1037,18 +1045,27 @@ export function platform(profile, target, invoke, cache) {
       });
   }
 
-  async function hasUniqueIOSDisplayName(bundle, name) {
+  async function hasUniqueIOSDisplayName(bundle, name, permissionVersion) {
     if (!ios) return false;
+    let apps;
     if (legacy) {
       const all = JSON.parse(requireResult(await pmd(['apps', 'list']), 'iOS app names'));
-      return Object.entries(all).filter(([, app]) => (app.CFBundleDisplayName || app.CFBundleName) === name)
-        .map(([id]) => id).join() === bundle;
+      if (!permissionVersion) {
+        return Object.entries(all).filter(([, app]) => (app.CFBundleDisplayName || app.CFBundleName) === name)
+          .map(([id]) => id).join() === bundle;
+      }
+      apps = Object.entries(all).map(([bundleIdentifier, app]) => ({ bundleIdentifier,
+        name: app.CFBundleDisplayName || app.CFBundleName, version: app.CFBundleShortVersionString, bundleVersion: app.CFBundleVersion }));
+    } else {
+      ({ apps } = await coreInfo('apps', ['--include-all-apps']));
     }
-    const { apps } = await coreInfo('apps', ['--include-all-apps']);
     if (!Array.isArray(apps) || !apps.every(row => typeof row?.bundleIdentifier === 'string' && row.bundleIdentifier.trim()
         && typeof row.name === 'string' && row.name.trim())) return false;
-    const matches = apps.filter(row => row.name.normalize().trim() === name.normalize().trim());
+    const versionOf = row => `${row.version}/${row.bundleVersion}`;
+    const expected = iosAlertDisplayName(name, permissionVersion).normalize().trim();
+    const matches = apps.filter(row => iosAlertDisplayName(row.name, permissionVersion && versionOf(row)).normalize().trim() === expected);
     return matches.length === 1 && matches[0].bundleIdentifier === bundle && matches[0].name === name
+      && (!permissionVersion || versionOf(matches[0]) === permissionVersion)
       && apps.filter(row => row.bundleIdentifier === bundle).length === 1;
   }
 

@@ -156,7 +156,7 @@ withDeviceFixture(({ lease, update, register, bundle, app, pass, blocked, regist
     blocked('ALERT_PRESENT', ...transfer('--button', scene.buttons[0]));
   }
   update({ wdaSystemAlerts: [localNetwork], wdaActiveAppInfo: { bundleId: 'com.example.lease-project', pid: 200 } });
-  blocked('ALERT_PRESENT', ...transfer('--accept'));
+  assert.match(evidence('ALERT_PRESENT', ...transfer('--accept')).reason, /display selection/);
   update({ wdaActiveAppInfo: springboard });
   update({ wdaSystemAlerts: [localNetwork], coreAllApps: [{ bundleIdentifier: 'com.other', name: 'Device Fixture' }] });
   assert.match(evidence('ALERT_PRESENT', ...transfer('--accept')).reason, /unique/);
@@ -174,5 +174,22 @@ withDeviceFixture(({ lease, update, register, bundle, app, pass, blocked, regist
   assert.equal(evidence('ALERT_PRESENT', ...transfer('--button', 'Don’t Allow')).handled[0].button, 'Don’t Allow');
   assert.equal(clicks().length, beforeTransfer + 2);
   assert.equal(fs.readFileSync(registryPath, 'utf8'), ownerBefore);
+
+  const version = '48.1.0/481000';
+  const versionedName = `Device Fixture ${version}`;
+  Object.assign(registry.devices[id][bundle], { name: versionedName, version });
+  fs.writeFileSync(registryPath, JSON.stringify(registry));
+  const versionedOwnerBefore = fs.readFileSync(registryPath, 'utf8');
+  update({ coreName: versionedName, coreVersion: version, wdaSystemAlerts: [{ ...localNetwork,
+    activeApps: [springboard, { bundleId: 'com.example.lease-project', pid: 300 }, { bundleId: bundle, pid: 201 }],
+  }], coreAllApps: [{ bundleIdentifier: 'com.other', name: 'Device Fixture 2.1/25', version: '2.1', bundleVersion: '25' }] });
+  assert.match(evidence('ALERT_PRESENT', ...transfer('--accept')).reason, /unique/);
+  assert.equal(clicks().length, beforeTransfer + 2);
+  update({ coreAllApps: [], coreVersion: '48.1.0/481001' });
+  blocked('APP_GUARD_REFUSED', ...transfer('--name', 'Device Fixture', '--accept'));
+  update({ coreVersion: version });
+  assert.equal(pass(...transfer('--name', 'Device Fixture', '--button', 'Allow')).alerts[0].title, localNetwork.title);
+  assert.equal(clicks().length, beforeTransfer + 3);
+  assert.equal(fs.readFileSync(registryPath, 'utf8'), versionedOwnerBefore);
 });
 console.log('device-kit ios-alert scenarios passed');

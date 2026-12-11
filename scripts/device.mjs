@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagnose, fields, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
+import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagnose, fields, iosAlertDisplayName, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { waitForReboot } from './res/device-reboot.mjs';
 import { networkRoutes, netrouteSnapshot, routeBaseline, routeLine, routeRemedy, routeVerdict } from './res/device-netroute.mjs';
 import { androidRuntimeGrants } from './res/device-runtime-grants.mjs';
@@ -1084,7 +1084,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (stopTest && stopTest.approvedCard !== cardId) {
       fail('PROTECTED_APP', 'pending test APK termination requires its recorded --approved-card');
     }
-    const usesRegisteredName = stopTest || aliases?.[row?.name] === name;
+    const alertName = alertClaim && device.ios && iosAlertDisplayName(alertClaim.name, alertClaim.version);
+    const usesRegisteredName = stopTest || aliases?.[row?.name] === name
+      || alertName && iosAlertDisplayName(name, alertClaim.version) === alertName;
     const prior = opts['fresh-container'] && action === 'install' ? registryRow(bundle) : null;
     const guardName = replacement?.row.name ?? stale?.name ?? prior?.name ?? (usesRegisteredName ? row.name : name);
     checkLease();
@@ -1153,7 +1155,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     if (stale && (action !== 'install' || app || stale.project !== context.project || stale.replacement || stale.reclaim
       || JSON.stringify(registryRow(bundle)) !== JSON.stringify(stale))) fail('APP_GUARD_REFUSED', 'stale slot changed before install');
-    const actualName = !verifiedPendingTest && aliases?.[guardName] === app?.name ? guardName : app?.name;
+    const matchesAlertName = alertName && alertClaim.name === guardName && app?.version === alertClaim.version
+      && iosAlertDisplayName(app.name, app.version) === alertName;
+    const actualName = matchesAlertName || !verifiedPendingTest && aliases?.[guardName] === app?.name ? guardName : app?.name;
     checkLease();
     try {
       if (!removedBorrower) runLocal('bash', [path.join(here, 'device-app-guard.sh'), '--device', id, '--bundle', bundle,
@@ -1200,7 +1204,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     const verifiedApp = ownLaunchProof ? { ...app, ownLaunchProof, ownLaunchClaim: row } : app;
     if (launchOnly) return { ...verifiedApp, launchOnlyClaim: launchOnlyRow };
-    if (alertClaim) return { ...verifiedApp, alertClaim, alertTransfer: {
+    if (alertClaim) return { ...verifiedApp, alertClaim, ...(alertName && { alertName }), alertTransfer: {
       owner: alertClaim.project, approvedBy: approver, reason: masked(opts.reason),
     } };
     return ownedOpenUrl ? { ...verifiedApp, urlClaim: row } : verifiedApp;
@@ -1476,13 +1480,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const out = opts.out && path.resolve(opts.out);
     const paths = out && Array.from({ length: alertLimit }, (_, index) => out + '.alert-' + (index + 1) + '.png');
     if (paths) paths.forEach(taskOutputAvailable);
-    const base = { bundle: app.bundle, name: app.name, pid, button: opts.button, dismiss, verifyForeground: !!launchReadback,
+    const base = { bundle: app.bundle, name: app.alertName ?? app.name, pid, button: opts.button, dismiss, verifyForeground: !!launchReadback,
       ...(launchReadback && { launchedAtMs: launchReadback.launchedAtMs }),
       ...(app.alertTransfer && { transferPermission: true }),
       ...(pinnedDvt && !app.alertTransfer && { grant: app.dvtAlertGrant ?? false }),
       ...(opts['check-alerts-only'] && { checkOnly: true }) };
     const verifyUniqueName = async () => {
-      try { return await device.hasUniqueIOSDisplayName(app.bundle, app.name); }
+      try { return await device.hasUniqueIOSDisplayName(app.bundle, app.name, app.alertTransfer ? app.version : undefined); }
       catch (error) {
         if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
         return false;
