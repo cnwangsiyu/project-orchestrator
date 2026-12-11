@@ -8,9 +8,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { assignUnits } from '../devbox-run.mjs';
 import { fileURLToPath } from 'node:url';
 import { RES_TEST_BUDGET_MS, RES_SUITE_TIMEOUTS } from '../res/test/run.mjs';
-import { landingSuites, suiteRegistry } from '../lib/suite-registry.mjs';
+import { candidateSuites } from '../lib/suite-candidate.mjs';
 import { redactLogFile } from '../lib/log-redaction.mjs';
-import { suiteTarget, mini2SuiteSource, suiteParallelism, devboxSuitePlan, openSuiteHosts } from '../lib/suite-placement.mjs';
+import { mini2SuiteSource, suiteParallelism, devboxSuitePlan, openSuiteHosts } from '../lib/suite-placement.mjs';
 import { guardedSuiteCommand } from '../lib/suite-admission.mjs';
 import { suiteBroker, suiteCancellation } from '../lib/suite-lifecycle.mjs';
 import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts } from '../lib/suite-receipts.mjs';
@@ -26,7 +26,7 @@ const usage = 'usage: run-all.mjs [--list-suites] [--list-failing] [--stop-on-fa
 if (args.includes('--help') || args.includes('-h')) { console.log(usage); process.exit(0); }
 const noLocalRetry = args.includes('--no-local-retry');
 const priority = args.includes('--priority');
-const registry = suiteRegistry(root, RES_SUITE_TIMEOUTS);
+const { registry, suiteTarget } = candidateSuites(root, RES_SUITE_TIMEOUTS);
 if (args.length === 1 && args[0] === '--list-suites') { console.log(registry.map(s => s.name).join('\n')); process.exit(0); }
 const noClaim = args.includes('--no-claim');
 const filesAt = args.indexOf('--files');
@@ -104,7 +104,7 @@ if (changed) {
   const fork = git('merge-base', base, 'HEAD');
   const files = [...git('diff', '--name-only', '-z', fork, '--').split('\0'),
     ...git('ls-files', '--others', '--exclude-standard', '-z').split('\0')].filter(Boolean);
-  selected = landingSuites(registry, files, root) ?? suites.map(suite => suite.name);
+  selected = candidateSuites(root, RES_SUITE_TIMEOUTS, files).selected ?? suites.map(suite => suite.name);
   console.log(`Changed-suite selection (${fork.slice(0, 12)}): ${selected.join(', ') || 'none'}`);
 }
 if (selected) {
