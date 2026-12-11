@@ -51,8 +51,9 @@ withDeviceFixture(({
   const legacyStart = Date.now() - 1000;
   const legacyEvent = (offset, event, cardProject = project, fields = {}) =>
     card(legacyCard, event, cardProject, { ...fields, at: new Date(legacyStart + offset).toISOString() });
+  const oldAnswer = legacyEvent(2, 'answered');
   appendCards(legacyEvent(0, 'asked', project, { title }),
-    legacyEvent(1, 'scope', project, legacyScope), legacyEvent(2, 'answered'),
+    legacyEvent(1, 'scope', project, legacyScope), oldAnswer,
     legacyEvent(3, 'scope', 'wrong-project', legacyScope),
     legacyEvent(4, 'scope', project, { ...legacyScope, scopeSource: 'different title' }),
     legacyEvent(5, 'scope', project, { ...legacyScope, by: '' }),
