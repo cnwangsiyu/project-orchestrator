@@ -317,8 +317,9 @@ export function privateBdc(profile) {
     async terminate(bundle, timeout) {
       await run(['terminate', '--bundleId', bundle, ...flags(timeout)], timeout);
     },
-    async launch(bundle, timeout) {
-      await run(['launch', '--bundleId', bundle, ...flags(timeout)], timeout);
+    async launch(bundle, timeout, environment = []) {
+      await run(['launch', '--bundleId', bundle, ...flags(timeout),
+        ...(environment.length ? ['--environment', environment.join(',')] : [])], timeout);
     },
     async openUrl(bundle, url, timeout) {
       await run(['open-scheme', '--bundleId', bundle, '--url', url, '--option', 'json', ...flags(timeout)], timeout);
@@ -332,8 +333,10 @@ export function privateBdc(profile) {
       const file = path.join(scratch, randomUUID() + '.log');
       try {
         try {
+          // Keep every severity the device relay emits. BDC's global --log
+          // flag controls its own diagnostics, not the iOS log stream level.
           await run(['get-sys-log', '--process', app.executable, '--logfile', file,
-            '--bundleId', app.bundle, ...flags(timeout)], seconds * 1000, false);
+            '--bundleId', app.bundle, ...flags(timeout)], Math.min(seconds * 1000, timeout), false);
         } catch (error) { if (error.code !== 'TIMEOUT') throw error; }
         const stat = fs.lstatSync(file, { throwIfNoEntry: false });
         need(stat?.isFile() && stat.size <= 24 * 1024 * 1024, 'BDC did not produce bounded app-filtered logs');

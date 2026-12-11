@@ -214,12 +214,17 @@ project directories are present: non-board tools use that file for project-direc
 
 Readers see the merged board immediately. The first successful canonical refresh or write imports
 legacy rows and archive records under the board locks and records the imported slugs atomically in
-the canonical board. Owner-authored canonical state takes precedence; cached worker facts merge
-without reapplying old lifecycle events over that state. Subsequent lifecycle events work normally.
+the canonical board. Duplicate task IDs keep the state, note, next action and blocker from the row
+with the newer `stateUpdatedAt`, falling back to that row's `updatedAt`. Owner-authored state wins
+timestamp ties against worker-only state, then the canonical row wins ties. Cached worker facts
+merge without reapplying old lifecycle events over that state. Subsequent lifecycle events work normally.
 The legacy files stay untouched as evidence and are not reimported. After deployment run
 `board.mjs refresh --project orchestrator` and `board.mjs refresh --project video-agent` to persist
 both imports; do not use an older board writer afterward. Routing nightly review attempts share
 `nightly-review-YYYY-MM-DD`; the worker records still retain their individual attempt identities.
+
+The seven-day cutoff uses worker lifecycle timestamps, falling back to finish, activity and start
+times when an event timestamp is absent. Rewriting a cached worker row does not make it recent.
 
 Worker-only tasks with only finished/unknown facts strictly older than seven days are not ready
 and do not generate task nudges. This does not hide authored tasks or clear worker dispositions.

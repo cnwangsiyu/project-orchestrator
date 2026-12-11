@@ -97,8 +97,25 @@ try {
     assert.equal(inventories.length, 1);
     assert.deepEqual(fs.readFileSync(path.join(taskDir, inventories[0]), 'utf8').trim().split('\n').map(JSON.parse), ['new.log']);
   }
-  const interrupted = hub('signal', { signal: true });
-  verify(interrupted.f, interrupted.result, { log: 2, rollout: 1, out: 1 }, 143, 'follower-ended');
+  for (const signalStatus of ['interrupted', 'inProgress']) {
+    const name = `signal-${signalStatus}`, f = fixture(name);
+    const interruptLog = path.join(f.root, 'unexpected-interrupt');
+    const { result } = hub(name, { signal: true, signalStatus, interruptLog }, 'start', f);
+    assert.equal(fs.existsSync(interruptLog), false, 'follower detachment must not interrupt the hub turn');
+    if (signalStatus === 'interrupted') {
+      verify(f, result, { log: 2, rollout: 1, out: 1 }, 143, 'follower-ended');
+    } else {
+      assert.equal(result.status, 143, result.stderr);
+      assert.match(result.stderr, /running or hub status unconfirmed/);
+      assert.equal(fs.readFileSync(f.rollout, 'utf8'), f.rolloutBefore, 'the active rollout was rewritten');
+      for (const file of [f.log, f.out]) assert.ok(fs.readFileSync(file, 'utf8').includes(fake));
+      const rows = events(f), terminal = rows.filter(row => !['running', 'message'].includes(row.event)).at(-1);
+      assert.equal(terminal.event, 'follower-ended');
+      assert.equal(terminal.exit, 143);
+      assert.deepEqual(terminal.masked, { log: 0, rollout: 0, out: 0 });
+      assert.equal(rows.filter(row => row.event === 'message').length, 0);
+    }
+  }
   const unreadable = hub('unreadable', { unreadable: true });
   verify(unreadable.f, unreadable.result, { log: 3, rollout: 0, out: 1 }, 0, 'finished');
   assert.match(unreadable.result.stderr, /redaction warning: rollout/);

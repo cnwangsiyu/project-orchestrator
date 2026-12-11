@@ -1,6 +1,6 @@
 // Keep raw, scope-bearing flags: an omitted default and an explicit default
 // have different constraint hashes. Only presentation/approval flags are removed.
-export const UNSCOPED_FLAGS = ['user-ok', 'json', 'dry', 'table', 'fresh', 'mode'];
+export const UNSCOPED_FLAGS = ['user-ok', 'json', 'dry', 'table', 'fresh', 'mode', 'replace'];
 export const flagArgs = (flags) => Object.entries(flags).flatMap(([key, value]) =>
   value === false || value == null ? [] : [`--${key}`, ...(value === true ? [] : [String(value)])]);
 export const exclusionFlags = ['exclude-account', 'exclude-model', 'exclude-lane'];

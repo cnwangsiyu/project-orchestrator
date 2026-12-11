@@ -10,6 +10,8 @@ const bundlePattern = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,253}\.[A-Za-z0-9_-]+$/;
 const shaPattern = /^[a-f0-9]{64}$/;
 const textLine = value => typeof value === 'string' && value.length > 0 && !/[\r\n\0\t]/.test(value);
 const matches = pattern => value => typeof value === 'string' && pattern.test(value);
+const alertKinds = new Set(['microphone', 'camera', 'photos', 'photos-full-access', 'local-network', 'notifications',
+  'tracking', 'contacts', 'location', 'open-in', 'paste']);
 const list = value => Array.isArray(value) ? value : [value];
 export const parseUiSelector = value => {
   if (!textLine(value)) return false;
@@ -43,6 +45,16 @@ function scopeFields(row) {
     if (present.length > 1 || !valid(row[present[0]])) return null;
     const value = row[present[0]];
     scope[field] = ['bundle', 'transport', 'textField', 'uninstall', 'submit', 'doraRenew', 'screenRecord', 'screenRecordMaxSeconds', 'screenRecordKeepOnForegroundLost'].includes(field) ? value : list(value);
+  }
+  // Older cards used this field as an annotation. An unrecognized value
+  // must not grant alerts (or inherit a grant), but must not invalidate pins
+  // or other independently checked permissions on the same card.
+  if (Object.hasOwn(row, 'deviceTestAlerts')) {
+    const value = row.deviceTestAlerts;
+    const valid = typeof value === 'boolean' || Array.isArray(value) && value.length > 0
+      && value.every(kind => alertKinds.has(kind))
+      && (!value.includes('photos-full-access') || value.includes('photos'));
+    scope.alerts = valid ? value : false;
   }
   return scope;
 }

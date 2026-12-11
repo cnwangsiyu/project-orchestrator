@@ -245,6 +245,10 @@ race() {
     *) return 0 ;;
   esac || return 0
   hit=1
+  if [ "\${RACE_CHILD_EXIT:-0}" -eq 1 ]; then
+    # Exercise an inherited EXIT handler without depending on fork-to-exec scheduling.
+    (trap cleanup EXIT; exit 143)
+  fi
   kill -s "$RACE_SIGNAL" "$$"
 }
 trap 'race "$BASH_COMMAND"' DEBUG
@@ -265,6 +269,15 @@ source "$BUILD_WRAPPER" --needs private-inputs "$@"
     assert.equal(released.status, { SIGTERM: 143, SIGINT: 130, SIGHUP: 129 }[signal], released.stderr);
     assert.deepEqual(JSON.parse(fs.readFileSync(holds)), {});
   }
+  reset();
+  const inheritedExit = spawnSync('/bin/bash', [raceDriver, '/bin/true'], { env: { ...buildEnv,
+    BUILD_WRAPPER: path.join(scripts, 'heavy-build.sh'), RACE_RESOURCE: 'heavy-build',
+    RACE_SIGNAL: 'SIGTERM', RACE_STAGE: 'before_pid', RACE_CHILD_EXIT: '1',
+  }, encoding: 'utf8', timeout: 15000 });
+  assert.equal(inheritedExit.status, 143, inheritedExit.stderr);
+  assert.deepEqual(resrows().filter(row => row.cmd === 'return').map(row => row.id), ['heavy-build'],
+    'an inherited child EXIT cannot return the wrapper-owned build');
+  assert.deepEqual(JSON.parse(fs.readFileSync(holds)), {});
   for (const resource of ['heavy-build', 'heavy-lane-1']) for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     for (const stage of ['before_pid', 'after_wait', 'clear_child', 'before_return', 'before_held', 'after_held']) {
       reset();

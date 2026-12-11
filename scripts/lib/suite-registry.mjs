@@ -9,6 +9,9 @@ const sorted = (dir, include) => fs.readdirSync(dir).filter(include).sort();
 // themselves are simulated. Keep their native tool contract on macOS.
 export const suitePlacements = Object.freeze({
   'mini2-scenarios.mjs': { place: 'mini2', reason: 'sandbox-exec and nested Darwin sandboxes' },
+  'device-kit-ios-borrower-replacement-scenarios.mjs': { place: 'mini2', reason: 'fresh-launch WDA retry verifies the native Darwin lsof listener ownership' },
+  'mini2-isolated-sim-scenarios.mjs': { place: 'mini2', mini2Mode: 'simulator', targeted: true,
+    reason: 'owns a fresh CoreSimulator set and boots a blank iPhone simulator' },
   ...Object.fromEntries(['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenarios.mjs',
     'device-kit-ios-tap-scenarios.mjs', 'device-kit-one-shot-scenarios.mjs',
     'device-kit-permission-scenarios.mjs', 'device-kit-ios-interaction-scenarios.mjs'].map(name => [name,
@@ -22,11 +25,17 @@ export function suiteRegistry(root, resTimeouts = {}) {
   const resDir = 'scripts/res/test';
   const suites = sorted(path.join(root, 'scripts/test'), f => f.endsWith('-scenarios.mjs') || f === 'pipeline-invariants.mjs')
     .map(f => node(f, `scripts/test/${f}`, { ...suitePlacements[f],
-      // The 300-second Linux sweep reached the final policy matrix before
-      // timing out. This fixture performs hundreds of serial CLI/approval probes.
-      // Complete isolated run: 305.920 seconds; six minutes leaves 54 seconds
-      // of measured overhead margin without changing any route assertion.
-      ...(f === 'route-scenarios.mjs' ? { timeout: 360_000 } : {}),
+      // Hundreds of serial CLI/approval probes finish in 272-273 seconds
+      // alone but hit the 360-second deadline in a loaded landing shard.
+      // Keep every probe and use the same workload budget as the tier matrix.
+      ...(f === 'route-scenarios.mjs' ? { timeout: 600_000 } : {}),
+      // The serial reroute followers and settlement cases took 517-550s
+      // in isolation and reached the 600s watchdog in a loaded landing shard.
+      // Budget the full matrix separately; the fixture still bounds each child.
+      ...(f === 'reroute-scenarios.mjs' ? { timeout: 900_000 } : {}),
+      // The native suite passes alone in 186-188s, but shared Mini2 load hit
+      // the 300s outer watchdog before the snapshot and isolation checks finished.
+      ...(f === 'mini2-scenarios.mjs' ? { timeout: 600_000 } : {}),
       // This serial device-tool fixture takes 287–290s even in focused runs.
       // Leave headroom for shared Mini2 without extending its individual checks.
       ...(f === 'device-kit-ios-scenarios.mjs' ? { timeout: 420_000 } : {}),

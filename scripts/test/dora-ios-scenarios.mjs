@@ -394,6 +394,7 @@ const route=path.join(home,'bdc_config',${JSON.stringify(serial + '-server-remot
 if(verb==='connect'){fs.mkdirSync(path.dirname(route),{recursive:true});fs.writeFileSync(route,'fixture route');}
 if(verb==='disconnect')fs.rmSync(route,{force:true});
 if(verb==='screenshot')fs.writeFileSync(args[1],Buffer.from(${JSON.stringify(png.toString('base64'))},'base64'));
+if(verb==='get-sys-log')fs.writeFileSync(args[args.indexOf('--logfile')+1], 'Fixture [Debug] app os_log marker\\n');
 const value=verb==='list-devices'?${JSON.stringify(serial)}:verb==='get-deviceinfo'?{[args[args.indexOf('--argument')+1]]:'iPhone18,3'}:null;
 const trialApp=${JSON.stringify(app)};
 if(verb==='install'){
@@ -496,6 +497,8 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
   const urlReply = await client.installStaged('/never-send-local-path.ipa', 4000, undefined, ipaUrl);
   assert.equal(urlReply.outcome, 'ACKNOWLEDGED');
   await client.launch(trial.bundle, 4000);
+  await client.launch(trial.bundle, 4000, ['WEBVIEW_STDOUT_LOG=1', 'OS_ACTIVITY_DT_MODE=1']);
+  assert.equal(await client.logs({ ...trial, executable: 'Fixture' }, 1, 4000), 'Fixture [Debug] app os_log marker\n');
   const fixtureUrl = 'fixture://openShoot?sticker_id=123';
   await client.openUrl(trial.bundle, fixtureUrl, 4000);
   assert(await client.foreground(trial.bundle, 4000));
@@ -544,6 +547,13 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
   assert(await timed.disconnect()); assert(await timed.close());
 
   const calls = JSON.parse(fs.readFileSync(trace));
+  const launches = calls.filter(row => row.verb === 'launch');
+  assert.equal(launches[0].args.includes('--environment'), false);
+  assert.deepEqual(launches[1].args.slice(-2), ['--environment', 'WEBVIEW_STDOUT_LOG=1,OS_ACTIVITY_DT_MODE=1']);
+  const syslog = calls.find(row => row.verb === 'get-sys-log');
+  assert.deepEqual(syslog.args.slice(0, 3), ['get-sys-log', '--process', 'Fixture']);
+  assert.equal(syslog.args[syslog.args.indexOf('--bundleId') + 1], trial.bundle);
+  assert.equal(syslog.args.includes('--log'), false);
   assert.deepEqual(calls.find(row => row.verb === 'open-scheme').args.slice(0, 7),
     ['open-scheme', '--bundleId', trial.bundle, '--url', fixtureUrl, '--option', 'json']);
   const installCalls = calls.filter(row => row.verb === 'install');

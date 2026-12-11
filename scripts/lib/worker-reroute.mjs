@@ -112,7 +112,7 @@ const runNode = (script, args, { capture = false, timeout = 0,cwd,onSpawn,onMess
 // the hub's turn/start before we ask the original follower to interrupt.
 async function startQueueSuccessor(script, args, beforeCutover, cutoverIdentity, onStarting, beforeRollback=()=>{}) {
   let child, timer, exited, rejected, receipt, starting, dispatchRejected=false;
-  let acknowledge;
+  let acknowledge, acknowledgeRollback;
   const accepted = new Promise(resolve => { acknowledge = resolve; });
   const running = runNode(script, args, {
     env: { ...process.env, WORKER_QUEUE_SUCCESSOR: JSON.stringify(cutoverIdentity) }, onSpawn: value => { child = value; },
@@ -125,6 +125,8 @@ async function startQueueSuccessor(script, args, beforeCutover, cutoverIdentity,
         } catch (e) { rejected=e; if(child&&!exited)child.kill('SIGTERM'); }
       }
       if (message?.kind === 'reroute-successor' && message.thread && message.turn) acknowledge(message);
+      if (message?.kind === 'queue-successor-rollback-attempted'
+        && message.thread === receipt?.thread && message.turn === receipt?.turn) acknowledgeRollback?.();
       if (message?.kind === 'reroute-successor-rejected') {
         const method=['thread/start','turn/start'].includes(message.method)?message.method:'replacement submission';
         dispatchRejected=`hub rejected ${method}${Number.isInteger(message.code)?` (RPC ${message.code})`:''}`;
@@ -158,8 +160,16 @@ async function startQueueSuccessor(script, args, beforeCutover, cutoverIdentity,
     return await running;
   } catch (error) {
     try { await beforeRollback(); } catch { /* Rollback still stops and verifies its own child. */ }
-    // A live follower handles SIGTERM by interrupting its own turn. Never
-    // touch any worker other than the child we started for this attempt.
+    // Signals only detach followers. Explicitly ask this staged child to
+    // interrupt its exact accepted turn before detaching; still verify below.
+    if (child?.connected && !exited && receipt && cutoverIdentity.successorAccount !== 'cursor') {
+      const attempted = new Promise(resolve => { acknowledgeRollback = resolve; });
+      child.send({ kind: 'queue-successor-rollback', thread: receipt.thread, turn: receipt.turn }, error => {
+        if (error) acknowledgeRollback?.();
+      });
+      await Promise.race([attempted, running.catch(() => {}), delay(3500, undefined, { ref: false })]);
+      acknowledgeRollback = undefined;
+    }
     if (child && !exited) child.kill('SIGTERM');
     await running.catch(() => {});
     const target = receipt ? {account:cutoverIdentity.successorAccount,thread:receipt.thread,turn:receipt.turn,worker:receipt.worker} : starting;
@@ -258,6 +268,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     && from.workStarted === false && !routeFlag(args, 'signing');
   const queueSourceFromReceipt = reason === 'queue-too-slow' && typeof from.workStarted === 'boolean';
   let next = nextRouteArgs(args, { ...from, queueSourceFromReceipt }, depth, policy, alternative);
+  // This is the existing checked replacement path, including managed queue cutovers.
+  if (!next.includes('--replace')) next.push('--replace');
   if (sourceKind === 'cursor' && opts.sandbox) next = setRouteFlag(next, 'sandbox', opts.sandbox);
   if (sizeHandoff) next = setRouteFlag(next, 'exclude-lane', routeFlag(args, 'exclude-lane'));
   const usageLimit = companyDenial || cursorDenial || reason === 'cursor-quota-before-work' || reason === 'provider-quota-denied';
@@ -651,7 +663,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     const workspace = route.plan.task.cwd ?? opts.cwd;
     const review = /^(?:review(?:-high)?|second-opinion)$/.test(route.category);
     const reportFile = review ? path.join(taskDir, 'report.md') : null;
-    const metadata={name:opts.name,model:pick.model,effort:pick.effort,project:routeFlag(args,'project'),owner:selection.owner,thread:randomUUID(),
+    const metadata={name:opts.name,model:pick.model,effort:pick.effort,project:routeFlag(args,'project'),owner:selection.owner,thread:randomUUID(),replace:true,
       ...(reportFile && { reportFile }) };
     const claudeArgs=[JSON.stringify(metadata),'claude','--bg','--remote-control',
       '--permission-mode','bypassPermissions','-n',opts.name,'--model',pick.model,'--effort',pick.effort];
@@ -688,6 +700,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     return launched.code;
   }
   const childArgs = [...pick.workerArgs];
+  if (!childArgs.includes('--replace')) childArgs.push('--replace');
   if(selection?.resume) {
     childArgs[childArgs.indexOf('start')]='turn';
     childArgs.push('--thread',from.threadId);

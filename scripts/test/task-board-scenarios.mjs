@@ -11,7 +11,9 @@ import { boardFile, readBoard, setTask, linkTask, removeTask, archiveTasks, refr
   workerFacts } from '../lib/task-board.mjs';
 import { addQuestion, updateQuestion, readQueue, queueFile, deliverAnswers } from '../lib/user-queue.mjs';
 import { allStatusProjects, projectStatus, statusMismatches, parseResourceHolds } from '../lib/task-status.mjs';
-import { nudgeContinuation } from '../lib/continuation.mjs';
+import { nudgeContinuation, readContinuation, continuationCounts } from '../lib/continuation.mjs';
+import { boardReadiness } from '../lib/task-readiness.mjs';
+import { readBoardSnapshot, readBoardSnapshotAsync } from '../lib/board-state.mjs';
 import { iso, maskSecrets } from '../lib/task-storage.mjs';
 import { saveLaunch, inheritedLaunch } from '../lib/worker-launch.mjs';
 import { appendEvent } from '../lib/worker-events.mjs';
@@ -400,6 +402,48 @@ try {
   const cached = (thread, state, eventAt) => ({ account: 'fixture', thread, runId: thread, state, eventAt,
     updatedAt: new Date(migrationAt).toISOString(), project: repo });
   const row = (id, workers, fields = {}) => ({ id, title: id, state: 'queued', next: '', blocker: '', deps: [], auto: { workers }, ...fields });
+  const stateOld = '2026-12-11T07:45:00.000Z', stateNew = '2026-12-11T07:49:00.000Z';
+  const cancelled = { state: 'cancelled', note: 'Cancelled at 07:49Z', next: 'Keep cancelled next', blocker: 'external:cancelled',
+    stateSource: 'orchestrator', stateUpdatedAt: stateNew, updatedAt: stateNew };
+  const queued = { state: 'queued', note: 'Older queued note', next: 'Older queued next', blocker: '',
+    stateSource: 'orchestrator', stateUpdatedAt: stateOld, updatedAt: '2026-12-11T08:05:00.000Z' };
+  for (const [label, current, incoming, expected] of [
+    ['newer-alias', queued, cancelled, cancelled],
+    ['newer-canonical', cancelled, queued, cancelled],
+    ['updatedAt-fallback', { ...queued, stateUpdatedAt: null, updatedAt: stateOld }, { ...cancelled, stateUpdatedAt: null }, cancelled],
+    ['mixed-timestamps', { ...queued, stateUpdatedAt: null, updatedAt: stateOld }, cancelled, cancelled],
+    ['alias-updatedAt-fallback', queued, { ...cancelled, stateUpdatedAt: null }, cancelled],
+    ['newer-worker-state', queued, { ...cancelled, stateSource: 'worker' }, cancelled],
+    ['equal-timestamps', cancelled, { ...queued, stateUpdatedAt: stateNew }, cancelled],
+  ]) {
+    const caseRoot = path.join(tmp, `state-merge-${label}`);
+    const ids = ['routing-nightly-review-2026-11-18-attempt-1', 'routing-nightly-review-2026-11-19-attempt-1'];
+    for (const [project, fields] of [[primary, current], [repo, incoming]]) {
+      fs.mkdirSync(path.join(caseRoot, project), { recursive: true });
+      fs.writeFileSync(path.join(caseRoot, project, 'board.json'), JSON.stringify({ schemaVersion: 1, project,
+        tasks: ids.map(id => row(id, [], fields)) }));
+    }
+    const options = { root: caseRoot, shared }, snapshot = readBoardSnapshot(primary, options);
+    assert.deepEqual(await readBoardSnapshotAsync(repo, options), snapshot, `${label}: async reader agrees`);
+    assert.equal(snapshot.board.tasks.length, 2, `${label}: duplicate task ids collapse`);
+    for (const task of snapshot.board.tasks) assert.deepEqual([task.state, task.note, task.next, task.blocker],
+      [expected.state, expected.note, expected.next, expected.blocker], `${label}: state fields stay together`);
+    if (label === 'alias-updatedAt-fallback') {
+      fs.writeFileSync(path.join(caseRoot, primary, 'board.json'), JSON.stringify(snapshot.board));
+      fs.mkdirSync(path.join(caseRoot, 'routing'));
+      fs.writeFileSync(path.join(caseRoot, 'routing/board.json'), JSON.stringify({ schemaVersion: 1, project: 'routing',
+        tasks: ids.map(id => row(id, [], { state: 'blocked', stateSource: 'orchestrator',
+          stateUpdatedAt: '2026-12-11T08:00:00.000Z' })) }));
+      assert.ok(readBoardSnapshot(primary, options).board.tasks.every(task => task.state === 'blocked'),
+        'combined activity updatedAt cannot hide a later state from another alias');
+    }
+  }
+  console.log('PASS duplicate alias tasks keep the newer state and owner fields with timestamp fallback');
+  // A legacy owner judgement must also win when the canonical row only has worker facts.
+  const ownerBoard = readBoard(primary);
+  ownerBoard.tasks.push(row('legacy-owned', [cached('canonical-peer', 'finished', migrationAt - 50)],
+    { state: 'review', stateSource: 'worker', stateUpdatedAt: new Date(migrationAt - 50).toISOString() }));
+  fs.writeFileSync(boardFile(primary), JSON.stringify(ownerBoard));
   fs.mkdirSync(legacyDir);
   const legacy = JSON.stringify({ schemaVersion: 1, project: repo, tasks: [
     row('split', [cached('split-thread', 'finished', migrationAt - 500)], { state: 'review', blocker: 'external:worker finished' }),
@@ -408,6 +452,10 @@ try {
     row('old-accept', [cached('old-accept-thread', 'finished', staleAt)]),
     row('adopted', [cached('adopted-thread', 'unknown', staleAt)], { stateSource: 'orchestrator', next: 'Dispatch deliberately' }),
     row('legacy-dep', [], { deps: ['legacy-done'], next: 'Dispatch after migrated dependency' }),
+    row('legacy-owned', [cached('legacy-peer', 'unknown', staleAt)], { title: 'Legacy owner title', state: 'blocked',
+      stateSource: 'orchestrator', orchestratorUpdatedAt: new Date(staleAt).toISOString(),
+      stateUpdatedAt: new Date(migrationAt - 40).toISOString(), blocker: 'external:legacy owner judgement',
+      next: 'Keep legacy next', note: 'Keep legacy note', deps: ['legacy-done'] }),
   ] });
   fs.writeFileSync(legacyFile, legacy);
   fs.writeFileSync(path.join(legacyDir, 'board-archive.jsonl'), JSON.stringify({ project: repo, schemaVersion: 1,
@@ -428,10 +476,38 @@ try {
   assert.equal(taskOf(primary, 'old-accept').readyObserved, false);
   assert.equal(taskOf(primary, 'adopted').readyObserved, true);
   assert.equal(taskOf(primary, 'legacy-dep').readyObserved, true);
+  const legacyOwned = taskOf(primary, 'legacy-owned');
+  assert.deepEqual([legacyOwned.title, legacyOwned.state, legacyOwned.blocker, legacyOwned.next, legacyOwned.note, legacyOwned.deps],
+    ['Legacy owner title', 'blocked', 'external:legacy owner judgement', 'Keep legacy next', 'Keep legacy note', ['legacy-done']]);
+  assert.deepEqual(legacyOwned.auto.workers.map(worker => worker.thread).sort(), ['canonical-peer', 'legacy-peer']);
+  const importedContinuation = await readContinuation(repo, { now: migrationAt });
+  assert.ok(importedContinuation.issues.every(issue => !['old-probe', 'old-accept'].includes(issue.task)),
+    'stale imports must not appear in the nudge issue list');
+  assert.deepEqual(continuationCounts(importedContinuation).readyTasks.map(task => task.task).sort(), ['adopted', 'legacy-dep']);
   assert.equal(fs.readFileSync(legacyFile, 'utf8'), legacy, 'import does not modify the legacy evidence');
   setTask(repo, 'adopted', { state: 'done' }, migrationAt + 1);
   archiveTasks(primary, 0, migrationAt + 2);
   assert.equal(taskOf(repo, 'adopted'), undefined, 'the retained legacy file is not replayed after import');
+  const cutoffAt = migrationAt - 7 * 86400000;
+  const boundaryBoard = { schemaVersion: 1, project: primary, tasks: [
+    row('at-cutoff', [cached('at-cutoff', 'unknown', cutoffAt)]),
+    row('past-cutoff', [cached('past-cutoff', 'unknown', cutoffAt - 1)]),
+    row('finished-fallback', [{ state: 'finished', finishedAt: new Date(staleAt).toISOString(), updatedAt: new Date(migrationAt).toISOString() }]),
+    row('activity-fallback', [{ state: 'unknown', lastActivityAt: new Date(staleAt).toISOString() }]),
+    row('started-fallback', [{ state: 'unknown', startedAt: new Date(staleAt).toISOString() }]),
+    row('mixed-recent', [cached('old-peer', 'finished', staleAt), cached('recent-peer', 'unknown', migrationAt - 1)]),
+    row('owner-queued', [cached('owner-peer', 'unknown', staleAt)], { stateSource: 'queue' }),
+    row('owner-linked', [cached('linked-peer', 'unknown', staleAt)], { links: [{ account: 'fixture', thread: 'linked-peer' }] }),
+    row('new-owner-task', []),
+  ] };
+  const boundaryReady = boardReadiness(boundaryBoard, [], migrationAt);
+  assert.deepEqual([...boundaryReady].filter(([, value]) => value.ready).map(([id]) => id),
+    ['at-cutoff', 'mixed-recent', 'owner-queued', 'owner-linked', 'new-owner-task']);
+  assert.equal(boardReadiness(boundaryBoard, [], migrationAt + 1).get('at-cutoff').ready, false,
+    'unknown workers become stale strictly after seven days');
+  const boundaryContinuation = await readContinuation(primary, { board: boundaryBoard, now: migrationAt });
+  assert.deepEqual(continuationCounts(boundaryContinuation).readyTasks.map(task => task.task),
+    ['at-cutoff', 'mixed-recent', 'owner-queued', 'owner-linked', 'new-owner-task']);
   const legacyRouting = path.join(root, 'routing');
   fs.mkdirSync(legacyRouting);
   const nightly = 'nightly-review-2026-12-08';

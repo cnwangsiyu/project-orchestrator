@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
 const en = (title, yes = 'Allow', no = "Don't Allow") => ({ title, buttons: [yes, no] });
@@ -126,5 +127,119 @@ withDeviceFixture(({ lease, update, register, bundle, app, pass, blocked, regist
   assert.equal(clicks().length, before + 10);
   lease(id, { start: Math.floor(Date.now()/1000) - 100 });
   assert.equal(pass('alert', id, ...base, '--dismiss').alerts[0].button, "Don't Allow");
+
+  const approval = ['--transfer-approved-by', 'another-project', '--reason', 'Unblock the fixture acceptance run'];
+  registry.devices[id][bundle].project = 'another-project';
+  fs.writeFileSync(registryPath, JSON.stringify(registry));
+  const ownerBefore = fs.readFileSync(registryPath, 'utf8');
+  const localNetwork = { ...en('Allow “Device Fixture” to find devices on local networks?', 'Allow', 'Don’t Allow'),
+    message: 'The app will be able to discover and connect with devices for camera and screen sharing.' };
+  const transfer = (...args) => ['alert', id, ...base, ...approval, ...args];
+  const springboard = { bundleId: 'com.apple.springboard', pid: 150 };
+  update({ wdaDefault: 'auto', wdaForeground: 'com.example.lease-project', wdaForegroundPid: 300, iosPID: 0,
+    wdaActiveAppInfo: springboard, wdaSystemAlerts: [localNetwork] });
+  const beforeTransfer = clicks().length;
+  blocked('WRONG_OWNER', 'alert', id, ...base, '--button', 'Allow');
+  blocked('WRONG_OWNER', 'alert', id, ...base, '--accept', '--transfer-approved-by', 'wrong-project', '--reason', 'Mismatch');
+  blocked('USAGE', 'alert', id, ...base, '--accept', ...approval.slice(0, 2));
+  blocked('USAGE', ...transfer('--dismiss'));
+  blocked('USAGE', 'tap', id, ...app, '--x', '20', '--y', '30', ...approval);
+  lease(id, { task: 'wrong-task' });
+  blocked('LEASE_REQUIRED', ...transfer('--accept'));
+  lease(id);
+  for (const scene of [
+    { ...localNetwork, appOwned: true }, en('Sign in to your Apple Account'),
+    en('Allow “A Different App” to find devices on local networks?'),
+    en('“Device Fixture” Would Like to Use Bluetooth'),
+    en(localNetwork.title, 'Open'),
+  ]) {
+    update({ wdaSystemAlerts: [scene] });
+    blocked('ALERT_PRESENT', ...transfer('--button', scene.buttons[0]));
+  }
+  update({ wdaSystemAlerts: [localNetwork], wdaActiveAppInfo: { bundleId: 'com.example.lease-project', pid: 200 } });
+  assert.match(evidence('ALERT_PRESENT', ...transfer('--accept')).reason, /display selection/);
+  update({ wdaActiveAppInfo: springboard });
+  update({ wdaSystemAlerts: [localNetwork], coreAllApps: [{ bundleIdentifier: 'com.other', name: 'Device Fixture' }] });
+  assert.match(evidence('ALERT_PRESENT', ...transfer('--accept')).reason, /unique/);
+  assert.equal(clicks().length, beforeTransfer);
+  update({ coreAllApps: [], wdaSystemAlerts: [localNetwork] });
+  const [handled] = pass(...transfer('--button', 'Allow')).alerts;
+  const { owner, approvedBy, reason, title, button } = handled;
+  assert.deepEqual({ owner, approvedBy, reason, title, button }, {
+    owner: approval[1], approvedBy: approval[1], reason: approval[3], title: localNetwork.title, button: 'Allow',
+  });
+  const log = fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8');
+  assert.ok(log.includes(' alert=' + JSON.stringify(handled) + ' result=HANDLED'));
+  blocked('ALERT_NOT_FOUND', ...transfer('--accept'));
+  update({ wdaSystemAlerts: [localNetwork, camera] });
+  assert.equal(evidence('ALERT_PRESENT', ...transfer('--button', 'Don’t Allow')).handled[0].button, 'Don’t Allow');
+  assert.equal(clicks().length, beforeTransfer + 2);
+  assert.equal(fs.readFileSync(registryPath, 'utf8'), ownerBefore);
+
+  const version = '48.1.0/481000';
+  const versionedName = `Device Fixture ${version}`;
+  Object.assign(registry.devices[id][bundle], { name: versionedName, version });
+  fs.writeFileSync(registryPath, JSON.stringify(registry));
+  const versionedOwnerBefore = fs.readFileSync(registryPath, 'utf8');
+  update({ coreName: versionedName, coreVersion: version, wdaSystemAlerts: [{ ...localNetwork,
+    activeApps: [springboard, { bundleId: 'com.example.lease-project', pid: 300 }, { bundleId: bundle, pid: 201 }],
+  }], coreAllApps: [{ bundleIdentifier: 'com.other', name: 'Device Fixture 2.1/25', version: '2.1', bundleVersion: '25' }] });
+  assert.match(evidence('ALERT_PRESENT', ...transfer('--accept')).reason, /unique/);
+  assert.equal(clicks().length, beforeTransfer + 2);
+  update({ coreAllApps: [], coreVersion: '48.1.0/481001' });
+  blocked('APP_GUARD_REFUSED', ...transfer('--name', 'Device Fixture', '--accept'));
+  update({ coreVersion: version });
+  assert.equal(pass(...transfer('--name', 'Device Fixture', '--button', 'Allow')).alerts[0].title, localNetwork.title);
+  assert.equal(clicks().length, beforeTransfer + 3);
+  assert.equal(fs.readFileSync(registryPath, 'utf8'), versionedOwnerBefore);
 });
 console.log('device-kit ios-alert scenarios passed');
+
+
+withDeviceFixture(({ dir, env, lease, register, update, registryPath, bundle, label, app, blocked }) => {
+  const runner = 'org.example.fixture.wda';
+  lease('iphone11'); register('iphone11');
+  const registry = JSON.parse(fs.readFileSync(registryPath));
+  registry.devices.iphone11[runner] = { project: 'shared', task: 'fixture', name: 'Fixture WDA', version: '1.0/1', at: 1 };
+  fs.writeFileSync(registryPath, JSON.stringify(registry));
+  update({ wdaTap: true, wdaBundle: runner, iosPID: 200, wdaForeground: 'com.apple.springboard',
+    wdaSystemAlerts: [camera] });
+  const helper = fileURLToPath(new URL('../res/device-wda.py', import.meta.url));
+  const request = { bundle, name: label, pid: 200, runnerBundle: runner, dismiss: false, verifyForeground: true };
+  const direct = () => spawnSync('python3', ['-B', helper, 'FAKEIOS11', 'FWDA', JSON.stringify(request), '414', '896', 'alert'],
+    { env, cwd: dir, encoding: 'utf8', timeout: 20000 });
+  request.foregroundOnly = true;
+  const first = direct();
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(JSON.parse(first.stdout).status, 'FOREGROUND_MISMATCH', first.stdout);
+  assert.doesNotMatch(first.stderr, /NameError|JSONDecodeError/);
+  delete request.foregroundOnly;
+  update({ wdaForeground: bundle });
+  const retry = direct();
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.equal(JSON.parse(retry.stdout).status, 'READY');
+  assert.equal(JSON.parse(retry.stdout).kind, 'camera');
+  update({ wdaSystemAlerts: [], wdaObservation: true, interactionXml:
+    '<AppiumAUT><XCUIElementTypeApplication name="Device Fixture" width="414" height="896">' +
+    '<XCUIElementTypeWindow name="fixture.window" width="414" height="896"/>' +
+    '</XCUIElementTypeApplication></AppiumAUT>' });
+  for (const op of ['tree', 'screenshot']) {
+    const observed = spawnSync('python3', ['-B', helper, 'FAKEIOS11', 'FWDA',
+      JSON.stringify({ ...request, op }), '414', '896', 'observe'], { env, cwd: dir, encoding: 'utf8', timeout: 20000 });
+    assert.equal(observed.status, 0, observed.stderr);
+    const view = JSON.parse(observed.stdout);
+    assert.equal(view.status, 'PASS', observed.stdout);
+    if (op === 'tree') assert.equal(view.hierarchy.length, 2);
+    else assert.ok(view.png);
+  }
+  update({ wdaNonJsonAlert: true });
+  const badReply = direct();
+  const typed = JSON.parse(badReply.stdout);
+  assert.equal(typed.status, 'IOS_TAP_UNAVAILABLE');
+  assert.equal(typed.lastReadback.reasonCode, 'WDA_INVALID_RESPONSE');
+  assert.doesNotMatch(badReply.stderr, /NameError|JSONDecodeError/);
+  const kit = blocked('IOS_TAP_UNAVAILABLE', 'alert', 'iphone11', ...app, '--button', 'Allow',
+    '--wda-bundle', runner, '--wda-session', 'FWDA');
+  assert.doesNotMatch(kit.stderr, /JSONDecodeError|SyntaxError/);
+  console.log('PASS direct WDA policy loading, foreground retry and typed non-JSON reply');
+});

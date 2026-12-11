@@ -50,6 +50,37 @@ extra = {
 }
 
 
+transfer_kinds = ('camera', 'microphone', 'photos', 'local-network', 'notifications', 'tracking')
+transfer_network_titles = (
+    'Allow "{app}" to find devices on local networks?',
+    'Allow "{app}" to find devices on your local network?',
+    '"{app}" Would Like to Find Devices on Your Local Network',
+)
+
+
+def classify_transfer_permission(title, labels, app, body, button):
+    normalized = title.replace('“', '"').replace('”', '"')
+    # Transferred approvals need the system template naming the installed app, not
+    # the ordinary alert path's keyword fallback or arbitrary named buttons.
+    kind = next((kind for kind in transfer_kinds for _, template in titles[kind]
+                 if normalized == template.format(app=app).replace('“', '"').replace('”', '"')), None)
+    if not kind and any(normalized == template.format(app=app) for template in transfer_network_titles):
+        kind = 'local-network'
+    grants = ('Allow', '允许')
+    denials = ("Don't Allow", 'Don’t Allow', '不允许')
+    if kind == 'photos':
+        grants = ('Allow Full Access', 'Allow Access to All Photos', '允许完全访问', '允许访问所有照片') + grants
+    if kind == 'tracking':
+        denials += ('Ask App Not to Track', '要求App不跟踪')
+    if kind and not blocked_kind('\n'.join((title, *body, *labels))) and any(label in denials for label in labels):
+        if button:
+            return kind, button if button in grants + denials and labels.count(button) == 1 else None
+        for choice in grants:
+            if choice in labels:
+                return kind, choice if labels.count(choice) == 1 else None
+    return kind or 'unrecognized', None
+
+
 def blocked_kind(text):
     return next((kind for kind, pattern in never if re.search(pattern, text, re.IGNORECASE)), None)
 

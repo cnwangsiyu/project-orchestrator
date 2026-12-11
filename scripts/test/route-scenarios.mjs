@@ -2,7 +2,7 @@
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 // Regression tests for route.mjs + lib/state.mjs against synthetic quota states. Run after any routing change:
-//   node scripts/test/route-scenarios.mjs        (exit 0 = all pass)
+//   node scripts/test/run-all.mjs --on devbox --files route-scenarios.mjs
 // Each case fixes the quota state and the route flags and states the decision the policy must produce. When a policy
 // change is intended, update the expectations here in the same commit and say why in the commit message.
 import fs from 'node:fs';

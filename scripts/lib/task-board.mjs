@@ -1,7 +1,8 @@
 import { recordReadyTransitions, READY_POOLS } from './task-readiness.mjs';
+import { BOARD_VERSION, boardFile, readBoard } from './task-board-reader.mjs';
 import { canonicalProject, projectRenameInProgress } from './project-aliases.mjs';
 import { boardTaskId, canonicalBoardProject, nightlyReviewTask, retiredBoardProject, sameBoardProject } from './board-projects.mjs';
-import { archiveFile, boardFile, BOARD_VERSION, persistBoardImports, readBoard, readBoardSnapshot } from './board-state.mjs';
+import { archiveFile, persistBoardImports, readBoardSnapshot } from './board-state.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isOwnerAlert, readEvents, workerKey } from './worker-events.mjs';

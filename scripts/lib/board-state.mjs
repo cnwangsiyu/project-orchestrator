@@ -21,6 +21,7 @@ const parseBoard = (text, file, project, aliases) => {
 const chronologically = rows => rows.sort((a, b) => timeOf(a.archivedAt) - timeOf(b.archivedAt));
 const workerAt = worker => timeOf(worker.eventAt) || timeOf(worker.finishedAt) || timeOf(worker.startedAt);
 const sameWorker = (first, second) => workerKey(first) === workerKey(second) || first.runId && first.runId === second.runId;
+const stateAt = task => timeOf(task?.stateUpdatedAt) || timeOf(task?.updatedAt);
 
 function normalizeTask(project, task, aliases) {
   const canonical = id => boardTaskId(project, id, aliases);
@@ -43,7 +44,9 @@ function mergeTasks(board, legacy, archive, aliases) {
     const incomingWorkers = (incoming.auto?.workers ?? []).filter(worker => !cutoff || workerAt(worker) > cutoff);
     if (cutoff && Math.max(newest(incomingWorkers), timeOf(incoming.orchestratorUpdatedAt),
       timeOf(incoming.stateUpdatedAt)) <= cutoff) continue;
-    const base = !current || !ownedTask(current) && (ownedTask(incoming) || timeOf(incoming.stateUpdatedAt) > timeOf(current.stateUpdatedAt))
+    // State and its owner fields come from one row; newer state wins across board aliases.
+    const base = !current || stateAt(incoming) > stateAt(current)
+      || stateAt(incoming) === stateAt(current) && !ownedTask(current) && ownedTask(incoming)
       ? incoming : current;
     const workers = [...(current?.auto?.workers ?? [])];
     for (const worker of incomingWorkers) {
@@ -60,6 +63,8 @@ function mergeTasks(board, legacy, archive, aliases) {
     const updatedAt = Math.max(timeOf(current?.updatedAt), timeOf(incoming.updatedAt));
     const importedWorkerEventAt = Math.max(base.importedWorkerEventAt ?? 0, newest(base === incoming ? workers : incomingWorkers));
     tasks.set(incoming.id, { ...base, ...(links.length && { links }), updatedAt: updatedAt ? iso(updatedAt) : base.updatedAt,
+      // Preserve a fallback state clock before aggregating the rows' activity timestamps.
+      ...(stateAt(base) && { stateUpdatedAt: iso(stateAt(base)) }),
       ...(['orchestrator', 'queue'].includes(base.stateSource) && importedWorkerEventAt && { importedWorkerEventAt }),
       auto: { ...base.auto, workers: workers.map(worker => ({ ...worker, project: board.project, task: incoming.id })), updatedAt: autoAt ? iso(autoAt) : null } });
   }

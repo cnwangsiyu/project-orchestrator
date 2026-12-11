@@ -103,6 +103,9 @@ cleanup() {
   local status=$?
   trap '' INT TERM HUP
   trap - EXIT
+  # A cancelled asynchronous launcher can inherit EXIT before exec. Only
+  # the shell whose PID owns the lease may return it (Bash 3 has no BASHPID).
+  [ "${BASHPID:-$(exec /bin/sh -c 'printf "%s" "$PPID"')}" = "$$" ] || return "$status"
   [ "$cancel_status" -eq 0 ] || status="$cancel_status"
   if [ "$spawning" -eq 1 ] && [ -z "$child" ]; then child="${!:-}"; fi
   stop_group "$watcher"

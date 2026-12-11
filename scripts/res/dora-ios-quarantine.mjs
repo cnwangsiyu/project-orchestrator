@@ -70,5 +70,34 @@ export function openIosQuarantine(root, context, prior) {
         && (app.edge.taskId === undefined || validEdgeTaskId(app.edge.taskId)) : app.edge === undefined)),
     'Dora iOS install inventory is unverified');
   const check = () => { assertSame(file, initial); assertSame(journal, saved); };
-  return { state, check, mark: check, finish(uncertain) { check(); if (!uncertain) clearJournalMarker(file, initial); } };
+  return {
+    state, check, mark: check,
+    reconcileReleased(occupation, receiptFile, context) {
+      const original = snapshot(prior), receipt = JSON.parse(original.text);
+      need(receipt.kind === state.kind && receipt.serial === state.serial && receipt.model === state.model
+        && receipt.os === state.osVersion && receipt.project === state.project && receipt.task === state.task
+        && receipt.by === state.by && receipt.leaseVerified === true && receipt.status === 'UNVERIFIED'
+        && receipt.cleanup?.release === 'UNVERIFIED' && receipt.cleanup.apps === 'verified'
+        && Object.entries(receipt.cleanup).every(([field, value]) => field === 'release' || value !== 'UNVERIFIED')
+        && Array.isArray(receipt.installs) && state.installs.length > 0 && receipt.installs.length === state.installs.length,
+      'prior Dora iOS receipt does not verify app absence with only release pending');
+      const installs = state.installs.map(app => {
+        const matches = receipt.installs.filter(row => row?.bundle === app.bundle);
+        const [observed] = matches;
+        need(matches.length === 1 && ['inputSha256', 'name', 'version', 'build', 'transport'].every(field => observed[field] === app[field])
+          && observed.edge?.taskId === app.edge?.taskId && ['absence verified', 'uninstalled; absence verified'].includes(observed.cleanup),
+        'prior Dora iOS receipt does not verify absence of each journaled app');
+        return { bundle: app.bundle, inputSha256: app.inputSha256, cleanup: observed.cleanup };
+      });
+      const result = { ...context, status: 'PASS', kind: state.kind, model: state.model, os: state.osVersion,
+        cleanup: { ...receipt.cleanup, release: 'generation absent' }, installs,
+        reconciliation: { prior, priorGeneration: state.providerGeneration, foreignOccupation: occupation } };
+      check(); assertSame(prior, original);
+      writeNew(receiptFile, JSON.stringify(result, null, 2) + '\n');
+      check(); assertSame(prior, original);
+      clearJournalMarker(file, initial);
+      return result;
+    },
+    finish(uncertain) { check(); if (!uncertain) clearJournalMarker(file, initial); },
+  };
 }

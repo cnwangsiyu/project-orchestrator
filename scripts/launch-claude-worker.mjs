@@ -8,6 +8,7 @@ import { isBrowserHostMachine, mainMiniHostname } from './lib/browser-host.mjs';
 import { serveIdentity } from './browser-identity.mjs';
 import { loadDigest, workerInstructions } from './lib/global-rules.mjs';
 import { appendEvent, launcherIdentity, resolveOwner, saveWorkerContext } from './lib/worker-events.mjs';
+import { acquireWorkerStart } from './lib/worker-start-guard.mjs';
 
 const [metadata, command, ...args] = process.argv.slice(2);
 if (metadata === '--help' || metadata === '-h') {
@@ -50,6 +51,10 @@ if (browserHost !== undefined && (!browserOrigins || !isBrowserHostMachine(brows
   process.exit(2);
 }
 const owner = resolveOwner(explicitOwner);
+try {
+  const start = await acquireWorkerStart({ name, project, replace: !!JSON.parse(metadata).replace });
+  process.once('exit', start.release);
+} catch (error) { console.error(error.message); process.exit(2); }
 const digest = loadDigest();
 const rulesVersion = digest.version;
 const row = { account: 'claude', owner, thread, name, model, effort, project, task, reportFile, reportSince: Date.now(), rulesVersion, followerCommand: 'claude',

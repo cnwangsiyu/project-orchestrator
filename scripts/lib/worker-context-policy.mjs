@@ -30,6 +30,6 @@ export function workerContextPolicy(kind, model) {
   // Reserve 10% of the raw window (providers generally expose 95% as effective).
   return window === undefined ? {} : {
     model_context_window: window,
-    model_auto_compact_token_limit: Math.floor(window * 0.9),
+    model_auto_compact_token_limit: Math.min(240000, Math.floor(window * 0.9)),
   };
 }

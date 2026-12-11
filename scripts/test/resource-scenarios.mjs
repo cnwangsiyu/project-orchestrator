@@ -11,6 +11,7 @@ import { resourceUtilisation } from '../lib/resource-utilisation.mjs';
 import { parseHeavyCheck } from '../lib/resource-locks.mjs';
 import { appendSample, collect } from '../resource-sample.mjs';
 import { review, reviewRemoteEntryScripts } from '../resource-review.mjs';
+import { readBoardSnapshot } from '../lib/task-board-reader.mjs';
 const base = path.dirname(fileURLToPath(import.meta.url)), tmp = fs.mkdtempSync(path.join(base, '.resource-test-'));
 let checks = 0;
 function test(name, f) { return Promise.resolve().then(f).then(() => { checks++; console.log(`PASS ${name}`); }); }
@@ -70,6 +71,55 @@ try {
     assert.equal(resourceUtilisation(logs, { now: logs[1].t, since: logs[0].t }).queue.hours, null);
     fs.writeFileSync(path.join(dir, 'board.json'), '{');
     assert.equal(readBoardTasks({ roots: [root] }).complete, false);
+  });
+  await test('sampling shares alias-aware board and archive observations without writing them', () => {
+    const root = path.join(tmp, 'alias-boards'), canonical = path.join(root, 'orchestrator');
+    const legacy = path.join(root, 'project-orchestrator'), now = Date.now(), old = now - 8 * 86400000;
+    for (const dir of [canonical, legacy]) fs.mkdirSync(dir, { recursive: true });
+    const row = (id, fields = {}) => ({ id, title: id, state: 'queued', deps: [], auto: { workers: [] }, ...fields });
+    const worker = (state, eventAt) => ({ account: 'fixture', thread: `${state}-${eventAt}`, state, eventAt,
+      updatedAt: new Date(now).toISOString() });
+    const canonicalFile = path.join(canonical, 'board.json'), legacyFile = path.join(legacy, 'board.json');
+    const archiveFile = path.join(legacy, 'board-archive.jsonl');
+    const owned = JSON.stringify({ schemaVersion: 1, project: 'orchestrator', tasks: [
+      row('split', { state: 'blocked', stateSource: 'orchestrator', blocker: 'external:owner judgement', next: 'Keep owner next' }),
+      row('waiting', { state: 'waiting-user', stateSource: 'orchestrator' }),
+    ] });
+    const stray = JSON.stringify({ schemaVersion: 1, project: 'project-orchestrator', tasks: [
+      row('split', { auto: { workers: [worker('finished', now - 1)] } }),
+      row('stale-probe', { auto: { workers: [worker('unknown', old)] } }),
+      row('stale-accept', { auto: { workers: [worker('finished', old)] } }),
+      row('after-archive', { deps: ['archived-done'], stateSource: 'orchestrator' }),
+    ] });
+    const archive = JSON.stringify({ archivedAt: new Date(old).toISOString(), task: row('archived-done', { state: 'done' }) }) + '\n';
+    fs.writeFileSync(canonicalFile, owned); fs.writeFileSync(legacyFile, stray); fs.writeFileSync(archiveFile, archive);
+    const snapshot = readBoardSnapshot('project-orchestrator', { root, file: canonicalFile, withArchive: true });
+    assert.equal(snapshot.board.project, 'orchestrator');
+    assert.equal(snapshot.board.tasks.find(t => t.id === 'split').next, 'Keep owner next');
+    assert.equal(snapshot.board.tasks.find(t => t.id === 'split').auto.workers.length, 1);
+    const state = readBoardTasks({ roots: [root], now });
+    assert.equal(state.complete, true); assert.equal(state.tasks.length, 5);
+    assert.ok(state.tasks.every(t => t.project === 'orchestrator'));
+    assert.equal(state.tasks.filter(t => t.task === 'split').length, 1);
+    assert.equal(state.tasks.find(t => t.task === 'split').status, 'blocked');
+    assert.equal(state.tasks.find(t => t.task === 'waiting').waitReason, 'user');
+    assert.deepEqual(state.tasks.filter(t => t.ready).map(t => t.task), ['after-archive']);
+    assert.equal(fs.readFileSync(canonicalFile, 'utf8'), owned);
+    assert.equal(fs.readFileSync(legacyFile, 'utf8'), stray);
+    assert.equal(fs.readFileSync(archiveFile, 'utf8'), archive);
+    fs.writeFileSync(canonicalFile, JSON.stringify(snapshot.board));
+    fs.writeFileSync(path.join(canonical, 'board-archive.jsonl'), snapshot.archive.map(t => JSON.stringify(t)).join('\n') + '\n');
+    fs.writeFileSync(archiveFile, 'invalid retained legacy archive');
+    const imported = readBoardTasks({ roots: [root], now });
+    assert.equal(imported.complete, true, 'completed imports do not reread legacy archives');
+    assert.deepEqual(imported.tasks.filter(t => t.ready).map(t => t.task), ['after-archive']);
+    const legacyOnly = path.join(tmp, 'alias-only-boards');
+    fs.mkdirSync(path.join(legacyOnly, 'project-orchestrator'), { recursive: true });
+    fs.writeFileSync(path.join(legacyOnly, 'project-orchestrator/board.json'), JSON.stringify({
+      schemaVersion: 1, project: 'project-orchestrator', tasks: [row('new-task', { stateSource: 'orchestrator' })],
+    }));
+    const only = readBoardTasks({ roots: [legacyOnly], now });
+    assert.equal(only.complete, true); assert.equal(only.tasks[0].project, 'orchestrator'); assert.equal(only.tasks[0].ready, true);
   });
   await test('actual ledger + explicit metadata + later route reopens finished task', async () => {
     const root = path.join(tmp, 'orchestrator'), dir = path.join(root, 'p'); fs.mkdirSync(path.join(dir, 'tasks', 'T1'), { recursive: true });
