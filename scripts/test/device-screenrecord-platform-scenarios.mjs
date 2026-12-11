@@ -64,8 +64,10 @@ setTimeout(() => process.exit(Number(process.env.FAKE_RECORD_EXIT ?? 0)), Number
     // supervisor's duration stop can produce a graceful DONE here.
     const timed = run(10, 60, { FAKE_RECORD_MS: '60000' });
     await wait(() => /^DONE 0$/m.test(timed.output()));
+    assert.ok(fs.existsSync(timed.file));
     fs.writeFileSync(timed.file + '.finish', 'finish');
     assert.match((await timed.finished).stdout, /^REMOVED$/m);
+    assert.ok(!fs.existsSync(timed.file));
 
     const unrelated = run(20, 60);
     const stopped = run(20, 60);
@@ -89,8 +91,8 @@ setTimeout(() => process.exit(Number(process.env.FAKE_RECORD_EXIT ?? 0)), Number
     const disconnected = run(30, 3, { FAKE_RECORD_MS: '60000' });
     await wait(() => /^START /m.test(disconnected.output()) && fs.existsSync(disconnected.file));
     assert.doesNotMatch(disconnected.output(), /^DONE /m);
-    const pipeClosed = true;
     disconnected.child.stdout.destroy();
+    const pipeClosed = disconnected.child.stdout.destroyed;
     fs.writeFileSync(disconnected.file + '.stop', '');
     await disconnected.finished;
     assert.equal(pipeClosed, true);
