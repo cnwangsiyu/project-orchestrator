@@ -1494,6 +1494,10 @@ async function inputScenarios() {
   const index=JSON.parse(fs.readFileSync(file));index.inputs['asset+'+actual.hash].verifiedAt-=301;fs.writeFileSync(file,JSON.stringify(index));
   const absent=await run(f,['--input',`name=asset,hash=${actual.hash},rebuildable=no,cost=0s,size=0.01`],command);
   assert.notEqual(absent.code,0);assert.match(absent.stdout,/missing non-rebuildable input asset/);returned(f);
+  const refusal = absent.summary.shards[0].attempts[0].error;
+  assert.match(refusal,/^no eligible host: missing non-rebuildable input asset;/);
+  assert.match(refusal,/same hash, rebuildable=yes and seed=SOURCE.*devbox-run\.mjs prewarm/);
+  assert.equal(refusal.match(/missing non-rebuildable input asset/g).length,1);
   const mismatch=fixture();mismatch.env.RES_COMMAND=f.env.RES_COMMAND;
   const wrong=await run(mismatch,['--input',`name=asset,hash=${'b'.repeat(64)},rebuildable=yes,cost=1s,size=0.01,seed=source.txt`]);
   assert.notEqual(wrong.code,0);assert.match(wrong.stderr,/seed hash\/size mismatch/);assert.equal(mismatch.events().length,0);

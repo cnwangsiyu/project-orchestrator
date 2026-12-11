@@ -272,6 +272,41 @@ An input-only prewarm command defaults to `true` and skips hosts where all
 inputs are already verified. An explicit build `--command` still runs once per
 idle host at nice 10. Prewarm never seeds or runs a build on a busy host.
 
+A reproducible archive is not host-bound, even when it is already cached on
+one host. Declare its seed and `rebuildable=yes` on the original sharded run:
+placement can then use both warm and cold hosts, and the runner uploads only
+when the selected host lacks the verified bytes. Do not probe the cache by
+first declaring `rebuildable=no` and then retrying the whole run on refusal:
+a mix of admitted and refused shards makes that retry unsafe.
+
+For example, VAK's package verification builds `vak-historical-git` as a
+small pack of pinned commits, trees and fixture blobs from the VAK checkout.
+The verification `plan.json` records the exact `gitArchive.file`, `.hash`
+(SHA-256) and `.bytes`. For an existing plan, reseed that exact pack with:
+
+```sh
+node scripts/devbox-run.mjs prewarm --project video-agent --task vak-history-reseed \
+  --repo "$VAK_REPO" --ref "$VAK_COMMIT" --need vak \
+  --input "name=vak-historical-git,hash=$PACK_SHA256,rebuildable=yes,cost=1s,size=$PACK_SIZE_GIB,seed=$PACK_FILE"
+```
+
+Set `PACK_SIZE_GIB` to at least `gitArchive.bytes / 1073741824`. If the
+original file is gone, use a VAK checkout containing the plan's pinned Git
+objects; the kit can rebuild the small pack and emit the seed manifest:
+
+```sh
+node scripts/devbox-vak-history.mjs "$VAK_REPO" "$PLAN_JSON" "$NEW_PACK" > "$INPUTS_JSON" &&
+node scripts/devbox-run.mjs prewarm --project video-agent --task vak-history-reseed \
+  --repo "$VAK_REPO" --ref "$VAK_COMMIT" --need vak --inputs "$INPUTS_JSON"
+```
+
+Use new task-owned paths for `NEW_PACK` and `INPUTS_JSON`. The rebuilder
+uses only the plan's named source objects and refuses bytes that differ from
+the original SHA-256 or size. It does not fetch or substitute today's
+`origin/main`. The runner still applies the transfer gate and rechecks the
+hash on the selected devbox. Busy hosts can be retried when idle or seeded
+on demand by rerunning with the same rebuildable declaration.
+
 `devbox-inputs/HOST.json` (under the normal runner cache directory) records
 version 1, `inputs`, and entries keyed `NAME+HASH`, with `path`, `bytes`, and
 `verifiedAt` Unix seconds. Missing or expired entries trigger read-only SSH

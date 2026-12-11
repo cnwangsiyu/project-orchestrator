@@ -2597,6 +2597,8 @@ async function recordUploadRate(host, sample, state) {
   },undefined,state);
 }
 
+const missingInputRecovery = 'For a reproducible input, rerun with the same hash, rebuildable=yes and seed=SOURCE, or reseed idle hosts with devbox-run.mjs prewarm and that declaration. For host-bound state, restore the exact input on an eligible host.';
+
 function requireInputHost(plan) {
   const scores=Object.values(plan.slots);
   if (scores.some(value=>value.eligible)) return;
@@ -2606,7 +2608,9 @@ function requireInputHost(plan) {
       refusals.set(score.host, `${score.hardReasons.join('; ')}; ${score.uploadBudget.map(describeUploadBudget).join('; ')}`);
     throw uploadBudgetError('upload estimate exceeds budget on all eligible hosts', refusals);
   }
-  throw Error('no eligible host: '+scores.flatMap(score=>score.hardReasons).join('; '));
+  const reasons = [...new Set(scores.flatMap(score => score.hardReasons))];
+  const recovery = reasons.some(reason => reason.startsWith('missing non-rebuildable input ')) ? `; ${missingInputRecovery}` : '';
+  throw Error('no eligible host: '+reasons.join('; ')+recovery);
 }
 
 function uploadBudgetError(reason, refusals) {
@@ -2701,7 +2705,7 @@ async function seedInputs(row,data,opts,attempt,state,emit,remaining,recordRun) 
   if(disk.free/GiB-missingGiB<53) throw Object.assign(Error('input workspace disk guard'),{code:72});
   for (const input of opts.inputs) {
     if (index.inputs[inputKey(input)]) continue;
-    if (!input.rebuildable) throw Error(`missing non-rebuildable input ${input.name} after acquisition`);
+    if (!input.rebuildable) throw Error(`missing non-rebuildable input ${input.name} after acquisition; ${missingInputRecovery}`);
     const target=inputPath(data.root,input);
     const seedCost=input.seedCommand !== undefined ? observedCost(input,readTimings(opts.snapshot.storeKey).commands?.[opts.commandKey]?.placement) : 0;
     if (!input.seed || input.seedCommand !== undefined && seedCost>settings.seedMaxSec && !opts.prewarm) {
