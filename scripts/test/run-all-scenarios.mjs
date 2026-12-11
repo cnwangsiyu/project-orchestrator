@@ -194,7 +194,7 @@ export const suiteRegistry = () => ['pipeline-invariants.mjs', 'new-native-scena
 export const landingSuites = () => ['new-native-scenarios.mjs'];
 `);
 for (const directory of ['scripts/test', 'scripts/res/test']) fs.mkdirSync(path.join(candidateRoot, directory), { recursive: true });
-for (const name of ['pipeline-invariants.mjs', 'new-native-scenarios.mjs'])
+for (const name of ['pipeline-invariants.mjs', 'mini2-scenarios.mjs', 'new-native-scenarios.mjs'])
   fs.writeFileSync(path.join(candidateRoot, 'scripts/test', name), '');
 fs.writeFileSync(path.join(candidateRoot, 'scripts/test/suite-durations.json'), '{}');
 const candidateGit = (...args) => {
