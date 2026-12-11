@@ -15,7 +15,10 @@ export async function testPoolSurplus({ source = fileURLToPath(new URL('../res',
   fs.writeFileSync(path.join(mocks, 'python3'), `#!/bin/sh\nprintf '%s\\n' "$POOL_HOLDER" >> "$POOL_EXECS"\nexec '${python}' "$@"\n`, { mode: 0o755 });
   const row = (n, caps = 'node') => `devbox-cn-${n}\tremote\topen\t-\tfixture runner@192.0.2.1 caps=${caps}\n`;
   fs.writeFileSync(path.join(state, 'resources.tsv'), Array.from({ length: 8 }, (_, n) => row(n + 1)).join(''));
-  const env = { ...process.env, RES_DIR: state, PATH: `${mocks}:${process.env.PATH}`, POOL_EXECS: execLog };
+  // This fixture holds live claims at a 90-second barrier. The harness's
+  // 45-second historical-expiry override must not retire those live waiters.
+  const env = { ...process.env, RES_DIR: state, RES_WAITER_STALE_SECONDS: '300',
+    PATH: `${mocks}:${process.env.PATH}`, POOL_EXECS: execLog };
   const args = holder => ['--by', holder, '--project', 'fixture', '--for', 'parallel fixture', '--pid', String(process.pid)];
   const children = new Set(); let count = 0;
   const eq = (a, b, message) => { assert.deepEqual(a, b, message); count++; };

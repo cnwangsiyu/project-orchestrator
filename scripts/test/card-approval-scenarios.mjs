@@ -138,6 +138,27 @@ try {
   assert.match(card.refusal({ url: secondUrl, installedSha256: alpha }), /SHA-256 is not approved/);
   assert.equal(card.refusal({ url: firstUrl, installedSha256: alpha }), null);
 
+  const { title: omittedTitle, ...titleless } = asked;
+  const question = 'Allow fixture fixes until the test passes?';
+  for (const [ask, scopeSource] of [[{ ...titleless, question }, question], [titleless, cardId]]) {
+    const addition = { ...scope, scopeSource };
+    await save(ask, answered, { ...addition, by: rulesOwner });
+    card = await read();
+    assert.equal(card.refusal({ testSha256: alpha }), null);
+    assert.equal(card.refusal({ testSha256: beta }), null);
+    assert.equal(card.refusal({ installedSha256: beta }), null);
+    await save(ask, answered, { ...addition, by: 'peer-session' });
+    assert.equal((await read()).refusal({ testSha256: beta }), scopeChange);
+    await save(ask, answered, { ...addition, by: rulesOwner, scopeSource: title });
+    assert.match((await read()).refusal({ testSha256: beta }), /SHA-256 is not approved/);
+  }
+  await save({ ...titleless, question }, answered, { ...scope, by: rulesOwner, scopeSource: cardId });
+  assert.match((await read()).refusal({ testSha256: beta }), /SHA-256 is not approved/);
+  for (const scopeSource of [question, cardId]) {
+    await save({ ...asked, question }, answered, { ...scope, by: rulesOwner, scopeSource });
+    assert.match((await read()).refusal({ testSha256: beta }), /SHA-256 is not approved/);
+  }
+
   const moves = { ...scope, devices: ['iphone11'], deviceTestPackage: 'com.example.other' };
   const newTarget = { device: 'iphone11', bundle: 'com.example.other' };
   await save(asked, answered, { ...moves, by: 'peer-session' });
@@ -192,6 +213,16 @@ try {
   await save({ ...asked, deviceTestAlerts: ['legacy annotation'] }, answered);
   assert.equal((await read()).refusal({ testSha256: alpha }), null);
   assert.match((await read()).refusal({ uninstall: true }), /deviceUninstall:true/);
+  assert.equal((await read()).evaluate({ testSha256: alpha }).scope.alerts, false);
+  const alertGrant = ['camera', 'photos', 'photos-full-access'];
+  await save({ ...asked, deviceTestAlerts: alertGrant, deviceUninstall: true }, answered);
+  assert.deepEqual((await read()).evaluate({ testSha256: alpha, uninstall: true }).scope.alerts, alertGrant);
+  for (const invalid of [['camera', 'legacy annotation'], ['photos-full-access'], 'true', false]) {
+    await save({ ...asked, deviceTestAlerts: alertGrant, deviceUninstall: true }, { ...answered, deviceTestAlerts: invalid });
+    card = await read();
+    assert.equal(card.refusal({ testSha256: alpha, uninstall: true }), null);
+    assert.equal(card.evaluate({ testSha256: alpha, uninstall: true }).scope.alerts, false);
+  }
   await save({ ...asked, deviceUninstall: true }, { ...answered, deviceUninstall: false });
   assert.match((await read()).refusal({ uninstall: true }), /deviceUninstall:true/);
   await save(asked, { ...answered, deviceUninstall: true });

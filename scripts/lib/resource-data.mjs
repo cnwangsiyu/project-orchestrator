@@ -1,4 +1,5 @@
-import { readBoard } from './task-board-reader.mjs';
+import { readBoardSnapshot } from './task-board-reader.mjs';
+import { readBoardAliases } from './board-projects.mjs';
 import { boardReadiness } from './task-readiness.mjs';
 import { readProjectAliases } from './project-aliases.mjs';
 // Shared telemetry contract. Read only ledgers, explicit task metadata and route outcomes.
@@ -163,21 +164,29 @@ export async function readJsonl(files, since = -Infinity, end = Infinity) {
 // Readiness comes from the task boards; large historical ledgers and routing logs
 // may reduce process attribution without invalidating current queue observations.
 export function readBoardTasks({ roots = [path.join(os.homedir(), '.claude/orchestrator'), path.join(os.homedir(), 'code/.claude-data/orchestrator')], now = Date.now() } = {}) {
-  const aliases = readProjectAliases(), tasks = [], errors = [], seen = new Set(), projects = new Set(), expected = new Set();
+  const aliases = readBoardAliases(), tasks = [], errors = [], seen = new Set(), projects = new Set(), expected = new Set();
   for (const root of roots) {
     if (!fs.existsSync(root)) continue;
     for (const slug of fs.readdirSync(root).filter(p => p !== '_shared' && safeId(p))) {
       const project = aliases.resolve(slug), dir = aliases.directory(project, name => path.join(root, name));
+      if (aliases.isRetired(project)) continue;
       const file = path.join(dir, 'board.json');
-      if (fs.existsSync(file) || fs.existsSync(path.join(dir, 'ledger.md'))) expected.add(project);
+      const sources = [...new Set([dir, ...aliases.legacySlugs(project).map(name => path.join(root, name))])];
+      const hasBoard = sources.some(source => fs.existsSync(path.join(source, 'board.json')) ||
+        source !== dir && fs.existsSync(path.join(source, 'board-archive.jsonl')));
+      if (hasBoard || fs.existsSync(path.join(dir, 'ledger.md'))) expected.add(project);
       // The canonical state root precedes legacy data roots, as in boardFile().
-      if (projects.has(project) || !fs.existsSync(file)) continue;
-      const real = fs.realpathSync(file); if (seen.has(real)) continue; seen.add(real);
+      if (projects.has(project) || !hasBoard) continue;
+      if (fs.existsSync(file)) { const real = fs.realpathSync(file); if (seen.has(real)) continue; seen.add(real); }
       try {
-        smallText(file, 16 * 2 ** 20);
-        const board = readBoard(project, file);
-        const archiveFile = path.join(dir, 'board-archive.jsonl');
-        const archive = fs.existsSync(archiveFile) ? smallText(archiveFile, 16 * 2 ** 20).split('\n').filter(s => s.trim()).map(s => JSON.parse(s)) : [];
+        const imported = fs.existsSync(file) ? JSON.parse(smallText(file, 16 * 2 ** 20)).importedBoardSlugs ?? [] : [];
+        for (const source of sources) {
+          if (source !== dir && imported.includes(path.basename(source))) continue;
+          const boardFile = path.join(source, 'board.json'), archiveFile = path.join(source, 'board-archive.jsonl');
+          if (source !== dir && fs.existsSync(boardFile)) smallText(boardFile, 16 * 2 ** 20);
+          if (fs.existsSync(archiveFile)) smallText(archiveFile, 16 * 2 ** 20).split('\n').filter(s => s.trim()).forEach(s => JSON.parse(s));
+        }
+        const { board, archive } = readBoardSnapshot(project, { root, file, withArchive: true });
         const readiness = boardReadiness(board, archive, now);
         for (const row of board.tasks.filter(t => !t.aliasOf)) {
           if (!safeId(row.id) || !['queued','running','blocked','waiting-user','review','done','parked','cancelled'].includes(row.state)) throw Error('invalid task board row');

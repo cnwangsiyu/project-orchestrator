@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -38,7 +39,8 @@ class TreeUsageTests(unittest.TestCase):
         data = usage.summary()
         self.assertEqual(data['warning'], {'at': 60, 'cpuPercent': 495.0, 'seconds': 30})
         self.assertEqual(data['peak'], {'processCount': 9, 'cpuPercent': 495, 'load1': 8, 'simulatorCount': 1,
-                                       'simulatorProcessCount': 1, 'simulatorCpuPercent': 59})
+                                       'simulatorProcessCount': 1, 'simulatorCpuPercent': 59,
+                                        'rssBytes': 36 * 1024, 'simulatorRssBytes': 4 * 1024})
         self.assertEqual(data['avg']['processCount'], 9)
         self.assertEqual(data['missedSamples'], 1)
         self.assertEqual([r['command'] for r in data['topOffenders']], ['cmd9', 'cmd9', 'cmd8', 'cmd7', 'cmd6'])
@@ -111,34 +113,61 @@ class TreeUsageTests(unittest.TestCase):
             self.assertEqual(remote.clean_simulators(Path('/fixture'))['remaining'],[])
             command.assert_called_once_with(['/usr/bin/xcrun','simctl','--set',row['set'],'shutdown',udid],timeout=8)
 
-    def test_warm_price_releases_exclusion_but_new_boot_requires_empty_host(self):
+    def test_legacy_set_stays_exclusive_until_remote_lock_and_lease_are_released(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(control.time,'time',return_value=400):
             root=Path(tmp)
             lease=dict(simBoot=control.sim_boot('warm',10),maxBootedSimulators=1,weights=[2,8,16])
             lease=control.sim_begin(lease,100)
             control.atomic(root/'locks/mini2-exec-1.d/lease.json',lease)
+            self.assertEqual(control.exclusive_gate(root), 'exclusive-mini2-run')
+            (root/'locks/mini2-exec-1.d/lease.json').unlink()
             self.assertIsNone(control.exclusive_gate(root))
-            self.assertEqual(control.exclusive_gate(root,require_empty=True),'mini2-not-idle')
 
-    def test_parallel_env_and_real_ninja_cli(self):
+    def test_build_tools_keep_native_or_caller_selected_parallelism(self):
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp)
-            env = remote.isolation(run, 2)
-            for name in ('MINI2_JOBS', 'CMAKE_BUILD_PARALLEL_LEVEL', 'UV_THREADPOOL_SIZE', 'npm_config_jobs',
-                         'RAYON_NUM_THREADS', 'GOMAXPROCS', 'OMP_NUM_THREADS', 'OMP_THREAD_LIMIT',
-                         'OPENBLAS_NUM_THREADS', 'CARGO_BUILD_JOBS', 'NODE_TEST_WORKERS'):
-                self.assertEqual(env[name], '2', name)
-            self.assertEqual(env['MAKEFLAGS'], '-j2')
-            self.assertEqual(env['NINJAFLAGS'], '-j2')
+            env = remote.isolation(run)
+            for name in ('MINI2_JOBS', 'MAKEFLAGS', 'NINJAFLAGS', 'CMAKE_BUILD_PARALLEL_LEVEL',
+                         'UV_THREADPOOL_SIZE', 'npm_config_jobs', 'RAYON_NUM_THREADS', 'GOMAXPROCS',
+                         'OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'CARGO_BUILD_JOBS', 'NODE_TEST_WORKERS'):
+                self.assertNotIn(name, env)
             real = run/'ninja'
             real.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
             real.chmod(0o700)
-            for arguments, expected in ((['-j', '64', 'app'], ['-j', '2', 'app']),
-                                        (['-j1', 'app'], ['-j', '1', 'app']),
-                                        (['-j0'], ['-j', '2'])):
-                child_env = {**os.environ, **env, 'PATH': f"{env['MINI2_TASK_BIN']}:{run}:{os.environ['PATH']}"}
-                observed = subprocess.check_output(['ninja', *arguments], env=child_env, text=True).splitlines()
-                self.assertEqual(observed, expected)
+            child_env = {**os.environ, **env, 'PATH': f"{env['MINI2_TASK_BIN']}:{run}:{os.environ['PATH']}"}
+            for args in (['app'], ['-j', '64', 'app'], ['-j1', 'app'], ['-j0', 'app']):
+                self.assertEqual(subprocess.check_output(['ninja', *args], env=child_env, text=True).splitlines(), args)
+
+    def test_isolated_run_attributes_and_cleans_only_its_exact_set(self):
+        ids = ['11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222']
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = [Path(tmp)/str(index) for index in range(2)]
+            devices = {}
+            for run in runs:
+                folder = run/remote.SIMULATOR_SET
+                folder.mkdir(parents=True)
+                devices[str(folder)] = {}
+            calls = []
+            def simctl(argv, **_):
+                self.assertEqual(argv[:3], ['/usr/bin/xcrun','simctl','--set'])
+                _, _, _, folder, action, *args = argv
+                table = devices[folder]
+                if action == 'list':
+                    return json.dumps({'devices': {'fake-runtime': [dict(udid=u,state=s) for u,s in table.items()]}})
+                calls.append((folder, action, *args))
+                if action == 'shutdown': table[args[0]] = 'Shutdown'
+                if action == 'delete': del table[args[0]]
+                return ''
+            with patch.object(remote, 'command', side_effect=simctl):
+                observations = [remote.RunSimulators(run, 1, isolated=True) for run in runs]
+                first, second = devices.values()
+                first[ids[0]] = second[ids[1]] = 'Booted'
+                self.assertEqual(observations[0].refresh(), {ids[0]})
+                self.assertEqual(observations[1].refresh(), {ids[1]})
+                self.assertEqual(remote.clean_private_simulators(runs[0])['deleted'], [ids[0]])
+                self.assertEqual(observations[1].refresh(), {ids[1]})
+                self.assertEqual(calls, [(str(runs[0]/remote.SIMULATOR_SET), action, ids[0])
+                                         for action in ('shutdown','delete')])
 
     def test_status_requires_a_live_matching_generation_and_recent_frame(self):
         with tempfile.TemporaryDirectory() as tmp:

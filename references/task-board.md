@@ -205,6 +205,32 @@ current-status sections from the ledger, retaining historical decisions and reso
 Use `status`/`user-queue list` thereafter. Do not auto-import old prose or duplicate cards:
 the owners reconcile each outstanding decision once.
 
+### Board project aliases and retirement
+
+The board combines the existing `_shared/project-aliases.json` mappings (old → canonical) with the
+board-only slugs in `scripts/board/projects.json`: `vak` → `video-agent`, and `project-orchestrator`
+and `routing` → `orchestrator`. Do not copy those entries into the global runtime file while both
+project directories are present: non-board tools use that file for project-directory resolution.
+
+Readers see the merged board immediately. The first successful canonical refresh or write imports
+legacy rows and archive records under the board locks and records the imported slugs atomically in
+the canonical board. Duplicate task IDs keep the state, note, next action and blocker from the row
+with the newer `stateUpdatedAt`, falling back to that row's `updatedAt`. Owner-authored state wins
+timestamp ties against worker-only state, then the canonical row wins ties. Cached worker facts
+merge without reapplying old lifecycle events over that state. Subsequent lifecycle events work normally.
+The legacy files stay untouched as evidence and are not reimported. After deployment run
+`board.mjs refresh --project orchestrator` and `board.mjs refresh --project video-agent` to persist
+both imports; do not use an older board writer afterward. Routing nightly review attempts share
+`nightly-review-YYYY-MM-DD`; the worker records still retain their individual attempt identities.
+
+The seven-day cutoff uses worker lifecycle timestamps, falling back to finish, activity and start
+times when an event timestamp is absent. Rewriting a cached worker row does not make it recent.
+
+Worker-only tasks with only finished/unknown facts strictly older than seven days are not ready
+and do not generate task nudges. This does not hide authored tasks or clear worker dispositions.
+The config marks `secretary` retired: historical worker facts cannot re-register it in dashboards,
+status or continuation, and board writes cannot recreate its directory. Archival data is untouched.
+
 ### Project slug changes
 
 The rules owner can preview a rename with `node scripts/project-rename.mjs --from OLD --to NEW --dry-run`.

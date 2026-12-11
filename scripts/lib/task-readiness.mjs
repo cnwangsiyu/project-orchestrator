@@ -1,7 +1,19 @@
 import { typedBlocker } from './board-blocker.mjs';
+import { ownedTask } from './board-state.mjs';
 import { iso, timeOf } from './task-storage.mjs';
 
 export const READY_POOLS = ['devbox-cn', 'devbox-cn-light', 'mini2', 'local', 'local-light', 'local-build'];
+
+const STALE_WORKER_AGE = 7 * 86400000;
+export function staleWorkerOnlyTask(task, now) {
+  const workers = task.auto?.workers ?? [];
+  return !ownedTask(task) && workers.length > 0 && workers.every(worker => {
+    if (!['finished', 'unknown'].includes(worker.state)) return false;
+    // Use lifecycle evidence, not the time a refresh rewrote the cached row.
+    const at = timeOf(worker.eventAt) || timeOf(worker.finishedAt) || timeOf(worker.lastActivityAt) || timeOf(worker.startedAt);
+    return at > 0 && now - at > STALE_WORKER_AGE;
+  });
+}
 
 export function boardReadiness(board, archive = [], now = Date.now()) {
   const tasks = new Map(board.tasks.map(task => [task.id, task]));
@@ -18,7 +30,7 @@ export function boardReadiness(board, archive = [], now = Date.now()) {
     const waiting = task.state === 'waiting-user' || blocker?.type === 'user';
     const missingDeps = (task.deps ?? []).filter(id => !done(id));
     const released = blocker?.type === 'dep' && done(blocker.target) || blocker?.type === 'time' && timeOf(blocker.target) <= now;
-    const ready = !task.aliasOf && !['done', 'cancelled', 'parked'].includes(task.state) && !waiting && !active && !missingDeps.length &&
+    const ready = !task.aliasOf && !staleWorkerOnlyTask(task, now) && !['done', 'cancelled', 'parked'].includes(task.state) && !waiting && !active && !missingDeps.length &&
       (released || task.state === 'queued' && !blocker && !task.blocker?.trim());
     return [task.id, { ready, active, blocker, waiting, missingDeps, released }];
   }));

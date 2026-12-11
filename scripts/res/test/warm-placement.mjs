@@ -92,7 +92,13 @@ try {
   assert.ok(first.table.find(row => row.slot === lease(1)).waitSec > 550, 'use actual holder age and runtime');
   assertions++;
 
-  const lanes = [single, ...Array.from({ length: 7 }, (_, i) => start('lane-' + (i + 2)))];
+  // Placement is emitted after the waiter's selection is published. Establish
+  // both warm waiters before the cold burst so the oracle does not sample an
+  // in-flight warm selection while the concurrent controllers settle.
+  const second = start('lane-2');
+  await until(() => decisions(second).length);
+  eq(decisions(second)[0].chosen, lease(2), 'second warm waiter reserves the other warm slot');
+  const lanes = [single, second, ...Array.from({ length: 6 }, (_, i) => start('lane-' + (i + 3)))];
   await until(() => lanes.filter(assigned).length === 6 && lanes.every(lane => decisions(lane).length));
   const cold = lanes.filter(assigned);
   const warm = lanes.filter(lane => !assigned(lane));

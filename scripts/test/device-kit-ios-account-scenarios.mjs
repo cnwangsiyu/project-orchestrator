@@ -202,3 +202,56 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z:
 
   console.log('device-kit ios-account scenarios passed');
 });
+
+withDeviceFixture(({ dir, bundle, label, env, lease, register, update, pass, blocked,
+  packageDir, plist, sha256, addCard, calls }) => {
+  const accountBundle = 'com.ss.iphone.ugc.TrillInhouse1', accountName = 'TikTok';
+  env.FIXTURE_BUNDLE = accountBundle;
+  env.FIXTURE_NAME = accountName;
+  lease('iphone11');
+  register('iphone11');
+  const accountPlist = plist.replace(bundle, accountBundle).replace(label, accountName);
+  fs.writeFileSync(path.join(packageDir, 'Info.plist'), accountPlist);
+  const pin = sha256(JSON.stringify([['Info.plist', 'file', sha256(accountPlist)]]));
+  const cardId = 'C-own-launch';
+  addCard(cardId, { devices: ['iphone11'], deviceTestPackage: accountBundle }, { testArtifactSha256: pin });
+  const app = ['--bundle', accountBundle, '--name', accountName, '--approved-card', cardId];
+  const custom = [...app, '--no-auto-alerts', '--env', 'WEBVIEW_STDOUT_LOG=1',
+    '--payload-url', 'fixture://view/neutral', '--terminate-existing'];
+  const nativeLaunch = row => row.tool === 'xcrun' && row.args[3] === 'launch';
+  const nativeStop = row => row.tool === 'xcrun' && row.args[3] === 'terminate';
+  const before = calls().length;
+  blocked('PROTECTED_APP', 'launch', 'iphone11', ...custom);
+  assert.ok(!calls().slice(before).some(row => nativeLaunch(row) || nativeStop(row)));
+  const installed = pass('install', 'iphone11', ...app, '--artifact', packageDir, '--sha256', pin);
+  assert.equal(installed.installProof.sha256, pin);
+  update({ iosPID: 200 });
+  const start = calls().length;
+  const launch = pass('launch', 'iphone11', ...custom, '--out', path.join(dir, 'own-90.log'), '--seconds', '90');
+  assert.equal(launch.consoleSeconds, 90);
+  assert.equal(launch.ownBuild.sha256, pin);
+  assert.equal(launch.coldStart.stopped, true);
+  const dispatched = calls().slice(start), stopIndex = dispatched.findIndex(nativeStop), launchIndex = dispatched.findIndex(nativeLaunch);
+  assert.ok(stopIndex >= 0 && launchIndex > stopIndex);
+  assert.ok(dispatched[stopIndex].args.includes('--pid'));
+  assert.ok(!dispatched[stopIndex].args.includes('--bundle-id'));
+  const launchArgs = dispatched[launchIndex].args;
+  assert.equal(launchArgs[launchArgs.indexOf('--payload-url') + 1], 'fixture://view/neutral');
+  assert.deepEqual(JSON.parse(launchArgs[launchArgs.indexOf('--environment-variables') + 1]), { WEBVIEW_STDOUT_LOG: '1' });
+  assert.ok(launchArgs.includes('--console'));
+  pass('launch', 'iphone11', ...custom, '--out', path.join(dir, 'own-300.log'), '--seconds', '300');
+  pass('open-url', 'iphone11', ...app, '--env', 'WEBVIEW_STDOUT_LOG=1', '--terminate-existing',
+    '--url', 'fixture://view/neutral', '--out', path.join(dir, 'url-90.log'), '--seconds', '90');
+  const beforeInvalid = calls().length;
+  blocked('USAGE', 'launch', 'iphone11', ...custom, '--out', path.join(dir, 'too-long.log'), '--seconds', '301');
+  blocked('PROTECTED_APP', 'launch', 'iphone11', ...app, '--env', 'WEBVIEW_STDOUT_LOG=0');
+  blocked('PROTECTED_APP', 'launch', 'iphone11', ...app, '--env', 'UNLISTED=1');
+  blocked('PROTECTED_APP', 'launch', 'iphone11', ...custom, '--arg', 'unexpected');
+  blocked('USAGE', 'launch', 'iphone11', ...custom.slice(0, -3), '--payload-url', 'file:///tmp/input');
+  assert.ok(!calls().slice(beforeInvalid).some(row => nativeLaunch(row) || nativeStop(row)));
+  update({ coreAppURL: 'file:///private/var/containers/Bundle/Application/replaced/Fixture.app/' });
+  const beforeChanged = calls().length;
+  blocked('PROTECTED_APP', 'launch', 'iphone11', ...custom);
+  assert.ok(!calls().slice(beforeChanged).some(row => nativeLaunch(row) || nativeStop(row)));
+  console.log('device-kit installed-own launch scenarios passed');
+});

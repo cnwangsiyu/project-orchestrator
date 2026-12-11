@@ -10,7 +10,10 @@ import { fileURLToPath } from 'node:url';
 import { boardFile, readBoard, setTask, linkTask, removeTask, archiveTasks, refreshBoard, resolveProject, rolloutFields, resultFields,
   workerFacts } from '../lib/task-board.mjs';
 import { addQuestion, updateQuestion, readQueue, queueFile, deliverAnswers } from '../lib/user-queue.mjs';
-import { projectStatus, statusMismatches, parseResourceHolds } from '../lib/task-status.mjs';
+import { allStatusProjects, projectStatus, statusMismatches, parseResourceHolds } from '../lib/task-status.mjs';
+import { nudgeContinuation, readContinuation, continuationCounts } from '../lib/continuation.mjs';
+import { boardReadiness } from '../lib/task-readiness.mjs';
+import { readBoardSnapshot, readBoardSnapshotAsync } from '../lib/board-state.mjs';
 import { iso, maskSecrets } from '../lib/task-storage.mjs';
 import { saveLaunch, inheritedLaunch } from '../lib/worker-launch.mjs';
 import { appendEvent } from '../lib/worker-events.mjs';
@@ -390,6 +393,161 @@ try {
   appendEvent({ ...event('worker-project', 'worker-name', 'live-fixture', 'message', Date.now()), kind: 'info', text: 'Fixture info' });
   const observed = await workerFacts(); assert.ok(observed.events.length); assert.equal(observed.live.threads.length, 0);
   console.log('PASS codex-worker task lifecycle/result integration, provisional collapse, refresh failure fail-open, no hub reads');
+  const primary = 'orchestrator', repo = 'project-orchestrator', migrationAt = Date.now();
+  const legacyDir = path.join(root, repo), legacyFile = path.join(legacyDir, 'board.json');
+  const staleAt = migrationAt - 8 * 86400000;
+  setTask(primary, 'split', { title: 'Owner title', state: 'blocked', blocker: 'external:owner judgement', next: 'Keep owner next', note: 'Keep owner note' }, staleAt);
+  setTask(primary, 'removed-split', { state: 'done' }, staleAt);
+  archiveTasks(primary, 1, migrationAt - 10);
+  const cached = (thread, state, eventAt) => ({ account: 'fixture', thread, runId: thread, state, eventAt,
+    updatedAt: new Date(migrationAt).toISOString(), project: repo });
+  const row = (id, workers, fields = {}) => ({ id, title: id, state: 'queued', next: '', blocker: '', deps: [], auto: { workers }, ...fields });
+  const stateOld = '2026-12-11T07:45:00.000Z', stateNew = '2026-12-11T07:49:00.000Z';
+  const cancelled = { state: 'cancelled', note: 'Cancelled at 07:49Z', next: 'Keep cancelled next', blocker: 'external:cancelled',
+    stateSource: 'orchestrator', stateUpdatedAt: stateNew, updatedAt: stateNew };
+  const queued = { state: 'queued', note: 'Older queued note', next: 'Older queued next', blocker: '',
+    stateSource: 'orchestrator', stateUpdatedAt: stateOld, updatedAt: '2026-12-11T08:05:00.000Z' };
+  for (const [label, current, incoming, expected] of [
+    ['newer-alias', queued, cancelled, cancelled],
+    ['newer-canonical', cancelled, queued, cancelled],
+    ['updatedAt-fallback', { ...queued, stateUpdatedAt: null, updatedAt: stateOld }, { ...cancelled, stateUpdatedAt: null }, cancelled],
+    ['mixed-timestamps', { ...queued, stateUpdatedAt: null, updatedAt: stateOld }, cancelled, cancelled],
+    ['alias-updatedAt-fallback', queued, { ...cancelled, stateUpdatedAt: null }, cancelled],
+    ['newer-worker-state', queued, { ...cancelled, stateSource: 'worker' }, cancelled],
+    ['equal-timestamps', cancelled, { ...queued, stateUpdatedAt: stateNew }, cancelled],
+  ]) {
+    const caseRoot = path.join(tmp, `state-merge-${label}`);
+    const ids = ['routing-nightly-review-2026-11-18-attempt-1', 'routing-nightly-review-2026-11-19-attempt-1'];
+    for (const [project, fields] of [[primary, current], [repo, incoming]]) {
+      fs.mkdirSync(path.join(caseRoot, project), { recursive: true });
+      fs.writeFileSync(path.join(caseRoot, project, 'board.json'), JSON.stringify({ schemaVersion: 1, project,
+        tasks: ids.map(id => row(id, [], fields)) }));
+    }
+    const options = { root: caseRoot, shared }, snapshot = readBoardSnapshot(primary, options);
+    assert.deepEqual(await readBoardSnapshotAsync(repo, options), snapshot, `${label}: async reader agrees`);
+    assert.equal(snapshot.board.tasks.length, 2, `${label}: duplicate task ids collapse`);
+    for (const task of snapshot.board.tasks) assert.deepEqual([task.state, task.note, task.next, task.blocker],
+      [expected.state, expected.note, expected.next, expected.blocker], `${label}: state fields stay together`);
+    if (label === 'alias-updatedAt-fallback') {
+      fs.writeFileSync(path.join(caseRoot, primary, 'board.json'), JSON.stringify(snapshot.board));
+      fs.mkdirSync(path.join(caseRoot, 'routing'));
+      fs.writeFileSync(path.join(caseRoot, 'routing/board.json'), JSON.stringify({ schemaVersion: 1, project: 'routing',
+        tasks: ids.map(id => row(id, [], { state: 'blocked', stateSource: 'orchestrator',
+          stateUpdatedAt: '2026-12-11T08:00:00.000Z' })) }));
+      assert.ok(readBoardSnapshot(primary, options).board.tasks.every(task => task.state === 'blocked'),
+        'combined activity updatedAt cannot hide a later state from another alias');
+    }
+  }
+  console.log('PASS duplicate alias tasks keep the newer state and owner fields with timestamp fallback');
+  // A legacy owner judgement must also win when the canonical row only has worker facts.
+  const ownerBoard = readBoard(primary);
+  ownerBoard.tasks.push(row('legacy-owned', [cached('canonical-peer', 'finished', migrationAt - 50)],
+    { state: 'review', stateSource: 'worker', stateUpdatedAt: new Date(migrationAt - 50).toISOString() }));
+  fs.writeFileSync(boardFile(primary), JSON.stringify(ownerBoard));
+  fs.mkdirSync(legacyDir);
+  const legacy = JSON.stringify({ schemaVersion: 1, project: repo, tasks: [
+    row('split', [cached('split-thread', 'finished', migrationAt - 500)], { state: 'review', blocker: 'external:worker finished' }),
+    row('removed-split', [cached('removed-thread', 'unknown', staleAt)]),
+    row('old-probe', [cached('old-probe-thread', 'unknown', staleAt)]),
+    row('old-accept', [cached('old-accept-thread', 'finished', staleAt)]),
+    row('adopted', [cached('adopted-thread', 'unknown', staleAt)], { stateSource: 'orchestrator', next: 'Dispatch deliberately' }),
+    row('legacy-dep', [], { deps: ['legacy-done'], next: 'Dispatch after migrated dependency' }),
+    row('legacy-owned', [cached('legacy-peer', 'unknown', staleAt)], { title: 'Legacy owner title', state: 'blocked',
+      stateSource: 'orchestrator', orchestratorUpdatedAt: new Date(staleAt).toISOString(),
+      stateUpdatedAt: new Date(migrationAt - 40).toISOString(), blocker: 'external:legacy owner judgement',
+      next: 'Keep legacy next', note: 'Keep legacy note', deps: ['legacy-done'] }),
+  ] });
+  fs.writeFileSync(legacyFile, legacy);
+  fs.writeFileSync(path.join(legacyDir, 'board-archive.jsonl'), JSON.stringify({ project: repo, schemaVersion: 1,
+    archivedAt: new Date(staleAt).toISOString(), task: row('legacy-done', [], { state: 'done' }) }) + '\n');
+  assert.equal(boardFile(repo), boardFile(primary));
+  assert.equal(resolveProject(repo), primary);
+  assert.equal(taskOf(repo, 'split').title, 'Owner title');
+  assert.equal(taskOf(primary, 'removed-split'), undefined, 'migration respects the owner archive');
+  const newLaunch = launch(repo, 'new-kit-task', 'new-kit-worker', 'new-kit-thread', migrationAt);
+  const newEvent = event(repo, 'new-kit-worker', 'new-kit-thread', 'running', migrationAt);
+  const canonical = await refreshBoard(repo, { now: migrationAt, facts: facts([newLaunch], [newEvent]) });
+  assert.deepEqual(canonical.importedBoardSlugs, [repo]);
+  const split = taskOf(primary, 'split');
+  assert.deepEqual([split.state, split.blocker, split.next, split.note, split.auto.workers[0].thread],
+    ['blocked', 'external:owner judgement', 'Keep owner next', 'Keep owner note', 'split-thread']);
+  assert.equal(taskOf(primary, 'new-kit-task').state, 'running');
+  assert.equal(taskOf(primary, 'old-probe').readyObserved, false);
+  assert.equal(taskOf(primary, 'old-accept').readyObserved, false);
+  assert.equal(taskOf(primary, 'adopted').readyObserved, true);
+  assert.equal(taskOf(primary, 'legacy-dep').readyObserved, true);
+  const legacyOwned = taskOf(primary, 'legacy-owned');
+  assert.deepEqual([legacyOwned.title, legacyOwned.state, legacyOwned.blocker, legacyOwned.next, legacyOwned.note, legacyOwned.deps],
+    ['Legacy owner title', 'blocked', 'external:legacy owner judgement', 'Keep legacy next', 'Keep legacy note', ['legacy-done']]);
+  assert.deepEqual(legacyOwned.auto.workers.map(worker => worker.thread).sort(), ['canonical-peer', 'legacy-peer']);
+  const importedContinuation = await readContinuation(repo, { now: migrationAt });
+  assert.ok(importedContinuation.issues.every(issue => !['old-probe', 'old-accept'].includes(issue.task)),
+    'stale imports must not appear in the nudge issue list');
+  assert.deepEqual(continuationCounts(importedContinuation).readyTasks.map(task => task.task).sort(), ['adopted', 'legacy-dep']);
+  assert.equal(fs.readFileSync(legacyFile, 'utf8'), legacy, 'import does not modify the legacy evidence');
+  setTask(repo, 'adopted', { state: 'done' }, migrationAt + 1);
+  archiveTasks(primary, 0, migrationAt + 2);
+  assert.equal(taskOf(repo, 'adopted'), undefined, 'the retained legacy file is not replayed after import');
+  const cutoffAt = migrationAt - 7 * 86400000;
+  const boundaryBoard = { schemaVersion: 1, project: primary, tasks: [
+    row('at-cutoff', [cached('at-cutoff', 'unknown', cutoffAt)]),
+    row('past-cutoff', [cached('past-cutoff', 'unknown', cutoffAt - 1)]),
+    row('finished-fallback', [{ state: 'finished', finishedAt: new Date(staleAt).toISOString(), updatedAt: new Date(migrationAt).toISOString() }]),
+    row('activity-fallback', [{ state: 'unknown', lastActivityAt: new Date(staleAt).toISOString() }]),
+    row('started-fallback', [{ state: 'unknown', startedAt: new Date(staleAt).toISOString() }]),
+    row('mixed-recent', [cached('old-peer', 'finished', staleAt), cached('recent-peer', 'unknown', migrationAt - 1)]),
+    row('owner-queued', [cached('owner-peer', 'unknown', staleAt)], { stateSource: 'queue' }),
+    row('owner-linked', [cached('linked-peer', 'unknown', staleAt)], { links: [{ account: 'fixture', thread: 'linked-peer' }] }),
+    row('new-owner-task', []),
+  ] };
+  const boundaryReady = boardReadiness(boundaryBoard, [], migrationAt);
+  assert.deepEqual([...boundaryReady].filter(([, value]) => value.ready).map(([id]) => id),
+    ['at-cutoff', 'mixed-recent', 'owner-queued', 'owner-linked', 'new-owner-task']);
+  assert.equal(boardReadiness(boundaryBoard, [], migrationAt + 1).get('at-cutoff').ready, false,
+    'unknown workers become stale strictly after seven days');
+  const boundaryContinuation = await readContinuation(primary, { board: boundaryBoard, now: migrationAt });
+  assert.deepEqual(continuationCounts(boundaryContinuation).readyTasks.map(task => task.task),
+    ['at-cutoff', 'mixed-recent', 'owner-queued', 'owner-linked', 'new-owner-task']);
+  const legacyRouting = path.join(root, 'routing');
+  fs.mkdirSync(legacyRouting);
+  const nightly = 'nightly-review-2026-12-08';
+  const attempt = number => `routing-${nightly}-attempt-${number}`;
+  setTask(primary, nightly, { state: 'blocked', blocker: 'external:owner judgement', title: 'Nightly owner title' }, staleAt);
+  fs.writeFileSync(path.join(legacyRouting, 'board.json'), JSON.stringify({ schemaVersion: 1, project: 'routing', tasks: [
+    row(attempt(1), [{ ...cached('attempt-one', 'failed', migrationAt - 200), name: attempt(1) }]),
+    row(attempt(2), [{ ...cached('attempt-two', 'finished', migrationAt - 100), name: attempt(2) }]),
+  ] }));
+  await refreshBoard('routing', { now: migrationAt, facts: facts([], []) });
+  assert.deepEqual(readBoard(primary).importedBoardSlugs, [repo, 'routing']);
+  assert.equal(taskOf(primary, nightly).state, 'blocked');
+  assert.equal(taskOf(primary, nightly).title, 'Nightly owner title');
+  assert.deepEqual(taskOf(primary, nightly).auto.workers.map(worker => worker.thread).sort(), ['attempt-one', 'attempt-two']);
+  assert.ok(!readBoard(primary).tasks.some(task => task.id.startsWith(`routing-${nightly}`)));
+  const retry = launch('routing', undefined, attempt(3), 'attempt-three', migrationAt + 10);
+  await refreshBoard('routing', { now: migrationAt + 10, facts: facts([retry], [event('routing', attempt(3), retry.thread, 'finished', migrationAt + 10)]) });
+  assert.equal(taskOf(primary, nightly).state, 'review', 'the latest successful retry is not blocked by an earlier failure');
+  assert.equal(taskOf(primary, nightly).auto.workers.length, 3);
+
+  const strayVak = path.join(root, 'vak');
+  fs.mkdirSync(strayVak);
+  fs.writeFileSync(path.join(strayVak, 'board.json'), JSON.stringify({ schemaVersion: 1, project: 'vak', tasks: [row('W1490-lease-renew-console', [])] }));
+  setTask('vak', 'W1490-lease-renew-console', { next: 'Continue on the owner board' });
+  assert.equal(boardFile('vak'), boardFile('video-agent'));
+  assert.equal(taskOf('video-agent', 'W1490-lease-renew-console').next, 'Continue on the owner board');
+  assert.deepEqual(readBoard('video-agent').importedBoardSlugs, ['vak']);
+  const vakWorker = launch('vak', 'W1490-lease-renew-console', 'vak-worker', 'vak-thread', migrationAt);
+  await refreshBoard('vak', { now: migrationAt, facts: facts([vakWorker], [event('vak', vakWorker.defaults.name, vakWorker.thread, 'running', migrationAt)]) });
+  assert.equal(taskOf('video-agent', 'W1490-lease-renew-console').auto.workers[0].thread, 'vak-thread');
+
+  const retiredFacts = facts([launch('secretary', 'retired-task', 'retired-worker', 'retired-thread', staleAt)],
+    [event('secretary', 'retired-worker', 'retired-thread', 'follower-ended', staleAt)]);
+  assert.ok(!allStatusProjects(retiredFacts, []).includes('secretary'));
+  assert.equal(await projectStatus('secretary', { facts: retiredFacts }), null);
+  assert.deepEqual((await refreshBoard('secretary', { facts: retiredFacts })).tasks, []);
+  assert.equal(await nudgeContinuation('secretary', migrationAt), '');
+  assert.throws(() => setTask('secretary', 'retired-task', { state: 'queued' }), /retired board project/);
+  assert.equal(fs.existsSync(path.join(root, 'secretary')), false, 'historical facts and direct board writes cannot recreate a retired board');
+  console.log('PASS alias import, owner precedence, stale worker readiness, nightly retry roll-up and retired board');
   console.log('Task board scenarios: all passed');
 } finally {
   for (const child of children) child.kill('SIGTERM');

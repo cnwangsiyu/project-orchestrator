@@ -226,4 +226,7 @@ try {
     } finally { for (const [k, value] of Object.entries(prior)) if (value === undefined) delete process.env[k]; else process.env[k] = value; }
   });
   console.log(`Personal launch boundary scenarios: ${count} passed`);
-} finally { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5 }); }
+} finally {
+  // Async rm rescans the tree on ENOTEMPTY; rmSync retries only the rmdir.
+  await fs.promises.rm(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}

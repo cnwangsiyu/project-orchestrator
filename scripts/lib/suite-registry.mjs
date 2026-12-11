@@ -9,6 +9,8 @@ const sorted = (dir, include) => fs.readdirSync(dir).filter(include).sort();
 // themselves are simulated. Keep their native tool contract on macOS.
 export const suitePlacements = Object.freeze({
   'mini2-scenarios.mjs': { place: 'mini2', reason: 'sandbox-exec and nested Darwin sandboxes' },
+  'mini2-isolated-sim-scenarios.mjs': { place: 'mini2', mini2Mode: 'simulator', targeted: true,
+    reason: 'owns a fresh CoreSimulator set and boots a blank iPhone simulator' },
   ...Object.fromEntries(['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenarios.mjs',
     'device-kit-ios-tap-scenarios.mjs', 'device-kit-one-shot-scenarios.mjs',
     'device-kit-permission-scenarios.mjs', 'device-kit-ios-interaction-scenarios.mjs'].map(name => [name,
@@ -22,11 +24,16 @@ export function suiteRegistry(root, resTimeouts = {}) {
   const resDir = 'scripts/res/test';
   const suites = sorted(path.join(root, 'scripts/test'), f => f.endsWith('-scenarios.mjs') || f === 'pipeline-invariants.mjs')
     .map(f => node(f, `scripts/test/${f}`, { ...suitePlacements[f],
-      // The 300-second Linux sweep reached the final policy matrix before
-      // timing out. This fixture performs hundreds of serial CLI/approval probes.
-      // Complete isolated run: 305.920 seconds; six minutes leaves 54 seconds
-      // of measured overhead margin without changing any route assertion.
-      ...(f === 'route-scenarios.mjs' ? { timeout: 360_000 } : {}),
+      // Hundreds of serial CLI/approval probes finish in 272-273 seconds
+      // alone but hit the 360-second deadline in a loaded landing shard.
+      // Keep every probe and use the same workload budget as the tier matrix.
+      ...(f === 'route-scenarios.mjs' ? { timeout: 600_000 } : {}),
+      // This serial device-tool fixture takes 287–290s even in focused runs.
+      // Leave headroom for shared Mini2 without extending its individual checks.
+      ...(f === 'device-kit-ios-scenarios.mjs' ? { timeout: 420_000 } : {}),
+      // Replacement is a chain of dependent installs, reads and registry checks.
+      // The loaded devbox gate hit the 300s watchdog; each device call remains bounded.
+      ...(f === 'device-kit-android-replacement-scenarios.mjs' ? { timeout: 600_000 } : {}),
       // The tier matrix makes hundreds of serial CLI probes (263 seconds on
       // the fast sweep host). Keep every oracle and allow host CPU variation;
       // its individual fixture CLI calls retain a 10-second deadline.
@@ -42,6 +49,8 @@ export function suiteRegistry(root, resTimeouts = {}) {
     overrides: { DEVBOX_TEST_CASE: 'concurrency' } });
   const queue = suites.find(suite => suite.name === 'queue-decision-scenarios.mjs');
   if (queue) suites.push({ ...queue, name: `${queue.name}:contracts`, args: [...queue.args, '--contracts-only'], targeted: true });
+  if (queue) suites.push({ ...queue, name: `${queue.name}:cancel-unverified-rollback`,
+    args: [...queue.args, '--handoff-only', '--case', 'cancel-unverified-rollback'], targeted: true });
   for (let batch = 1; queue && batch <= 4; batch++) suites.push({ ...queue,
     name: `${queue.name}:part-${batch}`, args: [...queue.args, '--fixture-batch', `${batch}/4`], targeted: true });
   suites.push(python('cleanup-python', 'scripts/resource-cleanup', 'scripts/resource-cleanup', 'test*.py'));

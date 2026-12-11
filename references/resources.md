@@ -92,7 +92,13 @@ Preserve the exact controller verdict at rounded bounds when contexts match; alt
 
 Both Darwin controllers use `scripts/res/simulator-costs.json`. These are
 reservations for admission, not estimates of peak runnable-process count.
-Memory and disk keep the task's declared weights throughout.
+For legacy runs, memory and disk keep the task's declared weights throughout.
+
+Private Mini2 simulator leases (`--isolated-simulators`) use the cold CPU
+price as a weighted charge, with 8 GiB memory and 16 GiB disk floors until
+verified cleanup. They do not require an empty host. The table below describes
+the local and legacy/shared-set policy; the Mini2 shared-set host lock persists
+through cleanup even after the warm CPU price expires.
 
 | Phase | CPU reservation | Duration / exit condition | Test readiness |
 | --- | --- | --- | --- |

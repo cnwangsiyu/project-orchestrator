@@ -98,7 +98,7 @@ class TreeUsage:
         self.last_sample = self.over_since = None
         self.samples = self.missed = 0
         self.total = dict(processCount=0, cpuPercent=0, load1=0, simulatorCount=0,
-                          simulatorProcessCount=0, simulatorCpuPercent=0)
+                          simulatorProcessCount=0, simulatorCpuPercent=0, rssBytes=0, simulatorRssBytes=0)
         self.peak = self.total.copy()
         self.top = {}
 
@@ -119,7 +119,8 @@ class TreeUsage:
         simulator_rows = [r for r in rows if r["pid"] in simulator_pids]
         usage = dict(processCount=len(rows), cpuPercent=round(sum(r["cpu"] for r in rows), 1),
                      load1=round(load1, 2), simulatorCount=len(simulators), simulatorProcessCount=len(simulator_rows),
-                     simulatorCpuPercent=round(sum(r["cpu"] for r in simulator_rows), 1))
+                     simulatorCpuPercent=round(sum(r["cpu"] for r in simulator_rows), 1),
+                     rssBytes=sum(r["rss"] for r in rows), simulatorRssBytes=sum(r["rss"] for r in simulator_rows))
         offenders = [dict(command=r["command"], cpuPercent=r["cpu"], flags=flags(r),
                           scope="simulator" if r["pid"] in simulator_pids else "payload")
                      for r in sorted(rows, key=lambda r: (-r["cpu"], r["pid"]))[:5]]

@@ -12,6 +12,7 @@ import { suiteTarget } from '../lib/suite-placement.mjs';
 import { candidateSuites } from '../lib/suite-candidate.mjs';
 import { runLandingGate } from '../lib/suite-lifecycle.mjs';
 import { selectChangedSuites } from '../lib/suite-selection.mjs';
+import { suiteRegistry } from '../lib/suite-registry.mjs';
 import { saveSuiteUsage, suiteMemoryGiB, suiteMemory, suiteCpuProfile } from '../lib/suite-memory.mjs';
 
 const root = path.dirname(path.dirname(path.dirname(fileURLToPath(import.meta.url))));
@@ -67,10 +68,7 @@ const devboxCalls = path.join(tmp, 'devbox-calls.jsonl');
 fs.writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$*" >> "${calls}"
 case "$1" in
   status)
-    if [ -n "$FAKE_MINI2_HELD_ONCE" ] && [ ! -f "$FAKE_MINI2_HELD_ONCE" ]; then
-      touch "$FAKE_MINI2_HELD_ONCE"
-      printf '%s\\n' '{"held":1,"pending":0,"queued":1,"reason":"exclusive-mini2-run","link":"UP"}'
-    elif [ -n "$FAKE_MINI2_STATUS" ]; then
+    if [ -n "$FAKE_MINI2_STATUS" ]; then
       printf '%s\\n' "$FAKE_MINI2_STATUS"
     else
       printf '%s\\n' '{"held":0,"pending":0,"queued":0,"reason":"open","link":"UP"}'
@@ -173,8 +171,13 @@ if (process.env.FAKE_MINI2_DOWN || once(process.env.FAKE_MINI2_LINK_ONCE)) {
   console.error('mini2-run: mini2 link unavailable');
   process.exit(1);
 }
+const wanted = args.at(-1).match(/--files' '([^']+)'/)[1].split(',');
 const results = JSON.parse(process.env.FAKE_MINI2_RESULTS || '[{"file":"mini2-scenarios.mjs","pass":true,"exit":0,"error":null,"durationSec":0.1,"log":"/remote/fixture.log"}]');
 if (process.env.FAKE_MINI2_UNCLEAN) fs.writeFileSync(path.join(out,'summary.json'),JSON.stringify({clean:false}));
+if (process.env.FAKE_MINI2_MATCH_COMMAND) {
+  results.length = 0;
+  results.push(...wanted.map(file => ({ file, pass: true, exit: 0, error: null, durationSec: 0.1, log: '/remote/fixture.log' })));
+}
 fs.writeFileSync(path.join(out, 'build.log'), 'PASS [mini2] mini2-scenarios.mjs: duration=0.100s exit=0\\nSUITE_RESULT_JSON=' + Buffer.from(JSON.stringify(results)).toString('base64') + '\\n');
 process.exitCode = Number(process.env.FAKE_MINI2_EXIT || 0);
 `);
@@ -184,11 +187,11 @@ const run = (extra = [], env = {}, imports = []) => spawnSync(process.execPath, 
 const mainClaims = () => fs.readFileSync(calls, 'utf8').split('\n').filter(line => line && !line.startsWith('status mini2') && !line.startsWith('place ') && !line.startsWith('pool-capacity '));
 
 // The compatibility coordinator lives outside the candidate. Its planning must
-// still discover the new candidate suite and send it to the candidate's host.
+// still discover the new candidate suite and honor its simulator lease mode.
 fs.writeFileSync(candidatePlacement, "export const place = 'mini2';\n");
 fs.writeFileSync(path.join(candidateRoot, 'scripts/lib/suite-registry.mjs'), `
 import { place } from './placement.mjs';
-export const suitePlacements = { 'new-native-scenarios.mjs': { place } };
+export const suitePlacements = { 'new-native-scenarios.mjs': { place, mini2Mode: 'simulator' } };
 export const suiteRegistry = () => ['pipeline-invariants.mjs', 'new-native-scenarios.mjs'].map(name => ({
  name, source: 'scripts/test/' + name, exe: process.execPath, args: ['scripts/test/' + name], ...suitePlacements[name] }));
 export const landingSuites = () => ['new-native-scenarios.mjs'];
@@ -212,6 +215,7 @@ const candidateRun = await runLandingGate(runner, ['--on', 'devbox', '--no-local
 assert.equal(candidateRun.status, 0, candidateRun.stderr);
 assert.deepEqual(JSON.parse(fs.readFileSync(candidateReport, 'utf8')).results.map(row => [row.file, row.place]),
   [['new-native-scenarios.mjs', 'mini2']]);
+assert.ok(JSON.parse(fs.readFileSync(mini2Calls, 'utf8').trim()).args.includes('--isolated-simulators'));
 fs.writeFileSync(calls, '');
 fs.writeFileSync(mini2Calls, '');
 
@@ -462,6 +466,9 @@ for (const name of ['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenar
   'device-kit-ios-tap-scenarios.mjs', 'device-kit-one-shot-scenarios.mjs', 'device-kit-permission-scenarios.mjs']) {
   assert.equal(suiteTarget(name), 'mini2', `${name} exercises the native Darwin device tools`);
 }
+const nativeRegistry = suiteRegistry(root);
+assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-scenarios.mjs').timeout, 420_000);
+assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-alert-scenarios.mjs').timeout, undefined);
 const placementsReport = path.join(tmp, 'placements.json');
 result = run(['--on', 'devbox', '--files', [...formerLocal, 'mini2-scenarios.mjs'].join(','), '--report', placementsReport], {
   SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_PASSES: formerLocal.join(','),
@@ -470,7 +477,7 @@ assert.equal(result.status, 0, result.stderr);
 assert.match(result.stdout, /PASS \[mini2\] mini2-scenarios.mjs/);
 assert.match(result.stdout, /Full suite: 5\/5 passed; attempted=5/);
 assert.doesNotMatch(result.stdout, /SUITE_RESULT_JSON=|suite slot:/);
-assert.deepEqual(mainClaims(), [], 'successful remote batches only probe Mini2 and never reserve main capacity');
+assert.deepEqual(mainClaims(), [], 'successful remote batches never reserve main capacity');
 assert.deepEqual(JSON.parse(fs.readFileSync(placementsReport, 'utf8')).results.map(row => row.place), ['devbox', 'devbox', 'devbox', 'devbox', 'mini2']);
 const nativeCalls = fs.readFileSync(mini2Calls, 'utf8').trim().split('\n').map(JSON.parse);
 assert.equal(nativeCalls.length, 1);
@@ -481,6 +488,28 @@ assert.ok(nativeCalls[0].allowed > 0);
 const placementCommand = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1)).at(-1);
 assert.deepEqual(placementCommand.match(/--files' '([^']+)'/)[1].split(','),
   formerLocal.toSorted((a, b) => (durations[b] || 0) - (durations[a] || 0)), 'remote suites start in measured slow-first order');
+
+const simSuite = 'mini2-isolated-sim-scenarios.mjs';
+const mini2History = path.join(tmp, 'mini2-measured-state');
+saveSuiteUsage(path.join(mini2History, 'suite-memory'), 'mini2', [
+  { file: 'mini2-scenarios.mjs', pass: true, exit: 0, cpuCores: 1.3 },
+  { file: simSuite, pass: true, exit: 0, cpuCores: 0.4 },
+]);
+const policyCalls = fs.readFileSync(mini2Calls, 'utf8').length;
+result = run(['--on', 'devbox', '--priority', '--files', `mini2-scenarios.mjs,${simSuite}`, '--no-local-retry'], {
+  FAKE_MINI2_MATCH_COMMAND: '1', RULES_SHARED: mini2History,
+});
+assert.equal(result.status, 0, result.stderr + result.stdout);
+const policies = fs.readFileSync(mini2Calls, 'utf8').slice(policyCalls).trim().split('\n').map(line => JSON.parse(line).args);
+assert.equal(policies.length, 2);
+assert.ok(policies.every(args => args.includes('--priority') && !args.includes('--idle-only')));
+const [isolated] = policies.filter(args => args.includes('--isolated-simulators'));
+const [ordinary] = policies.filter(args => !args.includes('--isolated-simulators'));
+assert.equal(ordinary[ordinary.indexOf('--cores') + 1], '2');
+assert.equal(isolated[isolated.indexOf('--cores') + 1], '1');
+assert.match(isolated.at(-1), new RegExp(simSuite));
+assert.ok(!isolated.at(-1).includes('mini2-scenarios.mjs'));
+assert.equal(new Set(policies.map(args => args[args.indexOf('--ref') + 1])).size, 1);
 
 const nativeRepeated = Array(9).fill('mini2-scenarios.mjs').join(',');
 result = run(['--files', nativeRepeated, '--list-failing'], { FAKE_MINI2_UNAVAILABLE: '1', FAKE_RES_GATE: 'memory' });
@@ -557,6 +586,16 @@ for (const failing of [false, true]) {
   assert.equal(row.pass, !failing, 'a failing batch fails the original suite');
   assert.equal(row.durationSec, 5);
   assert.deepEqual(row.parts.map(part => part.file), ['queue-decision-scenarios.mjs:contracts', ...[1, 2, 3, 4].map(index => `queue-decision-scenarios.mjs:part-${index}`)]);
+}
+for (const state of [{held:1,pending:0,queued:0,reason:'open'}, {held:0,pending:1,queued:0,reason:'open'},
+  {held:0,pending:0,queued:1,reason:'open'}, {held:0,pending:0,queued:0,reason:'load5'}]) {
+  const before = fs.readFileSync(mini2Calls, 'utf8');
+  const report = path.join(tmp, `busy-${state.held}-${state.pending}-${state.queued}-${state.reason}.json`);
+  result = run(['--on','devbox','--files','mini2-scenarios.mjs','--no-local-retry','--report',report], {FAKE_MINI2_STATUS:JSON.stringify(state)});
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.readFileSync(mini2Calls, 'utf8').slice(before.length).trim().split('\n').length, 1,
+    'advisory held/pending/queued status does not veto a weighted atomic claim');
+  assert.equal(JSON.parse(fs.readFileSync(report)).results[0].pass, true);
 }
 {
   const report = path.join(tmp, 'busy-native.json');

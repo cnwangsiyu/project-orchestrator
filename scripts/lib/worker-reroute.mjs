@@ -112,7 +112,7 @@ const runNode = (script, args, { capture = false, timeout = 0,cwd,onSpawn,onMess
 // the hub's turn/start before we ask the original follower to interrupt.
 async function startQueueSuccessor(script, args, beforeCutover, cutoverIdentity, onStarting, beforeRollback=()=>{}) {
   let child, timer, exited, rejected, receipt, starting, dispatchRejected=false;
-  let acknowledge;
+  let acknowledge, acknowledgeRollback;
   const accepted = new Promise(resolve => { acknowledge = resolve; });
   const running = runNode(script, args, {
     env: { ...process.env, WORKER_QUEUE_SUCCESSOR: JSON.stringify(cutoverIdentity) }, onSpawn: value => { child = value; },
@@ -125,6 +125,8 @@ async function startQueueSuccessor(script, args, beforeCutover, cutoverIdentity,
         } catch (e) { rejected=e; if(child&&!exited)child.kill('SIGTERM'); }
       }
       if (message?.kind === 'reroute-successor' && message.thread && message.turn) acknowledge(message);
+      if (message?.kind === 'queue-successor-rollback-attempted'
+        && message.thread === receipt?.thread && message.turn === receipt?.turn) acknowledgeRollback?.();
       if (message?.kind === 'reroute-successor-rejected') {
         const method=['thread/start','turn/start'].includes(message.method)?message.method:'replacement submission';
         dispatchRejected=`hub rejected ${method}${Number.isInteger(message.code)?` (RPC ${message.code})`:''}`;
@@ -158,8 +160,16 @@ async function startQueueSuccessor(script, args, beforeCutover, cutoverIdentity,
     return await running;
   } catch (error) {
     try { await beforeRollback(); } catch { /* Rollback still stops and verifies its own child. */ }
-    // A live follower handles SIGTERM by interrupting its own turn. Never
-    // touch any worker other than the child we started for this attempt.
+    // Signals only detach followers. Explicitly ask this staged child to
+    // interrupt its exact accepted turn before detaching; still verify below.
+    if (child?.connected && !exited && receipt && cutoverIdentity.successorAccount !== 'cursor') {
+      const attempted = new Promise(resolve => { acknowledgeRollback = resolve; });
+      child.send({ kind: 'queue-successor-rollback', thread: receipt.thread, turn: receipt.turn }, error => {
+        if (error) acknowledgeRollback?.();
+      });
+      await Promise.race([attempted, running.catch(() => {}), delay(3500, undefined, { ref: false })]);
+      acknowledgeRollback = undefined;
+    }
     if (child && !exited) child.kill('SIGTERM');
     await running.catch(() => {});
     const target = receipt ? {account:cutoverIdentity.successorAccount,thread:receipt.thread,turn:receipt.turn,worker:receipt.worker} : starting;
