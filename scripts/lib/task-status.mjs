@@ -1,5 +1,5 @@
 import { isNightMode } from './night-mode.mjs';
-import { canonicalProject, sameProject } from './project-aliases.mjs';
+import { canonicalBoardProject, retiredBoardProject, sameBoardProject } from './board-projects.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -12,7 +12,7 @@ import { workerKey } from './worker-events.mjs';
 
 export const parseResourceHolds = (text, project) => String(text).split('\n').flatMap(line => {
   const identity = line.match(/\(([^()/\s]+)(?:\/[^()\s]+)?\)\s+\d{4}-\d\d-\d\d \d\d:\d\d/);
-  return identity && (!project || sameProject(identity[1], project))
+  return identity && (!project || sameBoardProject(identity[1], project))
     ? [{ id: line.trim().split(/\s+/)[0], project: identity[1], detail: oneLine(line, 500) }] : [];
 });
 export const resourceStatus = project => {
@@ -26,7 +26,7 @@ export const resourceStatus = project => {
         let info = ''; try { info = fs.readFileSync(path.join(locks, name, 'info'), 'utf8'); } catch { return []; }
         const field = key => info.split('\n').find(line => line.startsWith(`${key}\t`))?.slice(key.length + 1) ?? '';
         const holder = field('project');
-        if (project && !sameProject(holder, project)) return [];
+        if (project && !sameBoardProject(holder, project)) return [];
         const id = name.slice(0, -2);
         return [{ id, project: holder, detail: oneLine(`${id} ${field('by')} (${holder}${field('task') ? `/${field('task')}` : ''}) ${field('since')} · ${field('for')}`, 500) }];
       });
@@ -58,23 +58,25 @@ export const statusMismatches = ({ board, live, queue, now = Date.now() }) => {
   return mismatches;
 };
 export const projectStatus = async (project, { facts, queue = readQueue(), resources, now = Date.now() } = {}) => {
+  if (retiredBoardProject(project)) return null;
   facts ??= await workerFacts();
   const board = visibleBoard(await refreshBoard(project, { facts, now }));
+  project = board.project;
   const launches = new Map(facts.launches.map(launch => [workerKey(launch), launch]));
-  const belongs = worker => sameProject(worker.project, project) || launchProject(launches.get(workerKey(worker))) === project
-    || facts.events.some(event => workerKey(event) === workerKey(worker) && sameProject(event.project, project))
+  const belongs = worker => sameBoardProject(worker.project, project) || sameBoardProject(launchProject(launches.get(workerKey(worker))), project)
+    || facts.events.some(event => workerKey(event) === workerKey(worker) && sameBoardProject(event.project, project))
     || board.tasks.some(task => task.auto.workers.some(row => workerKey(row) === workerKey(worker)));
   const live = facts.live.threads.filter(belongs).map(worker => {
     const auto = board.tasks.flatMap(task => task.auto.workers).find(row => workerKey(row) === workerKey(worker));
     return { ...worker, model: auto?.model ?? worker.model, effort: auto?.effort ?? worker.effort ?? null, currentStep: auto?.currentStep ?? '',
       lastActivityAt: Math.max(worker.lastActivityAt, timeOf(auto?.lastActivityAt)) };
-  }), items = queue.filter(item => sameProject(item.project, project));
+  }), items = queue.filter(item => sameBoardProject(item.project, project));
   const continuation = await readContinuation(project, { board, now }).then(continuationCounts).catch(() => null);
   return { schemaVersion: 1, project, continuation, at: iso(now), board, liveWorkers: live, unknownWorkers: facts.live.unresolved.filter(belongs),
     userQueue: items.filter(queueOpen), resources: resources ?? resourceStatus(project), mismatches: statusMismatches({ board, live, queue: items, now }) };
 };
 export const allStatusProjects = (facts, queue) => [...new Set([...boardProjects(), ...facts.launches.map(launchProject),
-  ...facts.events.map(event => event.project), ...queue.filter(queueOpen).map(item => item.project)].filter(Boolean).map(value => canonicalProject(value)))].sort();
+  ...facts.events.map(event => event.project), ...queue.filter(queueOpen).map(item => item.project)].filter(Boolean).map(canonicalBoardProject).filter(project => !retiredBoardProject(project)))].sort();
 export const statusText = pages => pages.map(page => {
   const lines = [`${page.project} | ${page.board.tasks.length} tasks | ${page.liveWorkers.length} live | ${page.userQueue.length} user item(s)`];
   const guard = page.continuation;

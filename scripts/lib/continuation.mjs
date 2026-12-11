@@ -1,12 +1,13 @@
-import { boardReadiness, readyCapacity } from './task-readiness.mjs';
-import { projectRenameInProgress, readProjectAliases } from './project-aliases.mjs';
+import { boardReadiness, readyCapacity, staleWorkerOnlyTask } from './task-readiness.mjs';
+import { projectRenameInProgress } from './project-aliases.mjs';
+import { readBoardAliases } from './board-projects.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { cardSends, foldCardLog, readCardLog } from '../board/card-log.mjs';
 import { acquireLock } from './shared-file.mjs';
-import { boardFile, archiveFile } from './task-board.mjs';
+import { readBoardSnapshotAsync } from './board-state.mjs';
 import { appendLogLocked, atomicJson, iso, jsonLines, oneLine, readJson, readText, sharedDir, timeOf } from './task-storage.mjs';
 import { foldQueue, queueOpen } from './user-queue.mjs';
 import { invalidBoardBlocker, typedBlocker } from './board-blocker.mjs';
@@ -20,7 +21,7 @@ export const CONTINUATION_POLL_MS = 5 * 60_000;
 export const CONTINUATION_NUDGE_MS = 25 * 60_000;
 const terminal = new Set(['done', 'cancelled']);
 const signature = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const stateFile = (project, shared = sharedDir()) => readProjectAliases(shared).existing(project, slug => path.join(shared, 'board', 'continuation', `${slug}.json`));
+const stateFile = (project, shared = sharedDir()) => readBoardAliases(shared).existing(project, slug => path.join(shared, 'board', 'continuation', `${slug}.json`));
 
 // Both logs are append-only. A native card can refer to the queue item by queueId or its id.
 // The two log records of a single send count once when associated within the same minute.
@@ -69,14 +70,15 @@ function dueCards(task, queue, sent, now) {
   return active.filter(due).map(item => item.id);
 }
 
-export function continuationIssues(board, { archive = [], cards = [], queueRows = [], now = Date.now(), cardStates = foldCardLog(cards, now), aliases = readProjectAliases(), capacity } = {}) {
+export function continuationIssues(board, { archive = [], cards = [], queueRows = [], now = Date.now(), cardStates = foldCardLog(cards, now), aliases = readBoardAliases(), capacity } = {}) {
+  if (aliases.isRetired?.(board.project)) return [];
   const readiness = boardReadiness(board, archive, now);
   const { same } = aliases;
   const queue = foldQueue(queueRows).filter(row => same(row.project, board.project));
   const sent = cardEvidence(cardStates, queueRows, now, board, same).filter(row => same(row.project, board.project));
   const issues = [], night = isNightMode(now);
   for (const task of board.tasks) {
-    if (task.aliasOf || terminal.has(task.state)) continue;
+    if (task.aliasOf || terminal.has(task.state) || staleWorkerOnlyTask(task, now)) continue;
     if (task.state === 'parked') {
       const parkedReasonMissing = !task.note?.trim(), invalidBlocker = invalidBoardBlocker(task);
       if (parkedReasonMissing || invalidBlocker) issues.push({ task: task.id, items: [], parkedReasonMissing, invalidBlocker,
@@ -113,22 +115,24 @@ const readOptional = async (file, signal) => {
   try { return await fs.readFile(file, { encoding: 'utf8', signal }); } catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
 };
 export async function readContinuation(project, { board, now = Date.now(), shared = sharedDir(),
-  data = path.join(shared, 'board'), file = boardFile(project), signal, cardLog, workerItems, capacity } = {}) {
-  const [boardText, archive, nativeCards, queue, nudgeText, results, deferred, capacityText] = await Promise.all([
-    board ? '' : readOptional(file, signal), readOptional(archiveFile(project, file), signal),
+  data = path.join(shared, 'board'), file, signal, cardLog, workerItems, capacity, snapshot } = {}) {
+  signal?.throwIfAborted();
+  const aliases = readBoardAliases(shared);
+  project = aliases.resolve(project);
+  if (aliases.isRetired(project)) return { issues: [], morning: null, workerItems: [], nudges: {} };
+  const [boardSnapshot, nativeCards, queue, nudgeText, results, deferred, capacityText] = await Promise.all([
+    snapshot ?? readBoardSnapshotAsync(project, { shared, file, withArchive: true, signal }),
     cardLog ?? readCardLog(data, now, signal), readOptional(path.join(shared, 'user-queue.jsonl'), signal),
     readOptional(stateFile(project, shared), signal), workerItems ?? readWorkerItems({ shared, signal }),
     readOptional(nightQueueFile(shared), signal),
     capacity ? '' : readOptional(path.join(data, 'snapshot.json'), signal),
   ]);
-  const aliases = readProjectAliases(shared);
-  project = aliases.resolve(project);
-  board ??= boardText ? JSON.parse(boardText) : { project, schemaVersion: 1, tasks: [] };
+  board ??= boardSnapshot.board;
   if (!aliases.same(board.project, project) || board.schemaVersion !== 1 || !Array.isArray(board.tasks)) throw Error('invalid continuation board');
   board = { ...board, project };
   let observedCapacity = capacity;
   if (!observedCapacity && capacityText) { try { observedCapacity = JSON.parse(capacityText); } catch { /* Unknown capacity preserves ordinary reminders. */ } }
-  const issues = continuationIssues(board, { archive: jsonLines(archive), cardStates: nativeCards.cards, queueRows: jsonLines(queue), now, aliases, capacity: observedCapacity });
+  const issues = continuationIssues(board, { archive: boardSnapshot.archive, cardStates: nativeCards.cards, queueRows: jsonLines(queue), now, aliases, capacity: observedCapacity });
   return { issues, morning: morningBatch(project, jsonLines(deferred), nativeCards.cards, now, aliases), workerItems: results.filter(item => aliases.same(item.project, project)), nudges: nudgeText ? JSON.parse(nudgeText) : {} };
 }
 
@@ -178,7 +182,8 @@ export function continuationReason(issues) {
 }
 
 async function nudgeWorkerItems(owner, now, signal) {
-  const items = await readWorkerItems({ owner, signal });
+  const aliases = readBoardAliases();
+  const items = (await readWorkerItems({ owner, signal })).filter(item => !aliases.isRetired(item.project));
   signal?.throwIfAborted();
   if (!items.length) return '';
   const file = path.join(sharedDir(), 'board', 'disposition-nudges', `${signature(owner)}.json`);
@@ -210,6 +215,7 @@ export async function nudgeContinuation(project, now = Date.now(), { owner, sign
 }
 
 async function nudgeBoard(project, now, signal) {
+  project = readBoardAliases().resolve(project);
   const snapshot = await readContinuation(project, { now, signal, workerItems: [] });
   // A hook that stopped waiting must not spend a nudge on an unseen reminder.
   signal?.throwIfAborted();

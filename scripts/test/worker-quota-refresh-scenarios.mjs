@@ -139,6 +139,8 @@ try {
 
   const lib = path.join(tmp, 'lib');
   fs.cpSync(fileURLToPath(new URL('../lib', import.meta.url)), lib, { recursive: true });
+  fs.mkdirSync(path.join(tmp, 'board'), { recursive: true });
+  fs.copyFileSync(new URL('../board/projects.json', import.meta.url), path.join(tmp, 'board/projects.json'));
   fs.writeFileSync(path.join(lib, 'state.mjs'), `export const readProfiles=()=>({});`);
   fs.writeFileSync(path.join(lib, 'worker-company-quota.mjs'), `process.on('SIGTERM',()=>{});
     export const readRequestedCompanyQuota=()=>{Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,5000);return {status:'ok'};};`);
