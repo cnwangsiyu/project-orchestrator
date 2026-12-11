@@ -287,16 +287,18 @@ async function runMini2(names, out, command, mode) {
     else {
       const summaryFile = path.join(attemptOut, 'summary.json');
       const summary = fs.existsSync(summaryFile) ? JSON.parse(fs.readFileSync(summaryFile, 'utf8')) : null;
-      if (run.status !== 0 && summary?.recoveryReason === 'host-unreachable') {
-        reason = 'host-unreachable';
+      if (run.status !== 0 && ['host-unreachable', 'identity-check-failed'].includes(summary?.recoveryReason)) {
+        reason = summary.recoveryReason === 'identity-check-failed' ? 'identity-check-failed'
+          : /^[a-z0-9-]+$/.test(summary.linkReason ?? '') ? `link-${summary.linkReason}` : 'host-unreachable';
         // A failed preflight did not touch the remote tree. Do not rerun an
         // already dispatched command or hide an unconfirmed cleanup.
-        if (fs.existsSync(path.join(attemptOut, 'intent.json')) || ++linkFailures >= 3 || performance.now() >= deadline)
+        if (summary.recoveryReason === 'identity-check-failed' || fs.existsSync(path.join(attemptOut, 'intent.json')) ||
+            ++linkFailures >= 3 || performance.now() >= deadline)
           return { out: attemptOut, run: unavailable(reason, run) };
       } else return { out: attemptOut, run: run.status === 75 ? unavailable(refusal ?? 'admission-refused', run) : run };
     }
     if (performance.now() >= deadline) return { out: attemptOut, run: unavailable(reason) };
-    if (!waiting || reason === 'host-unreachable') console.log(`mini2 fixture wait: ${reason}; retrying admission`);
+    if (!waiting || reason === 'host-unreachable' || reason.startsWith('link-')) console.log(`mini2 fixture wait: ${reason}; retrying admission`);
     waiting = true;
     await sleep(Math.min(2_000, Math.max(0, deadline - performance.now())), undefined, { signal });
   }

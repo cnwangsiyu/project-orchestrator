@@ -6,6 +6,14 @@
 
 Every operation resolves `Bytedances-Mac-mini.local` again, preserves the IPv6 zone, verifies the actual route uses the direct USB NCM interface discovered through IOKit, and uses the existing trusted host alias with strict host-key checking. There is no fixed address, alternate network route, key enrollment, agent forwarding or signing support. Thunderbolt is not used.
 
+The resolver excludes every local IPv6 address before selecting a peer. mDNS
+can advertise the main mini's loopback `fe80::1` with a USB interface scope;
+that scope does not make it a Mini2 endpoint. The runner records the precise
+probe reason as `linkReason`, and suite receipts expose it as `link-<reason>`.
+Host-key verification failures are `identity-check-failed` and stop the suite
+transport immediately. Existing SSH trust remains required; no failure enrolls
+a key or changes the host alias.
+
 FileVault is **Off**, and decryption is complete. Mini2's disk is unencrypted: it must never receive signing material, keychains, tokens, keys, sessions or any other secrets. `--allowlist` is mandatory and contains exact regular tracked source paths. The runner rejects private configuration and key-material paths, symlinks, unlisted paths, submodules and untracked inputs. Sensitive words in the basename require a source or structured-document extension, and cookie names and known credential stores are refused. The content scan also rejects likely binary stores under sensitive basenames. The runner checks file contents in the finished bundle history and worktree patch for credential markers before upload, in addition to the existing snapshot checks. Repositories containing excluded files must be materialized into a new, reviewed source-only snapshot; adding an excluded path to the list cannot override the path check. Machine configuration, credentials and local application data are never copied.
 
 ## Admission and process isolation

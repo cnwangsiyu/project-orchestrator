@@ -37,6 +37,16 @@ def resolve():
     if not cables:
         raise LinkFailure("interface-unavailable")
 
+    # mDNS can return this machine's addresses with the peer's cable scope,
+    # including fe80::1 from lo0. A scope alone does not establish a peer.
+    try:
+        local = subprocess.run(["/sbin/ifconfig", "-a"], capture_output=True,
+                               text=True, timeout=3, check=True)
+        local_addresses = {ipaddress.IPv6Address(value.partition("%")[0])
+                           for value in re.findall(r"\binet6\s+(\S+)", local.stdout)}
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise LinkFailure("local-addresses-unavailable") from error
+
     try:
         addresses = set()
         for family, _, _, _, addr in socket.getaddrinfo(HOST, 22, socket.AF_INET6, socket.SOCK_STREAM):
@@ -46,7 +56,7 @@ def resolve():
                 continue
             literal, _, zone = addr[0].partition("%")
             ip = ipaddress.IPv6Address(literal)
-            if ip.is_link_local and zone in ("", interface, str(index)):
+            if ip.is_link_local and ip not in local_addresses and zone in ("", interface, str(index)):
                 addresses.add((str(ip), interface))
     except (OSError, ValueError) as error:
         raise LinkFailure("resolution-failed") from error

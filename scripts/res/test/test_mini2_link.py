@@ -17,12 +17,14 @@ def answer(ip, idx=17):
 
 
 class ResolverTests(unittest.TestCase):
-    def resolve(self, records, status="active", route="en7", reachable=(), observe=False):
+    def resolve(self, records, status="active", route="en7", reachable=(), observe=False, local=""):
         outputs = {"/usr/sbin/ioreg": "  +-o en7  <class IOEthernetInterface, ",
                    "/sbin/route": "\tinterface: " + route,
                    "/sbin/ifconfig": "\tstatus: " + status}
 
         def run(args, **kw):
+            if args == ["/sbin/ifconfig", "-a"]:
+                return subprocess.CompletedProcess([], 0, stdout=local)
             if args[0] == sys.executable:
                 return subprocess.CompletedProcess([], 0, stdout=json.dumps(
                     {"link": "RESOLVED", "address": probe.resolve()}))
@@ -64,6 +66,26 @@ class ResolverTests(unittest.TestCase):
         for call in connection.settimeout.call_args_list:
             self.assertGreater(call.args[0], 0)
             self.assertLessEqual(call.args[0], 2)
+
+    def test_self_answers_on_cable_scope_are_never_peer_candidates(self):
+        records = [answer("::1", 0), answer("fe80::1"), answer("fe80::a%en7"), answer("fe80::2")]
+        local = "inet6 ::1 prefixlen 128\ninet6 fe80::1%lo0 prefixlen 64\ninet6 fe80::a%en7 prefixlen 64\n"
+        self.assertEqual(self.resolve(records, local=local, reachable=("fe80::1", "fe80::a", "fe80::2")),
+                         "fe80::2%en7")
+        self.connections.assert_not_called()
+        with self.assertRaisesRegex(probe.LinkFailure, "no-cable-answer"):
+            self.resolve(records[:-1], local=local)
+
+    def test_local_address_inventory_failure_prevents_resolution(self):
+        with patch.object(subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 0, "  +-o en7  <class IOEthernetInterface, "),
+                subprocess.CompletedProcess([], 0, ""),
+                subprocess.CalledProcessError(1, ["/sbin/ifconfig", "-a"])]), \
+                patch.object(socket, "if_nametoindex", return_value=17), \
+                patch.object(socket, "getaddrinfo") as lookup:
+            with self.assertRaisesRegex(probe.LinkFailure, "local-addresses-unavailable"):
+                probe.resolve()
+            lookup.assert_not_called()
 
     def test_multiple_answers_two_or_none_reachable_stay_ambiguous(self):
         records = [answer("fe80::1"), answer("fe80::2")]
