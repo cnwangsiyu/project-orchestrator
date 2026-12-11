@@ -1957,6 +1957,10 @@ ws.onerror = () => connectionLost(`cannot reach the hub at ${hub}; probe with co
 ws.onmessage = (ev) => {
   const line = String(ev.data);
   let m; try { m = JSON.parse(line); } catch { return; }
+  if(m.id!==undefined&&!m.method&&!pending.has(m.id)) {
+    if(logFile)try {appendWorkerLog(JSON.stringify({rpc:'late-reply',id:m.id,at:Date.now()})+'\n');}catch{}
+    return; // An expired reply cannot affect observation or dump its payload.
+  }
   browserStartup.observe(m);
   if (m.id !== undefined && pending.has(m.id) && !m.method) {
     const p = pending.get(m.id); pending.delete(m.id);

@@ -1153,6 +1153,11 @@ WebSocket.prototype.send=function(raw){
     if(label.startsWith('rpc-')) {
       const pending=JSON.parse(calls.find(c=>c.method==='fixture/choice-result').stdout);
       const result=decision.choiceResults[pending.choiceId];
+      if(label==='rpc-read-delayed') {
+        const rows=fs.readFileSync(log,'utf8').split('\n').flatMap(line=>{try{return[JSON.parse(line)];}catch{return[];}});
+        assert.ok(rows.some(row=>row.rpc==='late-reply'),'expired read replies are observed only as metadata');
+        assert.ok(!rows.some(row=>row.id!==undefined&&!row.method&&Object.hasOwn(row,'result')),'expired replies never log their payload');
+      }
       if(label==='rpc-read-persistent') {
         assert.equal(result.applied,false);assert.match(result.reason,/thread\/read timed out after 3 attempts/);
         assert.match(result.interruptCommand,/interrupt.*--thread fixture.*--turn turn/);
