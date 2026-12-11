@@ -8,13 +8,34 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execute, snapshot, makeBundle } from '../devbox-run.mjs';
-import { sshArgs, args, remoteSource, reconcileRun, squashSnapshot, terminalAfterExecute, requireWaiverOwner } from '../mini2-run.mjs';
+import { sshArgs, args, remote, remoteSource, reconcileRun, squashSnapshot, terminalAfterExecute, requireWaiverOwner } from '../mini2-run.mjs';
 import { claimOutputDirectory } from '../lib/masking-scope.mjs';
 import { safeSourcePath, checkAllowlist, checkWorktree, checkSourceContent, checkSnapshotBinaryText, checkUploads, checkCommittedSymlinks, sourceTreeRows } from '../lib/mini2-source.mjs';
 assert.throws(() => sshArgs('fe80::1%en0','true','en7'));
 const command=sshArgs('fe80::2%en12','true','en12');
 assert.ok(command.includes('-oHostname=fe80::2%%en12'));
 assert.ok(command.includes('-oStrictHostKeyChecking=yes'));
+assert.ok(command.includes('-oHostKeyAlias=Bytedances-Mac-mini.local'));
+assert.ok(command.includes('-oUpdateHostKeys=no'));
+for (const reason of ['identity-check-failed', 'resolution-timeout', 'no-cable-answer']) {
+  let calls = 0;
+  await assert.rejects(remote('metrics', {}, {}, async () => {
+    assert.equal(++calls, 1, 'failed probe must not dispatch SSH');
+    return { code: 1, stdout: JSON.stringify({ link: 'UNKNOWN', reason }) };
+  }), { recoveryReason: reason === 'identity-check-failed' ? reason : 'host-unreachable', linkReason: reason });
+  assert.equal(calls, 1);
+}
+for (const stderr of ['Host key verification failed.', 'REMOTE HOST IDENTIFICATION HAS CHANGED!']) {
+  let calls = 0;
+  await assert.rejects(remote('metrics', {}, {}, async (exe, argv) => {
+    if (++calls === 1) return { code: 0, stdout: JSON.stringify({ link: 'UP', address: 'fe80::2%en12', interface: 'en12' }) };
+    assert.equal(exe, '/usr/bin/ssh');
+    assert.ok(argv.includes('-oHostname=fe80::2%%en12'));
+    assert.ok(argv.includes('-oStrictHostKeyChecking=yes'));
+    return { code: 255, stderr };
+  }), { recoveryReason: 'identity-check-failed' });
+  assert.equal(calls, 2);
+}
 assert.throws(() => args(['--repo','/tmp']));
 const embedded = spawnSync('python3', ['-B', '-c', `import sys
 namespace={'__name__':'fixture'}
