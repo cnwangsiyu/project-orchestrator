@@ -307,6 +307,7 @@ function compute(data) {
   const result = computeNightly({ day, review: read(path.join(data, 'review-data-24h.json')),
     resources: read(path.join(data, 'resource-review-24h.json')),
     usage: read(path.join(data, 'orch-usage-24h.json')),
+    agents: read(path.join(data, 'agents.json')), roster: readText(path.join(data, 'roster.txt')) ?? '',
     resourceLog: readText(path.join(data, 'log.tsv')), resourceRegistry: readText(path.join(data, 'resources.tsv')),
     now: read(path.join(data, 'review-data-24h.json'))?.collectedAt ?? Date.now(),
     previousUnknownClasses: read(path.join(dir, `${localDay(previousDay)}.metrics.json`))?.unknownClasses ?? [],
@@ -457,7 +458,8 @@ async function finish() {
   const receipt = await deliverNightly(plan, { day, outFile: outbox });
   atomic(path.join(attemptDir, 'delivery.json'), receipt);
   const droppedSummary = `; dropped model actions: ${receipt.droppedActions.length} (see delivery.json)`;
-  fs.appendFileSync(path.join(dir, `${day}.md`), `\nDelivery: ${receipt.sent.map(r => `${r.recipient}: ${r.delivery} (unconfirmed)`).join('; ') || 'no messages'}${droppedSummary}.\n`);
+  const deliverySummary = `\nDelivery: ${receipt.sent.map(r => `${r.recipient}: ${r.delivery} (unconfirmed)`).join('; ') || 'no messages'}.\n\nRejected model actions: ${receipt.droppedActions.length} (see delivery.json; not queued).\n`;
+  for (const file of [path.join(dir, `${day}.md`), path.join(attemptDir, 'published-report.md')]) fs.appendFileSync(file, deliverySummary);
   if (receipt.delivery !== 'sent') { update('notify', 'blocked', receipt.note + droppedSummary); return 1; }
   update('finish', 'done', '报告和 inbox 已交付；全局规则主对话直接出卡' + droppedSummary); return 0;
 }

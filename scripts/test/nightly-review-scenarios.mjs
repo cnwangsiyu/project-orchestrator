@@ -241,7 +241,7 @@ try {
   assert.equal(events.length, 1); assert.equal(events[0].owner, 'p-session'); assert.match(events[0].text, /task-0/);
   assert.equal(one.calls().filter(a => a[1] === 'claude-tools').length, 0);
   assert.match(fs.readFileSync(path.join(one.dir, day + '.md'), 'utf8'), /Metric.*Value[\s\S]*unrouted[\s\S]*Model analysis[\s\S]*fixture report/);
-  assert.match(fs.readFileSync(path.join(one.dir, day + '.md'), 'utf8'), /Delivery:.*; dropped model actions: 0 \(see delivery\.json\)/);
+  assert.match(fs.readFileSync(path.join(one.dir, day + '.md'), 'utf8'), /Delivery:.*\n\nRejected model actions: 0 \(see delivery\.json; not queued\)/);
   assert.match(one.status().note, /; dropped model actions: 0 \(see delivery\.json\)/);
   assert.equal(one.execute().status, 0); assert.equal(one.count('start-count'), 1);
   console.log('PASS one finding only in brief; direct recipient inbox; report includes script plus analysis; idempotent');
@@ -251,7 +251,7 @@ try {
   const droppedReceipt = json(path.join(dropped.run, 'attempt-1/delivery.json'));
   assert.equal(droppedReceipt.droppedActions.length, 2);
   assert.deepEqual(droppedReceipt.droppedActions.map(a => a.reason), ['unknown recipient', 'model action must reference only findings owned by its recipient']);
-  assert.match(fs.readFileSync(path.join(dropped.dir, day + '.md'), 'utf8'), /Delivery:.*; dropped model actions: 2 \(see delivery\.json\)/);
+  assert.match(fs.readFileSync(path.join(dropped.dir, day + '.md'), 'utf8'), /Delivery:.*\n\nRejected model actions: 2 \(see delivery\.json; not queued\)/);
   assert.match(dropped.status().note, /; dropped model actions: 2 \(see delivery\.json\)/);
   const droppedEvents = fs.readFileSync(path.join(dropped.home, '.claude/orchestrator/_shared/worker-events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(droppedEvents.length, 1); assert.equal(droppedEvents[0].owner, 'p-session');
@@ -272,7 +272,7 @@ try {
   const receipt = () => json(path.join(offline.run, 'attempt-1/delivery.json'));
   assert.equal(receipt().droppedActions.length, 2);
   assert.match(offline.status().note, /; dropped model actions: 2 \(see delivery\.json\)/);
-  assert.match(fs.readFileSync(path.join(offline.dir, day + '.md'), 'utf8'), /Delivery:.*; dropped model actions: 2 \(see delivery\.json\)/);
+  assert.match(fs.readFileSync(path.join(offline.dir, day + '.md'), 'utf8'), /Delivery:.*\n\nRejected model actions: 2 \(see delivery\.json; not queued\)/);
   assert.equal(receipt().unresolved[0].recipient, '全局规则主对话');
   const findingEventId = receipt().sent.find(e => e.recipient === 'P 主对话').eventId;
   fs.writeFileSync(path.join(offline.home, 'owner-online'), '');

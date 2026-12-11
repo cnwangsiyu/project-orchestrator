@@ -29,7 +29,7 @@ const usage = (left, limit = 80) => ({ used: limit - left, limit, remaining: lef
 const queue = (minutes, t = now) => ({ t, state: 'queued', position: minutes * 30, drainPerMin: 30 });
 function fixture({ latest = 0, older = 0, legacy = 80, astra = 38, ttadk = false,
   telemetry = { [SOL]: queue(30), [OLD]: queue(30) }, category = 'implement', impact = 'throwaway', flags = [],
-  probe = false, cursor = false, grant = true, personalModels = [SOL], personalExhausted = false } = {}) {
+  probe = false, cursor = false, grant = true, personalModels = [SOL], personalExhausted = false, unknownStart = null } = {}) {
   fs.writeFileSync(fallback, JSON.stringify({ ...policy, enabled: grant }));
   fs.writeFileSync(path.join(home, 'lane-state.json'), JSON.stringify(telemetry));
   const probes = path.join(home, 'low-priority-probes');
@@ -58,7 +58,8 @@ function fixture({ latest = 0, older = 0, legacy = 80, astra = 38, ttadk = false
     accounts: [...context.snapshot.accounts.map(a => ttadk === 'quota' && a.id === 'ttadk' ? { ...a, providerDenied: true, denialResetAt: reset } :
       !personalExhausted || a.id !== 'main' ? a : { ...a, providerDenied: true,
       budget: { ...a.budget, value: { ...a.budget.value, redemption: { cardId: 'fixture-card' } } } }), ...(cursor ? [{ id: 'cursor', kind: 'cursor', catalog: [SOL], auth: true, transport: true, health: true, capabilities: {search:true,'git-write':false} }] : [])],
-    lanes: [...context.snapshot.lanes, ...(cursor ? [{ id: `cursor:${SOL}:cli`, accountId: 'cursor', modelId: SOL, harness: 'cursor-cli', efforts:['low','medium','high','xhigh','max'], mode:'standard', selectable:true, readyAt:now, capabilities:{search:true,'git-write':false} }] : [])], etaHistory: models.flatMap(modelId => Array.from({ length: 3 }, (_, i) => ({
+    lanes: [...context.snapshot.lanes.map(l => l.accountId === 'trae' && l.modelId === unknownStart ? { ...l, readyAt: null } : l),
+      ...(cursor ? [{ id: `cursor:${SOL}:cli`, accountId: 'cursor', modelId: SOL, harness: 'cursor-cli', efforts:['low','medium','high','xhigh','max'], mode:'standard', selectable:true, readyAt:now, capabilities:{search:true,'git-write':false} }] : [])], etaHistory: models.flatMap(modelId => Array.from({ length: 3 }, (_, i) => ({
     attemptId: `${modelId}-${i}`, category, effort: 'high', minutes: 44, accountId: 'trae', modelId, attributed: true,
   }))) });
   const plan = routePure(context.task, snapshot), view = renderPlan(plan, { ...context, snapshot });
@@ -162,6 +163,33 @@ try {
         { latest, ttadk: true, telemetry }, latest ? SOL : OLD, latest ? 'trae' : 'ttadk');
     }
   }
+  const watcherFlags = ['--watcher'];
+  const queuedBuild = { category: 'build-run', impact: 'service', older: 80, legacy: 0, astra: 0,
+    telemetry: { [SOL]: { ...queue(10), position: 94, drainPerMin: 10 }, [OLD]: queue(2) } };
+  const regularBuild = pick('normal build dispatch still accepts the 94-position Sol queue', queuedBuild, SOL);
+  assert.equal(regularBuild.plan.primary.estimate.startDelayMin, 9.4);
+  const watching = pick('watcher avoids the 94-position Sol queue for a shorter company start', { ...queuedBuild, flags: watcherFlags }, OLD);
+  assert.equal(watching.plan.primary.estimate.startDelayMin, 2);
+  assert.match(watching.view.why.join(' '), /Watcher dispatch: shortest qualified company start within 3 min/);
+  const workerArgs = watching.view.pick.workerArgs;
+  assert.ok(JSON.parse(workerArgs[workerArgs.indexOf('--route-args') + 1]).includes('--watcher'));
+  assert.equal(workerArgs[workerArgs.indexOf('--queue-patience-min') + 1], '20');
+  assert.match(watching.view.pick.command, /default to 30–60 seconds/);
+  pick('watcher chooses the least-contended serving company lane even within the window',
+    { ...queuedBuild, ttadk: true, flags: watcherFlags }, OLD, 'ttadk');
+  pick('equal watcher start times keep the normal company order',
+    { ...queuedBuild, flags: watcherFlags, telemetry: { [SOL]: queue(3), [OLD]: queue(3) } }, SOL);
+  const unknownWatcher = pick('watcher can use an admitted company lane with unknown ETA over a known long wait',
+    { ...queuedBuild, flags: watcherFlags, unknownStart: OLD, telemetry: { [SOL]: queue(9.4) } }, OLD);
+  assert.equal(unknownWatcher.plan.primary.estimate.startDelayMin, null);
+  assert.equal(unknownWatcher.plan.trace.comparator.watcherStart, 'unknown');
+  pick('a measured three-minute watcher start wins over an unknown ETA',
+    { ...queuedBuild, flags: watcherFlags, unknownStart: OLD, telemetry: { [SOL]: queue(3) } }, SOL);
+  const noFast = pick('watcher without a short or unknown admitted start retains the normal fallback',
+    { ...queuedBuild, flags: watcherFlags, telemetry: { [SOL]: queue(9.4), [OLD]: queue(5) } }, SOL);
+  assert.equal(noFast.plan.trace.comparator.watcherStart, undefined);
+  assert.equal(noFast.view.queueMode, 'automatic');
+
   pick('depleted 6.2 with zero drain skips to priority 6.1 at initial routing',
     { older: 80, ttadk: true, telemetry: { [SOL]: { ...queue(5), drainPerMin: 0 } } }, OLD);
   const actual = `codex:${SOL}:high@trae`;
