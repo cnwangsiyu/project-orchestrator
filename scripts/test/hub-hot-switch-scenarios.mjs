@@ -20,7 +20,23 @@ const shared = path.join(home, '.claude/orchestrator/_shared');
 const env = { ...process.env, HOME: home, RES_DIR: shared, RULES_SHARED: shared, GIT_CONFIG_NOSYSTEM: '1' };
 const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
   '-c', 'commit.gpgsign=false', '-C', cwd, ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-let child;
+function startFixtureWorker(entry, args = []) {
+  const child = fork(entry, args, { env, execArgv: [], stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', part => { stdout += part; });
+  child.stderr.on('data', part => { stderr = (stderr + part).slice(-8192); });
+  const closed = once(child, 'close');
+  const ready = Promise.race([
+    once(child, 'message').then(([message]) => message),
+    closed.then(([code, signal]) => {
+      const detail = stderr.trim();
+      throw Error(`Fixture worker closed before readiness (${signal ?? `exit ${code}`})${detail ? `: ${detail}` : ''}`);
+    }),
+  ]);
+  return { child, closed, ready, stdout: () => stdout };
+}
+
+let worker;
 const savedPath = process.env.PATH;
 try {
   fs.mkdirSync(path.join(seed, 'scripts'), { recursive: true });
@@ -41,9 +57,8 @@ console.log(revision); clear(); if(process.connected)process.disconnect();`);
   prepareRelease(installation, seed, b); activateRelease(installation, a, b);
   const oldEntry = path.join(installation.store, 'trees', b, 'scripts/codex-worker.mjs');
   writeHubRuntime(home, 'fixture', { pid: process.pid, childPid: process.pid, revision: b, startedAt: Date.now(), startedTick: '1', hub: 'ws://127.0.0.1:1', entry: path.join(live, 'scripts/codex-worker.mjs') });
-  child = fork(oldEntry, [], { env, execArgv: [], stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
-  let output = ''; child.stdout.on('data', part => { output += part; }); child.stderr.resume();
-  const ready = (await once(child, 'message'))[0]; assert.equal(ready.revision, 'B');
+  worker = startFixtureWorker(oldEntry);
+  assert.equal((await worker.ready).revision, 'B');
   assert.equal(releaseHasTurns(installation.store, b), true);
   for (const [from, to] of [[b, c], [c, d]]) {
     prepareRelease(installation, seed, to); activateRelease(installation, from, to);
@@ -53,7 +68,7 @@ console.log(revision); clear(); if(process.connected)process.disconnect();`);
   }
   const status = hubCodeStatus(home, 'fixture', { live: readLiveHubCode(live) });
   assert.equal(status.loadedRevision, b); assert.equal(status.dispatchRevision, d); assert.equal(status.stale, false);
-  assert.equal(child.exitCode, null, 'SWITCH never stops the in-flight turn');
+  assert.equal(worker.child.exitCode, null, 'SWITCH never stops the in-flight turn');
   const fresh = execFileSync(process.execPath, [oldEntry], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   assert.equal(fresh.trim(), 'D', 'new turn through an old pinned launcher selects the live revision');
   const record = path.join(installation.store, 'records', b + '.json');
@@ -63,13 +78,13 @@ console.log(revision); clear(); if(process.connected)process.disconnect();`);
   for (const name of ['pgrep', 'lsof']) fs.writeFileSync(path.join(bin, name), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   process.env.PATH = bin + ':' + savedPath;
   assert.match(collect(installation, 1).join(), /retain \(running or unconfirmed turns\)/);
-  const ended = once(child, 'exit'); child.send('complete'); assert.equal((await ended)[0], 0); child = null;
-  assert.equal(output.trim(), 'B', 'old turn completes with its original code');
+  worker.child.send('complete'); assert.equal((await worker.closed)[0], 0);
+  assert.equal(worker.stdout().trim(), 'B', 'old turn completes with its original code'); worker = null;
   assert.equal(releaseHasTurns(installation.store, b), false);
   assert.match(collect(installation, 1).join(), new RegExp('would collect ' + b));
-  child = fork(oldEntry, [], { env, execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
-  const ipcReady = (await once(child, 'message'))[0]; assert.equal(ipcReady.revision, 'D');
-  const ipcEnded = once(child, 'exit'); child.send('complete'); assert.equal((await ipcEnded)[0], 0); child = null;
+  worker = startFixtureWorker(oldEntry);
+  assert.equal((await worker.ready).revision, 'D');
+  worker.child.send('complete'); assert.equal((await worker.closed)[0], 0); worker = null;
   const unknown = pinKitTurn(oldEntry, 'lost-thread');
   assert.equal(releaseHasTurns(installation.store, b), true, 'lost start acknowledgement retains the tree'); unknown.clear();
   console.log('PASS hot switch: in-flight turn completes; new turn uses live revision; app-server PID retained; old tree pins drain before GC');
@@ -129,7 +144,10 @@ console.log(revision); clear(); if(process.connected)process.disconnect();`);
   console.log('PASS interrupted cleanup: confirmed dead device/devbox holders returned with readback; active, unknown, foreign holders retained');
 } finally {
   process.env.PATH = savedPath;
-  if (child && child.exitCode === null) { const ended = once(child, 'exit'); child.kill('SIGTERM'); await ended; }
+  if (worker) {
+    if (worker.child.exitCode === null && worker.child.signalCode === null) worker.child.kill('SIGTERM');
+    await worker.closed.catch(() => {});
+  }
   const writable = dir => { fs.chmodSync(dir, 0o700); for (const entry of fs.readdirSync(dir, { withFileTypes: true })) if (entry.isDirectory()) writable(path.join(dir, entry.name)); };
   writable(home); fs.rmSync(home, { recursive: true, force: true });
 }
