@@ -33,6 +33,9 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // in isolation and reached the 600s watchdog in a loaded landing shard.
       // Budget the full matrix separately; the fixture still bounds each child.
       ...(f === 'reroute-scenarios.mjs' ? { timeout: 900_000 } : {}),
+      // The native suite passes alone in 186-188s, but shared Mini2 load hit
+      // the 300s outer watchdog before the snapshot and isolation checks finished.
+      ...(f === 'mini2-scenarios.mjs' ? { timeout: 600_000 } : {}),
       // This serial device-tool fixture takes 287–290s even in focused runs.
       // Leave headroom for shared Mini2 without extending its individual checks.
       ...(f === 'device-kit-ios-scenarios.mjs' ? { timeout: 420_000 } : {}),

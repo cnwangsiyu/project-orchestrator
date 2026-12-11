@@ -1,3 +1,4 @@
+// Run through run-all.mjs --files mini2-scenarios.mjs for its native placement and suite budget.
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
