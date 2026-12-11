@@ -319,10 +319,17 @@ else if (tool === 'xcrun') {
       const value = key => data.match(new RegExp('<key>' + key + '</key><string>([^<]+)</string>'))[1];
       s.coreName = value('CFBundleDisplayName');
       s.coreVersion = value('CFBundleShortVersionString') + '/' + value('CFBundleVersion');
+      if (s.coreAppURLAfterInstall) s.coreAppURL = s.coreAppURLAfterInstall;
+      if (s.iosContainerAfterInstall) s.iosContainer = s.iosContainerAfterInstall;
       if (s.lockRegistryOnInstall) fs.mkdirSync(path.join(process.env.RES_DIR, 'device-apps.json.lock'));
       save();
       out('app installed');
     } else if (args[3] === 'launch') {
+      if (s.wdaMismatchFirstLaunch) {
+        s.nativeLaunchCount = (s.nativeLaunchCount ?? 0) + 1;
+        s.wdaLocked = s.nativeLaunchCount === 1;
+        s.wdaForeground = s.nativeLaunchCount === 1 ? 'com.apple.springboard' : bundle;
+      }
       if (s.iOSMode === 'verify') error('CoreDeviceError 10002: Unable to Verify App');
       if (s.iOSMode === 'locked') error('CoreDeviceError 10002: Device is locked');
       if (s.iOSMode === 'generic') error('CoreDeviceError 10002 (Invalid argument)');

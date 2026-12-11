@@ -240,12 +240,19 @@ withDeviceFixture(({ dir, bundle, label, env, lease, register, update, pass, blo
   assert.deepEqual(JSON.parse(launchArgs[launchArgs.indexOf('--environment-variables') + 1]), { WEBVIEW_STDOUT_LOG: '1' });
   assert.ok(launchArgs.includes('--console'));
   pass('launch', 'iphone11', ...custom, '--out', path.join(dir, 'own-300.log'), '--seconds', '300');
+  const diagnosticStart = calls().length;
+  pass('launch', 'iphone11', ...custom, '--env', 'OS_ACTIVITY_DT_MODE=1');
+  const diagnosticArgs = calls().slice(diagnosticStart).find(nativeLaunch).args;
+  assert.deepEqual(JSON.parse(diagnosticArgs[diagnosticArgs.indexOf('--environment-variables') + 1]),
+    { WEBVIEW_STDOUT_LOG: '1', OS_ACTIVITY_DT_MODE: '1' });
   pass('open-url', 'iphone11', ...app, '--env', 'WEBVIEW_STDOUT_LOG=1', '--terminate-existing',
     '--url', 'fixture://view/neutral', '--out', path.join(dir, 'url-90.log'), '--seconds', '90');
   const beforeInvalid = calls().length;
   blocked('USAGE', 'launch', 'iphone11', ...custom, '--out', path.join(dir, 'too-long.log'), '--seconds', '301');
   blocked('PROTECTED_APP', 'launch', 'iphone11', ...app, '--env', 'WEBVIEW_STDOUT_LOG=0');
   blocked('PROTECTED_APP', 'launch', 'iphone11', ...app, '--env', 'UNLISTED=1');
+  blocked('PROTECTED_APP', 'launch', 'iphone11', ...app, '--env', 'OS_ACTIVITY_DT_MODE=0');
+  blocked('PROTECTED_APP', 'launch', 'iphone11', ...app, '--env', 'DYLD_PRINT_LIBRARIES=1');
   blocked('PROTECTED_APP', 'launch', 'iphone11', ...custom, '--arg', 'unexpected');
   blocked('USAGE', 'launch', 'iphone11', ...custom.slice(0, -3), '--payload-url', 'file:///tmp/input');
   assert.ok(!calls().slice(beforeInvalid).some(row => nativeLaunch(row) || nativeStop(row)));
@@ -254,4 +261,29 @@ withDeviceFixture(({ dir, bundle, label, env, lease, register, update, pass, blo
   blocked('PROTECTED_APP', 'launch', 'iphone11', ...custom);
   assert.ok(!calls().slice(beforeChanged).some(row => nativeLaunch(row) || nativeStop(row)));
   console.log('device-kit installed-own launch scenarios passed');
+});
+
+
+withDeviceFixture(({ dir, bundle, label, env, lease, register, pass, blocked,
+  packageDir, plist, sha256, addCard, calls }) => {
+  const accountBundle = 'com.ss.iphone.ugc.TrillInhouse1';
+  env.FIXTURE_BUNDLE = accountBundle;
+  env.FIXTURE_NAME = 'TikTok';
+  lease('iphone8');
+  register('iphone8');
+  const content = plist.replace(bundle, accountBundle).replace(label, 'TikTok');
+  fs.writeFileSync(path.join(packageDir, 'Info.plist'), content);
+  const pin = sha256(JSON.stringify([['Info.plist', 'file', sha256(content)]]));
+  const card = 'C-own-ios8-diagnostic';
+  addCard(card, { devices: ['iphone8'], deviceTestPackage: accountBundle, testArtifactSha256: pin });
+  const app = ['--bundle', accountBundle, '--approved-card', card];
+  blocked('PROTECTED_APP', 'launch', 'iphone8', ...app, '--no-auto-alerts', '--env', 'OS_ACTIVITY_DT_MODE=1');
+  pass('install', 'iphone8', ...app, '--artifact', packageDir, '--sha256', pin);
+  const start = calls().length;
+  pass('launch', 'iphone8', ...app, '--no-auto-alerts', '--env', 'OS_ACTIVITY_DT_MODE=1');
+  const dispatched = calls().slice(start).find(call => call.args.includes('launch'));
+  assert.ok(dispatched.args.some(arg => arg.includes('OS_ACTIVITY_DT_MODE')));
+  blocked('PROTECTED_APP', 'launch', 'iphone8', ...app, '--env', 'OS_ACTIVITY_DT_MODE=0');
+  blocked('PROTECTED_APP', 'launch', 'iphone8', ...app, '--env', 'DYLD_PRINT_LIBRARIES=1');
+  console.log('PASS iPhone 8 proof-checked diagnostic environment');
 });

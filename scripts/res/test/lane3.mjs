@@ -303,6 +303,10 @@ const addedDeviceHelp = [
   'res check <device> --by <holder>      read active lease; exit 75 on PREEMPTED',
   '                                      take/wait accept --priority low|normal for registered devices',
   'res device artifact-digest <path>    print the local artifact SHA-256; no lease required',
+  'res device reprove-own-build iphone11 --bundle B --artifact /absolute/test.app --sha256 SHA --approved-card CARD',
+  '                                      reapply an already borrowed test build in place and refresh proof',
+  'res device fresh-container-reinstall iphone11 --bundle B --artifact /absolute/test.app --sha256 SHA --approved-card CARD --backup-artifact /absolute/same-test.ipa',
+  '                                      remove a proven borrowed test build, verify absence and reinstall',
   'res device-app list --device <id>     shared-device app ownership registry; check exits 0 yours, 4 other, 5 unregistered',
   'res device-app loan-settle --device <id> --bundle <bundle-id> --project <owner-or-borrower> --reason <text>  # registry only; no lease or app actions',
 ];

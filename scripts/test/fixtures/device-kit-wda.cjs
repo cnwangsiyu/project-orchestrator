@@ -31,6 +31,9 @@ module.exports = ({ port, bundle, s }) => {
     const scene = state.wdaSystemAlerts?.[0];
     const message = scene?.message ?? 'Fixture purpose';
     const springboard = { bundleId: 'com.apple.springboard', pid: 150 };
+    if (route === '/alert/text' && state.wdaNonJsonAlert) {
+      return response.writeHead(500, { 'Content-Type': 'text/plain' }).end('fixture WDA error');
+    }
     if (state.wdaUnhealthy) return response.writeHead(503).end('{}');
     if (route === '/status') {
       if (state.wdaResetStatus) return response.destroy();
