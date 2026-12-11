@@ -227,6 +227,7 @@ if(op==='cleanup-pending'){
 }
 if(op==='reconnect'){
  if(c.reconnectRetries&&!fs.existsSync(path.join(c.dir,'reconnect-failed'))){fs.writeFileSync(path.join(c.dir,'reconnect-failed'),'1');process.exit(255);}
+ if(!c.remoteRunning&&c.runtimeResources)console.error('DEVBOX_RUNTIME_RESOURCES='+JSON.stringify(c.runtimeResources));
  console.log(c.remoteRunning?'group-running':'group-gone');return;
 }
 if(op==='result'){
@@ -322,6 +323,7 @@ if(op==='cleanup'){
  fs.writeFileSync(path.join(d.control,'fixture-cleaned'),'');
   const tmpCleanup=cp.spawnSync('python3',['-c',c.tmpdirPython,'cleanup',d.control],{encoding:'utf8'});
   if(tmpCleanup.status)throw Error(tmpCleanup.stderr);
+ if(c.runtimeResources)console.error('DEVBOX_RUNTIME_RESOURCES='+JSON.stringify(c.runtimeResources));
  console.error('DEVBOX_CLEANUP='+JSON.stringify({run:path.basename(d.control),pgid:12345,count:0,ownerAlive:false}));
  event('group-gone',{host});console.log('group-gone');return;
 }
@@ -1074,7 +1076,9 @@ os.kill(pid,0)`;
       assert.equal(cleanup().status,0, 'reused group ID with a different start time');
       const reconnect = control => spawnSync('python3', ['-c', remoteScripts.reconnect,
         Buffer.from(JSON.stringify({ control })).toString('base64')], { encoding: 'utf8' });
-      assert.equal(reconnect(active).stdout.trim(), 'group-gone');
+      const reconnected = reconnect(active);
+      assert.equal(reconnected.stdout.trim(), 'group-gone');
+      assert.match(reconnected.stderr, /^DEVBOX_RUNTIME_RESOURCES=\{"mode": "none"\}$/m);
       const stat = fs.readFileSync(`/proc/${other.pid}/stat`, 'utf8').split(')').at(-1).trim().split(' ');
       fs.rmSync(path.join(ctl, 'cancel'));
       fs.writeFileSync(path.join(ctl, 'group.json'), JSON.stringify({ ...old, start: stat[19] }));
@@ -1104,8 +1108,10 @@ os.kill(pid,0)`;
       } finally {
         stream.kill('SIGTERM');
         const cleaned = spawnSync('python3', ['-c', remoteScripts.cleanup,
-          Buffer.from(JSON.stringify({ control: streamControl })).toString('base64')], { timeout: 25000 });
+          Buffer.from(JSON.stringify({ control: streamControl })).toString('base64')], { encoding: 'utf8', timeout: 25000 });
         assert.equal(cleaned.status, 0);
+        assert.equal(cleaned.stdout.trim(), 'group-gone');
+        assert.match(cleaned.stderr, /^DEVBOX_RUNTIME_RESOURCES=\{"mode": "none"\}$/m);
       }
     }
     const alive = await Promise.race([closed.then(() => false), sleep(100).then(() => true)]);
@@ -1198,7 +1204,15 @@ async function placementScenarios() {
 
 async function sshDropScenarios() {
   const unit = 'apps/app-ui/e2e/units/exports-b--en.json';
-  const gone = fixture({ postStartFailure: true, reconnectRetries: true, recordedUnit: unit });
+  const runtimeResources = { mode: 'cgroup', cpuWeight: 175, cpuMax: 'max 100000', ancestorCpuQuotas: [],
+    memoryMaxBytes: 2 ** 30, memorySwapMaxBytes: 0 };
+  const normal = fixture({ runtimeResources });
+  const finished = await run(normal);
+  assert.equal(finished.code, 0, finished.stderr);
+  assert.deepEqual(finished.summary.shards[0].attempts[0].runtimeResources, runtimeResources);
+  returned(normal);
+
+  const gone = fixture({ postStartFailure: true, reconnectRetries: true, recordedUnit: unit, runtimeResources });
   fs.mkdirSync(path.dirname(path.join(gone.repo, unit)), { recursive: true });
   fs.writeFileSync(path.join(gone.repo, unit), '{"fixture":true}\n');
   git(gone.repo, 'add', '.'); git(gone.repo, 'commit', '-qm', 'unit receipt fixture');
@@ -1212,6 +1226,7 @@ async function sshDropScenarios() {
   assert.match(completed.stdout, /remaining output tail/);
   assert.match(completed.stdout, /SSH drop recovered: recorded remote exit=0/);
   assert.equal(completed.summary.shards[0].attempts[0].sshRecovery, 'group-gone');
+  assert.deepEqual(completed.summary.shards[0].attempts[0].runtimeResources, runtimeResources);
   assert.equal(gone.events().filter(e => e.op === 'run').length, 1);
   assert.equal(gone.events().filter(e => e.op === 'reconnect').length, 2);
   assert.ok(!gone.events().some(e => e.op === 'cleanup'));

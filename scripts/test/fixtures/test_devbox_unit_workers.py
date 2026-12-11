@@ -177,27 +177,39 @@ scope = 'fixture.scope'
 real_path = type(root)
 def scope_path(name):
     if name == '/proc/self/cgroup':
-        return SimpleNamespace(read_text=lambda: '0::/'+scope)
+        return SimpleNamespace(read_text=lambda: '0::/parent/'+scope)
     if name == '/sys/fs/cgroup':
         return real_path(root)
     return real_path(name)
 
-def check_scope(accepted):
+def check_scope(accepted, expected_cpu_max=None, ancestor_quotas=()):
+    receipt = root/'scope-receipt.json'
+    receipt.unlink(missing_ok=True)
     with patch.object(workers.pathlib, 'Path', side_effect=scope_path), \
             patch.object(workers.os, 'execv') as execute, \
-            patch.object(workers.sys, 'argv', ['check', scope, '75', '536870912', '/bin/true']):
+            patch.object(workers.sys, 'argv', ['check', scope, '75', '536870912', str(receipt), '/bin/true']):
         try:
             exec(workers.CHECK_SCOPE, {})
         except SystemExit:
             assert not accepted
             execute.assert_not_called()
+            assert not receipt.exists()
         else:
             assert accepted
             execute.assert_called_once_with('/bin/true', ['/bin/true'])
+            assert json.loads(receipt.read_text()) == dict(mode='cgroup', cpuWeight=75,
+                cpuMax=expected_cpu_max, ancestorCpuQuotas=list(ancestor_quotas),
+                memoryMaxBytes=536870912, memorySwapMaxBytes=0)
 
-cgroup.rename(root/scope)
-cgroup = root/scope
-check_scope(True)
+parent = root/'parent'
+parent.mkdir()
+cgroup.rename(parent/scope)
+cgroup = parent/scope
+check_scope(True, 'max 100000')
+(parent/'cpu.max').write_text('250000 100000')
+(cgroup/'cpu.max').write_text('75000 100000')
+check_scope(True, '75000 100000', ['250000 100000'])
+(parent/'cpu.max').unlink()
 (cgroup/'cpu.max').unlink()
 check_scope(True)
 for name, value in [('cpu.weight', '100'), ('memory.max', '536870913'), ('memory.swap.max', '1')]:

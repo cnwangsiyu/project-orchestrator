@@ -1290,7 +1290,7 @@ if d.get('stream') and not cancelled and not (ctl/'cancel').exists():
     try: save('data-cleanup.json',data_cleanup)
     except Exception: print('devbox-run: data cleanup receipt warning',file=sys.stderr,flush=True)
 proc=None; leader_start=None; result=1; command_start=None
-memory_over_since=None; peak_rss=0
+memory_over_since=None; peak_rss=0; scope_receipt=ctl/'scope.json'; scoped=False
 def adopted():
     ids=pathlib.Path('/proc/'+str(os.getpid())+'/task/'+str(os.getpid())+'/children').read_text().split()
     return [int(pid) for pid in ids if not proc or int(pid)!=proc.pid]
@@ -1328,8 +1328,10 @@ try:
         argv=[shutil.which('bash'),'-lc',shell]
         if d.get('memoryBytes') and shutil.which('systemd-run'):
             scope='devbox-'+ctl.name+'.scope'
-            if probe(scope_command(scope+'-probe.scope',d.get('cpus',1),d['memoryBytes'])+['/bin/true']):
-                argv=scope_command(scope,d.get('cpus',1),d['memoryBytes'])+argv
+            weight_cores=d.get('cpuWeightCores',d.get('cpus',1))
+            if probe(scope_command(scope+'-probe.scope',weight_cores,d['memoryBytes'])+['/bin/true']):
+                argv=scope_command(scope,weight_cores,d['memoryBytes'],scope_receipt)+argv
+                scoped=True
         proc=subprocess.Popen(argv, start_new_session=True, cwd=d['workspace'], env={**os.environ,**d['env']}, stdin=subprocess.DEVNULL)
         command_start=time.monotonic(); deadline=command_start+d['seconds']
         leader_start=stat(proc.pid)[19]
@@ -1367,7 +1369,11 @@ finally:
         try: cleanup_run_tmpdir(ctl)
         except Exception as error:
             print('devbox-run: TMPDIR cleanup refused: '+str(error),file=sys.stderr,flush=True); result=70
-    save('done.json',{'gone':gone,'exit':result if gone else 70,'peakRssBytes':peak_rss,'commandDurationSec':time.monotonic()-command_start if command_start is not None else 0})
+    runtime_resources={'mode':'unverified' if scoped else 'rss-fallback' if d.get('memoryBytes') else 'none'}
+    try:
+        if scoped and scope_receipt.exists(): runtime_resources=json.loads(scope_receipt.read_text())
+    except (OSError, ValueError): pass
+    save('done.json',{'gone':gone,'exit':result if gone else 70,'peakRssBytes':peak_rss,'commandDurationSec':time.monotonic()-command_start if command_start is not None else 0,'runtimeResources':runtime_resources})
 sys.exit(result if gone else 70)
 `,
   'dead-slot': pythonHeader + `import re, subprocess
@@ -1403,6 +1409,8 @@ print(json.dumps({'clean':count==0,'count':count,'worktrees':len(paths)}))
   reconnect: pythonHeader + remoteRunIdentity + runTmpdirPython + `done=ctl/'done.json'; owner=ctl/'owner.json'; group=ctl/'group.json'
 if done.exists() and read_own(done)['gone'] and group_gone():
     cleanup_run_tmpdir(ctl)
+    resources=read_own(done).get('runtimeResources')
+    if resources: print('DEVBOX_RUNTIME_RESOURCES='+json.dumps(resources), file=sys.stderr)
     print('group-gone')
 elif owner.exists() and alive(read_own(owner)) or group.exists() and not group_gone():
     print('group-running')
@@ -1471,6 +1479,9 @@ while time.monotonic()<limit:
     value=status()
     if not value['count'] and not value['ownerAlive']:
         cleanup_run_tmpdir(ctl)
+        done=ctl/'done.json'
+        resources=read_own(done).get('runtimeResources') if done.exists() else None
+        if resources: print('DEVBOX_RUNTIME_RESOURCES='+json.dumps(resources), file=sys.stderr)
         report(value); print('group-gone'); sys.exit(0)
     if time.monotonic()>limit-18: signal_group(signal.SIGKILL)
     time.sleep(.1)
@@ -1633,11 +1644,21 @@ async function sshCall(row, operation, data, opts = {}) {
   }
 }
 
-async function reconnectRun(row, data, state, requireAccess = false) {
+// Cleanup/reconnect stdout is the exact group status; optional evidence travels on stderr.
+function recordRuntimeResources(attempt, stderr) {
+  const value = /^DEVBOX_RUNTIME_RESOURCES=(.+)$/m.exec(stderr)?.[1];
+  try { if (value) attempt.runtimeResources = JSON.parse(value); } catch { /* Optional readback was incomplete. */ }
+}
+
+async function reconnectRun(row, data, state, attempt, requireAccess = false) {
   for (const delay of [0, 1000, 2000]) {
     if (delay) await pause(delay);
     const result = await ssh(row, 'reconnect', { control: data.control }, { state, cancellable: false, timeout: 8000, noRetry: true });
-    if (result.code === 0 && ['group-gone', 'group-running'].includes(result.stdout.trim())) return result.stdout.trim();
+    const status = result.stdout.trim();
+    if (result.code === 0 && ['group-gone', 'group-running'].includes(status)) {
+      if (status === 'group-gone') recordRuntimeResources(attempt, result.stderr);
+      return status;
+    }
     if (/permission denied|gssapi|authentication failed/i.test(result.stderr)) {
       if (requireAccess) throw Error('BLOCKED: SSH authentication error during dead-slot confirmation');
       break;
@@ -3496,6 +3517,11 @@ async function shard(opts) {
         const claimMemoryBytes = ownsClaim ? Math.floor(Number(hold.fields.claim_mem) * GiB) : 0;
         const memoryBytes = generousMemoryBytes(claimMemoryBytes, ownsClaim ? hold.fields : {});
         attempt.memoryBytes = memoryBytes;
+        const cpuWeightCores = ownsClaim ? claimCores : attempt.cpus;
+        if (ownsClaim) attempt.resourceReservation = {
+          cores: claimCores, memoryBytes: claimMemoryBytes,
+          availableMemoryGiB: Number(hold.fields.memory_available_gib), memoryGrantGiB: Number(hold.fields.memory_grant_gib),
+        };
         let budget;
         let serialReason = opts.unitSerialReason;
         if (opts.unitWorkers) {
@@ -3528,7 +3554,7 @@ async function shard(opts) {
         const commandStart = Date.now();
         liveState.update({ status: 'launching' });
         const commandMarker = `DEVBOX_COMMAND_STARTED_${path.posix.basename(data.control)}`;
-        const result = await ssh(row, 'run', { ...data, memoryBytes, stream: true, command: job, commandMarker, cpus: attempt.cpus, validateVakInstall: opts.validateVakInstall, env: { ...caches, ...opts.env, ...cpuEnvironment(attempt.cpus), DEVBOX_MEMORY_BYTES: String(memoryBytes), DEVBOX_RUN_RECEIPT: `${workspace}/.devbox-run.json`, ...(inputMap?{DEVBOX_INPUTS_FILE:inputMap,DEVBOX_INPUTS_DIR:`${root}/inputs`}:{}) }, seconds: opts.timeout * 60 }, {
+        const result = await ssh(row, 'run', { ...data, memoryBytes, cpuWeightCores, stream: true, command: job, commandMarker, cpus: attempt.cpus, validateVakInstall: opts.validateVakInstall, env: { ...caches, ...opts.env, ...cpuEnvironment(attempt.cpus), DEVBOX_MEMORY_BYTES: String(memoryBytes), DEVBOX_RUN_RECEIPT: `${workspace}/.devbox-run.json`, ...(inputMap?{DEVBOX_INPUTS_FILE:inputMap,DEVBOX_INPUTS_DIR:`${root}/inputs`}:{}) }, seconds: opts.timeout * 60 }, {
           state, timeout: remaining(), onOutput: emit, deferOutputEnd: true,
           onStdoutLine: line => {
             if (line !== commandMarker || attempt.commandStarted) return;
@@ -3591,7 +3617,7 @@ async function shard(opts) {
         phases.phase('cleanup');
         if (data && prepared) {
           if (attempt.sshDropped) {
-            const recovery = await reconnectRun(row, data, state);
+            const recovery = await reconnectRun(row, data, state, attempt);
             clean = recovery === 'group-gone';
             attempt.sshRecovery = recovery;
             if (clean) emit(`[shard ${opts.shard}] SSH reconnected and confirmed remote cleanup\n`);
@@ -3605,6 +3631,7 @@ async function shard(opts) {
           } else {
             const cleanup = await ssh(row, 'cleanup', { ...data, started: launched || attempt.seedStarted }, { cancellable: false, state, timeout: 35000 });
             clean = cleanup.code === 0 && cleanup.stdout.includes('group-gone');
+            if (clean) recordRuntimeResources(attempt, cleanup.stderr);
           }
           if (!clean) {
             attempt.retainedRun ||= { control: data.control, root: data.root, target: row.target, by, pid: holdPid };

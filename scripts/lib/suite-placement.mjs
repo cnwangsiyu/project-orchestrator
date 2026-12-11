@@ -10,31 +10,37 @@ export const suiteTarget = name => suitePlacements[name]?.place ?? 'devbox';
 
 export const MAX_SUITE_WORKERS = 48;
 
-// Duration history currently measures wall time, not CPU time. Reserve at least
-// one core per worker; res place checks live spare cores and available memory
-// for the whole reservation. Never infer capacity from a host's hardware size.
-export function devboxSuitePlan(count, openHosts) {
+export function suiteCpuReason(cpu) {
+  if (!cpu?.measured) return '1 core per suite (CPU history unavailable)';
+  return `measured suite CPU (${cpu.measured}/${cpu.total}${cpu.measured < cpu.total ? '; 1 core per unmeasured suite' : ''})`;
+}
+
+// Workers and reserved cores are different quantities. Check live headroom
+// against the CPU and memory estimate for each proposed shard width.
+export function devboxSuitePlan(count, openHosts, cpu) {
   const desired = Math.max(1, Math.min(MAX_SUITE_WORKERS, count));
-  const reason = `live res CPU/memory/disk admission; 1 core per suite (CPU history unavailable); worker cap=${desired}`;
+  const reason = `live res CPU/memory/disk admission; ${suiteCpuReason(cpu)}; worker cap=${desired}`;
   if (desired === 1) return { shards: 1, parallel: 1, reason };
   let best = null;
-  for (let cores = desired; cores >= 1; cores--) {
-    const open = openHosts(cores);
+  for (let parallel = desired; parallel >= 1; parallel--) {
+    const open = openHosts(cpu?.cores(parallel) ?? parallel, parallel);
     if (open === null) break; // Leave admission/queueing to the runner.
-    const shards = Math.min(open, Math.floor(desired / cores));
-    const workers = shards * cores;
+    const shards = Math.min(open, Math.floor(desired / parallel));
+    const workers = shards * parallel;
     if (shards > 0 && (!best || best.workers < workers || best.workers === workers && best.shards > shards)) {
-      best = { shards, parallel: cores, workers };
+      best = { shards, parallel, workers };
     }
     if (best?.workers === desired) break;
   }
   return best ? { shards: best.shards, parallel: best.parallel, reason }
-    : { shards: 1, parallel: 1, reason: 'no live admitted width; queue a guarded one-core reservation' };
+    : { shards: 1, parallel: 1, reason: `no live admitted width; queue a guarded one-worker reservation; ${suiteCpuReason(cpu)}` };
 }
 
 export function openSuiteHosts(res, cores, memGiB = '0.000000001') {
+  // The cross-pool placement CLI accepts at least 0.25 GiB. The devbox
+  // capacity check and lease still use the actual (possibly smaller) weight.
   const r = spawnSync(res, ['place', '--pin', 'devbox', '--need', 'node', '--profile', 'medium',
-    '--cores', String(cores), '--mem-gib', String(memGiB), '--disk-gib', '2',
+    '--cores', String(cores), '--mem-gib', String(Math.max(0.25, Number(memGiB))), '--disk-gib', '2',
     '--project', 'project-orchestrator', '--json'], { encoding: 'utf8', timeout: 15000 });
   if (r.status !== 0) return null;
   try {
