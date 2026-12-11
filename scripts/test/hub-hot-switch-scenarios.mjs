@@ -20,8 +20,8 @@ const shared = path.join(home, '.claude/orchestrator/_shared');
 const env = { ...process.env, HOME: home, RES_DIR: shared, RULES_SHARED: shared, GIT_CONFIG_NOSYSTEM: '1' };
 const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
   '-c', 'commit.gpgsign=false', '-C', cwd, ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-function startFixtureWorker(entry, args = []) {
-  const child = fork(entry, args, { env, execArgv: [], stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+function startFixtureWorker(entry) {
+  const child = fork(entry, [], { env, execArgv: [], stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   let stdout = '', stderr = '';
   child.stdout.on('data', part => { stdout += part; });
   child.stderr.on('data', part => { stderr = (stderr + part).slice(-8192); });
@@ -39,8 +39,16 @@ function startFixtureWorker(entry, args = []) {
 let worker;
 const savedPath = process.env.PATH;
 try {
+  const earlyExit = path.join(home, 'early-exit.mjs');
+  fs.writeFileSync(earlyExit, "console.error('fixture startup failed'); process.exit(7);\n");
+  worker = startFixtureWorker(earlyExit);
+  await assert.rejects(worker.ready, { message: 'Fixture worker closed before readiness (exit 7): fixture startup failed' });
+  worker = null;
+
   fs.mkdirSync(path.join(seed, 'scripts'), { recursive: true });
   fs.cpSync(path.join(scripts, 'lib'), path.join(seed, 'scripts/lib'), { recursive: true });
+  fs.mkdirSync(path.join(seed, 'scripts/board'), { recursive: true });
+  fs.copyFileSync(path.join(scripts, 'board/projects.json'), path.join(seed, 'scripts/board/projects.json'));
   fs.writeFileSync(path.join(seed, 'scripts/codex-worker.mjs'), `import fs from 'node:fs';
 import {fileURLToPath} from 'node:url'; import {enterCurrentWorker} from './lib/hub-dispatch.mjs';
 import {admitHubTurn} from './lib/hub-admission.mjs';
