@@ -73,6 +73,28 @@ const addLane = (fixture, account, model, capacity = {}) => {
 try {
   let f=fixture();const events=[];
   if (contracts) {
+  const {retryQueueControl}=await import('../lib/queue-control.mjs');
+  const retryOptions={timeoutMs:10,backoffMs:1};
+  let reads=0;
+  assert.equal(await retryQueueControl('thread/read',()=>++reads===1?new Promise(()=>{}):'readback',retryOptions),'readback');
+  assert.equal(reads,2,'a transport timeout retries its read');
+  reads=0;
+  await assert.rejects(retryQueueControl('thread/read',()=>{reads++;return new Promise(()=>{});},retryOptions),
+    e=>e.code==='QUEUE_CONTROL_TIMEOUT'&&e.method==='thread/read'&&e.attempts===3);
+  assert.equal(reads,3,'persistent transport timeouts are bounded');
+  let interrupts=0,readbacks=0;
+  await retryQueueControl('turn/interrupt',()=>{interrupts++;return new Promise(()=>{});},
+    {...retryOptions,beforeRetry:async()=>{readbacks++;return false;}});
+  assert.equal(interrupts,1,'terminal/work readback prevents a duplicate interrupt');assert.equal(readbacks,1);
+  interrupts=0;
+  await retryQueueControl('turn/interrupt',()=>++interrupts===1?new Promise(()=>{}):'ack',
+    {...retryOptions,beforeRetry:async()=>true});
+  assert.equal(interrupts,2,'a still-idle exact source can retry its interrupt');
+  let rejected=0;
+  await assert.rejects(retryQueueControl('thread/read',()=>{rejected++;throw Object.assign(Error('RPC timeout rejection'),{rpcError:{}});},retryOptions));
+  assert.equal(rejected,1,'RPC rejections are never retried as transport timeouts');
+  await assert.rejects(retryQueueControl('turn/start',()=>{throw Error('must not dispatch');},retryOptions),/require a read/);
+  console.log('PASS bounded transport retries and interrupt readback idempotency');
   const personal=fixture();
   personal.raw.accounts.find(a=>a.id==='trae').catalog=[SOL];
   personal.raw.lanes=personal.raw.lanes.filter(l=>l.accountId!=='trae' || l.modelId===SOL);
@@ -660,6 +682,25 @@ try {
   assert.equal(failures.filter(e=>e.wake).length,1,'only the first failed automatic attempt wakes the owner');
   fs.rmSync(queueDecisionFile(f.row));
   console.log('PASS shared 20-minute eligibility and exponential retry pacing preserve the queued source');
+  f=fixture(true);
+  const oldNotice=notifyQueueOwner(f.row,f.queue,f.launch,{now,policy,context:f.context,emit:e=>e});
+  const oldChoice=requestQueueChoice(f.row,oldNotice.noticeId,'best',null,now);
+  claimQueueChoice(f.row,{policy,since:f.queue.since,now});
+  settleQueueChoice(f.row,'ended',now,null,{exitCode:7,code:'QUEUE_CONTROL_TIMEOUT',reason:'queue control RPC thread/read timed out after 3 attempts'});
+  const renewed=notifyQueueOwner(f.row,f.queue,f.launch,{now:now+11*min,policy,context:f.context,emit:e=>e});
+  assert.ok(renewed&&renewed.noticeId!==oldNotice.noticeId);
+  const reapplied=requestQueueChoice(f.row,oldNotice.noticeId,'best',null,now+11*min);
+  assert.equal(reapplied.pending,true);assert.notEqual(reapplied.choiceId,oldChoice.choiceId);
+  assert.equal(requestQueueChoice(f.row,renewed.noticeId,'best',null,now+11*min).choiceId,reapplied.choiceId);
+  assert.equal(JSON.parse(fs.readFileSync(queueDecisionFile(f.row))).retryAt,null);
+  claimQueueChoice(f.row,{policy,since:f.queue.since,now:now+11*min});
+  settleQueueChoice(f.row,'selected',now+11*min);
+  assert.equal(requestQueueChoice(f.row,oldNotice.noticeId,'best',null,now+11*min).applied,true);
+  saveQueue(f.profiles.trae.home,f.row.thread,{...f.queue,since:now+12*min});
+  const another=notifyQueueOwner(f.row,{...f.queue,since:now+12*min},f.launch,{now:now+18*min,policy,context:f.context,emit:e=>e});
+  assert.ok(another);assert.throws(()=>requestQueueChoice(f.row,oldNotice.noticeId,'best',null,now+18*min),e=>e.exitCode===12);
+  fs.rmSync(queueDecisionFile(f.row));
+  console.log('PASS failed notice aliases reapply only in their exact queue episode');
   f=fixture(true);fs.rmSync(queueDecisionFile(f.row),{force:true});
   const rooted=notifyQueueOwner(f.row,f.queue,f.launch,{now,policy,context:f.context,emit:e=>e});
   const waitCommand=rooted.options.find(o=>o.id==='wait').command;
@@ -767,7 +808,7 @@ try {
     ['mid-complete-race',{id:'park'},false],
     ['dispatch-filter-rejected',{account:'ttadk'},true],['trae-resume',{model:TERRA},false],['ttadk',{account:'ttadk'},true],['best-second-hop',{account:'ttadk'},true],['personal',{account:'main',model:SOL},false],
     ['claude-approved',{model:'opus'},false],['cancel-silent',{id:'park'},false],['cancel-failed',{account:'ttadk'},true],['cancel-unverified-rollback',{account:'ttadk'},true],['cancel-unconfirmed',{account:'main',model:SOL},false],
-    ['work-during-readback',{account:'ttadk'},true],['ready-notice-wait',{id:'wait'},true],['wait',{id:'wait'},false],['park',{id:'park'},false],['mid-note',null,false]]) {
+    ['rpc-read-once',{account:'ttadk'},true],['rpc-read-persistent',{account:'ttadk'},true],['rpc-interrupt-ack-lost',{account:'ttadk'},true],['rpc-interrupt-retry',{account:'ttadk'},true],['work-during-readback',{account:'ttadk'},true],['ready-notice-wait',{id:'wait'},true],['wait',{id:'wait'},false],['park',{id:'park'},false],['mid-note',null,false]]) {
     if(contractsOnly)continue;
     if(batch&&episodeIndex++%4!==batchNumber-1)continue;
     const caseIndex=process.argv.indexOf('--case');if(caseIndex>=0&&label!==process.argv[caseIndex+1])continue;
@@ -848,14 +889,14 @@ try {
     const cancelCase=label.startsWith('cancel-')||overlap||lateInterrupt;
     const fixtureCancel = {'cancel-silent':'silent','cancel-delayed':'delayed','cancel-late-work':'work-race','cancel-unconfirmed':'unconfirmed','cancel-failed':'failed','cancel-unverified-rollback':'work-race'}[label];
     const manualInterrupt=selection && selection.id!=='wait' && !['mid-no-fresh','mid-ended-pending'].includes(label);
-    const expectInterrupt=!bestRejected&&label!=='work-during-readback'&&label!=='dispatch-filter-rejected'&&(firstAuto||label==='legacy-disabled'||manualInterrupt);
+    const expectInterrupt=!bestRejected&&label!=='work-during-readback'&&label!=='dispatch-filter-rejected'&&label!=='rpc-read-persistent'&&(firstAuto||label==='legacy-disabled'||manualInterrupt);
     // This subprocess watchdog also covers routing, startup, and result cleanup
     // at low scheduling priority. Queue/cutover deadlines are asserted below.
     const followerTimeoutMs=60000;
     // Don't let a fake natural completion race the approval/choice subprocesses
     // or the follower's next queue poll. Only passive cases complete on a timer.
     const config={source:sourceModel,rpc,quiet:true,quietKeepAliveMs:followerTimeoutMs,queueAgeMin:age,
-      queueChooseBest:bestSecondHop||midBest,
+      queueChooseBest:bestSecondHop||midBest||label.startsWith('rpc-'),
       waitForPendingReceipt:label==='ttadk'||label==='dispatch-filter-rejected',
       complete:overlapRetainsSource||['cancel-silent','cancel-late-work','cancel-unverified-rollback'].includes(label)||!selection&&!expectInterrupt,completeDelayMs:label==='cancel-silent' ? 8500 : ['cancel-late-work','cancel-unverified-rollback'].includes(label) ? 14500 : 3500,
       completeAfterOwnerChoice:!!selection&&!expectInterrupt,
@@ -881,6 +922,9 @@ try {
     if (label==='mid-no-fresh') config.noFreshQueue=true;
     if (label==='mid-ended-pending') config.endWithPending=true;
     if(label==='mid-complete-race')config.cancel='completed';
+    if(label.startsWith('rpc-read-'))config.queueReadTimeouts=label==='rpc-read-once'?1:3;
+    if(label==='rpc-interrupt-ack-lost')config.queueInterruptTimeout='ack-lost';
+    if(label==='rpc-interrupt-retry')config.queueInterruptTimeout='retry';
     if(label==='dispatch-filter-rejected'||bestRejected)config.rejectSelectedOptionBeforeInterrupt=true;
     const r=spawnSync(process.execPath,args,{env:{...process.env,REROUTE_FIXTURE:JSON.stringify(config)},encoding:'utf8',timeout:followerTimeoutMs});
     if(r.error?.code==='ETIMEDOUT') {
@@ -899,7 +943,7 @@ try {
     if(label==='ready-notice-wait'){const retained=calls.find(c=>c.method==='fixture/retained-notice');assert.ok(retained);assert.equal(retained.before,retained.after,'ready metadata preserves the choosable notice');}
     const sourceInterrupts=interrupts.filter(c=>c.params.threadId==='fixture');
     if(overlap||label==='cancel-unconfirmed')assert.ok(sourceInterrupts.length>=2,label);
-    else assert.equal(sourceInterrupts.length,expectInterrupt?1:0,label);
+    else assert.equal(sourceInterrupts.length,expectInterrupt?(label==='rpc-interrupt-retry'?2:1):0,label);
     if (sourceInterrupts.length && (firstAuto || selection?.account) && !cancelCase) {
       const replacement = calls.findIndex(c=>c.method==='turn/start' && c.pid!==sourceInterrupts[0].pid);
       assert.ok(replacement>=0 && (mid?replacement>calls.indexOf(sourceInterrupts[0]):replacement<calls.indexOf(sourceInterrupts[0])),
@@ -938,7 +982,7 @@ try {
         assert.equal(result?.status,3,result?.stderr??label);
         const pending=JSON.parse(result.stdout);
         assert.equal(pending.pending,true);
-        assert.equal(decision.choiceResults[pending.choiceId]?.applied,!bestRejected&&label!=='work-during-readback',label);
+        assert.equal(decision.choiceResults[pending.choiceId]?.applied,!bestRejected&&label!=='work-during-readback'&&label!=='rpc-read-persistent',label);
       }
     }
     if(rejectedDispatch) {
@@ -1046,6 +1090,21 @@ try {
       const {choiceId}=JSON.parse(choice.stdout);
       assert.equal(decision.choiceResults[choiceId]?.exitCode,8);
       assert.match(fs.readFileSync(out,'utf8'),/DONE original/);
+    }
+    if(label.startsWith('rpc-')) {
+      const pending=JSON.parse(calls.find(c=>c.method==='fixture/choice-result').stdout);
+      const result=decision.choiceResults[pending.choiceId];
+      if(label==='rpc-read-persistent') {
+        assert.equal(result.applied,false);assert.match(result.reason,/thread\/read timed out after 3 attempts/);
+        assert.match(result.interruptCommand,/interrupt.*--thread fixture.*--turn turn/);
+        assert.match(result.relaunchInstructions,/--exclude-lane.*handoff/);
+        assert.ok(r.stderr.includes(result.interruptCommand));
+        assert.equal(calls.filter(c=>c.method==='turn/start').length,1,'persistent read timeout dispatches no successor');
+      } else {
+        assert.equal(result.applied,true);assert.equal(calls.filter(c=>c.method==='turn/start').length,2,'retry launches one successor');
+        for(let replay=0;replay<3;replay++)assert.equal(requestQueueChoice(f.row,decision.noticeId,'best',null,Date.now()).applied,true);
+        assert.equal(calls.filter(c=>c.method==='turn/start').length,2,'replaying an applied choice never launches again');
+      }
     }
     if(label==='ttadk')assert.ok(calls.some(c=>c.method==='thread/start'&&c.account==='ttadk'));
     if(config.waitForPendingReceipt) {

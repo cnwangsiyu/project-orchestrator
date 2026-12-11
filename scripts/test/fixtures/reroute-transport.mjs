@@ -91,8 +91,16 @@ globalThis.WebSocket = class {
       setImmediate(() => this.onmessage?.({ data: JSON.stringify({ id: m.id, error: { code: -32601, message: 'method unavailable' } }) }));
       return;
     }
+    if(source&&config.queueReadTimeouts&&m.method==='thread/read') {
+      let decision;try{decision=JSON.parse(fs.readFileSync(queueDecisionFile({account,thread:threadId,turn:'turn'})));}catch{}
+      if(decision?.status==='choosing'&&(this.queueReadTimeouts??0)<config.queueReadTimeouts){this.queueReadTimeouts=(this.queueReadTimeouts??0)+1;return;}
+    }
     const sourceInterrupt=m.method==='turn/interrupt'&&source&&m.params.threadId===threadId;
     if(sourceInterrupt) this.sourceInterrupts=(this.sourceInterrupts??0)+1;
+    if(sourceInterrupt&&config.queueInterruptTimeout&&this.sourceInterrupts===1){
+      if(config.queueInterruptTimeout==='ack-lost')this.interrupted=true;
+      return;
+    }
     if (sourceInterrupt && config.cancel === 'silent' && this.sourceInterrupts===1) return;
     if (m.method === 'turn/interrupt') {
       if(sourceInterrupt&&['work-then-interrupt','overlap'].includes(config.cancel)) {
