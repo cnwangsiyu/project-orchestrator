@@ -468,13 +468,18 @@ if(claim){claim.release();process.exitCode=0;}else{console.error('task dispatch 
           },25);retry.unref();
         }
         if (config.quiet) setTimeout(() => {}, config.quietKeepAliveMs ?? 3000);
-        if(config.complete && (config.overlap || config.acceptedReplacementFailure || config.rejectReplacementStart || config.rejectReplacementThread)) {
+        if(config.complete && (config.rollbackUnconfirmed || config.overlap || config.acceptedReplacementFailure || config.rejectReplacementStart || config.rejectReplacementThread)) {
           // Keep the source alive through the intended rollback. Natural
           // completion is not supposed to win the cutover race in these cases.
           const decision=queueDecisionFile({account,thread:threadId,turn:'turn'});
           const timer=setInterval(()=>{
             let state;try{state=JSON.parse(fs.readFileSync(decision));}catch{}
-            if(config.overlap) {
+            if(config.rollbackUnconfirmed) {
+              // Unconfirmed rollback must be recorded before the original
+              // completes. A fixed delay let host load change the scenario.
+              const cutover=readQueueCutover(flag('owner'),state?.choiceCutoverId);
+              if(state?.status!=='blocked'||cutover?.status!=='blocked')return;
+            } else if(config.overlap) {
               const cutover=readQueueCutover(flag('owner'),state?.choiceCutoverId);
               if(cutover?.status!=='rolled-back-following')return;
             } else if(!Object.values(state?.choiceResults??{}).some(receipt=>!receipt.applied&&!receipt.pending))return;
