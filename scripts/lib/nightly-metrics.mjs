@@ -176,7 +176,7 @@ export function computeNightly({ day, review, resources, usage, agents, roster, 
     if (findings.at(-1)?.id === 'overdue-questions') findings.at(-1).items = review.overdueQuestions.map(q =>
       ({ name: q.name ?? q.questionId, owner: q.owner ?? null, project: q.project ?? null }));
   }
-  if (review?.catalog) add('catalog-changes', (review.catalog.codexAdded?.length ?? 0) + (review.catalog.codexRemoved?.length ?? 0), config.catalogChangesMax, 'review', 'catalog', {comparison: 'above'});
+  if (review?.catalog) add('catalog-changes', review.catalog.status === 'UNKNOWN' ? null : (review.catalog.codexAdded?.length ?? 0) + (review.catalog.codexRemoved?.length ?? 0), config.catalogChangesMax, 'review', 'catalog', {comparison: 'above'});
   if (usage === null) unknown.add('orchestrator-usage');
   if (usage) {
     if (!Array.isArray(usage.orchestrators)) unknown.add('orchestrator-usage');

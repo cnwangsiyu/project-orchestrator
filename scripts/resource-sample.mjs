@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { attribute, category, commandName, GIB, LOG, SHARED, parseCpu, parseCwd, parsePs, parsePsFallback, parseSwap, parseVm, readLeases, readRegistry, unsafeFile } from './lib/resource-data.mjs';
+import { attribute, category, commandName, GIB, LOG, SHARED, parseCpu, parseCwd, parsePs, parsePsFallback, parseSwap, parseVm, readLeases, readRegistry, readBoardTasks, unsafeFile } from './lib/resource-data.mjs';
 import { lockSnapshot, matchBuildLock, observeWaiters, parseHeavyCheck, parseHeavyStatus, readLockJournal, workload } from './lib/resource-locks.mjs';
 import { parseCcacheStats, parseHubListeners } from './lib/resource-extras.mjs';
 import { readHubDiagnostics } from './lib/hub-state.mjs';
@@ -16,11 +16,12 @@ import { writeIdleHints } from './resource-idle-hint.mjs';
 import { notifyMonitorFailure } from './lib/monitor-notify.mjs';
 const exec = promisify(execFile);
 const bundledRes = fileURLToPath(new URL('./res/res', import.meta.url));
-export async function collect({ registry = null, budgetMs = 1750, cpuBudgetMs = 4000, probe = null, leases = null, journal = null, shared = SHARED, statusText = null } = {}) {
+export async function collect({ registry = null, budgetMs = 1750, cpuBudgetMs = 4000, gateBudgetMs = 10000, taskRegistry = null, probe = null, leases = null, journal = null, shared = SHARED, statusText = null } = {}) {
+  const useBoards = registry === null;
   const start = performance.now(), psStartedAt = Date.now(), errors = [];
   const probeTimeouts = {};
   const callProbe = async (label, exe, args, options) => {
-    const timeoutMs = label === 'CPU' ? cpuBudgetMs : budgetMs;
+    const timeoutMs = label === 'CPU' ? cpuBudgetMs : label === 'heavy-check' ? gateBudgetMs : budgetMs;
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw Error('invalid probe budget');
     probeTimeouts[label] = timeoutMs;
     const controller = new AbortController();
@@ -66,8 +67,8 @@ export async function collect({ registry = null, budgetMs = 1750, cpuBudgetMs = 
         // Do not inherit injected test metrics or RES_DIR overrides into the live observation.
         env: { HOME: os.homedir(), PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'C' },
       });
-      return parseHeavyCheck(typeof result === 'string' ? result : result?.stdout ?? '', typeof result === 'string' ? 0 : result?.exitCode ?? 0);
-    } catch (e) { return parseHeavyCheck(e?.stdout ?? '', e?.killed ? 'timeout' : e?.code ?? 'unavailable'); }
+      return { observedAt: Date.now(), ...parseHeavyCheck(typeof result === 'string' ? result : result?.stdout ?? '', typeof result === 'string' ? 0 : result?.exitCode ?? 0) };
+    } catch (e) { return { observedAt: Date.now(), ...parseHeavyCheck(e?.stdout ?? '', e?.killed ? 'timeout' : e?.code ?? 'unavailable') }; }
   };
   const extraProbe = async (label, exe, args, extraEnv = {}) => {
     try {
@@ -103,6 +104,7 @@ export async function collect({ registry = null, budgetMs = 1750, cpuBudgetMs = 
     try { registry = await readRegistry(); }
     catch { registry = { complete: false, errors: ['registry: unavailable'], tasks: [], projects: [], mappings: [] }; }
   }
+  taskRegistry ??= useBoards ? readBoardTasks() : registry;
   leases ??= readLeases(shared);
   journal ??= readLockJournal(shared);
   const cwds = parseCwd(cwdText);
@@ -163,12 +165,13 @@ export async function collect({ registry = null, budgetMs = 1750, cpuBudgetMs = 
     hubSupervisors: readHubDiagnostics(os.homedir()),
     topCpu: [...processes].sort((a, b) => b.cpuPct - a.cpuPct).slice(0, 20).map((p) => p.id),
     topRss: [...processes].sort((a, b) => b.rssBytes - a.rssBytes).slice(0, 20).map((p) => p.id),
-    tasks: registry.tasks.filter((t) => !['unknown', 'done', 'finished', 'completed', 'merged', 'abandoned', 'cancelled', 'canceled'].includes(t.status))
-      .map(({ project, task, status, ready, waitReason }) => ({ project, task, status, ready, waitReason,
-        dispatched: status === 'running' || processes.some((p) => p.owner?.project === project && p.owner?.task === task) })),
+    tasks: taskRegistry.tasks.filter((t) => !['unknown', 'done', 'finished', 'completed', 'merged', 'abandoned', 'cancelled', 'canceled'].includes(t.status))
+      .map(({ project, task, status, ready, waitReason, dispatched }) => ({ project, task, status, ready, waitReason,
+        dispatched: dispatched === true || status === 'running' || processes.some((p) => p.owner?.project === project && p.owner?.task === task) })),
     projects: registry.projects.map(({ project, orchestrator }) => ({ project, orchestrator })),
-    taskStateComplete: registry.complete && registry.tasks.every((t) => t.status !== 'unknown'),
-    taskStateCounts: Object.fromEntries([...new Set(registry.tasks.map((t) => t.status))].map((s) => [s, registry.tasks.filter((t) => t.status === s).length])),
+    taskStateComplete: taskRegistry.complete && taskRegistry.tasks.every((t) => t.status !== 'unknown'),
+    taskStateObservedAt: t, taskStateErrors: taskRegistry.errors, taskStateSource: useBoards ? 'board' : 'injected-registry',
+    taskStateCounts: Object.fromEntries([...new Set(taskRegistry.tasks.map((t) => t.status))].map((s) => [s, taskRegistry.tasks.filter((t) => t.status === s).length])),
     devices: { source: 'read-only resource lease metadata + host processes; no device probe or real device utilisation', inUseProcessCount: counts.device, simulatorProcessCount: counts.simulator, leases },
     chrome: { guiProcessCount: counts.chrome, headlessProcessCount: counts.headless, state: processComplete ? counts.chrome ? 'running (responsiveness unknown)' : 'not observed' : 'unknown' },
   };

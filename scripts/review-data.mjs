@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { execFileSync } from 'node:child_process';
+import { compareCodexCatalog, saveCodexCatalog } from './lib/model-catalog.mjs';
 import { nodeCliCommand, nodeCliEnv } from './lib/node-cli-env.mjs';
 import { policyModel } from './lib/pipeline/common.mjs';
 import { CACHE, SHARED, ROUTE_LOG, QUOTA_LOG, readState, analyze, leanLines, fmt, outcomeOwns as ownsOutcome, isReviewDecision, dedupeOutcomes, codexCatalog, readProfiles, compareHarness, harnessDrift, modelView, effectiveFirst, OUTCOME_OVERRIDES } from './lib/state.mjs';
@@ -429,13 +430,11 @@ try {
   catalogNow.claudeVersion = execFileSync(claude, ['--version'], { encoding: 'utf8', timeout: 30000, env }).trim();
 } catch (e) { catalogNow.claudeError = String(e.message).split('\n')[0]; }
 let prevCat = null; try { prevCat = JSON.parse(fs.readFileSync(CATALOG, 'utf8')); } catch {}
-const slugs = (c) => new Set((c?.codex ?? []).map((m) => m.slug));
 const catalog = {
-  codexAdded: [...slugs(catalogNow)].filter((x) => prevCat && !slugs(prevCat).has(x)),
-  codexRemoved: [...slugs(prevCat)].filter((x) => !slugs(catalogNow).has(x)),
+  ...compareCodexCatalog(catalogNow, prevCat),
   claudeAliases: catalogNow.claude, claudeVersion: catalogNow.claudeVersion ?? null, baseline: prevCat ? fmt(prevCat.savedAt) : 'none (run with --save-catalog)',
 };
-if (opt('save-catalog')) fs.writeFileSync(CATALOG, JSON.stringify({ ...catalogNow, savedAt: Date.now() }, null, 1));
+if (opt('save-catalog')) saveCodexCatalog(CATALOG, catalogNow);
 
 catalog.harnessDrift = harnessDrift();
 const globalRules = auditGlobalRules({ records: rawRoutes, version: loadDigest().version, since, profiles: readProfiles(),

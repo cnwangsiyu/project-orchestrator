@@ -57,7 +57,7 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
   try {
     for (const id of ['iphone8', 'iphone11']) {
       lease(id); register(id);
-      update({ wdaLegacy: id === 'iphone8', wdaTap: true, wdaObservation: true, wdaBundle: runner, wdaRunnerPid: 201,
+      update({ legacyUnlocked: true, wdaLegacy: id === 'iphone8', wdaTap: true, wdaObservation: true, wdaBundle: runner, wdaRunnerPid: 201,
         wdaCreated: true, iosPID: 200, legacyPID: 200, dvtScreenshotDelayMs: 1200, interactionXml: tree, ...home });
       const coldStart = calls().length;
       const cold = timed(() => pass('screenshot', id, '--out', path.join(dir, id + '-dvt.png')));
@@ -71,6 +71,12 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
         assert.equal(rejected.details.source, 'dvt');
         assert.equal(rejected.details.darkPixelsPercent.toFixed(5), '99.80132');
         assert.ok(!fs.existsSync(nearBlack));
+        const retainedBlack = path.join(dir, 'no-input-black.png');
+        const black = pass('screenshot', id, ...app, '--no-input', '--out', retainedBlack);
+        assert.equal(black.image, 'black');
+        assert.equal(black.source, 'dvt');
+        assert.equal(black.foreground, 'UNVERIFIED');
+        assert.ok(fs.existsSync(retainedBlack), 'zero-input captures retain best-effort black pixels');
         for (const [lit, bright] of [[100, 8], [1, 9]]) {
           update({ dvtPixels: { width: 10, height: 10, dark: 8, lit, bright } });
           blocked('CAPTURE_BLACK', 'screenshot', id, '--out', nearBlack);
@@ -82,6 +88,22 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
       const registry = JSON.parse(fs.readFileSync(registryPath));
       registry.devices[id][runner] = { project: 'shared', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
       fs.writeFileSync(registryPath, JSON.stringify(registry));
+      const noInputStart = calls().length;
+      const native = pass('screenshot', id, ...app, '--no-input', '--out', path.join(dir, id + '-no-input.png'));
+      assert.equal(native.source, 'dvt');
+      assert.equal(native.noInput, true);
+      assert.deepEqual(native.pids, [200]);
+      assert.equal(native.foreground, 'UNVERIFIED');
+      assert.equal(native.foregroundSource, id === 'iphone8' ? 'dvt-process' : 'coredevice-process');
+      assert.ok(!calls().slice(noInputStart).some(row => row.tool === 'wda'
+        || row.tool === 'pymobiledevice3' && row.args.includes('xcuitest')),
+      'zero-input capture never binds or calls the registered WDA runner even when a foreign app is WDA frontmost');
+      blocked('USAGE', 'screenshot', id, '--no-input', '--out', path.join(dir, 'unscoped.png'));
+      blocked('USAGE', 'screenshot', id, ...app, '--no-input', ...wda, '--out', path.join(dir, 'mixed.png'));
+      blocked('USAGE', 'tap', id, ...app, '--no-input', '--x', '1', '--y', '1');
+      update({ iosPID: 0, legacyPID: 0 });
+      blocked('APP_NOT_RUNNING', 'screenshot', id, ...app, '--no-input', '--out', path.join(dir, 'stopped.png'));
+      update({ iosPID: 200, legacyPID: 200 });
       const warmStart = calls().length;
       const warm = timed(() => pass('screenshot', id, ...wda, '--out', path.join(dir, id + '-wda.png')));
       assert.equal(warm.source, 'bound-wda');
