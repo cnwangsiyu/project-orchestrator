@@ -451,8 +451,27 @@ class TestTap(BoundWda):
             raise ReadbackError('invalid WDA source', 'WDA_INVALID_RESPONSE')
         return source_alerts(ET.fromstring(source), sheets=sheets)
 
-    def mismatch_evidence(self, bundle, apps, locked, launched_at_ms=None):
-        result = self.foreground_evidence(bundle, apps, locked, dict(present='UNVERIFIED'), launched_at_ms)
+    @staticmethod
+    def add_source_evidence(readback, tree):
+        roots, alerts = tree
+        readback['sourceRoots'] = [(root.get('name') or '')[:120] for root in roots[:8]]
+        if len(alerts) != 1:
+            readback['alert'] = dict(present=bool(alerts), source='wda-source', count=len(alerts))
+            return
+        _, node, _, lines, labels = alerts[0]
+        summary = alert_summary(lines, '')
+        private = blocked_kind(' '.join([*lines, *(label or '' for label in labels)])) or any(child.tag in (
+            'XCUIElementTypeTextField', 'XCUIElementTypeSecureTextField',
+            'XCUIElementTypeTextView', 'XCUIElementTypeSearchField') for child in node.iter())
+        readback['alert'] = dict(present=True, source='wda-source', kind=summary['alertKind'],
+                                 title='[MASKED]' if private else summary['alertTitle'],
+                                 text='[MASKED]' if private else summary['alertText'],
+                                 buttons=['[MASKED]'] if private else [(label or '')[:100] for label in labels[:8]])
+
+    def mismatch_evidence(self, bundle, apps, locked):
+        result = self.foreground_evidence(bundle, apps, locked, dict(present='UNVERIFIED'), None)
+        if locked is not False:
+            return result
         readback = result['foregroundReadback']
         try:
             active = self.call('/wda/activeAppInfo')
@@ -464,20 +483,7 @@ class TestTap(BoundWda):
         except wda_errors:
             pass
         try:
-            roots, alerts = self.read_source_alerts(sheets=True)
-            readback['sourceRoots'] = [(root.get('name') or '')[:120] for root in roots[:8]]
-            if len(alerts) == 1:
-                _, node, _, lines, labels = alerts[0]
-                summary = alert_summary(lines, '')
-                private = blocked_kind(' '.join([*lines, *(label or '' for label in labels)])) or any(child.tag in (
-                    'XCUIElementTypeTextField', 'XCUIElementTypeSecureTextField',
-                    'XCUIElementTypeTextView', 'XCUIElementTypeSearchField') for child in node.iter())
-                readback['alert'] = dict(present=True, source='wda-source', kind=summary['alertKind'],
-                                         title='[MASKED]' if private else summary['alertTitle'],
-                                         text='[MASKED]' if private else summary['alertText'],
-                                         buttons=['[MASKED]'] if private else [(label or '')[:100] for label in labels[:8]])
-            else:
-                readback['alert'] = dict(present=bool(alerts), source='wda-source', count=len(alerts))
+            self.add_source_evidence(readback, self.read_source_alerts(sheets=True))
         except wda_errors + (ET.ParseError,):
             pass
         return result
@@ -647,7 +653,7 @@ def run_tap(target, session, request, width, height):
 
 
 class SystemAlert(TestTap):
-    def check_foreground(self, req, *, allow_overlay, active_application, alert_clear=False):
+    def check_foreground(self, req, *, allow_overlay, active_application, alert_clear=False, source_tree=None):
         bundle, pid = req['bundle'], req['pid']
         apps = self.call('/wda/apps/list')
         locked = self.call('/wda/locked')
@@ -707,7 +713,12 @@ class SystemAlert(TestTap):
                         return evidence
             except wda_errors:
                 pass
-        raise TapRefused('FOREGROUND_MISMATCH', **self.mismatch_evidence(bundle, apps, locked, req.get('launchedAtMs')))
+        # Keep launch polling on its original foreground gate and budget. The
+        # selector is not evidence on samples where the gate could not use it.
+        # Reuse an already-read scoped alert tree, never take a second snapshot.
+        if source_tree is not None and locked is False:
+            self.add_source_evidence(readback, source_tree)
+        raise TapRefused('FOREGROUND_MISMATCH', **evidence)
 
     def sample_alert(self, req):
         active_application = self.binding('auto' if req.get('transferPermission') or req.get('borrowedPermission')
@@ -719,7 +730,7 @@ class SystemAlert(TestTap):
                 tree = self.read_source_alerts(sheets=True)
             if not tree or not tree[1]:
                 evidence = self.check_foreground(req, allow_overlay=False, active_application=active_application,
-                                                 alert_clear=True) if req.get('verifyForeground') else {}
+                                                 alert_clear=True, source_tree=tree) if req.get('verifyForeground') else {}
                 return dict(status='CLEAR', **evidence)
         if req.get('checkOnly'):
             raise TapRefused('ALERT_PRESENT', alertKind='not-inspected')
