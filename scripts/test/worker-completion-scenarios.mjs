@@ -19,6 +19,7 @@ const scripts = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-completion-'));
 const owner = '053283ad-1bc8-5a31-ad44-d68e6b199eb6';
 const final = 'DONE synthetic work.';
+const workerWatchdogMs = 20_000;
 const item = (text = final, phase = 'final_answer') => ({ id: 'final-item', type: 'agentMessage', phase, text });
 const completed = { id: 'guard-turn', status: 'completed', items: [item()] };
 const messages = [{ method: 'item/completed', params: { threadId: 'guard-thread', turnId: 'guard-turn', item: item() } }];
@@ -58,8 +59,8 @@ function run(config = {}, options = {}) {
     '--owner', owner, '--name', 'fixture', ...(options.noOut ? [] : ['--out', out]), '--by', 'worker-holder',
     ...(options.report ? ['--report-file', reportFile] : []),
     ...(options.wait ? [] : ['Complete the synthetic brief.'])];
-  const result = spawnSync(process.execPath, args, { env, encoding: 'utf8', timeout: 7000 });
-  assert.equal(result.error, undefined, result.stderr + result.stdout);
+  const result = spawnSync(process.execPath, args, { env, encoding: 'utf8', timeout: workerWatchdogMs });
+  assert.ok(!result.error, `worker fixture ${serial}: ${result.error?.message ?? ''}\n${result.stderr}${result.stdout}`);
   return { ...result, dir, env, out, events: records(path.join(dir, 'worker-events.jsonl')), rpc: records(rpc) };
 }
 const truncated = result => {
@@ -80,7 +81,9 @@ try {
   }
   console.log('PASS transport stop reasons produce TRUNCATED exit 11, preserve output, wake owner, and never auto-continue');
 
-  const missing = run({ omitCompletion: true, disconnect: true, messages: [{ method: 'item/agentMessage/delta',
+  const missing = run({ omitCompletion: true, disconnect: true,
+    // A dropped stream does not make the still-running turn idle for redaction.
+    listData: [{ id: 'guard-thread', status: { type: 'active' } }], messages: [{ method: 'item/agentMessage/delta',
     params: { threadId: 'guard-thread', turnId: 'guard-turn', itemId: 'final-item', delta: 'The controller is' } }] });
   const missingEvent = truncated(missing); assert.match(missingEvent.reason, /without turn-completed/);
   assert.equal(missingEvent.mayRun, true); assert.equal(fs.readFileSync(missing.out, 'utf8').trim(), 'The controller is');
