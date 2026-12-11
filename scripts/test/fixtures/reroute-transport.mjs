@@ -477,8 +477,12 @@ if(claim){claim.release();process.exitCode=0;}else{console.error('task dispatch 
             if(config.rollbackUnconfirmed) {
               // Unconfirmed rollback must be recorded before the original
               // completes. A fixed delay let host load change the scenario.
-              const cutover=readQueueCutover(flag('owner'),state?.choiceCutoverId);
-              if(state?.status!=='blocked'||cutover?.status!=='blocked')return;
+              if(state?.status!=='blocked')return;
+              // Settling the choice clears its active cutover link; the task
+              // diagnostic retains the exact cutover identity for readback.
+              let diagnostic;try{diagnostic=JSON.parse(fs.readFileSync(path.join(flag('task-dir'),'reroute.json')));}catch{return;}
+              const cutover=readQueueCutover(flag('owner'),diagnostic.queueCutoverId);
+              if(cutover?.status!=='blocked')return;
             } else if(config.overlap) {
               const cutover=readQueueCutover(flag('owner'),state?.choiceCutoverId);
               if(cutover?.status!=='rolled-back-following')return;
