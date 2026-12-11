@@ -7,17 +7,22 @@ import net from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { dora, need, safeMessage, detail, findOccupied, matchGeneration } from './dora-common.mjs';
+import { dora, DoraError, need, safeMessage, detail, findOccupied, matchGeneration } from './dora-common.mjs';
 import { beginIosQuarantine, requireNoIosQuarantine, openIosQuarantine } from './dora-ios-quarantine.mjs';
 import { doraDeviceLock, leaseIdentity, matchesLeaseIdentity, readDoraGrant, withLeaseOwner, writeNew } from './dora-lease-common.mjs';
 import { bundlePattern, guardDoraIosApp } from './dora-ios-app.mjs';
 import { checkBdc, idPattern, installTimeoutFor, maxInstallTimeout, runDoraIosLease, safeOutput, serialPattern, versionPattern, viewportTimeout } from './dora-ios.mjs';
-import { pinnedIpaUrl, readPinnedIpaReceipt } from './dora-ios-url.mjs';
+import { cancelEdgeIos, doraAutoRenew, edgeTerminal, officialDora, readEdgeIos, submitEdgeIos } from './dora-official.mjs';
+import { pinnedIpaUrl, preparePinnedIpa, readPinnedIpaReceipt } from './dora-ios-url.mjs';
+import { snapshot } from './dora-journal.mjs';
 
-export const leaseUsage = `res device dora-lease dora-ios --minutes 1..240 --by HOLDER --project PROJECT --task TASK --ready /task/ready.json --receipt /task/release.json [--serial SERIAL] [--model MODEL] [--os VERSION]
+export const leaseUsage = `res device dora-lease dora-ios --minutes 1..240 [--auto-renew-max-minutes N] --by HOLDER --project PROJECT --task TASK --ready /task/ready.json --receipt /task/release.json [--serial SERIAL] [--model MODEL] [--os VERSION]
 res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK [options]
   install --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 [--approved-card LEGACY] [--diagnostic-log /task/BDC.log] [--url INTERNAL_IPA_URL --url-receipt /task/verified.json]
+  install --transport edge --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 --url-file /task/ipa-url --url-receipt /task/verified.json
+  dora-verify-url (without a session) --artifact /task/App.ipa --sha256 SHA256 --url-file /task/ipa-url --url-receipt /task/verified.json
   launch | terminate | get-current-app --bundle BUNDLE
+  cert-info
   terminate --bundle BUNDLE --diagnostic true
   launch | alert --bundle BUNDLE --alert-proof /task/prompt.json
   alert --bundle BUNDLE --alert-proof /task/prompt.json --dismiss-apple-verification true
@@ -37,7 +42,7 @@ const unsupported = {
 };
 const actionOptions = {
   install: ['bundle', 'artifact', 'sha256'],
-  launch: ['bundle'], terminate: ['bundle'], 'get-current-app': ['bundle'],
+  launch: ['bundle'], terminate: ['bundle'], 'get-current-app': ['bundle'], 'cert-info': [],
   'open-url': ['bundle', 'url'],
   logs: ['bundle', 'out'],
   tap: ['bundle'], text: ['bundle', 'value'], swipe: ['bundle', 'from-x', 'from-y', 'to-x', 'to-y'], alert: ['bundle'],
@@ -47,7 +52,9 @@ const requiredOptions = {
   ...actionOptions,
   'dora-lease': [],
   'dora-cleanup': ['prior'],
+  'dora-verify-url': ['artifact', 'sha256', 'url-file', 'url-receipt'],
 };
+const controllerVerbs = ['dora-lease', 'dora-cleanup', 'dora-verify-url'];
 const duration = value => {
   need(/^(?:[1-9]\d?|1\d\d|2[0-3]\d|240)$/.test(value ?? ''), 'Dora iOS lease duration must be 1..240 minutes');
   return Number(value) * 60;
@@ -58,8 +65,8 @@ const validSession = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f
 const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}`);
 
 function parse(verb, args, client = true) {
-  const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !['dora-lease', 'dora-cleanup'].includes(verb) ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'install' ? ['diagnostic-log', 'url', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only', 'dismiss-apple-verification'] : verb === 'launch' ? ['alert-proof'] : verb === 'open-url' ? ['fallback-url', 'alert-proof', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : [])];
+  const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !controllerVerbs.includes(verb) ? ['session'] : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'auto-renew-max-minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'dora-verify-url' ? ['task-dir'] : verb === 'install' ? ['diagnostic-log', 'transport', 'url', 'url-file', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only', 'dismiss-apple-verification'] : verb === 'launch' ? ['alert-proof'] : verb === 'open-url' ? ['fallback-url', 'alert-proof', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
@@ -74,7 +81,8 @@ function parse(verb, args, client = true) {
   if (verb === 'install') need(validSha(opts.sha256)
     && path.isAbsolute(opts.artifact), leaseUsage);
   if (verb === 'install') {
-    need(Boolean(opts.url) === Boolean(opts['url-receipt']), 'Dora URL install requires a pre-verified URL receipt');
+    need(opts.transport === 'edge' || Boolean(opts.url) === Boolean(opts['url-receipt']),
+      'Dora URL install requires a pre-verified URL receipt');
     if (opts.url) pinnedIpaUrl(opts.url);
   }
   if (opts.serial) need(serialPattern.test(opts.serial), 'invalid Dora serial');
@@ -111,21 +119,28 @@ const definiteRejection = ({ outcome, evidence }) => ['RESIGN_FAILED', 'INSTALL_
   && Number.isInteger(evidence?.exitCode) && !evidence.inconsistent && !evidence.categories?.includes('timeout')
   && evidence.categories?.some(item => ['resign-failed', 'install-failed'].includes(item));
 
-export function leaseActions(io, { root, serial, context, taskDir, stop, assertRunning, now = Date.now,
-  authorize = approveInstall, guard = guardDoraIosApp } = {}) {
+export function leaseActions(io, { root, serial, context, stop, assertRunning, now = Date.now, taskDir,
+  authorize = approveInstall, guard = guardDoraIosApp, submitEdge = submitEdgeIos, readEdge = readEdgeIos,
+  cancelEdge = cancelEdgeIos, official = officialDora, pause = delay } = {}) {
   const { bdc, phone, gate, budget, renew, deadline, receipt, setCleanup } = io;
-  const installed = new Map();
+  const installed = new Map(), freshInstalls = new Set();
+  let tapApp;
   const guardApp = app => guard(root, serial, { ...app, project: context.project });
   const reserve = () => 25_000 + installed.size * 110_000;
   const timeFor = (duration, extra = 0) => need(now() + reserve() + duration + extra < deadline(),
     'not enough verified lease time for the action and cleanup');
   const observe = (action, cleanup = false, cap = 20_000) => phone(action, cleanup, cap);
-  const own = async bundle => {
+  const ownedApp = async bundle => {
     const app = installed.get(bundle);
     need(app?.verified && !rejected(app), 'bundle has no verified install from this lease');
     await authorize(root, context.project, { bundle, sha256: app.inputSha256, 'approved-card': app.card });
     await guardApp(app);
+    return app;
+  };
+  const own = async bundle => {
+    const app = await ownedApp(bundle);
     await observe(timeout => bdc.app(app, timeout));
+    tapApp = bundle;
     return app;
   };
   const foreground = (bundle, record) => observe(timeout => bdc.foreground(bundle, timeout, record));
@@ -174,8 +189,18 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
     for (const app of Array.from(installed.values()).reverse()) {
       app.cleanup = unknown;
       try {
+        if (app.edge) {
+          let status = await readEdge(serial, app.edge);
+          if (!edgeTerminal(status) && io.providerGeneration === app.edge.providerGeneration) {
+            await gate(true); stop.check();
+            try { await cancelEdge(app.edge.taskId); } catch { /* Read back; never resend. */ }
+            status = await readEdge(serial, app.edge);
+          }
+          app.edgeStatus = status;
+          if (!edgeTerminal(status)) continue;
+        }
         if (!await observe(timeout => bdc.contains(app.bundle, timeout), true)) {
-          if (definiteRejection(app) || app.recovering) app.cleanup = 'absence verified';
+          if (definiteRejection(app) || app.recovering || app.edge && app.edgeStatus !== 'succeeded') app.cleanup = 'absence verified';
           continue;
         }
         if (!app.baselineAbsent) continue;
@@ -197,8 +222,20 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
     if (installed.size) receipt.cleanup.apps = [...installed.values()].some(app => app.cleanup === unknown) ? unknown : 'verified';
   });
   const actions = {
+    async 'cert-info'() {
+      timeFor(45_000);
+      await gate();
+      const result = await official(['cert-info', '--serial', serial], 13_000);
+      await gate();
+      need(typeof result.cert_name === 'string' && result.cert_name.length > 0 && result.cert_name.length <= 240
+        && !/[\x00-\x1f]/.test(result.cert_name), 'Dora iOS certificate metadata is unverified');
+      return { certificateName: result.cert_name,
+        increasedMemory: typeof result.increased_memory_support === 'boolean' ? result.increased_memory_support : null };
+    },
     async reboot() {
       need(io.rebootSupported, 'pinned Dora iOS transport has no reboot capability');
+      freshInstalls.clear();
+      tapApp = undefined;
       timeFor(210_000);
       const before = await observe(timeout => bdc.bootTime(timeout));
       await gate(); await bdc.devices(budget()); await gate(); stop.check();
@@ -228,23 +265,36 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       return { ...result, ready: true };
     },
     async install(opts) {
-      const { bundle, artifact, sha256, 'approved-card': card, 'diagnostic-log': debugLog, url, 'url-receipt': urlReceipt } = opts;
+      const { bundle, artifact, sha256, 'approved-card': card, 'diagnostic-log': debugLog, transport, url: directUrl, 'url-file': urlFile, 'url-receipt': urlReceipt } = opts;
       need(!installed.has(bundle), 'each bundle can be installed only once per lease');
+      const edge = transport === 'edge';
+      need(edge ? !!urlFile && !!urlReceipt && !directUrl && !debugLog : transport === undefined && !urlFile,
+        'Dora iOS Edge requires --transport edge, --url-file and --url-receipt (not --url or --diagnostic-log)');
       if (debugLog) taskOutput(root, context, debugLog, '.log', taskDir);
-      need(Boolean(url) === Boolean(urlReceipt), 'Dora URL install requires a pre-verified URL receipt');
-      let urlVerification;
+      need(edge || Boolean(directUrl) === Boolean(urlReceipt), 'Dora URL install requires a pre-verified URL receipt');
+      let url = directUrl, urlVerification;
+      if (edge) {
+        need(taskDir && typeof io.providerGeneration === 'string' && io.providerGeneration.length > 0
+          && [urlFile, urlReceipt, artifact].every(file => path.dirname(file) === taskDir && path.normalize(file) === file),
+          'Dora Edge URL, proof and pinned IPA must be in the active task directory');
+        url = pinnedIpaUrl(snapshot(urlFile).text.trim());
+      }
       if (url) {
-        taskMember(root, context, artifact, '.ipa', taskDir);
-        taskMember(root, context, urlReceipt, '.json', taskDir);
+        if (!edge) {
+          taskMember(root, context, artifact, '.ipa', taskDir);
+          taskMember(root, context, urlReceipt, '.json', taskDir);
+        }
         urlVerification = readPinnedIpaReceipt(urlReceipt, { url, artifact, sha256 }, now());
       }
-      const installTimeout = debugLog ? maxInstallTimeout : installTimeoutFor(urlVerification?.bytes
+      const installBudget = edge ? 220_000 : debugLog ? maxInstallTimeout : installTimeoutFor(urlVerification?.bytes
         ?? fs.statSync(artifact, { throwIfNoEntry: false })?.size);
-      timeFor(installTimeout + 90_000, 180_000);
+      timeFor(installBudget + 90_000, 180_000);
       await authorize(root, context.project, opts);
       await guardApp({ bundle });
       const { ipa, ...metadata } = await bdc.stage(artifact, sha256);
-      const record = { ...metadata, card, inputSha256: sha256, transport: url ? 'dora-url-resign' : 'dora-resign', baselineAbsent: true, outcome: unknown };
+      const record = { ...metadata, card, inputSha256: sha256,
+        transport: edge ? 'dora-edge-resign' : url ? 'dora-url-resign' : 'dora-resign',
+        baselineAbsent: true, outcome: unknown, ...(edge && { edge: { providerGeneration: io.providerGeneration } }) };
       try {
         need(metadata.bundle === bundle, 'the IPA bundle does not match the requested bundle');
         need(!await observe(timeout => bdc.contains(bundle, timeout)), 'app was already installed before this lease');
@@ -252,7 +302,7 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
           await authorize(root, context.project, opts);
           await guardApp(record);
           await gate();
-          timeFor(installTimeout, 180_000);
+          timeFor(installBudget, 180_000);
           if (url) {
             const latest = readPinnedIpaReceipt(urlReceipt, { url, artifact, sha256 }, now());
             need(JSON.stringify(latest) === JSON.stringify(urlVerification), 'IPA verification receipt changed after staging');
@@ -262,8 +312,22 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
           stop.mark();
           installed.set(bundle, record); receipt.installs.push(record);
           try {
-            const result = await bdc.installStaged(ipa, installTimeout, debugLog, url);
-            record.outcome = result.outcome; record.evidence = result.evidence;
+            if (edge) {
+              const end = now() + installBudget;
+              record.edge = { ...record.edge, taskId: await submitEdge(serial, url) };
+              stop.recordEdgeTask(bundle, record.edge);
+              do {
+                await gate();
+                record.edgeStatus = await readEdge(serial, record.edge);
+                if (edgeTerminal(record.edgeStatus)) break;
+                await pause(2000);
+              } while (now() + 24_000 < end);
+              need(record.edgeStatus === 'succeeded', 'Dora Edge install did not reach succeeded; do not resend');
+              record.outcome = 'CONFIRMED';
+            } else {
+              const result = await bdc.installStaged(ipa, installBudget, debugLog, url);
+              record.outcome = result.outcome; record.evidence = result.evidence;
+            }
           } catch (error) {
             record.evidence = error.code === 'TIMEOUT' && error.evidence
               ? error.evidence : { categories: [error.code === 'TIMEOUT' ? 'timeout' : 'transport-error'] };
@@ -275,6 +339,8 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       record.reported = await observe(timeout => bdc.app(record, timeout));
       need(!rejected(record), 'BDC reported a failed install; later actions cancelled');
       record.verified = true;
+      freshInstalls.add(bundle);
+      tapApp = bundle;
       return { install: record };
     },
     async launch({ bundle, 'alert-proof': proof }) {
@@ -284,6 +350,8 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       terminationAttempts.delete(bundle);
       verifiedScreens.delete(bundle);
       if (proof) alertPaths(proof);
+      freshInstalls.delete(bundle);
+      tapApp = undefined;
       await observe(async () => { await guardApp(app); await gate(); await bdc.launch(bundle, budget(35_000)); });
       if (proof) {
         const before = await observe(timeout => bdc.alert(bundle, timeout));
@@ -311,6 +379,7 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       if (fallback) need(parsed.search && fallback === url.split('?')[0],
         'Dora fallback must be the same custom URL route without its query');
       let cold;
+      tapApp = undefined;
       const diagnosticCold = coldStart === 'diagnostic';
       const dispatch = target => observe(async timeout => {
         if (!coldStart) need(await bdc.foreground(bundle, timeout), 'the owned app is not in the foreground before URL dispatch');
@@ -320,11 +389,12 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
         if (coldStart) {
           const attempt = terminationAttempts.get(bundle);
           const stoppedAt = diagnosticCold ? attempt?.at : terminatedApps.get(bundle);
+          const freshInstall = freshInstalls.delete(bundle) && !diagnosticCold;
           terminatedApps.delete(bundle);
           terminationAttempts.delete(bundle);
-          need(stoppedAt !== undefined && now() - stoppedAt >= 0 && now() - stoppedAt <= 120_000,
+          need(freshInstall || stoppedAt !== undefined && now() - stoppedAt >= 0 && now() - stoppedAt <= 120_000,
             diagnosticCold ? 'diagnostic URL dispatch requires a recent owned termination attempt from this lease'
-              : 'cold URL dispatch requires a recent verified termination from this lease');
+              : 'cold URL dispatch requires a fresh install or recent verified termination from this lease');
           let processAbsent;
           if (diagnosticCold) {
             try {
@@ -336,11 +406,13 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
             processAbsent = true;
           }
           await gate();
-          cold = diagnosticCold ? { bundle, terminationAttemptAt: new Date(stoppedAt).toISOString(),
+          cold = freshInstall ? { bundle, freshInstall: true, processAbsent }
+            : diagnosticCold ? { bundle, terminationAttemptAt: new Date(stoppedAt).toISOString(),
             terminationReadback: attempt.running, processAbsent }
             : { bundle, terminatedAt: new Date(stoppedAt).toISOString(), processAbsent };
           (receipt.coldUrlDispatches ??= []).push(cold);
         } else {
+          freshInstalls.delete(bundle);
           terminatedApps.delete(bundle);
           terminationAttempts.delete(bundle);
         }
@@ -391,6 +463,8 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
       timeFor(100_000);
       const app = await own(bundle);
       need(diagnostic === undefined || diagnostic === 'true', 'invalid terminate diagnostic option');
+      freshInstalls.delete(bundle);
+      tapApp = undefined;
       terminatedApps.delete(bundle);
       terminationAttempts.delete(bundle);
       verifiedScreens.delete(bundle);
@@ -480,50 +554,57 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
     },
     async tap(opts) {
       const { bundle, 'alert-proof': proof, diagnostic } = opts;
-      const app = await own(bundle);
       need(diagnostic === undefined || diagnostic === 'true' && proof, 'tap diagnostics require alert proof');
+      if (proof) alertPaths(proof);
       timeFor(150_000);
-      if (proof) {
-        alertPaths(proof);
-        const before = await observe(timeout => bdc.alert(bundle, timeout));
-        if (before.text) return { bundle, tapped: false, prompt: await captureAlert(bundle, proof, before, 0) };
-        need(!before.probe, 'Dora iOS could not verify the pre-tap alert state');
-      } else await iosAlerts(bdc, bundle, app.name, observe);
-      need(await foreground(bundle), 'test app is not in the foreground');
+      const timing = { stagesMs: {} };
+      (receipt.tapEvidence ??= []).push(timing);
+      const step = async (name, action) => {
+        const started = performance.now();
+        try { return await action(); } finally { timing.stagesMs[name] = Math.round(performance.now() - started); }
+      };
+      const app = await step('ownedApp', () => tapApp === bundle ? installed.get(bundle) : ownedApp(bundle));
+      need(app?.verified, 'bundle has no verified install from this lease');
+      const tapLease = io.tapLease ?? gate;
+      const recover = async (error, point) => {
+        tapApp = undefined;
+        timing.tapDiagnostic = safeMessage(error);
+        const before = await step('alertRecovery', () => observe(timeout => bdc.alert(bundle, timeout)));
+        const result = { bundle, tapped: false, ...(point && { point, dispatch: unknown }), diagnostic: timing.tapDiagnostic };
+        if (before.text && proof) return { ...result, prompt: await captureAlert(bundle, proof, before, 0) };
+        if (before.text) return { ...result, alerts: await iosAlerts(bdc, bundle, app.name, observe) };
+        if (diagnostic) return result;
+        throw error;
+      };
+      const exactForeground = async name => {
+        try { return await step(name, () => bdc.foreground(bundle, budget(12_000))); }
+        catch (error) { timing.foregroundError = safeMessage(error); return false; }
+      };
       const prior = verifiedScreens.get(bundle);
       verifiedScreens.delete(bundle);
       const cached = prior && now() - prior.at >= 0 && now() - prior.at <= 120_000 ? prior : undefined;
-      const timing = {};
-      (receipt.tapEvidence ??= []).push(timing);
+      await step('leaseBefore', tapLease);
+      const fencedAt = performance.now();
+      if (tapApp !== bundle) {
+        await step('appIdentity', () => bdc.app(app, budget(20_000)));
+        tapApp = bundle;
+      }
       let point;
-      try { point = await observe(timeout => bdc.point(bundle, opts, timeout, cached, e => Object.assign(timing, e))); }
+      try { point = await step('geometry', () => bdc.point(bundle, opts, budget(20_000), cached,
+        e => Object.assign(timing, e), true)); }
       catch (error) {
-        if (!diagnostic || error.code !== 'TIMEOUT' && error.message !== 'BDC did not verify one full-screen portrait application viewport'
-          || !await foreground(bundle)) throw error;
+        if (!diagnostic || error.code !== 'TIMEOUT' && error.message !== 'BDC did not verify one full-screen portrait application viewport') throw error;
         return { bundle, tapped: false, diagnostic: 'target geometry unverified; no tap sent' };
       }
       if (timing.viewportSource === 'verified-screenshot') timing.screenshotSha256 = cached.sha256;
-      need(await foreground(bundle), 'test app left the foreground before tap');
-      await observe(async timeout => {
-        const started = performance.now();
-        try { await bdc.tap(bundle, point, timeout); }
-        catch (error) {
-          if (!diagnostic) throw error;
-          timing.tapDiagnostic = safeMessage(error);
-        }
-        finally { timing.bdcTapMs = Math.round(performance.now() - started); }
-      });
-      if (proof) {
-        const after = await observe(timeout => bdc.alert(bundle, timeout));
-        if (after.text) return { bundle, tapped: !timing.tapDiagnostic, point,
-          ...(timing.tapDiagnostic && { diagnostic: timing.tapDiagnostic }), prompt: await captureAlert(bundle, proof, after, 0) };
-        need(!after.probe, 'Dora iOS could not verify the post-tap alert state');
-        need(await foreground(bundle), 'test app left the foreground after tap');
-        return { bundle, tapped: !timing.tapDiagnostic, point, ...(timing.tapDiagnostic && { diagnostic: timing.tapDiagnostic }) };
-      }
-      const alerts = await iosAlerts(bdc, bundle, app.name, observe);
-      need(await foreground(bundle), 'test app left the foreground after tap');
-      return { bundle, tapped: true, alerts };
+      if (performance.now() - fencedAt >= 2000) await step('leaseRefresh', tapLease);
+      if (!await exactForeground('foregroundDispatch')) return recover(new DoraError('test app is not in the foreground'));
+      assertRunning();
+      try { await step('bdcTap', () => bdc.tap(bundle, point, budget(20_000))); }
+      catch (error) { return recover(error, point); }
+      finally { timing.bdcTapMs = timing.stagesMs.bdcTap; }
+      assertRunning();
+      return { bundle, tapped: true, point, foregroundBefore: true, ...(proof ? {} : { alerts: [] }) };
     },
     async text({ bundle, value }) {
       const app = await own(bundle);
@@ -566,8 +647,8 @@ export function leaseActions(io, { root, serial, context, taskDir, stop, assertR
 const reply = (socket, result) => { if (!socket.destroyed) socket.end(json(result)); };
 const failure = error => ({ status: 'FAILED', failure: safeMessage(error) });
 
-async function serve(io, { root, serial, context, taskDir, stop, assertRunning, readyFile, receiptFile, emit = () => {} }) {
-  const { actions, reserve } = leaseActions(io, { root, serial, context, taskDir, stop, assertRunning });
+async function serve(io, { root, serial, context, stop, assertRunning, taskDir, readyFile, receiptFile, autoRenew, emit = () => {} }) {
+  const { actions, reserve } = leaseActions(io, { root, serial, context, stop, assertRunning, taskDir });
   const session = randomUUID(), dir = socketDir(session), endpoint = path.join(dir, 's');
   fs.mkdirSync(dir, { mode: 0o700 });
   const clients = new Set();
@@ -601,7 +682,9 @@ async function serve(io, { root, serial, context, taskDir, stop, assertRunning, 
       try {
         assertRunning();
         if (action === 'release') { releaseClient = socket; finish(true); return; }
-        const result = await actions[action](opts);
+        const result = action === 'renew' && autoRenew
+          ? { deadline: new Date(await io.renew(duration(opts.minutes), autoRenew.deadline)).toISOString() }
+          : await actions[action](opts);
         io.receipt.lastAction = action;
         reply(socket, { status: 'PASS', action, ...result });
       } catch (error) {
@@ -620,12 +703,21 @@ async function serve(io, { root, serial, context, taskDir, stop, assertRunning, 
       model: io.receipt.model, os: io.receipt.os, receipt: receiptFile, ...context };
     writeNew(readyFile, json(ready));
     emit(ready);
-    timer = setInterval(() => {
+    timer = setInterval(async () => {
       if (busy || stopping) return;
+      try { assertRunning(); }
+      catch { io.receipt.endReason = 'lease owner exited or interrupted'; finish(false); return; }
+      if (Date.now() + reserve() >= io.deadline()) {
+        io.receipt.endReason = 'automatic cleanup before expiry'; finish(true); return;
+      }
+      const seconds = autoRenew && doraAutoRenew(autoRenew.deadline, autoRenew.seconds, io.deadline(), reserve());
+      if (!seconds) return;
+      busy = true;
       try {
-        assertRunning();
-        if (Date.now() + reserve() >= io.deadline()) { io.receipt.endReason = 'automatic cleanup before expiry'; finish(true); }
-      } catch { io.receipt.endReason = 'lease owner exited or interrupted'; finish(false); }
+        const deadline = new Date(await io.renew(seconds, autoRenew.deadline)).toISOString();
+        (io.receipt.renewals ??= []).push({ deadline, automatic: true });
+      } catch (error) { io.receipt.failure = safeMessage(error); finish(false); }
+      finally { busy = false; }
     }, 500);
     const clean = await done;
     return { clean, releaseClient };
@@ -656,7 +748,16 @@ async function selectPhone(profile, opts, root, call) {
 export async function doraLeaseCli(verb, args, { profile, root, lock, call = dora, checkClient = checkBdc, runLease = runDoraIosLease, operate: oneShot, emit = () => {} }) {
   if (Object.hasOwn(unsupported, verb)) return { status: 'UNSUPPORTED', reason: unsupported[verb] };
   const opts = parse(verb, args);
-  if (!['dora-lease', 'dora-cleanup'].includes(verb)) {
+  if (verb === 'dora-verify-url') {
+    const dir = taskDirectory(root, opts, { supplied: opts['task-dir'] ?? process.env.CODEX_WORKER_TASK_DIR });
+    const { artifact, sha256, 'url-file': urlFile, 'url-receipt': proof } = opts;
+    need([urlFile, artifact, proof].every(file => path.dirname(file) === dir && path.normalize(file) === file),
+      'Dora Edge URL, IPA and proof must be in the active task directory');
+    const url = pinnedIpaUrl(snapshot(urlFile).text.trim());
+    const { bytes, elapsedMs } = await preparePinnedIpa(url, artifact, proof, sha256);
+    return { status: 'PASS', sha256, bytes, elapsedMs, proof };
+  }
+  if (!controllerVerbs.includes(verb)) {
     const dir = socketDir(opts.session), endpoint = path.join(dir, 's');
     const parent = fs.lstatSync(dir, { throwIfNoEntry: false }), entry = parent && fs.lstatSync(endpoint, { throwIfNoEntry: false });
     need(parent?.isDirectory() && parent.uid === process.getuid() && !(parent.mode & 0o077)
@@ -687,6 +788,10 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
   taskOutput(root, context, readyFile, '.json', dir); taskOutput(root, context, receiptFile, '.json', dir);
   const seconds = verb === 'dora-cleanup' ? Math.min(1800, profile.maxLeaseSec) : duration(opts.minutes ?? '30');
   need(Number.isInteger(profile.maxLeaseSec) && seconds <= profile.maxLeaseSec, 'Dora iOS duration exceeds the profile limit');
+  const totalSeconds = opts['auto-renew-max-minutes'] ? duration(opts['auto-renew-max-minutes']) : null;
+  need(totalSeconds === null || !oneShot && seconds >= 600 && totalSeconds > seconds && totalSeconds <= profile.maxLeaseSec,
+    'Dora auto-renew requires a controller lease of at least 10 minutes and a larger total cap within the profile limit');
+  const autoRenew = totalSeconds === null ? null : { seconds, deadline: Date.now() + totalSeconds * 1000 };
   let releaseClient;
   return withLeaseOwner('Dora iOS lease owner exited or interrupted', async running => {
     checkClient(profile);
@@ -723,7 +828,7 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
           await oneShot((action, options) => actions[action](options), { device: 'dora-ios', ...context });
           return true;
         }
-        const result = await serve(io, { root, serial: target.serial, context, taskDir: dir, stop, assertRunning, readyFile, receiptFile, emit });
+        const result = await serve(io, { root, serial: target.serial, context, stop, assertRunning, taskDir: dir, readyFile, receiptFile, autoRenew, emit });
         releaseClient = result.releaseClient;
         return result.clean;
       };
@@ -741,5 +846,5 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
   });
 }
 
-export const routesDoraIos = (verb, id) => id === 'dora-ios' && (verb === 'dora-lease'
-  || verb === 'dora-cleanup' || Object.hasOwn(actionOptions, verb) || Object.hasOwn(unsupported, verb));
+export const routesDoraIos = (verb, id) => id === 'dora-ios' && (controllerVerbs.includes(verb)
+  || Object.hasOwn(actionOptions, verb) || Object.hasOwn(unsupported, verb));

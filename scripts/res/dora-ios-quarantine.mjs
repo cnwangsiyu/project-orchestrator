@@ -6,6 +6,7 @@ import { need } from './dora-common.mjs';
 import { writeNew } from './dora-lease-common.mjs';
 import { snapshot, assertSame, clearJournalMarker, replaceJournal } from './dora-journal.mjs';
 import { bundlePattern } from './dora-ios-app.mjs';
+import { validEdgeTaskId } from './dora-official.mjs';
 
 const markerPath = (root, generation) => path.join(root, 'locks', `.device-kit-dora-ios-${generation}-quarantine.json`);
 export function iosQuarantines(root) {
@@ -40,6 +41,13 @@ export function beginIosQuarantine(root, target, receipt, context) {
     check, mark: check,
     recordLease(lease) { Object.assign(state, lease); save(); },
     recordInstall(app) { need(state.installs.length < 64, 'Dora iOS install inventory limit reached'); state.installs.push({ ...app }); save(); },
+    recordEdgeTask(bundle, edge) {
+      const app = state.installs.find(row => row.bundle === bundle);
+      need(app?.edge && app.edge.providerGeneration === edge.providerGeneration && !app.edge.taskId,
+        'Dora Edge task journal does not match the pending install');
+      app.edge = { ...edge };
+      save();
+    },
     finish(uncertain) { check(); if (!uncertain) clearJournalMarker(marker, initial); },
   };
 }
@@ -56,7 +64,10 @@ export function openIosQuarantine(root, context, prior) {
     && state.receipt === prior && Array.isArray(state.installs) && state.installs.length <= 64
     && new Set(state.installs.map(app => app.bundle)).size === state.installs.length
     && state.installs.every(app => bundlePattern.test(app.bundle ?? '') && app.baselineAbsent === true
-      && /^[a-f0-9]{64}$/.test(app.inputSha256 ?? '') && ['name', 'version', 'build'].every(field => typeof app[field] === 'string' && app[field].length > 0)),
+      && /^[a-f0-9]{64}$/.test(app.inputSha256 ?? '') && ['name', 'version', 'build'].every(field => typeof app[field] === 'string' && app[field].length > 0)
+      && (app.transport === 'dora-edge-resign' ? typeof state.providerGeneration === 'string' && state.providerGeneration
+        && app.edge?.providerGeneration === state.providerGeneration
+        && (app.edge.taskId === undefined || validEdgeTaskId(app.edge.taskId)) : app.edge === undefined)),
     'Dora iOS install inventory is unverified');
   const check = () => { assertSame(file, initial); assertSame(journal, saved); };
   return { state, check, mark: check, finish(uncertain) { check(); if (!uncertain) clearJournalMarker(file, initial); } };
