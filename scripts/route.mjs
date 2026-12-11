@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseTaskSpec, createTaskSpec, routePure, renderPlan, createSnapshot } from './lib/pipeline/index.mjs';
 import { WORKER_NOTES } from './lib/fixed-worker-notes.mjs';
+import { taskWorkerState } from './lib/worker-start-guard.mjs';
 import { CURSOR_CATEGORIES, needsGitWrite, CURSOR_GIT_WRITE_UNAVAILABLE } from './lib/cursor-lane.mjs';
 import { companyDevice } from './lib/pipeline/common.mjs';
 import { reportCompanyLoginToolProblems } from './lib/company-login-monitor.mjs';
@@ -67,6 +68,8 @@ try {
       if (problem) throw contractError(problem.code, problem.text);
     }
     const owner = launcherIdentity(task.flags.owner).sessionId;
+    const workerScope = { project: task.project, name: task.flags.name, replace: !!task.flags.replace };
+    const workers = await taskWorkerState(workerScope);
     const input = {...task,owner:owner??'UNKNOWN'};
     const checked = (task, now, snapshot) => checkExclusionEvidence(task,{now,snapshot});
     const acquire = evidence => {
@@ -114,7 +117,7 @@ try {
     const view = renderPlan(plan, {...context, launchPaths, owner, digest: loadDigest()});
     if (!task.flags.dry) reportCompanyLoginToolProblems(context.loginProbeProblems, { now: context.now });
     const approvalHints = approvalMismatchHints(plan, context.snapshot, root, process.env.ORCHESTRATOR_OWNER);
-    const out = { ...view, ...(approvalHints.length ? { approvalMismatchHints: approvalHints,
+    const out = { ...view, ...(workers.prior ? { existingThread: workers.prior } : {}), ...(approvalHints.length ? { approvalMismatchHints: approvalHints,
       needsUserOK: [...view.needsUserOK, ...approvalHints.map(mismatchHintText)] } : {}) };
     if (!task.flags.dry && out.executable && task.flags.cwd && task.flags['task-dir']) {
       const seatTask = plan.primary.task;
@@ -155,6 +158,7 @@ try {
       console.log(JSON.stringify({ ...out, detachedLaunch }));
     }
     else {
+      if (workers.prior) console.log(workers.prior.suggestion);
       console.log(`${out.kind.toUpperCase()} ${out.category}${out.pick?` → ${out.pick.model} ${out.pick.effort} on ${out.pick.account??'claude'}`:''}`);
       // A --dry preview records no route decision: launching from it is an unrouted launch (Lynx T90, 2026-11-15).
       if(out.pick?.command) console.log(task.flags.dry ? `  launch (PREVIEW ONLY, not a route: run again without --dry and launch from that output): ${out.pick.command}` : `  launch: ${out.pick.command}`);

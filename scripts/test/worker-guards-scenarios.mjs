@@ -89,7 +89,7 @@ check('TRAE large context reaches start and resume and is inherited by later tur
   assert.equal(start.status, 0, start.stderr);
   for (const method of ['thread/start', 'thread/resume'])
     assert.equal(start.calls.find(call => call.method === method).params.config.model_context_window, 1000000);
-  assert.equal(start.calls.find(call => call.method === 'thread/start').params.config.model_auto_compact_token_limit, 900000);
+  assert.equal(start.calls.find(call => call.method === 'thread/start').params.config.model_auto_compact_token_limit, 240000);
   fs.writeFileSync(f.rpc, '');
   const continued = run(f, 'turn', {}, ['--model', 'GPT-6.2-Sol']);
   assert.equal(continued.status, 0, continued.stderr);
@@ -111,7 +111,7 @@ check('legacy large flag is restricted, but the model policy applies by default'
   const normal = run(fixture('trae-default-context'), 'start', {}, ['--context', 'default']);
   assert.equal(normal.status, 0, normal.stderr);
   assert.equal(normal.calls.find(call => call.method === 'thread/start').params.config.model_context_window, 800000);
-  assert.equal(normal.calls.find(call => call.method === 'thread/start').params.config.model_auto_compact_token_limit, 720000);
+  assert.equal(normal.calls.find(call => call.method === 'thread/start').params.config.model_auto_compact_token_limit, 240000);
 });
 const usage = (model, params = {}) => ({ method: 'thread/tokenUsage/updated', params: {
   threadId: 'guard-thread', turnId: 'guard-turn', context: { model }, ...params } });
@@ -463,21 +463,21 @@ try {
     } } }) + '\n';
     fs.writeFileSync(file, usage(435000, 451250) + usage(197146, 451250) + usage(undefined));
     let r = run(f, 'turn'); assert.equal(r.status, 0, r.stderr);
-    fs.appendFileSync(file, usage(428687, 451250)); // floor(95% of 451,250)
+    fs.appendFileSync(file, usage(240000, 451250)); // selected compaction cap is lower than 95% of the reported window
     r = run(f, 'turn'); assert.equal(r.status, 0, r.stderr);
-    fs.appendFileSync(file, usage(428688, 451250));
+    fs.appendFileSync(file, usage(240001, 451250));
     const before = rows(f.rpc).length;
     r = run(f, 'turn', { status: 'completed' }); assert.equal(r.status, 9);
-    assert.match(r.stderr, /428688 latest-request input tokens \(limit 428687\)/);
+    assert.match(r.stderr, /240001 latest-request input tokens \(limit 240000\)/);
     assert.ok(!r.calls.slice(before).some(call => call.method === 'turn/start'));
     assert.ok(r.calls.slice(before).some(call => call.method === 'thread/compact/start'));
     f.env.CODEX_WORKER_MAX_INPUT_TOKENS = '10';
-    r = run(f, 'turn', {}, ['--max-input-tokens', '428688']); assert.equal(r.status, 0, r.stderr);
+    r = run(f, 'turn', {}, ['--max-input-tokens', '240001']); assert.equal(r.status, 0, r.stderr);
     fs.appendFileSync(file, usage(11));
     r = run(f, 'turn'); assert.equal(r.status, 9);
     delete f.env.CODEX_WORKER_MAX_INPUT_TOKENS;
-    fs.writeFileSync(file, usage(720001));
-    r = run(f, 'turn'); assert.equal(r.status, 9); assert.match(r.stderr, /limit 720000/);
+    fs.writeFileSync(file, usage(240001));
+    r = run(f, 'turn'); assert.equal(r.status, 9); assert.match(r.stderr, /limit 240000/);
     const active = rows(f.rpc).length;
     r = run(f, 'turn', { threadStatus: 'active', compact: 'completed' });
     assert.equal(r.status, 9); assert.match(r.stderr, /Do not relaunch/);
@@ -523,7 +523,7 @@ fs.writeFileSync(lock,'fixture');fs.writeFileSync(ready,'ready');setInterval(()=
       const blocked=run(f,'start',{},flags);
       delete f.env.WORKER_TASK_DISPATCH;
       assert.notEqual(blocked.status,0);
-      assert.match(blocked.stderr,/task dispatch is already claimed/);
+      assert.match(blocked.stderr,/LIVE_TASK_WORKER/);
       assert.ok(!blocked.calls.some(call=>call.method==='turn/start'),'concurrent --failure-kind infra relaunch must not dispatch');
       const unverified=run(f,'turn',{hang:'thread/read',stopReceipt},flags);
       assert.equal(unverified.status,9);

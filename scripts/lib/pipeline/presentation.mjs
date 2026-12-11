@@ -361,7 +361,7 @@ export function presentRoute(plan, view, context) {
       const browserScope = ['browser', 'ui-browser'].includes(task.category);
       const reportFile = `${taskDir}/report${suffix}.md`;
       const claudePrompt = `${claudeWorkspacePreamble(cwd, review)} ${browserScope ? `Allowed browser origins (--browser-origins): ${task.allowedOrigins.join(',')}. ` : ''}${prompt}\n\n${reportInstruction(reportFile)}${review ? `\n\n${reviewInstructions}` : ''}`;
-      const metadata = JSON.stringify({ name, model: c.modelId, effort: c.effort, project: task.project, owner, task: f.task ?? name, reportFile,
+      const metadata = JSON.stringify({ name, model: c.modelId, effort: c.effort, project: task.project, owner, task: f.task ?? name, reportFile, replace: !!f.replace,
         ...(browserScope ? { browserOrigins: task.allowedOrigins, browserKind: task.browserKind, browserHost: task.browserHost, routeArgs } : {}) });
       if (browserScope) out.routeArgs = routeArgs;
       out.command=`${audit} && cd ${shellQuote(taskDir)} && ${command([process.execPath,`${root}/scripts/launch-claude-worker.mjs`,metadata,
@@ -371,6 +371,7 @@ export function presentRoute(plan, view, context) {
     const args=['--account',an,'start','--cwd',cwd,'--model',launchModel,'--effort',c.effort,'--sandbox',launchSandbox,'--name',name,
       ...(primary?['--route-args',JSON.stringify(routeArgs),'--auto-reroute-depth',String(task.autoRerouteDepth)]:[]),'--log',paths.log,'--out',paths.out,
       '--report-file',launchSandbox==='read-only' && !task.needsRes && !task.flags['task-dir'] ? paths.out : `${taskDir}/report${suffix}.md`];
+    if (f.replace) args.push('--replace');
     if (explicitLarge) args.push('--context', 'large');
     if(owner) args.push('--owner',owner);
     if(f.task) args.push('--task',f.task);
