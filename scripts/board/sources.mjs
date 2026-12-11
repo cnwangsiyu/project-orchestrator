@@ -1,6 +1,6 @@
 import { publicKitPath } from '../lib/is-main.mjs';
 import { boardProjectsConfig as projectSettings, boardTaskId, readBoardAliases } from '../lib/board-projects.mjs';
-import { readBoardSnapshot } from '../lib/board-state.mjs';
+import { readBoardSnapshotAsync } from '../lib/board-state.mjs';
 import { accountRegistryPath, configuredPersonalAccounts } from '../lib/personal-accounts.mjs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -478,7 +478,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
         const items = workerItems.filter(item => aliases.same(item.project, project));
         const results = items.length ? { workerItems: summarize(items) } : {};
         try {
-          const snapshot = readBoardSnapshot(project, { shared, root, withArchive: true });
+          const snapshot = await readBoardSnapshotAsync(project, { shared, root, withArchive: true, signal });
           if (!items.length && !snapshot.exists) return idsForTabs.includes(project) ? { project, unavailable: true } : null;
           cardLog ??= readCardLog(data, now, signal);
           const continuation = await readContinuation(project, { shared, now, signal, cardLog, workerItems: items, snapshot });
@@ -645,7 +645,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
     if (!target.length) return {};
     signal?.throwIfAborted();
     const dir = aliases.directory(project, slug => path.join(root, slug));
-    const { board } = readBoardSnapshot(project, { shared, root });
+    const { board } = await readBoardSnapshotAsync(project, { shared, root, signal });
     const entries = new Map(board.tasks.map(r => [r.id, r]));
     const briefRoot = path.join(aliases.directory(project, slug => path.join(home, 'code/.claude-data/orchestrator', slug)), 'tasks');
     return Object.fromEntries(await Promise.all(target.map(async ({ task, taskRef }) => {

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { cardSends, foldCardLog, readCardLog } from '../board/card-log.mjs';
 import { acquireLock } from './shared-file.mjs';
-import { readBoardSnapshot } from './board-state.mjs';
+import { readBoardSnapshotAsync } from './board-state.mjs';
 import { appendLogLocked, atomicJson, iso, jsonLines, oneLine, readJson, readText, sharedDir, timeOf } from './task-storage.mjs';
 import { foldQueue, queueOpen } from './user-queue.mjs';
 import { invalidBoardBlocker, typedBlocker } from './board-blocker.mjs';
@@ -120,19 +120,19 @@ export async function readContinuation(project, { board, now = Date.now(), share
   const aliases = readBoardAliases(shared);
   project = aliases.resolve(project);
   if (aliases.isRetired(project)) return { issues: [], morning: null, workerItems: [], nudges: {} };
-  snapshot ??= readBoardSnapshot(project, { shared, file, withArchive: true });
-  const [nativeCards, queue, nudgeText, results, deferred, capacityText] = await Promise.all([
+  const [boardSnapshot, nativeCards, queue, nudgeText, results, deferred, capacityText] = await Promise.all([
+    snapshot ?? readBoardSnapshotAsync(project, { shared, file, withArchive: true, signal }),
     cardLog ?? readCardLog(data, now, signal), readOptional(path.join(shared, 'user-queue.jsonl'), signal),
     readOptional(stateFile(project, shared), signal), workerItems ?? readWorkerItems({ shared, signal }),
     readOptional(nightQueueFile(shared), signal),
     capacity ? '' : readOptional(path.join(data, 'snapshot.json'), signal),
   ]);
-  board ??= snapshot.board;
+  board ??= boardSnapshot.board;
   if (!aliases.same(board.project, project) || board.schemaVersion !== 1 || !Array.isArray(board.tasks)) throw Error('invalid continuation board');
   board = { ...board, project };
   let observedCapacity = capacity;
   if (!observedCapacity && capacityText) { try { observedCapacity = JSON.parse(capacityText); } catch { /* Unknown capacity preserves ordinary reminders. */ } }
-  const issues = continuationIssues(board, { archive: snapshot.archive, cardStates: nativeCards.cards, queueRows: jsonLines(queue), now, aliases, capacity: observedCapacity });
+  const issues = continuationIssues(board, { archive: boardSnapshot.archive, cardStates: nativeCards.cards, queueRows: jsonLines(queue), now, aliases, capacity: observedCapacity });
   return { issues, morning: morningBatch(project, jsonLines(deferred), nativeCards.cards, now, aliases), workerItems: results.filter(item => aliases.same(item.project, project)), nudges: nudgeText ? JSON.parse(nudgeText) : {} };
 }
 

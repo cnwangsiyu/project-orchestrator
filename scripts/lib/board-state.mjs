@@ -1,8 +1,9 @@
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { boardTaskId, readBoardAliases } from './board-projects.mjs';
 import { acquireLock } from './shared-file.mjs';
-import { appendLogLocked, atomicJson, iso, jsonLines, orchRoot, publicId, readJson, readText, timeOf } from './task-storage.mjs';
+import { appendLogLocked, atomicJson, iso, jsonLines, orchRoot, publicId, readText, timeOf } from './task-storage.mjs';
 import { workerKey } from './worker-events.mjs';
 
 export const BOARD_VERSION = 1;
@@ -11,8 +12,8 @@ export const boardFile = (project, { shared, root = orchRoot() } = {}) => path.j
 export const archiveFile = (project, file = boardFile(project)) => path.join(path.dirname(file), 'board-archive.jsonl');
 export const ownedTask = task => Boolean(task.orchestratorUpdatedAt || task.stateSource === 'orchestrator' || task.stateSource === 'queue' || task.links?.length);
 const emptyBoard = project => ({ schemaVersion: BOARD_VERSION, project, tasks: [], updatedAt: null });
-const readStored = (file, project, aliases) => {
-  const board = readJson(file, null);
+const parseBoard = (text, file, project, aliases) => {
+  const board = text ? JSON.parse(text) : null;
   if (board && (board.schemaVersion !== BOARD_VERSION || !aliases.same(board.project, project) || !Array.isArray(board.tasks)))
     throw Error(`unsupported or invalid board: ${file}`);
   return board;
@@ -65,11 +66,13 @@ function mergeTasks(board, legacy, archive, aliases) {
   return [...tasks.values()];
 }
 
-export function readBoardSnapshot(project, { shared, root = orchRoot(), file = boardFile(project, { shared, root }), withArchive = false } = {}) {
+// A shared read plan keeps the locked writers and abortable projections identical.
+function* boardSnapshot(project, { shared, root = orchRoot(), file = boardFile(project, { shared, root }), withArchive = false } = {}) {
   const aliases = readBoardAliases(shared);
   project = aliases.resolve(project);
   if (aliases.isRetired(project)) return { board: emptyBoard(project), archive: [], imports: [], exists: false, needsWrite: false };
-  const stored = readStored(file, project, aliases);
+  const [text] = yield [file];
+  const stored = parseBoard(text, file, project, aliases);
   let board = stored ? { ...stored, project } : emptyBoard(project);
   const imports = aliases.legacySlugs(project).filter(slug => !board.importedBoardSlugs?.includes(slug)).flatMap(slug => {
     const dir = path.join(root, slug), source = path.join(dir, 'board.json'), archive = archiveFile(project, source);
@@ -77,15 +80,20 @@ export function readBoardSnapshot(project, { shared, root = orchRoot(), file = b
       ? [{ slug, source, archive }] : [];
   });
   const split = board.tasks.filter(task => boardTaskId(project, task.id, aliases) !== task.id);
-  const archive = withArchive || imports.length || split.length ? jsonLines(readText(archiveFile(project, file))) : [];
+  const paths = imports.flatMap(entry => [entry.source, entry.archive]);
+  const includeArchive = withArchive || imports.length || split.length;
+  if (includeArchive) paths.unshift(archiveFile(project, file));
+  const texts = paths.length ? yield paths : [];
+  const archive = includeArchive ? jsonLines(texts.shift()) : [];
   const eventKey = row => JSON.stringify({ ...row, project });
   const known = new Set(imports.length ? archive.map(eventKey) : []), append = [];
   const legacy = imports.map(entry => {
-    for (const row of jsonLines(readText(entry.archive))) {
+    const sourceText = texts.shift();
+    for (const row of jsonLines(texts.shift())) {
       const key = eventKey(row);
       if (!known.has(key)) { known.add(key); append.push({ ...row, project }); }
     }
-    return readStored(entry.source, project, aliases);
+    return parseBoard(sourceText, entry.source, project, aliases);
   });
   const history = chronologically([...archive, ...append]);
   if (split.length) board = { ...board, tasks: mergeTasks({ ...board, tasks: board.tasks.filter(task => !split.includes(task)) }, { tasks: split }, history, aliases) };
@@ -95,6 +103,29 @@ export function readBoardSnapshot(project, { shared, root = orchRoot(), file = b
   board.tasks = normalized;
   if (imports.length) board.importedBoardSlugs = [...(board.importedBoardSlugs ?? []), ...imports.map(entry => entry.slug)];
   return { board, archive: history, imports, append, spelling: stored?.project, exists: Boolean(stored) || imports.length > 0, needsWrite };
+}
+
+export function readBoardSnapshot(project, options) {
+  const plan = boardSnapshot(project, options);
+  let step = plan.next();
+  while (!step.done) step = plan.next(step.value.map(readText));
+  return step.value;
+}
+
+export async function readBoardSnapshotAsync(project, { signal, ...options } = {}) {
+  const read = async file => {
+    try { return await fsp.readFile(file, { encoding: 'utf8', signal }); }
+    catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
+  };
+  signal?.throwIfAborted();
+  const plan = boardSnapshot(project, options);
+  let step = plan.next();
+  while (!step.done) {
+    const texts = await Promise.all(step.value.map(read));
+    signal?.throwIfAborted();
+    step = plan.next(texts);
+  }
+  return step.value;
 }
 
 export const readBoard = (project, file) => readBoardSnapshot(project, { file }).board;
