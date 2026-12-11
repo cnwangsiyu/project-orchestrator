@@ -6,7 +6,7 @@ export class DoraError extends Error {}
 export const need = (condition, message) => { if (!condition) throw new DoraError(message); };
 export const safeMessage = error => error instanceof DoraError ? error.message : 'Dora operation could not be verified';
 
-export function command(exe, args, label, { env, timeout = 15_000, captureStderr = false, input, timeoutEvidence, onOutput } = {}) {
+export function command(exe, args, label, { env, timeout = 15_000, captureStderr = false, input, timeoutEvidence, onOutput, signal, onExit } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(exe, args, { env, detached: true, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
     if (input !== undefined) {
@@ -36,8 +36,13 @@ export function command(exe, args, label, { env, timeout = 15_000, captureStderr
     if (captureStderr) child.stderr.on('data', collect('stderr', stderr));
     else child.stderr.resume();
     child.on('error', error => stop(`${label}: ${error.code === 'ENOENT' ? 'tool missing' : 'failed to start'}`));
+    const abort = () => stop(`${label}: cancelled`, 'ABORTED');
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
+    if (onExit) child.once('exit', onExit);
     child.on('close', code => {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
       if (failure) {
         if (failure.code === 'TIMEOUT' && timeoutEvidence) {
           try {
