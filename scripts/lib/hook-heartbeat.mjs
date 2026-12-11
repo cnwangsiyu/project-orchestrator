@@ -21,12 +21,19 @@ export async function readHookHeartbeat(sessionId, shared = rulesShared()) {
   }
 }
 
+const success = event => ['SessionStart', 'Stop'].includes(event);
+const attempt = event => event === 'Input' || event === 'identityUnknown';
+
 export function lastSuccessfulHeartbeat(heartbeat, sessionId) {
   if (heartbeat?.sessionId !== sessionId) return undefined;
-  return ['SessionStart', 'Stop'].includes(heartbeat.event) ? heartbeat.at : heartbeat.event === 'Input' ? heartbeat.lastSuccessAt : undefined;
+  return success(heartbeat.event) ? heartbeat.at : attempt(heartbeat.event) ? heartbeat.lastSuccessAt : undefined;
 }
 
-export async function writeHookHeartbeat(sessionId, event, startedAt) {
+export function lastHookAttempt(heartbeat, sessionId) {
+  if (heartbeat?.sessionId === sessionId && (attempt(heartbeat.event) || success(heartbeat.event))) return heartbeat.at;
+}
+
+export async function writeHookHeartbeat(sessionId, event, startedAt, { identityReason } = {}) {
   // Keep each filesystem write small and inside the inbox hook's remaining budget.
   const budget = Math.min(20, startedAt + hookDeadlineMs('inbox') - Date.now());
   if (budget <= 0) return;
@@ -35,11 +42,11 @@ export async function writeHookHeartbeat(sessionId, event, startedAt) {
   let expired = false, timer;
   const write = async () => {
     await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-    const prior = event === 'Input' ? await readHookHeartbeat(sessionId) : null;
+    const prior = attempt(event) ? await readHookHeartbeat(sessionId) : null;
     if (expired) return;
-    const entry = JSON.stringify({ sessionId, event, at: new Date().toISOString(),
-      ...(event === 'Input' && { identityVerified: false, lastSuccessAt: lastSuccessfulHeartbeat(prior, sessionId),
-         lastSuccessEvent: prior?.sessionId === sessionId ? prior.event === 'Input' ? prior.lastSuccessEvent : prior.event : undefined }) });
+    const entry = JSON.stringify({ sessionId, event, at: new Date().toISOString(), identityReason,
+      ...(attempt(event) && { identityVerified: false, lastSuccessAt: lastSuccessfulHeartbeat(prior, sessionId),
+        lastSuccessEvent: prior?.sessionId === sessionId ? success(prior.event) ? prior.event : prior.lastSuccessEvent : undefined }) });
     try {
       await fs.writeFile(tmp, entry, { flag: 'wx', mode: 0o600 });
       if (!expired) await fs.rename(tmp, file);
