@@ -87,6 +87,8 @@ try {
     for (const running of [true, null]) assert.equal((await taskWorkerState(scope, { ...options, probe: async () => ({ running }) })).live.length, 1);
     const state = await taskWorkerState(scope, { ...options, probe: async () => ({ running: false }) });
     assert.equal(state.live.length, 0); assert.match(state.prior.suggestion, /turn --thread prior/);
+    const main = await taskWorkerState(scope, { ...options, rows: [{ ...row, account: 'main' }], profiles: {}, probe: async () => ({ running: false }) });
+    assert.match(main.prior.suggestion, /--account main turn --thread prior/);
     assert.equal((await taskWorkerState(scope, { ...options, probe: async () => ({ running: false }), size: async () => ({ tokens: 240000, bytes: 100 }) })).prior, null);
   });
   await check('replace is accepted by route and does not change its routing constraint arguments', () => {

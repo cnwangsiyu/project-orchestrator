@@ -40,7 +40,7 @@ export async function taskWorkerState(scope, { rows = readEvents(), probe = runn
   // A prior thread is a suggestion only; turn itself still verifies idle state.
   let prior = null;
   for (const row of idle.sort((a, b) => (b.t ?? 0) - (a.t ?? 0))) {
-    const profile = profiles[row.account] ?? (row.account === 'main' ? MAIN_PROFILE : null);
+    const profile = profiles[row.account] ?? (row.account === 'main' ? { ...MAIN_PROFILE, kind: 'chatgpt' } : null);
     if (!row.thread || !profile || !['trae', 'ttadk', 'chatgpt'].includes(profile.kind)) continue;
     const status = await probe(row, { claudeWorkers, terminalThreadWins: true });
     if (status.running !== false) continue;
