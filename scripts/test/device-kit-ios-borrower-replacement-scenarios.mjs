@@ -146,3 +146,123 @@ withDeviceFixture(({ res, dir, env, context, project, task, lease, register, upd
   assert.ok(!calls().some(call => call.args.includes('uninstall') || call.args.some(arg => /\b(?:pm clear|apps pull)\b/.test(arg))));
   console.log('PASS iOS borrower replacement evidence, preserved owner/expiry and in-place install');
 });
+
+
+withDeviceFixture(({ dir, env, project, task, lease, register, update, calls, pass, blocked, command,
+  packageDir, plist, sha256, addCard, registryPath }) => {
+  const bundle = 'com.ss.iphone.ugc.TrillInhouse1', owner = 'video-agent';
+  env.FIXTURE_BUNDLE = bundle;
+  env.FIXTURE_NAME = 'TikTok';
+  lease('iphone11');
+  register('iphone11');
+  const content = plist.replace('com.example.device.fixture', bundle).replace('Device Fixture', 'TikTok')
+    .replace('</dict>', '<key>CFBundleExecutable</key><string>Fixture</string></dict>');
+  const executable = 'fixture test executable';
+  fs.writeFileSync(path.join(packageDir, 'Info.plist'), content);
+  fs.writeFileSync(path.join(packageDir, 'Fixture'), executable);
+  const pin = sha256(JSON.stringify([['Fixture', 'file', sha256(executable)], ['Info.plist', 'file', sha256(content)]]));
+  const card = 'C-own-reproof';
+  addCard(card, { devices: ['iphone11'], deviceTestPackage: bundle, testArtifactSha256: pin });
+  const flags = ['--bundle', bundle, '--approved-card', card, '--artifact', packageDir, '--sha256', pin];
+  const original = pass('install', 'iphone11', ...flags);
+  const row = () => JSON.parse(fs.readFileSync(registryPath)).devices.iphone11[bundle];
+  const expiry = new Date(Date.now() + defaultLoanDurationMs).toISOString();
+  const loan = { phase: 'active', launchOnly: true, owner, task: 'owner-task', name: 'TikTok', approvedBy: owner,
+    approvedCard: card, loanExpiresAt: expiry, installedProof: original.installProof };
+  register('iphone11', project, '2.0/2', task, { replacement: loan });
+  const path2 = 'file:///private/var/containers/Bundle/Application/replaced/Fixture.app/';
+  update({ coreAppURL: path2, iosContainer: '/private/var/mobile/Containers/Data/Application/new' });
+  const before = calls().length;
+  const staleProof = command('fresh-container-reinstall', 'iphone11', ...flags);
+  assert.equal(JSON.parse(staleProof.stdout).status, 'PROTECTED_APP', staleProof.stdout);
+  const reproof = pass('reprove-own-build', 'iphone11', ...flags);
+  assert.equal(reproof.installProof.identity.url, path2);
+  assert.equal(reproof.installProof.source, 'reapplied-pinned-artifact');
+  assert.equal(reproof.contentRead, false);
+  assert.equal(reproof.dataContainerPreserved, true);
+  assert.equal(row().replacement.owner, owner);
+  assert.equal(row().replacement.loanExpiresAt, expiry);
+  assert.ok(!calls().slice(before).some(call => call.args.includes('uninstall') || call.args.includes('launch')));
+  pass('launch', 'iphone11', '--bundle', bundle, '--approved-card', card, '--no-auto-alerts', '--env', 'OS_ACTIVITY_DT_MODE=1');
+  update({ iosPID: 0 });
+  const beforeMismatch = calls().length;
+  fs.writeFileSync(path.join(packageDir, 'Info.plist'), content + '\n');
+  blocked('ARTIFACT_MISMATCH', 'reprove-own-build', 'iphone11', ...flags);
+  fs.writeFileSync(path.join(packageDir, 'Info.plist'), content);
+  register('iphone11', project, '2.0/2', task);
+  blocked('PROTECTED_APP', 'reprove-own-build', 'iphone11', ...flags);
+  blocked('PROTECTED_APP', 'fresh-container-reinstall', 'iphone11', ...flags);
+  assert.ok(!calls().slice(beforeMismatch).some(call => call.args.includes('install') || call.args.includes('uninstall')));
+  register('iphone11', project, '2.0/2', task, { replacement: { ...loan, installedProof: reproof.installProof } });
+  update({ coreInstallError: 'fixture failure' });
+  blocked('COMMAND_FAILED', 'reprove-own-build', 'iphone11', ...flags);
+  assert.ok(row().iosInstallPending);
+  blocked('INSTALL_UNVERIFIED', 'launch', 'iphone11', '--bundle', bundle, '--approved-card', card, '--no-auto-alerts');
+  update({ coreInstallError: null });
+  pass('reprove-own-build', 'iphone11', ...flags);
+  assert.equal(row().iosInstallPending, undefined);
+
+  // A returned loan is re-borrowed only with its recorded owner consent and exact task/card.
+  const proof = row().replacement.installedProof;
+  register('iphone11', owner, '2.0/2', 'owner-task', { returnedLoan: { owner, task: 'owner-task',
+    borrower: project, borrowerTask: task, installProof: proof } });
+  update({ coreAppURL: 'file:///private/var/containers/Bundle/Application/returned/Fixture.app/' });
+  blocked('PROTECTED_APP', 'reprove-own-build', 'iphone11', ...flags);
+  const adopted = pass('reprove-own-build', 'iphone11', ...flags, '--transfer-approved-by', owner,
+    '--reason', 'Owner consents to reapply the exact previously borrowed test build');
+  assert.equal(row().project, project);
+  assert.equal(row().replacement.owner, owner);
+  assert.equal(adopted.installProof.identity.url.includes('/returned/'), true);
+
+  const ipa = path.join(dir, 'same-test.ipa');
+  // The backup includes the same plist and executable consumed by metadata verification.
+  const zip = spawnSync('python3', ['-c', 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],"w"); z.writestr("Payload/Fixture.app/Info.plist",sys.argv[2]); z.writestr("Payload/Fixture.app/Fixture",sys.argv[3]); z.close()', ipa, content, executable]);
+  assert.equal(zip.status, 0);
+  const freshURL = 'file:///private/var/containers/Bundle/Application/fresh/Fixture.app/';
+  update({ coreAppURLAfterInstall: freshURL, iosContainerAfterInstall: '/private/var/mobile/Containers/Data/Application/fresh' });
+  blocked('BACKUP_REQUIRED', 'fresh-container-reinstall', 'iphone11', ...flags);
+  const freshStart = calls().length;
+  const fresh = pass('fresh-container-reinstall', 'iphone11', ...flags, '--backup-artifact', ipa);
+  assert.equal(fresh.absence.absent, true);
+  assert.equal(fresh.installProof.identity.url, freshURL);
+  assert.equal(fresh.freshContainer, true);
+  assert.equal(row().replacement.owner, owner);
+  const operations = calls().slice(freshStart);
+  const removal = operations.findIndex(call => call.args.includes('uninstall'));
+  const install = operations.findIndex(call => call.args.includes('install'));
+  assert.ok(removal >= 0 && install > removal);
+  assert.ok(operations.slice(removal + 1, install).some(call => call.args[3] === 'apps'));
+  assert.ok(!calls().some(call => call.args.some(arg => /apps pull|appDataContainer/.test(arg))));
+  const runner = 'org.example.fixture.wda';
+  const registry = JSON.parse(fs.readFileSync(registryPath));
+  registry.devices.iphone11[runner] = { project: 'shared', task: 'fixture', name: 'Fixture WDA', version: '1.0/1', at: 1 };
+  fs.writeFileSync(registryPath, JSON.stringify(registry));
+  update({ wdaTap: true, wdaBundle: runner, wdaMismatchFirstLaunch: true,
+    wdaMismatchFirstLaunchUnlocked: true, nativeLaunchCount: 0, iosPID: 0 });
+  const retryStart = calls().length;
+  const launchFlags = ['--bundle', bundle, '--approved-card', card, '--check-alerts-only',
+    '--env', 'OS_ACTIVITY_DT_MODE=1', '--wda-bundle', runner, '--wda-session', 'FWDA'];
+  const recoveredLaunch = pass('launch', 'iphone11', ...launchFlags);
+  assert.equal(recoveredLaunch.foregroundRetry.attempts, 2);
+  assert.equal(recoveredLaunch.foreground, true);
+  assert.equal(row().freshLaunchPending, undefined);
+  const retryCalls = calls().slice(retryStart);
+  assert.equal(retryCalls.filter(call => call.tool === 'xcrun' && call.args[3] === 'launch').length, 2);
+  assert.ok(retryCalls.some(call => call.args[3] === 'terminate' && call.args.includes('--pid')));
+  assert.ok(!retryCalls.some(call => call.tool === 'wda' && /click|tap/.test(call.args[1])));
+  update({ nativeLaunchCount: 0, wdaMismatchFirstLaunchUnlocked: false, wdaLocked: false, wdaForeground: bundle });
+  const ordinaryStart = calls().length;
+  blocked('FOREGROUND_MISMATCH', 'launch', 'iphone11', ...launchFlags);
+  assert.equal(calls().slice(ordinaryStart).filter(call => call.tool === 'xcrun' && call.args[3] === 'launch').length, 1);
+  update({ wdaMismatchFirstLaunch: false, wdaLocked: false, wdaForeground: bundle });
+  update({ keepAfterUninstall: true });
+  const beforeUnverified = calls().length;
+  blocked('REMOVE_UNVERIFIED', 'fresh-container-reinstall', 'iphone11', ...flags, '--backup-artifact', ipa);
+  assert.ok(!calls().slice(beforeUnverified).some(call => call.args.includes('install')),
+    'failed absence readback cancels the later install');
+  assert.ok(row().iosInstallPending);
+  update({ keepAfterUninstall: false });
+  pass('reprove-own-build', 'iphone11', ...flags);
+  assert.equal(row().iosInstallPending, undefined);
+  console.log('PASS own-build reapply, stale path, mismatch/account refusal and guarded fresh-container');
+}, { removals: Array.from({ length: 2 }, () => ['xcrun', 'FAKEIOS11', 'com.ss.iphone.ugc.TrillInhouse1']) });

@@ -12,6 +12,19 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
+# The kit embeds the alert policy before this source. Direct CLI invocation
+# must load the same companion without depending on cwd or Python's sys.path.
+if '__file__' in globals():
+    from pathlib import Path
+    from runpy import run_path
+    if 'classify_alert' not in globals():
+        _alert_policy = run_path(str(Path(__file__).resolve().with_name('device-wda-alerts.py')))
+        classify_alert = _alert_policy['classify_alert']
+        blocked_kind = _alert_policy['blocked_kind']
+    if 'owned_tree' not in globals():
+        _tree_policy = run_path(str(Path(__file__).resolve().with_name('device-interaction.py')))
+        owned_tree = _tree_policy['owned_tree']
+
 
 class ReadbackError(Exception):
     def __init__(self, reason, reason_code=None, *, last_readback=None):

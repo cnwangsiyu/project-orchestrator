@@ -33,6 +33,9 @@ module.exports = ({ port, bundle, s }) => {
     const appPid = s.wdaForegroundPid ?? (s.wdaDvt ? state.legacyPID : s.iosPID);
     const defaultApp = s.wdaDefault ?? (state.wdaConfigured ? 'auto' : bundle);
     const springboard = { bundleId: 'com.apple.springboard', pid: 150 };
+    if (route === '/alert/text' && state.wdaNonJsonAlert) {
+      return response.writeHead(500, { 'Content-Type': 'text/plain' }).end('fixture WDA error');
+    }
     if (state.wdaUnhealthy) return response.writeHead(503).end('{}');
     if (route === '/status') {
       if (state.wdaResetStatus) return response.destroy();

@@ -57,6 +57,8 @@ const options = {
   'cancel-reclaim': ['bundle'],
   'cancel-replacement': ['bundle', 'approved-card', 'install-receipt'],
   'borrow-installed': ['bundle', 'approved-card', 'transfer-approved-by', 'reason', 'install-receipt'],
+  'reprove-own-build': ['bundle', 'artifact', 'sha256', 'approved-card', 'transfer-approved-by', 'reason', 'receipt'],
+  'fresh-container-reinstall': ['bundle', 'artifact', 'sha256', 'approved-card', 'backup-artifact', 'receipt'],
   'replacement-status': ['bundle'],
   uninstall: ['bundle', 'name', 'approved-card', 'backup-artifact'],
   install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'reclaim-for', 'approved-card', 'unattended-proof', 'fresh-container', 'backup-artifact', 'owner-waived-restore', 'waiver-reason', 'no-auto-alerts'],
@@ -976,6 +978,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (!bundlePattern.test(bundle ?? '') || !textLine(name)) fail('USAGE', 'exact --bundle and --name are required');
     const launchOnlyRow = device.ios ? registryRow(bundle) : null;
     const launchOnly = launchOnlyRow?.replacement?.launchOnly && launchOnlyRow.replacement;
+    if (['fresh-container-reinstall', 'reapplied-pinned-artifact'].includes(launchOnlyRow?.iosInstallPending?.source)
+      && action !== 'install') {
+      fail('INSTALL_UNVERIFIED', 'borrowed build install is incomplete; reprove before app actions');
+    }
     if (launchOnly) {
       if (!['launch', 'open-url', 'logs', 'screenshot', 'terminate'].includes(action) || replacement) {
         fail('TRANSFER_REQUIRED', 'launch-only loan permits launch, approved navigation, observation and stop only');
@@ -1275,7 +1281,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       let view;
       try { view = JSON.parse(result.stdout); }
-      catch { fail(mode === 'observe' ? unverified : 'IOS_TAP_UNAVAILABLE', 'invalid WDA helper response'); }
+      catch { fail(mode === 'observe' ? unverified : 'IOS_TAP_UNAVAILABLE', 'invalid WDA helper response', { reasonCode: 'WDA_INVALID_RESPONSE', ...details }); }
+      if (!view || typeof view !== 'object' || Array.isArray(view) || mode !== 'radio' && typeof view.status !== 'string') {
+        fail(mode === 'observe' ? unverified : 'IOS_TAP_UNAVAILABLE', 'invalid WDA helper result', { reasonCode: 'WDA_INVALID_RESPONSE', ...details });
+      }
       if (view.status === 'WDA_UNAVAILABLE') fail('WDA_UNAVAILABLE', view.reason, { ...view, ...details });
       return view;
     };
@@ -2132,6 +2141,40 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   async function launchTest(opts, action) {
+    const initial = device.ios && id === 'iphone11' && registryRow(opts.bundle);
+    const proof = initial?.replacement?.launchOnly ? initial.replacement.installedProof : initial?.installProof;
+    const fresh = initial?.freshLaunchPending && initial.freshLaunchPending === proof?.observedAt
+      && proof.project === context.project && proof.task === context.task && proof.cardId === opts['approved-card'];
+    const consumeFresh = async () => {
+      const { bundle, ...expected } = registryRow(opts.bundle) ?? {};
+      if (expected.freshLaunchPending !== initial.freshLaunchPending || expected.project !== context.project
+        || expected.task !== context.task) fail('TRANSFER_REQUIRED', 'fresh launch registration changed');
+      await updateDeviceApp(bundle, expected, current => { delete current.freshLaunchPending; });
+    };
+    let first;
+    try { first = await launchTestAttempt(opts, action); }
+    catch (error) {
+      if (!fresh || error.kind !== 'FOREGROUND_MISMATCH') throw error;
+      await consumeFresh();
+      await releaseIosWda();
+      const app = await owned(opts, action);
+      const stopped = await stop(opts, app);
+      await owned(opts, action);
+      const retryOpts = opts.out ? { ...opts, out: opts.out + '.foreground-retry.log' } : opts;
+      try {
+        const result = await launchTestAttempt(retryOpts, action, true);
+        return { ...result, foregroundRetry: { attempts: 2, reason: 'FOREGROUND_MISMATCH', stopped,
+          ...(opts.out && { firstConsole: opts.out }) } };
+      } catch (retryError) {
+        retryError.details = { ...retryError.details, foregroundRetry: { attempts: 2, reason: 'FOREGROUND_MISMATCH', stopped } };
+        throw retryError;
+      }
+    }
+    if (fresh && first.foreground === true) await consumeFresh();
+    return first;
+  }
+
+  async function launchTestAttempt(opts, action, freshReadback = false) {
     const readOnly = opts['check-alerts-only'] || device.ios && opts.bundle === 'com.apple.Preferences' && !opts['no-auto-alerts'];
     if (readOnly && !device.ios) fail('USAGE', '--check-alerts-only applies only to iOS launch');
     const pinnedAlertLaunch = pinnedDvt && (readOnly || opts['auto-alerts']);
@@ -2144,10 +2187,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     await trustPreflight(app, action, opts);
     if (!device.ios) return launch(opts, app);
     if (app.launchOnlyClaim) {
-      if (readOnly || opts['auto-alerts'] || wdaOptions.some(name => opts[name])) {
+      if (opts['auto-alerts'] || readOnly && id !== 'iphone11' || !readOnly && wdaOptions.some(name => opts[name])) {
         fail('PROTECTED_APP', 'launch-only loan does not handle alerts or start a runner');
       }
-      return launch(opts, app);
+      if (!readOnly) return launch(opts, app);
     }
     if (opts['no-auto-alerts'] || pinnedDvt && !pinnedAlertLaunch) return launch(opts, app);
     let wda;
@@ -2167,9 +2210,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     if (readOnly && !wda) fail('WDA_UNAVAILABLE', alertsUnavailable);
     checkLease();
+    const retryLaunchedAtMs = freshReadback ? Date.now() : undefined;
     const launched = await launch(opts, app);
     if (!wda) return { ...launched, alertsUnavailable };
-    const launchedAtMs = Date.parse(timestamp().executedAt);
+    const launchedAtMs = retryLaunchedAtMs ?? Date.parse(timestamp().executedAt);
     // An intentional console attachment can outlast the foreground wait.
     const elapsed = opts.out ? 0 : Math.max(0, Date.now() - launchedAtMs);
     const launchReadback = { launchedAtMs, deadline: performance.now() + Math.max(0, 40_000 - elapsed) };
@@ -2516,6 +2560,133 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return result;
   }
 
+  // iOS exposes installed metadata, not installed bundle bytes. Re-proof reapplies
+  // the pinned artifact in place; it never labels metadata as a content read.
+  function reinstallOwnBuild(opts, fresh) {
+    return withCoreIPA(opts, async (opts, stagedApp) => {
+      inPlaceIOS(opts.bundle);
+      if (device.legacy) fail('DEVICE_UNSUPPORTED', 'borrowed own-build reinstall requires CoreDevice');
+      if (!path.isAbsolute(opts.artifact ?? '') || !['.app', '.ipa'].includes(path.extname(opts.artifact))
+        || !provenancePattern.test(opts.sha256 ?? '')) fail('USAGE', 'use an absolute pinned .app or .ipa');
+      if (opts.receipt) outputAvailable(opts.receipt);
+      const registration = registryRow(opts.bundle);
+      const { bundle: _, ...row } = registration ?? {};
+      const returned = row.returnedLoan;
+      const loan = row.replacement;
+      const adopting = !fresh && !loan && returned?.owner === row.project && returned.task === row.task
+        && returned.borrower === context.project && returned.borrowerTask === context.task
+        && projectView().same(opts['transfer-approved-by'], row.project)
+        && (opts.reason?.trim().length ?? 0) >= 12;
+      const borrowed = loan?.phase === 'active' && loan.owner !== context.project
+        && row.project === context.project && row.task === context.task && !row.reclaim;
+      const priorProof = adopting ? returned.installProof : loan?.launchOnly ? loan.installedProof : row.installProof;
+      if ((!adopting && !borrowed) || row.reclaim || fresh && row.iosInstallPending
+        || !priorProof || priorProof.project !== context.project || priorProof.task !== context.task
+        || priorProof.cardId !== opts['approved-card'] || !matchesInstallProof(priorProof, priorProof.identity)
+        || loan?.launchOnly && loan.approvedCard !== opts['approved-card']) {
+        fail('PROTECTED_APP', 'requires this task and card\'s recorded borrowed own test build');
+      }
+      const approval = await accountApproval(opts, 'install', true);
+      await approval.check({ installedSha256: priorProof.sha256, installedAppSha256: priorProof.appSha256, requireTestPin: true });
+      const installPath = stagedApp ?? opts.artifact;
+      if (!stagedApp && await device.hash(opts.artifact) !== opts.sha256) fail('ARTIFACT_MISMATCH', 'artifact digest differs from its pin');
+      const appSha256 = await device.hash(installPath);
+      if (appSha256 !== (priorProof.appSha256 ?? priorProof.sha256)) fail('ARTIFACT_MISMATCH', 'reinstall must use the same recorded test artifact');
+      const candidate = await device.artifact(installPath, true);
+      const { app, identity } = await verifiedSlotIdentity(opts.bundle, row);
+      if (candidate.bundle !== opts.bundle || candidate.name !== app.name || candidate.version !== app.version
+        || candidate.team !== identity.team || candidate.applicationId !== identity.applicationId
+        || !validIOSIdentity(candidate, opts.bundle)
+        || ['bundle', 'name', 'version', 'team', 'applicationId'].some(field => priorProof.identity[field] !== identity[field])) {
+        fail('ARTIFACT_MISMATCH', 'borrowed slot and pinned artifact metadata differ', {
+          differingFields: ['bundle', 'name', 'version', 'team', 'applicationId'].filter(field =>
+            candidate[field] !== identity[field] || priorProof.identity[field] !== identity[field]),
+          candidateSigningVerified: validIOSIdentity(candidate, opts.bundle),
+        });
+      }
+      if (fresh && !matchesInstallProof(priorProof, identity)) fail('PROTECTED_APP', 'fresh-container requires a current installed own-build proof');
+      const appGuard = () => runLocal('bash', [path.join(here, 'device-app-guard.sh'), '--device', id,
+        '--bundle', opts.bundle, '--project', adopting ? row.project : context.project,
+        '--expect-name', row.name, '--actual-name', app.name, '--actual-version', app.version],
+        { env: { ...process.env, DEVICE_APP_RES: res } });
+      appGuard();
+      if (fresh) {
+        await verifyWipeBackup(opts, app);
+        const backupSha256 = await device.hash(opts['backup-artifact']);
+        const backupAppSha256 = await withStagedIPA(opts['backup-artifact'], backupSha256, device.hash);
+        if (backupAppSha256 !== appSha256) fail('BACKUP_REQUIRED', 'IPA-only backup must contain the exact own test build');
+      }
+      await trustPreflight(candidate, 'install');
+      const loanDeadline = loan?.loanExpiresAt ? Date.parse(loan.loanExpiresAt) : Infinity;
+      if (Math.min(checkLease().deadline, loanDeadline) - Date.now() < 360_000) fail('LEASE_TOO_SHORT', 'reinstall needs six minutes for install and readback');
+      const unchanged = async expected => {
+        checkLease();
+        if (JSON.stringify(registryRow(opts.bundle)) !== JSON.stringify({ bundle: opts.bundle, ...expected })
+          || !matchesInstallProof({ ...priorProof, identity }, installedProofIdentity(
+            await device.installed(opts.bundle, { fresh: true }), await device.signingIdentity(app)))) {
+          fail('APP_GUARD_REFUSED', 'borrowed slot changed before reinstall');
+        }
+      };
+      await unchanged(row);
+      if (fresh) {
+        await stop(opts, app);
+        await unchanged(row);
+        if ((await device.pids(opts.bundle, app, true)).length) fail('STOP_UNVERIFIED', 'own test app restarted before removal');
+        appGuard();
+      }
+      let expected = { ...row, iosInstallPending: { sha256: opts.sha256, approvedCard: opts['approved-card'],
+        project: context.project, task: context.task, source: fresh ? 'fresh-container-reinstall' : 'reapplied-pinned-artifact' } };
+      if (adopting) {
+        expected = { ...expected, project: context.project, task: context.task, replacement: {
+          phase: 'active', launchOnly: true, owner: row.project, task: row.task, name: row.name,
+          approvedBy: row.project, approvedCard: opts['approved-card'], reason: opts.reason.trim(),
+          loanStartedAt: new Date().toISOString(), loanExpiresAt: new Date(lease.deadline).toISOString(), installedProof: priorProof } };
+        delete expected.returnedLoan;
+        delete expected.installProof;
+        delete expected.unattendedInstallProof;
+      }
+      await updateDeviceApp(opts.bundle, row, current => { for (const key of Object.keys(current)) delete current[key]; Object.assign(current, expected); });
+      await unchanged(expected);
+      let absence;
+      if (fresh) {
+        absence = await removeVerified({ bundle: opts.bundle, ...expected }, app, { preserveLoan: true, card: opts['approved-card'] });
+      }
+      await approval.check({ installedSha256: priorProof.sha256, installedAppSha256: priorProof.appSha256, requireTestPin: true });
+      if (await device.hash(installPath) !== appSha256) fail('ARTIFACT_MISMATCH', 'artifact changed before native install');
+      checkLease();
+      if (JSON.stringify(registryRow(opts.bundle)) !== JSON.stringify({ bundle: opts.bundle, ...expected })) fail('TRANSFER_REQUIRED', 'borrowed registry changed before install');
+      if (fresh && await device.installed(opts.bundle, { fresh: true })) fail('REMOVE_UNVERIFIED', 'slot no longer absent before install');
+      if (!fresh) await unchanged(expected);
+      requireResult(await device.devicectl(['install', 'app', '--device', lease.target, '--timeout', '225', installPath],
+        { timeout: 240_000, operation: true }), 'own-build reinstall');
+      const actual = await device.installed(opts.bundle, { fresh: true });
+      const actualIdentity = actual && installedProofIdentity(actual, await device.signingIdentity(actual));
+      if (!actualIdentity || !verifiableInstallIdentity(actualIdentity)
+        || ['bundle', 'name', 'version', 'team', 'applicationId'].some(field => actualIdentity[field] !== identity[field])
+        || !fresh && actualIdentity.container !== identity.container || await device.hash(installPath) !== appSha256) {
+        fail('INSTALL_UNVERIFIED', 'reinstalled metadata, data container or staged digest differs; later steps cancelled');
+      }
+      const proof = { schema: 1, sha256: opts.sha256, appSha256, cardId: opts['approved-card'], project: context.project,
+        task: context.task, identity: actualIdentity, observedAt: new Date().toISOString(), source: 'reapplied-pinned-artifact' };
+      await updateDeviceApp(opts.bundle, expected, current => {
+        delete current.iosInstallPending;
+        if (fresh || current.freshLaunchPending) current.freshLaunchPending = proof.observedAt;
+        if (current.replacement?.launchOnly) current.replacement.installedProof = proof;
+        else current.installProof = proof;
+      });
+      const finalRow = registryRow(opts.bundle);
+      const recorded = finalRow?.replacement?.launchOnly ? finalRow.replacement.installedProof : finalRow?.installProof;
+      if (finalRow?.iosInstallPending || JSON.stringify(recorded) !== JSON.stringify(proof)) fail('INSTALL_UNVERIFIED', 'refreshed proof registry readback failed');
+      cache.put(opts.bundle, iosInstallIdentity(actual), { ...actual, sha256: opts.sha256, appSha256, developerSigned: candidate.developerSigned });
+      logAccountAction(fresh ? 'fresh-container-reinstall' : 'reprove-own-build', opts.bundle, opts['approved-card'], ` source=reapplied-pinned-artifact sha256=${opts.sha256}`);
+      const receipt = { device: id, bundle: opts.bundle, version: actual.version, freshContainer: fresh,
+        appActions: true, ...(absence && { absence }), installProof: proof, previousIdentity: identity,
+        contentRead: false, dataContainerPreserved: !fresh };
+      if (opts.receipt) writeNew(opts.receipt, json(receipt));
+      return receipt;
+    });
+  }
+
   async function storageView() {
     try { return await device.storage(); }
     catch (error) {
@@ -2589,6 +2760,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return path.resolve(out);
     } });
   const actions = {
+    'reprove-own-build': opts => reinstallOwnBuild(opts, false),
+    'fresh-container-reinstall': opts => reinstallOwnBuild(opts, true),
     ...interactions,
     'wda-status': async opts => {
       if (opts['reuse-only']) {
