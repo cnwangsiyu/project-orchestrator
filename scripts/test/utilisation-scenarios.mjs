@@ -234,7 +234,7 @@ try {
   const options = { registry: { complete: true, errors: [], tasks: [], projects: [], mappings: [] }, leases, journal: { complete: true, events: [], errors: [] } };
   const starts = [];
   const slow = await collect({ ...options, probe: async (label, exe, args, { timeoutMs }) => {
-    starts.push(label); assert.equal(timeoutMs, label === 'CPU' ? 4000 : 1750);
+    starts.push(label); assert.equal(timeoutMs, label === 'CPU' ? 4000 : label === 'heavy-check' ? 10000 : 1750);
     if (label === 'CPU') await new Promise((resolve) => setTimeout(resolve, 2500));
     return readings[label];
   } });

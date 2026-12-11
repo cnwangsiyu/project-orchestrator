@@ -352,7 +352,7 @@ try {
       CPU: 'CPU usage: 10% user, 20% sys, 70% idle', 'memory pages': 'page size of 16384 bytes\nPages free: 1.\nPages inactive: 2.\nPages speculative: 3.\n',
       'memory pressure': 'System-wide memory free percentage: 70%', swap: 'used = 0M', memorystatus: '50\n',
       'heavy-check': gateText(), 'hub listeners': { exitCode: 1, stdout: '', stderr: '' }, ccache: 'Hits: 0\nMisses: 10\n' };
-    const options = { registry, leases: leases(), journal: { complete: true, events: [], errors: [] }, budgetMs: 250, cpuBudgetMs: 350 };
+    const options = { registry, leases: leases(), journal: { complete: true, events: [], errors: [] }, budgetMs: 250, cpuBudgetMs: 350, gateBudgetMs: 250 };
     let starts = [], firstCompletionStarts = 0;
     const complete = await collect({ ...options, probe: async (label, exe, args, { timeoutMs, signal }) => {
       assert.equal(timeoutMs, label === 'CPU' ? 350 : 250); assert.equal(signal.aborted, false); starts.push(label);

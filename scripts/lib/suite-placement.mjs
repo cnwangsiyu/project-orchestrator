@@ -17,15 +17,18 @@ export function suiteCpuReason(cpu) {
 
 // Workers and reserved cores are different quantities. Check live headroom
 // against the CPU and memory estimate for each proposed shard width.
-export function devboxSuitePlan(count, openHosts, cpu) {
-  const desired = Math.max(1, Math.min(MAX_SUITE_WORKERS, count));
+export function devboxSuitePlan(count, openHosts, cpu, limits = {}) {
+  const desired = Math.max(1, Math.min(MAX_SUITE_WORKERS, count,
+    limits.parallel ? (limits.shards ?? 1) * limits.parallel : MAX_SUITE_WORKERS));
+  const maxShards = limits.shards ?? (limits.parallel ? 1 : desired);
+  const maxParallel = Math.min(desired, limits.parallel ??
+    (limits.shards ? Math.max(1, Math.floor(desired / limits.shards)) : desired));
   const reason = `live res CPU/memory/disk admission; ${suiteCpuReason(cpu)}; worker cap=${desired}`;
-  if (desired === 1) return { shards: 1, parallel: 1, reason };
   let best = null;
-  for (let parallel = desired; parallel >= 1; parallel--) {
+  for (let parallel = maxParallel; parallel >= 1; parallel--) {
     const open = openHosts(cpu?.cores(parallel) ?? parallel, parallel);
     if (open === null) break; // Leave admission/queueing to the runner.
-    const shards = Math.min(open, Math.floor(desired / parallel));
+    const shards = Math.min(open, maxShards, Math.floor(desired / parallel));
     const workers = shards * parallel;
     if (shards > 0 && (!best || best.workers < workers || best.workers === workers && best.shards > shards)) {
       best = { shards, parallel, workers };

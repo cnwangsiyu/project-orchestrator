@@ -1,4 +1,6 @@
 import { recordReadyTransitions, READY_POOLS } from './task-readiness.mjs';
+import { BOARD_VERSION, boardFile, readBoard } from './task-board-reader.mjs';
+export { BOARD_VERSION, boardFile, readBoard } from './task-board-reader.mjs';
 import { canonicalProject, projectRenameInProgress, sameProject } from './project-aliases.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,16 +12,8 @@ import { typedBlocker, validateBoardBlocker, workerBlocker } from './board-block
 import { orchRoot, sharedDir, projectDir, publicId, iso, timeOf, oneLine, maskSecrets, readJson, readText,
   jsonLines, atomicJson, appendLogLocked } from './task-storage.mjs';
 
-export const BOARD_VERSION = 1;
 export const TASK_STATES = ['queued', 'running', 'blocked', 'waiting-user', 'review', 'done', 'parked', 'cancelled'];
-export const boardFile = project => path.join(projectDir(project), 'board.json');
 export const archiveFile = (project, file = boardFile(project)) => path.join(path.dirname(file), 'board-archive.jsonl');
-const emptyBoard = project => ({ schemaVersion: BOARD_VERSION, project, tasks: [], updatedAt: null });
-export const readBoard = (project, file = boardFile(project)) => {
-  const board = readJson(file, emptyBoard(project));
-  if (board.schemaVersion !== BOARD_VERSION || !sameProject(board.project, project) || !Array.isArray(board.tasks)) throw Error('unsupported or invalid board');
-  return { ...board, project: canonicalProject(board.project) };
-};
 const writeBoard = (file, board, previous, now = Date.now()) => {
   recordReadyTransitions(board, previous, now, jsonLines(readText(path.join(path.dirname(file), 'board-archive.jsonl'))));
   const before = new Map(previous.tasks.map(task => [task.id, task]));

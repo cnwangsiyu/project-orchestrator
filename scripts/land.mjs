@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { git, gitRun, ancestor } from './lib/landing-git.mjs';
+import { git, gitRun, ancestor, pushLandingMain } from './lib/landing-git.mjs';
+import { prePushHook } from './lib/tool-guard-git.mjs';
 import { landedTaskCheck, recordLandingPublication } from './lib/landing-equivalence.mjs';
 import { currentRelease, prepareRelease, activateRelease, installation } from './lib/kit-releases.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -13,8 +14,8 @@ import { acquireLock, replaceRegularFile, withLock } from './lib/shared-file.mjs
 import { acquireCheckoutUpdateLock, landingHoldFile } from './skill-autoupdate.mjs';
 import { disposeWorkerTask } from './lib/worker-disposition.mjs';
 import { parseOptions, publicId } from './lib/task-storage.mjs';
-import { devboxSuitePlan, openSuiteHosts, suiteTarget } from './lib/suite-placement.mjs';
-import { suiteRegistry, landingSuites } from './lib/suite-registry.mjs';
+import { devboxSuitePlan, openSuiteHosts } from './lib/suite-placement.mjs';
+import { candidateSuites } from './lib/suite-candidate.mjs';
 import { suiteCpuProfile, suiteMemoryGiB } from './lib/suite-memory.mjs';
 import { RES_SUITE_TIMEOUTS } from './res/test/run.mjs';
 import { confirmsUsage, resReadbacks, smokeEntries } from './lib/landing-smoke.mjs';
@@ -142,18 +143,10 @@ function cloneForLanding(source, target, useHooks) {
   return head(target, mainRef);
 }
 
-function installPushHint(root) {
+function installPushGuard(root, shared) {
   fs.mkdirSync(root, { mode: 0o700 });
-  fs.writeFileSync(path.join(root, 'pre-push'), `#!/bin/sh
-[ "$1" = origin ] && [ "$KIT_LAND" != 1 ] || exit 0
-while read -r local_ref local_oid remote_ref remote_oid; do
-  if [ "$remote_ref" = refs/heads/main ]; then
-    printf '%s\\n' 'WARN: use scripts/land.mjs to land on main.' >&2
-    break
-  fi
-done
-exit 0
-`, { mode: 0o755 });
+  const adapter = fileURLToPath(new URL('./hooks/tool-guard.mjs', import.meta.url));
+  fs.writeFileSync(path.join(root, 'pre-push'), prePushHook(adapter, { shared }), { mode: 0o755, flag: 'wx' });
 }
 
 function integrate(integration, base, sha) {
@@ -188,7 +181,7 @@ async function executeGate(source, args, env, signal) {
   return runLandingGate(file, args, { cwd: source, env: { ...env, SUITE_GATE_SOURCE: legacy ? source : '' } }, signal);
 }
 
-function gatePlanArgs(live, names) {
+function gatePlanArgs(live, names, suiteTarget) {
   const memoryHistory = path.join(process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared'), 'suite-memory');
   const linux = names.filter(name => suiteTarget(name) === 'devbox');
   const plan = devboxSuitePlan(linux.length,
@@ -209,23 +202,24 @@ function readGateRows(file) {
   return null;
 }
 
-const ranAndFailed = row => row?.pass === false && row.status !== 'NOT RUN' && row.status !== 'INFRA RETRYABLE'
+const ranAndFailed = (row, suiteTarget) => row?.pass === false && row.status !== 'NOT RUN' && row.status !== 'INFRA RETRYABLE'
   && ['devbox', 'mini2'].includes(row.place) && suiteTarget(row.file) === row.place && !row.signal
   && (row.exit === null && row.error === 'ETIMEDOUT' || Number.isInteger(row.exit) && row.exit !== 0 && !row.error);
 const retryableGate = message => Object.assign(Error(`${message}; retry with --retry after checking gate infrastructure`),
   { code: 'GATE_UNAVAILABLE', exitCode: 75 });
-const infraDetail = rows => [...new Set(rows.filter(row => row.status === 'INFRA RETRYABLE' || row.error === 'REMOTE_UNAVAILABLE')
+const infraDetail = (rows, suiteTarget) => [...new Set(rows.filter(row => row.status === 'INFRA RETRYABLE' || row.error === 'REMOTE_UNAVAILABLE')
   .map(row => `${suiteTarget(row.file)}: ${typeof row.reason === 'string' && /^[a-z0-9-]+$/.test(row.reason) ? row.reason : 'transport unavailable'}`))].join(', ');
 
 async function explainGateFailures({ root, run, base, tip, rows, env, round, signal, opts, shared }) {
-  const failed = [...new Set(rows.filter(ranAndFailed).map(row => row.file))];
+  const { suiteTarget } = gateRegistry(root);
+  const failed = [...new Set(rows.filter(row => ranAndFailed(row, suiteTarget)).map(row => row.file))];
   if (!failed.length) return;
   const clean = path.join(run, `baseline-${round}`);
-  const registry = gateRegistry(root);
-  const snapshots = suiteInputSnapshots(root, base, registry.filter(suite => failed.includes(suite.name)));
+  let snapshots;
   const flakeDir = path.join(path.dirname(run), 'flakes');
   fs.mkdirSync(flakeDir, { recursive: true, mode: 0o700 });
   const checkedRow = async (tree, revision, file, report) => {
+    const { suiteTarget: target } = gateRegistry(tree);
     // During rollout, clean origin/main may not yet understand the new flag.
     // It still runs its exact suite in isolation rather than failing to parse.
     const priority = opts.priority && (tree === root || /(['"])--priority\1/.test(
@@ -235,13 +229,21 @@ async function explainGateFailures({ root, run, base, tip, rows, env, round, sig
     const checked = await executeGate(tree, args, env, signal);
     signal.throwIfAborted();
     const receipts = readGateRows(report);
-    const row = receipts?.length === 1 && receipts[0].file === file && receipts[0].place === suiteTarget(file) ? receipts[0] : null;
+    const row = receipts?.length === 1 && receipts[0].file === file && receipts[0].place === target(file) ? receipts[0] : null;
     if (checked.error || checked.signal || head(tree) !== revision || git(tree, 'status', '--porcelain')) return null;
-    return checked.status === 0 && passingRemoteRow(row) || checked.status === 1 && ranAndFailed(row) ? row : null;
+    return checked.status === 0 && passingRemoteRow(row) || checked.status === 1 && ranAndFailed(row, target) ? row : null;
   };
   let baselineAdded = false;
   try {
+    git(root, 'worktree', 'add', '--quiet', '--detach', clean, base);
+    baselineAdded = true;
+    const baselineRegistry = gateRegistry(clean).registry;
+    snapshots = suiteInputSnapshots(root, base, baselineRegistry.filter(suite => failed.includes(suite.name)));
     for (const [index, file] of failed.entries()) {
+      if (!snapshots.has(file)) {
+        result('BASELINE', 'INFO', `${file}: UNCONFIRMED; suite is absent from ${base}`);
+        continue;
+      }
       let classification = 'UNCONFIRMED';
       let baselineReport = path.join(run, `baseline-suites-${round}-${index}.json`);
       const record = path.join(flakeDir, `${snapshots.get(file).fingerprint}.json`);
@@ -252,17 +254,16 @@ async function explainGateFailures({ root, run, base, tip, rows, env, round, sig
       let baseline;
       if (baselineReport.startsWith(path.dirname(run) + path.sep) && !baselineReport.startsWith(run + path.sep)) {
         const proof = readGateRows(baselineReport);
-        if (proof?.length === 1 && proof[0].file === file && proof[0].place === suiteTarget(file) && passingRemoteRow(proof[0])) baseline = proof[0];
+        if (proof?.length === 1 && proof[0].file === file && proof[0].place === snapshots.get(file).place && passingRemoteRow(proof[0])) baseline = proof[0];
       }
       if (baseline) result('BASELINE', 'REUSED', `${file}; receipt: ${baselineReport}`);
       else {
         baselineReport = path.join(run, `baseline-suites-${round}-${index}.json`);
-        if (!baselineAdded) { git(root, 'worktree', 'add', '--quiet', '--detach', clean, base); baselineAdded = true; }
-        else if (git(clean, 'status', '--porcelain')) throw Error(`baseline suite changed its checkout; retained: ${clean}`);
+        if (git(clean, 'status', '--porcelain')) throw Error(`baseline suite changed its checkout; retained: ${clean}`);
         result('BASELINE', 'RUN', `${base}; ${file}; receipt: ${baselineReport}`);
         baseline = await checkedRow(clean, base, file, baselineReport);
       }
-      if (ranAndFailed(baseline)) classification = 'pre-existing';
+      if (baseline?.pass === false) classification = 'pre-existing';
       if (passingRemoteRow(baseline)) {
         const isolationReport = path.join(run, `isolation-${round}-${index}.json`);
         result('ISOLATION', 'RUN', `${file} on ${tip}; receipt: ${isolationReport}`);
@@ -274,7 +275,7 @@ async function explainGateFailures({ root, run, base, tip, rows, env, round, sig
           replaceRegularFile(record, JSON.stringify({ file, base, baselineReport, isolationReport }) + '\n');
           landingFlake(shared, { file, base, baselineReport, isolationReport });
           classification = 'FLAKE (passed in isolation)';
-        } else if (ranAndFailed(isolated)) classification = 'caused by this change';
+        } else if (ranAndFailed(isolated, suiteTarget)) classification = 'caused by this change';
       }
       result('BASELINE', 'INFO', `${file}: ${classification}; base ${base}; receipt: ${baselineReport}`);
     }
@@ -312,15 +313,15 @@ function checkLandingRules(root, changedFiles, shared, mode) {
   }
 }
 
-function gateRegistry(root) {
-  return suiteRegistry(root, Object.fromEntries(Object.entries(RES_SUITE_TIMEOUTS)
-    .filter(([file]) => fs.existsSync(path.join(root, 'scripts/res/test', file)))));
+function gateRegistry(root, files) {
+  return candidateSuites(root, Object.fromEntries(Object.entries(RES_SUITE_TIMEOUTS)
+    .filter(([file]) => fs.existsSync(path.join(root, 'scripts/res/test', file)))), files);
 }
 
 function planGate(root, run, base, tip, opts, evidence) {
-  const registry = gateRegistry(root);
+  const { registry, selected, suiteTarget } = gateRegistry(root, delta(root, base, tip));
   const list = opts.expected ?? (opts.suites ? [...new Set(opts.suites.split(','))] :
-    opts.all ? null : landingSuites(registry, delta(root, base, tip), root));
+    opts.all ? null : selected);
   const expected = list ?? registry.filter(s => !s.targeted).map(s => s.name);
   const receipts = path.join(path.dirname(run), 'receipts');
   const snapshots = suiteInputSnapshots(root, tip, registry.filter(suite => expected.includes(suite.name)));
@@ -331,7 +332,7 @@ function planGate(root, run, base, tip, opts, evidence) {
     if (proof?.fingerprint === snapshot.fingerprint) reused.set(name, { ...proof.row,
       status: ['FLAKE', 'NOT RUN'].includes(proof.row.status) ? proof.row.status : 'REUSED', reusedFrom: proof.report, durationSec: 0 });
   }
-  if (!opts['fresh-gate'] && expected.some(name => !reused.has(name))) {
+  if (expected.some(name => !reused.has(name))) {
     const missing = new Map([...snapshots].filter(([name]) => !reused.has(name)));
     // Accept a preflight for an ancestor of the current task commit too. The
     // candidate still has to contain that revision and match each input set.
@@ -341,15 +342,15 @@ function planGate(root, run, base, tip, opts, evidence) {
     }))];
     for (const [name, row] of findSuiteReceipts(receipts, root, tip, missing, subjects)) reused.set(name, row);
   }
-  return { expected, receipts, snapshots, reused, pending: expected.filter(name => !reused.has(name)) };
+  return { expected, receipts, snapshots, reused, suiteTarget, pending: expected.filter(name => !reused.has(name)) };
 }
 
 async function runGate(root, live, run, base, tip, opts, round, signal, plan, evidence) {
-  const { expected, receipts, snapshots, reused, pending } = plan;
+  const { expected, receipts, snapshots, reused, pending, suiteTarget } = plan;
   const report = path.join(run, `suites-${round}.json`);
   for (const row of reused.values()) result('SUITES', 'REUSED', `${row.file}; receipt: ${row.reusedFrom}`);
   const argv = ['scripts/test/run-all.mjs', '--on', 'devbox', '--no-local-retry', '--report', report,
-    ...gatePlanArgs(live, pending)];
+    ...gatePlanArgs(live, pending, suiteTarget)];
   if (opts.priority) argv.push('--priority');
   if (!opts['keep-going']) argv.push('--stop-on-failure');
   argv.push('--files', pending.join(','));
@@ -366,8 +367,14 @@ async function runGate(root, live, run, base, tip, opts, round, signal, plan, ev
   if (!executed || !executed.every(row => expectedExecution.delete(row.file)) || expectedExecution.size) throw retryableGate(`run-all returned a missing or invalid suite receipt (expected a results array; exit ${r.status ?? r.signal ?? 'unknown'}): ${report}`);
   const rows = [...reused.values(), ...executed];
   fs.writeFileSync(report, JSON.stringify({ revision: tip, results: rows }, null, 2) + '\n', { mode: 0o600 });
-  if (!r.error && !r.signal && (r.status === 0 || r.status === 1 && rows.some(ranAndFailed)) && head(root) === tip && !git(root, 'status', '--porcelain'))
-    saveSuiteReceipts(receipts, tip, snapshots, rows, opts.subjects);
+  // A complete aggregate report can contain verified passes alongside infra
+  // skips. Preserve those passes before returning the retryable failure.
+  const preservePasses = outcome => {
+    if (!outcome.error && !outcome.signal && (outcome.status === 0 || outcome.status === 1 || outcome.status === 75 && infraDetail(rows, suiteTarget))
+        && head(root) === tip && !git(root, 'status', '--porcelain'))
+      saveSuiteReceipts(receipts, tip, snapshots, rows, opts.subjects);
+  };
+  preservePasses(r);
   const explain = opts['no-explain-failures'] !== true && opts['explain-failures'] !== false;
   const compare = async (failures, gateRound) => {
     await explainGateFailures({ root, run, base, tip, rows: failures, env, round: gateRound, signal, opts, shared: opts.shared });
@@ -394,9 +401,10 @@ async function runGate(root, live, run, base, tip, opts, round, signal, plan, ev
       const complete = remaining && remaining.every(row => missing.delete(row.file)) && !missing.size;
       if (!complete || continued.error || continued.signal || continued.status === null)
         throw retryableGate(`incomplete or invalid continuation receipt after isolated flakes: ${continuationReport}`);
-      const hadFailures = remaining.some(ranAndFailed);
+      const hadFailures = remaining.some(row => ranAndFailed(row, suiteTarget));
       for (const row of remaining) rows[rows.findIndex(previous => previous.file === row.file)] = row;
       gateStatus = continued.status;
+      preservePasses(continued);
       if (explain && continued.status === 1 && hadFailures) {
         await compare(remaining, `${round}-continuation`);
       }
@@ -406,12 +414,12 @@ async function runGate(root, live, run, base, tip, opts, round, signal, plan, ev
     }
     if (!flakesOnly) {
       const outcome = r.error?.code || gateStatus || r.signal || 'unknown';
-      if (gateStatus === 1 && !r.error && !r.signal && rows.some(ranAndFailed))
+      if (gateStatus === 1 && !r.error && !r.signal && rows.some(row => ranAndFailed(row, suiteTarget)))
         throw Object.assign(Error(`run-all failed (${outcome}); receipt: ${report}`), { code: 'GATE_FAILED' });
-      throw retryableGate(`run-all infrastructure incomplete (${infraDetail(rows) || outcome}); receipt: ${report}`);
+      throw retryableGate(`run-all infrastructure incomplete (${infraDetail(rows, suiteTarget) || outcome}); receipt: ${report}`);
     }
   }
-  const infrastructure = infraDetail(rows);
+  const infrastructure = infraDetail(rows, suiteTarget);
   if (infrastructure) throw retryableGate(`run-all infrastructure incomplete (${infrastructure}); receipt: ${report}`);
   const outstanding = new Set(expected);
   if (rows.some(row => !(passingRemoteRow(row)
@@ -502,7 +510,7 @@ function publishSkillsPin(parent, live, tip, integration, run, hooks, message) {
     if (pin === tip) break;
     git(tree, 'update-index', '--cacheinfo', `160000,${tip},${rel}`);
     git(tree, 'commit', '--quiet', '--no-gpg-sign', '-m', message);
-    const pushed = gitRun(tree, ['push', '--quiet', 'origin', 'HEAD:refs/heads/main'], { KIT_LAND: '1' });
+    const pushed = pushLandingMain(tree);
     if (pushed.status === 0) { base = head(tree); break; }
     git(tree, ...fetchMain);
     const fresh = head(tree, mainRef);
@@ -633,7 +641,7 @@ export async function land(opts, { signal = new AbortController().signal, live, 
     run = fs.mkdtempSync(path.join(state, `${taskId}-`));
     const integration = path.join(run, 'integration');
     const hooks = path.join(run, 'hooks');
-    installPushHint(hooks);
+    installPushGuard(hooks, shared);
     let base = cloneForLanding(git(live, 'rev-parse', '--show-toplevel'), integration, hooks);
     for (const item of items) git(integration, 'fetch', '--quiet', '--no-tags', '--', item.tree, item.sha);
     let previous = head(live), tip, gateRound = 0, qualifiedExpected;
@@ -652,9 +660,10 @@ export async function land(opts, { signal = new AbortController().signal, live, 
       const automatic = group.filter(item => !item.opts.suites && !item.opts.all);
       const automaticFiles = automatic.length === group.length ? delta(integration, comparisonBase, tip) :
         automatic.flatMap(item => delta(integration, git(integration, 'merge-base', comparisonBase, item.sha), item.sha));
-      const selected = recheck ? qualifiedExpected : automatic.length ? landingSuites(gateRegistry(integration), automaticFiles, integration) : [];
+      const candidate = gateRegistry(integration, automaticFiles);
+      const selected = recheck ? qualifiedExpected : automatic.length ? candidate.selected : [];
       const all = !recheck && (selected === null || group.some(item => item.opts.all));
-      const defaults = all ? gateRegistry(integration).filter(s => !s.targeted).map(s => s.name) : selected;
+      const defaults = all ? candidate.registry.filter(s => !s.targeted).map(s => s.name) : selected;
       return { ...opts, shared, subjects, expected: [...new Set([...explicit, ...defaults])], all };
     };
     const evaluate = async (group, { recheck = false, docsOnly = false } = {}) => {
@@ -735,7 +744,7 @@ export async function land(opts, { signal = new AbortController().signal, live, 
         requireClean(live, previous);
         replaceRegularFile(hold, JSON.stringify({ task: taskId, previous, revision: tip, integration }) + '\n');
       }
-      const r = gitRun(integration, ['push', '--quiet', 'origin', 'HEAD:refs/heads/main'], { KIT_LAND: '1' });
+      const r = pushLandingMain(integration);
       pushAttempted = true;
       if (r.status === 0) { pushed = tip; result(step, 'OK', tip); break; }
       // Non-force push is still the final guard if main moved after the fetch.
@@ -839,7 +848,7 @@ export async function preflight(opts, { signal = new AbortController().signal,
   const run = fs.mkdtempSync(path.join(state, `preflight-${publicId(task, 'task')}-`));
   const integration = path.join(run, 'integration');
   const hooks = path.join(run, 'hooks');
-  installPushHint(hooks);
+  installPushGuard(hooks, shared);
   const base = cloneForLanding(tree, integration, hooks);
   const tip = integrate(integration, base, sha);
   const changed = delta(integration, base, tip);
@@ -885,8 +894,8 @@ export function parseLandingOptions(argv) {
 async function main(argv) {
   if (argv.length === 3 && argv[0] === '--chain-watch') { await watchLandingChain(argv[1], argv[2]); return; }
   if (argv.length === 2 && argv[0] === '--chain-owner') {
-    await ownLandingChain(argv[1], (request, signal, attempt) => land({ ...request.opts,
-      'fresh-gate': attempt.retry }, { live: request.live, shared: request.shared, signal }));
+    await ownLandingChain(argv[1], (request, signal) => land(request.opts,
+      { live: request.live, shared: request.shared, signal }));
     return;
   }
   if (!argv.length || argv.includes('--help') || argv.includes('-h')) { console.log(usage); return; }

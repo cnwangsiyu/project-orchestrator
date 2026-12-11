@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { shellList } from './tool-guard-shell.mjs';
 
-export const defaults = Object.freeze({ H1: true, H2: false, H3: true, H4: true, H5: true, nativeHooks: false });
+export const defaults = Object.freeze({ H1: true, H2: true, H3: true, H4: true, H5: true, nativeHooks: false });
 export const suiteHint = 'Kit suites use node scripts/test/run-all.mjs --on devbox --files NAME,... (or --changed). For the 1–3 closest main-mini checks prefix KIT_LOCAL_SUITE=1, at most two concurrently per worker; shared suite admission still applies.';
 const pidHint = 'Stop processes by PID only: pgrep -f <pattern> (PIDs only), then ps -o pid,comm -p <pid> to confirm, then kill <pid>';
 const watchHint = 'Run the watcher as a tracked background task (run_in_background), alone, never with &';
@@ -22,7 +22,7 @@ function checkout(directory) {
   let root;
   try { root = fs.realpathSync(directory); } catch { return null; }
   while (root !== path.dirname(root)) {
-    const marker = path.join(root, '.git'), stat = fs.lstatSync(marker, { throwIfNoEntry: false });
+    const marker = path.join(root, '.git'), stat = fs.statSync(marker, { throwIfNoEntry: false });
     if (stat) {
       let dir = marker;
       if (stat.isFile() && stat.size < 4096) {
@@ -97,7 +97,15 @@ export function evaluate(input, config = defaults) {
     const message = cardLint(input.questions);
     return message ? { rule: 'H4', kind: 'card-lint', action: 'hint', message } : allow;
   }
-  if (input.tool === 'pre-push') return on('H2') && input.env?.KIT_LAND !== '1' && input.remote === 'origin' && input.refs.some(r => /^refs\/heads\/(main|master)$/.test(r)) ? push() : allow;
+  if (input.tool === 'pre-push') {
+    const skipped = kind => ({ ...allow, rule: 'H2', kind });
+    if (!on('H2')) return skipped('rule-disabled');
+    if (input.remote !== 'origin') return skipped('non-origin');
+    if (!input.refs.length) return skipped('no-updates');
+    if (!input.refs.some(ref => /^refs\/heads\/(main|master)$/.test(ref))) return skipped('non-default-ref');
+    if (!kitRoot(input.cwd)) return skipped('not-kit');
+    return input.env?.KIT_LAND === '1' ? skipped('canonical-landing') : push();
+  }
   if (input.tool !== 'Bash') return allow;
   const list = input.argv ? [{ words: input.argv.map(atom), op: ';' }] : shellList(input.command);
   let result = allow;

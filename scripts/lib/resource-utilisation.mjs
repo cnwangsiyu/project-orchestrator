@@ -46,7 +46,8 @@ export function resourceUtilisation(samples, { now = Date.now(), since = now - 2
     const a = samples[i], b = samples[i + 1], gap = b.t - a.t, span = Math.min(b.t, now) - Math.max(a.t, since);
     if (a.host !== b.host || gap <= 0 || gap > maxGapMs || span <= 0) continue;
     const h = span / 3600000, cpuKnown = finite(a.cpu?.idle) && finite(b.cpu?.idle);
-    const tasksKnown = a.attributionComplete === true && b.attributionComplete === true
+    const tasksKnown = (a.taskStateComplete === true || a.attributionComplete === true && a.taskStateComplete !== false)
+      && (b.taskStateComplete === true || b.attributionComplete === true && b.taskStateComplete !== false)
       && a.taskStateComplete !== false && b.taskStateComplete !== false && !a.taskStateCounts?.unknown && !b.taskStateCounts?.unknown
       && Array.isArray(a.tasks) && Array.isArray(b.tasks);
     const ready = (a.tasks ?? []).filter(isRunnableTask);

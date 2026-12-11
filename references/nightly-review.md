@@ -43,7 +43,7 @@ not automatic enforcement or permission to change another owner's work.
 
 | Metric/config key | Trigger | Basis and limits |
 |---|---|---|
-| `unroutedMax` | More than 3 in 24h | Uses attributed audit rows; attribution identifies the recipient and does not retroactively create a route. Unknown owners go to the routing owner. |
+| `unroutedMax` | More than 3 in 24h | Uses attributed audit rows; attribution identifies the recipient and does not retroactively create a route. If an explicit owner or project cannot be resolved, its delivery is recorded as unresolved. |
 | `mismatchesMax` | More than 5 in 24h | Actual launch versus routed tuple; retain historical evidence. |
 | `missingPersonalApprovalMax` | Any missing approval reference | A metadata finding, never proof that approval was absent outside the collected records. |
 | `inboxP90MinutesMax` | p90 above 30 minutes | Per-session delivery acknowledgement, not task acceptance. An empty known inbox has zero delay; missing latency/identity is UNKNOWN. |
@@ -55,7 +55,7 @@ not automatic enforcement or permission to change another owner's work.
 | `resourceCoveragePctMin` | Below 80% | Coverage of sampled intervals; metric-specific coverage, CPU idle/readiness, memory/pressure, queue, local claim-hours and quota-at-reset estimates are also recorded. |
 | `overdueQuestionsMax` | Any expired unanswered question | Existing question and answer identities, with recorded timeout/default. |
 | `catalogChangesMax` | Any added/removed catalog model | Collected catalog delta; a change prompts assessment and never authorizes adoption. |
-| `orchestratorUsage` | Above the configured field limit | Own output 500KB, browser 20, screenshots 10, sleep polls 10, edits 5, tests/builds 3, tools 500, foreground blocked union 30min. Compactions trigger at 2 (maximum nontriggering value 1). These mirror the collector's daily limits; `blockedCallMinutes` is not elapsed blocked time. |
+| `orchestratorUsage` | Above the configured field limit | Own output 500KB, browser 20, screenshots 10, sleep polls 10, edits 5, tests/builds 3, tools 500, foreground blocked union 30min. Compactions trigger above 2, using the same configured limit as the collector; `blockedCallMinutes` is not elapsed blocked time. |
 | `newUnknownClassesMax` | Any newly missing evidence class | Compare stable class names with the previous day's metrics. First run establishes the baseline and flags missing classes; recurring unchanged gaps do not start another daily worker. Every Monday still reviews the full evidence. |
 | `weeklyDay` | Monday (`1`, local calendar) | Full review even if all daily thresholds are clear. |
 
@@ -115,7 +115,9 @@ The brief requests a concise causal analysis and this `notify.json` shape:
 }
 ```
 
-Actions must reference findings owned by the named recipient. The launcher rejects unrelated IDs.
+Actions must reference findings owned by the named recipient. Prefer the full session ID when shown. Global
+findings must name the rules owner. The launcher rejects ambiguous or retired recipients and entire actions
+that reference unrelated finding IDs; these are recorded separately from inbox delivery in `delivery.json`.
 For a Monday `weekly-full-review` action, supply `project` matching the recipient and `evidence` containing a
 weekly evidence path (optionally followed by `#field`).
 Decisions have 2–4 options, a valid recommendation index and one explicit default: `不回答则保持现状`, or
@@ -133,12 +135,15 @@ message explicitly instructs the recipient to read it, including every option/de
 
 Recipients use the existing union of ledger/rules acknowledgement names, local named sessions and
 `_shared/orchestrators.txt` (one exact name per line, `#` comments). Session IDs come from hook acknowledgements or
-local public session metadata; a job ID or a name is not substituted for a session ID. Resolve the global-rules
+local public session metadata. Usage collection carries the full session ID; a legacy eight-character job ID
+is expanded only at findings computation, when it matches exactly one current roster owner. Delivery does not
+expand prefixes. Resolve the global-rules
 owner by its exact title (`全局规则主对话`) or routing project metadata, as for deadline/failure notices.
 Offline or remote orchestrators without a usable inbox identity are recorded unresolved; never guess a target.
 
 There is one compact findings message per affected orchestrator, containing only its items. Unattributed/global
-items and the single nightly decision bundle go to the routing/global-rules owner. Retained event
+items and the single nightly decision bundle go to the routing/global-rules owner. Failed resolution of a
+scoped owner never makes an item global. Retained event
 run IDs deduplicate replays after a receipt-write interruption. A receipt records **queued in inbox, recipient
 confirmation unknown**. It does not acknowledge the recipient's event or claim acceptance. A delivery-only retry
 reuses the analysis and event IDs, and does not start another review worker.
@@ -186,3 +191,19 @@ the real shared directory or contact real hubs while developing this stage. Focu
 `nightly-metrics-scenarios.mjs`, `nightly-review-scenarios.mjs` and `review-data-scenarios.mjs`; then run every
 `scripts/test/*-scenarios.mjs` once. The resource suites can time out under machine load; the reroute suite permits
 one load-related rerun. No local heavy-build lock belongs on remote/CI entry scripts.
+
+
+Catalog comparisons describe the main Codex account only. Validate a fresh, nonempty
+model catalog before `review-data --save-catalog`; failed or malformed observations
+retain the baseline and emit UNKNOWN. A validated refresh acknowledges those deltas
+for subsequent reviews. Check company provider metadata separately: a main Codex
+removal does not remove the same identifier from TTADK or TRAE, nor change historical
+attempt floors or defaults for missing metadata. Personal release selection uses
+the validated current Sol/Astra catalog.
+
+Resource readiness and queues use current task boards from the canonical state root,
+with legacy data roots as a fallback. They remain independent of process attribution
+from historical ledgers and route logs. Samples record gate and task observation times;
+the gate probe has a separate ten-second budget and accepts the controller's documented
+CPU diagnostic suffix. Missing observations retain UNKNOWN. This changes telemetry
+collection only; it does not change controller thresholds or admission.
