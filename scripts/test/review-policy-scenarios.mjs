@@ -109,7 +109,7 @@ try {
   const cwdReview = path.join(tmp, 'review-worktree'); fs.mkdirSync(cwdReview);
   const cli = args => spawnSync(process.execPath, [script, ...args, '--json'], { encoding: 'utf8',
     env: { ...process.env, RULES_SHARED: tmp, ROUTE_SNAPSHOT_FILE: snapshot, ROUTE_LOG_FILE: path.join(tmp, 'cli-routes.jsonl'),
-      ROUTE_NOW: String(routing.decisionAt), ROUTE_LOG: '0' }, timeout: 15_000 });
+      ROUTE_NOW: String(routing.decisionAt), ROUTE_LOG: '0' }, timeout: 15_000, maxBuffer: 16 * 2 ** 20 });
   for (const category of ['review', 'review-high', 'second-opinion']) {
     const args = [category, '--review-class', 'B', '--review-reason', 'classified fixture risk',
       '--review-scope', scope, '--artifact-ref', 'build-1', '--name', 'directory-fixture',
@@ -124,6 +124,7 @@ try {
     }
     fs.writeFileSync(path.join(dir, 'brief.md'), brief);
     const result = cli([...args, '--cwd', cwdReview, '--task-dir', dir]);
+    assert.equal(result.error, undefined, result.error?.message);
     assert.equal(result.status, 0, result.stderr);
     const view = JSON.parse(result.stdout);
     assert.equal(view.executable, true, JSON.stringify(view.plan.reasons));
