@@ -604,6 +604,10 @@ class SystemAlert(TestTap):
         if readback['frontmost'] is not None:
             readback['source'] = 'wda-apps-list'
         if locked is False and isinstance(apps, list) and len(apps) == len(candidates):
+            # Admit a borrowed build to the scoped alert proof, not to the
+            # clear-foreground result, when a system overlay hides its PID.
+            if allow_overlay and req.get('borrowedPermission') and any(app['kind'] == 'springboard' and app['pid'] for app in candidates):
+                return evidence
             owned = [app for app in candidates if app['bundle'] == bundle or app['pid'] == pid]
             if owned == [dict(bundle=bundle, pid=pid, kind='target')]:
                 if len(candidates) == 1 and not req.get('runnerMarker'):
@@ -652,7 +656,8 @@ class SystemAlert(TestTap):
         raise TapRefused('FOREGROUND_MISMATCH', **evidence)
 
     def sample_alert(self, req):
-        active_application = self.binding('auto' if req.get('transferPermission') else req['bundle'], bool(req.get('runnerMarker')))
+        active_application = self.binding('auto' if req.get('transferPermission') or req.get('borrowedPermission')
+                                          else req['bundle'], bool(req.get('runnerMarker')))
         alert = self.call('/alert/text', no_alert_ok=True)
         if alert is no_alert:
             evidence = self.check_foreground(req, allow_overlay=False, active_application=active_application,
@@ -670,20 +675,21 @@ class SystemAlert(TestTap):
 
     def verified_alert(self, req, lines):
         bundle, pid, name = req['bundle'], req.get('pid'), req['name']
-        transferred = req.get('transferPermission')
+        transferred, borrowed = req.get('transferPermission'), req.get('borrowedPermission')
+        scoped = transferred or borrowed
         summary = alert_summary(lines, name)
-        labels = self.buttons()
+        reported_buttons = labels = self.buttons()
         def refuse(kind='unverified-owner', **details):
             raise TapRefused('ALERT_PRESENT', alertKind=kind, alertTitle=summary['alertTitle'], alertText=summary['alertText'], buttons=labels, **details)
 
         apps = self.call('/wda/apps/list')
         springboard = 'com.apple.springboard'
         def source_refused(reason):
-            refuse(**({'reason': reason} if transferred else {}))
+            refuse(**({'reason': reason} if scoped else {}))
 
         if not isinstance(apps, list) or any(not isinstance(app, dict) for app in apps):
             source_refused('WDA active application list unverified')
-        if transferred:
+        if scoped:
             # The permission can be above the lease project's own app rather than
             # its requester. Attribute it by exact title and unique installed name.
             if any(not isinstance(app.get('bundleId'), str) or not app['bundleId']
@@ -702,7 +708,7 @@ class SystemAlert(TestTap):
             source_refused('WDA active application list does not identify a unique SpringBoard')
         if self.call('/wda/locked') is not False:
             source_refused('iOS lock state is not verified as unlocked')
-        if transferred:
+        if scoped:
             active = self.call('/wda/activeAppInfo')
             system_pid = next(app['pid'] for app in apps if app['bundleId'] == springboard)
             if (not isinstance(active, dict) or active.get('bundleId') != springboard
@@ -712,26 +718,39 @@ class SystemAlert(TestTap):
         # inferred from the global alert endpoint alone.
         root = ET.fromstring(self.call('/source'))
         root_apps = [node for node in root.iter('XCUIElementTypeApplication')]
-        if len(root_apps) != 1 or root_apps[0].get('name') not in ('SpringBoard', springboard):
+        springboard_tree = len(root_apps) == 1 and root_apps[0].get('name') in ('SpringBoard', springboard)
+        mixed = not springboard_tree
+        if mixed and not (scoped and req.get('mixedPermissionTree')):
             source_refused('WDA source is not the SpringBoard application tree')
-        alerts = [node for node in root_apps[0].iter('XCUIElementTypeAlert') if node.get('visible') == 'true']
-        if len(alerts) != 1:
+        # On modern iOS WDA can select the corroborated SpringBoard PID but
+        # project that system alert into a foreground app or process's XML tree.
+        # An app-owned alert on its own never provides that independent proof.
+        alerts = [(app, node) for app in root_apps for node in app.iter('XCUIElementTypeAlert')
+                  if node.get('visible') == 'true']
+        if len(alerts) != 1 or not alerts[0][0].get('name'):
             source_refused('WDA source does not identify one visible system alert')
-        visible = [node for node in alerts[0].iter() if node.get('visible') == 'true']
+        source_app, alert = alerts[0]
+        visible = [node for node in alert.iter() if node.get('visible') == 'true']
         labels = [node.get('label') for node in visible if node.tag == 'XCUIElementTypeButton']
+        if mixed and (not all(isinstance(label, str) for label in labels)
+                      or sorted(labels) != sorted(reported_buttons)):
+            source_refused('alert buttons in app tree disagree with WDA system alert readback')
         button_children = {child for node in visible if node.tag == 'XCUIElementTypeButton' for child in node.iter()}
         text = [line for node in visible if node.tag == 'XCUIElementTypeStaticText' and node not in button_children
                 for line in (node.get('label') or node.get('value') or '').splitlines()]
-        if not lines or not lines[0] or text != lines or text.count(lines[0]) != 1:
-            refuse(summary['alertKind'])
+        # XML attributes may fold newlines between body paragraphs. On the
+        # mixed surface still require the exact standalone title and body words.
+        agree = text == lines or (mixed and text[:1] == lines[:1] and ' '.join(text[1:]) == ' '.join(lines[1:]))
+        if not lines or not lines[0] or not agree or text.count(lines[0]) != 1:
+            refuse(summary['alertKind'], **({'reason': 'alert text in app tree disagrees with WDA system alert readback'} if mixed else {}))
         title, *body = lines
         precise = [n for n in visible if n.tag == 'XCUIElementTypeSwitch' and n.get('value') == '0'
                    and n.get('label') in ('Precise Location', 'Precise', '精确位置')]
-        if transferred:
-            kind, button = classify_transfer_permission(title, labels, name, body, req.get('button'))
+        if scoped:
+            kind, button = classify_scoped_permission(title, labels, name, body, req.get('button'), borrowed=borrowed, pair_only=mixed or transferred)
         else:
             kind, button = classify_alert(title, labels, name, req['dismiss'], body, req.get('button'))
-        if req.get('pinnedDvt') and not transferred:
+        if req.get('pinnedDvt') and not scoped:
             declared = req.get('grant')
             default_kinds = ('microphone', 'camera', 'photos', 'photos-full-access', 'local-network',
                              'notifications', 'tracking', 'contacts', 'location', 'open-in', 'paste')
@@ -742,16 +761,16 @@ class SystemAlert(TestTap):
                     or (kind == 'photos' and button in ('Allow Full Access', 'Allow Access to All Photos', '允许完全访问', '允许访问所有照片') and 'photos-full-access' not in granted)):
                 refuse(kind, reason='outside the pinned iOS 16 alert scope')
         control = 'XCUIElementTypeButton'
-        if kind == 'location' and precise and not req.get('button') and not req['dismiss']:
+        if kind == 'location' and precise and not mixed and (button or not scoped) and not req.get('button') and not req['dismiss']:
             if len(precise) != 1:
                 refuse(kind)
             control, button = precise[0].tag, precise[0].get('label')
         if not button or any(node.tag in ('XCUIElementTypeTextField', 'XCUIElementTypeSecureTextField',
-                                         'XCUIElementTypeTextView', 'XCUIElementTypeSearchField') for node in alerts[0].iter()):
+                                         'XCUIElementTypeTextView', 'XCUIElementTypeSearchField') for node in alert.iter()):
             refuse(kind)
         if kind == 'open-in' and req.get('proof') and req.get('openInTargetVerified') is not True:
             refuse(kind, reason='open-in destination not verified by installed-app inventory')
-        app_name = literal(root_apps[0].get('name'))
+        app_name = literal(source_app.get('name'))
         expr = (f'//XCUIElementTypeApplication[@name={app_name}]'
                 f'//XCUIElementTypeAlert[@visible="true" and .//XCUIElementTypeStaticText[@label={literal(title)} and @visible="true"]]'
                 f'//{control}[@label={literal(button)} and @visible="true" and @enabled="true"]')
@@ -761,7 +780,7 @@ class SystemAlert(TestTap):
         handle = element_id(matches[0])
         if self.call('/element/' + handle + '/attribute/hittable') is not True:
             refuse(kind)
-        proof = hashlib.sha256(json.dumps([apps, handle, kind, button, lines, labels], ensure_ascii=True).encode('ascii')).hexdigest()
+        proof = hashlib.sha256(json.dumps([apps, source_app.get('name'), handle, kind, button, lines, labels], ensure_ascii=True).encode('ascii')).hexdigest()
         return dict(proof=proof, handle=handle, kind=kind, button=button, buttons=labels, alertText=summary['alertText'], alertTitle=title[:256])
 
 

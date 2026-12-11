@@ -193,6 +193,45 @@ withDeviceFixture(({ lease, update, register, bundle, app, pass, blocked, regist
   assert.equal(clicks().length, beforeTransfer + 3);
   assert.equal(fs.readFileSync(registryPath, 'utf8'), versionedOwnerBefore);
 });
+// T505 alert-f2ac-render/transfer-alert-0.log recorded the exact system
+// text/buttons and a non-SpringBoard source after system-PID verification.
+withDeviceFixture(({ lease, register, registryPath, update, pass, blocked, calls, app, bundle }) => {
+  const id = 'iphone11', runner = 'org.example.fixture.wda';
+  const target = 'com.zhiliaoapp.musically.ep';
+  const springboard = { bundleId: 'com.apple.springboard', pid: 150 };
+  const foreground = { bundleId: target, pid: 300 };
+  lease(id);
+  register(id, 'video-agent', '48.1.0/481000');
+  const registry = JSON.parse(fs.readFileSync(registryPath));
+  registry.devices[id][runner] = { project: 'shared', task: 'other-task', name: 'Fixture WDA', version: '1.0/1', at: 1 };
+  fs.writeFileSync(registryPath, JSON.stringify(registry));
+  const scene = {
+    title: 'Allow “TikTok T-Staff” to find devices on local networks?',
+    message: 'The TikTok app will be able to discover and connect with devices that have the TikTok app installed for camera and screen sharing.\n' +
+      'Information from networks can be used to determine your location and create a profile of you.',
+    buttons: ['Don’t Allow', 'Allow'], sourceApp: 'TikTok M-Staff', activeApps: [springboard, foreground],
+  };
+  const alert = ['alert', id, ...app, '--wda-session', 'FWDA', '--transfer-approved-by', 'video-agent',
+    '--reason', 'T505 permission prompt approved by owner', '--button', 'Allow'];
+  const clicks = () => calls().filter(row => row.tool === 'wda' && row.args[1].endsWith('/click')).length;
+  update({ wdaTap: true, wdaDefault: 'auto', wdaBundle: runner, wdaRunnerPid: 201, wdaForeground: target,
+    wdaForegroundPid: foreground.pid, coreVersion: '48.1.0/481000', wdaActiveAppInfo: foreground, wdaSystemAlerts: [scene] });
+  blocked('ALERT_PRESENT', ...alert); // Even a bit-for-bit in-app imitation is not system-selected.
+  update({ wdaActiveAppInfo: springboard });
+  for (const bad of [{ ...scene, title: 'Sign in to your Apple Account' }, { ...scene, secure: true },
+    { ...scene, reportedButtons: ['Continue', 'Allow'] }, { ...scene, buttons: ['Don’t Allow', 'Allow', 'Continue'] },
+    { ...scene, title: scene.title.replace('TikTok T-Staff', 'TikTok M-Staff') }]) {
+    update({ wdaSystemAlerts: [bad] });
+    blocked('ALERT_PRESENT', ...alert);
+  }
+  assert.equal(clicks(), 0);
+  update({ wdaSystemAlerts: [scene] });
+  assert.equal(pass(...alert).alerts[0].title, scene.title);
+  update({ wdaSystemAlerts: [{ ...scene, sourceApp: 'Local Network Permission UI' }] });
+  assert.equal(pass(...alert).alerts[0].button, 'Allow');
+  assert.equal(clicks(), 2);
+  assert.equal(JSON.parse(fs.readFileSync(registryPath)).devices[id][bundle].project, 'video-agent');
+}, { bundle: 'com.ss.iphone.ugc.TrillInhouse1', label: 'TikTok T-Staff' });
 console.log('device-kit ios-alert scenarios passed');
 
 

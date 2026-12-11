@@ -86,6 +86,30 @@ withDeviceFixture(({ res, env, dir, by, project, task, lease, register, update, 
   assert.equal(row().iosInstallPending, undefined);
   assert.ok(!calls().slice(start).some(call => call.args.includes('uninstall') || call.args.includes('launch')));
 
+  const runner = 'org.example.fixture.wda', springboard = { bundleId: 'com.apple.springboard', pid: 150 };
+  const withRunner = JSON.parse(fs.readFileSync(registryPath));
+  withRunner.devices.iphone11[runner] = { project: 'shared', task, name: 'Fixture WDA', version: '1.0/1', at: 1 };
+  fs.writeFileSync(registryPath, JSON.stringify(withRunner));
+  const localNetwork = { title: `Allow “${installedLabel}” to find devices on local networks?`,
+    buttons: ['Don’t Allow', 'Allow'], sourceApp: installedLabel };
+  const photos = { title: `"${installedLabel}" Would Like to Access Your Photos`, buttons: ['Select Photos', 'Allow Full Access', 'Don’t Allow'] };
+  const launch = ['launch', 'iphone11', '--bundle', bundle, '--approved-card', card];
+  const wda = ['--wda-session', 'FWDA', '--wda-bundle', runner];
+  const clicks = () => calls().filter(call => call.tool === 'wda' && call.args[1].endsWith('/click')).length;
+  update({ wdaTap: true, wdaDefault: 'auto', wdaBundle: runner, wdaRunnerPid: 201,
+    wdaActiveAppInfo: springboard, wdaSystemAlerts: [localNetwork, photos] });
+  const before = clicks();
+  const granted = pass(...launch, ...wda);
+  assert.deepEqual(granted.alerts.map(({ button, permissionScope }) => [button, permissionScope]),
+    [['Allow', 'borrowed-test-build'], ['Allow Full Access', 'borrowed-test-build']]);
+  update({ wdaSystemAlerts: [localNetwork] });
+  pass(...launch, '--no-auto-alerts');
+  blocked('ALERT_PRESENT', ...launch, ...wda, '--check-alerts-only');
+  update({ wdaSystemAlerts: [{ ...localNetwork, title: localNetwork.title.replace(installedLabel, 'Different App') }] });
+  blocked('ALERT_PRESENT', ...launch, ...wda);
+  assert.equal(clicks(), before + 2);
+  update({ wdaSystemAlerts: [], wdaTap: false });
+
   // A failed post-install readback, then metadata-only settlement, reproduces
   // the live 9852 state: pending IPA/card/task pin, returned loan, no installProof.
   update({ coreVersionAfterInstall: '48.1.0/WRONG' });
@@ -232,7 +256,7 @@ withDeviceFixture(({ res, dir, env, context, project, task, lease, register, upd
 
   assert.equal(pass('borrow-installed', device, ...borrow, ...approval(goodCard)).launchOnly, true);
   blocked('PROTECTED_APP', 'launch', device, ...slot);
-  blocked('PROTECTED_APP', 'launch', device, ...slot, ...approval(goodCard), '--auto-alerts');
+  blocked('WDA_UNAVAILABLE', 'launch', device, ...slot, ...approval(goodCard), '--auto-alerts');
   blocked('TRANSFER_REQUIRED', 'install', device, ...install, ...approval(goodCard));
   assert.equal(pass('launch', device, ...slot, ...approval(goodCard)).pids[0], 200);
   update({ iosExtensionPid: 202, iosSiblingPid: 203, dvtBlack: true });
