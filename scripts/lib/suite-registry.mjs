@@ -27,6 +27,12 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // Complete isolated run: 305.920 seconds; six minutes leaves 54 seconds
       // of measured overhead margin without changing any route assertion.
       ...(f === 'route-scenarios.mjs' ? { timeout: 360_000 } : {}),
+      // This serial device-tool fixture takes 287–290s even in focused runs.
+      // Leave headroom for shared Mini2 without extending its individual checks.
+      ...(f === 'device-kit-ios-scenarios.mjs' ? { timeout: 420_000 } : {}),
+      // Replacement is a chain of dependent installs, reads and registry checks.
+      // The loaded devbox gate hit the 300s watchdog; each device call remains bounded.
+      ...(f === 'device-kit-android-replacement-scenarios.mjs' ? { timeout: 600_000 } : {}),
       // The tier matrix makes hundreds of serial CLI probes (263 seconds on
       // the fast sweep host). Keep every oracle and allow host CPU variation;
       // its individual fixture CLI calls retain a 10-second deadline.

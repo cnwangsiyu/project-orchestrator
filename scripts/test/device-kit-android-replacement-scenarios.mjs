@@ -46,19 +46,23 @@ withDeviceFixture(({
   const title = 'Lynx T267: S21 Musically lifecycle and evidence';
   const legacyScope = { devices: ['s21'], deviceTestPackage: env.FIXTURE_BUNDLE, by: rulesOwner,
     deviceTestReadOnlyUrl: readOnlyUrl, deviceTestKeys: ['POWER'], scopeSource: title };
-  const oldAnswer = card(legacyCard, 'answered');
-  appendCards(card(legacyCard, 'asked', project, { title }),
-    card(legacyCard, 'scope', project, legacyScope), oldAnswer,
-    card(legacyCard, 'scope', 'wrong-project', legacyScope),
-    card(legacyCard, 'scope', project, { ...legacyScope, scopeSource: 'different title' }),
-    card(legacyCard, 'scope', project, { ...legacyScope, by: '' }),
+  // Deliberately order the historical events; creating the answer first with
+  // real timestamps could sort it before the ask on a slower host.
+  const legacyStart = Date.now() - 1000;
+  const legacyEvent = (offset, event, cardProject = project, fields = {}) =>
+    card(legacyCard, event, cardProject, { ...fields, at: new Date(legacyStart + offset).toISOString() });
+  appendCards(legacyEvent(0, 'asked', project, { title }),
+    legacyEvent(1, 'scope', project, legacyScope), legacyEvent(2, 'answered'),
+    legacyEvent(3, 'scope', 'wrong-project', legacyScope),
+    legacyEvent(4, 'scope', project, { ...legacyScope, scopeSource: 'different title' }),
+    legacyEvent(5, 'scope', project, { ...legacyScope, by: '' }),
     card(legacyCard, 'scope', project, { ...legacyScope, at: '2020-01-01T00:00:00Z' }));
   const legacyApproved = [...musically, ...approval(legacyCard)];
   blocked('PROTECTED_APP', 'launch', 's21', ...legacyApproved);
-  appendCards(card(legacyCard, 'scope', project, { ...legacyScope, by: 'lynx-view' }));
+  appendCards(legacyEvent(6, 'scope', project, { ...legacyScope, by: 'lynx-view' }));
   assert.match(blocked('PROTECTED_APP', 'launch', 's21', ...legacyApproved).stderr,
     /scope change needs a new user card or the rules owner/);
-  appendCards(card(legacyCard, 'scope', project, legacyScope));
+  appendCards(legacyEvent(7, 'scope', project, legacyScope));
 
   const selfCard = 'C-self-replacement', wrongShaCard = 'C-other-replacement';
   const replacementScope = { devices: ['s21'], deviceTestPackage: env.FIXTURE_BUNDLE, restoreApkSha256: digest() };

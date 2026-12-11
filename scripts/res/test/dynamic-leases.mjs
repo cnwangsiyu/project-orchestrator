@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync, spawn } from 'node:child_process';
+import { setTimeout as pause } from 'node:timers/promises';
 import { strict as baseAssert } from 'node:assert';
 let assertionCount = 0;
 const assert = new Proxy(baseAssert, { get(target, name) {
@@ -23,7 +24,18 @@ fs.mkdirSync(path.join(root, 'devbox-metrics'));
 fs.writeFileSync(path.join(root, 'resources.tsv'), `devbox-host-fixture\tremote\topen\t-\trunner@${host} caps=node root=/tmp/runner\n`);
 fs.writeFileSync(path.join(root, 'machine.conf'), 'DEVBOX_MAX_BYPASS=3\n');
 const sample = (changes = {}) => fs.writeFileSync(path.join(root, 'devbox-metrics', host + '.json'), JSON.stringify({ at: Date.now()/1000, cores:64, load5:0, memAvailableGiB:256, freeGiB:2000, io_some_avg60:0, io_full_avg10:0, ...changes }));
-const run = (...args) => spawnSync(source, args, { env, encoding:'utf8', timeout:10000 });
+const run = (...args) => {
+  const result = spawnSync(source, args, { env, encoding:'utf8', timeout:30_000 });
+  if (result.error) throw result.error;
+  return result;
+};
+const until = async (ready, message) => {
+  const deadline = performance.now() + 30_000;
+  while (!ready()) {
+    if (performance.now() >= deadline) throw Error(message);
+    await pause(20);
+  }
+};
 const args = by => ['--by', by, '--project', 'fixture', '--task', 'dynamic', '--for', 'test', '--pid', String(process.pid)];
 const wait = (by, pool='devbox-cn-light', extra=[]) => run('wait-pool', pool, ...args(by), '--timeout', '0', ...extra);
 const slot = r => /^slot=(\S+)$/m.exec(r.stdout)?.[1];
@@ -153,23 +165,23 @@ try {
   // small bypasses return their reservations, without surrendering FIFO order.
   sample({cores:8});
   const blockers=[wait('blocker-0'),wait('blocker-1')];for(const r of blockers)assert.equal(r.status,0,r.stderr);
+  const headPaused = path.join(root, 'large-live-waiting');
   const large=new Promise(resolve=>{
-    const child=start(source,['wait-pool','devbox-cn',...args('large-live'),'--cores','7','--disk-gib','2','--timeout','1'],{env});
+    const child=start(source,['wait-pool','devbox-cn',...args('large-live'),'--cores','7','--disk-gib','2','--timeout','2'],
+      {env:{...env,PAUSE_MARK:headPaused}});
     let stdout='',stderr='';child.stdout.on('data',x=>stdout+=x);child.stderr.on('data',x=>stderr+=x);child.on('close',status=>resolve({status,stdout,stderr}));
   });
-  const queue=path.join(root,'pool-waiters','devbox-cn');
-  for(let i=0;i<100;i++){
-    const found=fs.readdirSync(queue).filter(n=>n.startsWith('waiter.')).some(n=>fs.readFileSync(path.join(queue,n,'info'),'utf8').includes('holder\tlarge-live\n'));
-    if(found)break;
-    if(i===99)throw Error('large live waiter did not publish');
-    await new Promise(resolve=>setTimeout(resolve,10));
+  // Keep the published head in the same retry while the three younger claims
+  // commit. Claim completion (not an extra heartbeat or a sleep) is the fence.
+  await until(() => fs.existsSync(headPaused), 'large live waiter did not block and publish');
+  try {
+    const smallLive=[];for(let i=0;i<3;i++){const r=wait('small-live-'+i);assert.equal(r.status,0,r.stderr);smallLive.push(r);}
+    const drain = wait('drain-head'); assert.equal(drain.status, 2, drain.stderr);
+    for(let i=0;i<blockers.length;i++)release(slot(blockers[i]),'blocker-'+i);
+    for(let i=0;i<smallLive.length;i++)release(slot(smallLive[i]),'small-live-'+i);
+  } finally {
+    fs.writeFileSync(headPaused + '.release', '');
   }
-  const smallLive=[];for(let i=0;i<3;i++){const r=wait('small-live-'+i);assert.equal(r.status,0,r.stderr);smallLive.push(r);}
-  // Let the head publish another heartbeat after the three committed bypasses.
-  await new Promise(resolve=>setTimeout(resolve,1100));
-  assert.equal(wait('drain-head').status,2);
-  for(let i=0;i<blockers.length;i++)release(slot(blockers[i]),'blocker-'+i);
-  for(let i=0;i<smallLive.length;i++)release(slot(smallLive[i]),'small-live-'+i);
   const admittedLarge=await large;assert.equal(admittedLarge.status,0,admittedLarge.stderr);release(slot(admittedLarge),'large-live');
   sample();
   const barrier=path.join(root,'claim-barrier');fs.mkdirSync(barrier);
@@ -177,11 +189,13 @@ try {
     const child=start(source,['wait-pool','devbox-cn',...args('provisional'),'--timeout','1'],{env:{...env,RES_TEST_POOL_CLAIM_BARRIER:barrier}});
     let stdout='',stderr='';child.stdout.on('data',x=>stdout+=x);child.stderr.on('data',x=>stderr+=x);child.on('close',status=>resolve({status,stdout,stderr}));
   });
-  for(let i=0;i<200 && !fs.readdirSync(barrier).length;i++)await new Promise(resolve=>setTimeout(resolve,10));
-  assert.ok(fs.readdirSync(barrier).length,'older provisional claim reached commit barrier');
-  const provisionalFollower=wait('provisional-follower');
-  fs.writeFileSync(path.join(barrier,'release'),'');
-  assert.equal(provisionalFollower.status,2,'younger preserves older provisional host reservation');
+  await until(() => fs.readdirSync(barrier).length, 'older provisional claim did not reach commit barrier');
+  try {
+    const provisionalFollower=wait('provisional-follower');
+    assert.equal(provisionalFollower.status,2,`younger preserves older provisional host reservation: ${provisionalFollower.stderr}`);
+  } finally {
+    fs.writeFileSync(path.join(barrier,'release'),'');
+  }
   const committedTentative=await tentative;assert.equal(committedTentative.status,0,committedTentative.stderr);release(slot(committedTentative),'provisional');
   sample();const weighted=wait('weighted','devbox-cn',['--cores','7','--mem-gib','9','--disk-gib','4']);assert.equal(weighted.status,0,weighted.stderr);
   const infoFile=path.join(root,'locks',slot(weighted)+'.d','info');assert.match(fs.readFileSync(infoFile,'utf8'),/claim_cores\t7/);
