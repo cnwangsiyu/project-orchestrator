@@ -149,7 +149,7 @@ withDeviceFixture(({ res, dir, env, context, project, task, lease, register, upd
 
 
 withDeviceFixture(({ dir, env, project, task, lease, register, update, calls, pass, blocked, command,
-  packageDir, plist, sha256, addCard, registryPath }) => {
+  packageDir, plist, sha256, addCard, appendCards, registryPath }) => {
   const bundle = 'com.ss.iphone.ugc.TrillInhouse1', owner = 'video-agent';
   env.FIXTURE_BUNDLE = bundle;
   env.FIXTURE_NAME = 'TikTok';
@@ -218,6 +218,34 @@ withDeviceFixture(({ dir, env, project, task, lease, register, update, calls, pa
   // The backup includes the same plist and executable consumed by metadata verification.
   const zip = spawnSync('python3', ['-c', 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],"w"); z.writestr("Payload/Fixture.app/Info.plist",sys.argv[2]); z.writestr("Payload/Fixture.app/Fixture",sys.argv[3]); z.close()', ipa, content, executable]);
   assert.equal(zip.status, 0);
+  const ipaPin = sha256(fs.readFileSync(ipa));
+  const legacyProof = { ...adopted.installProof, sha256: ipaPin };
+  delete legacyProof.appSha256;
+  const seedLegacy = () => register('iphone11', owner, '2.0/2', 'owner-task', { returnedLoan: {
+    owner, task: 'owner-task', borrower: project, borrowerTask: task, installProof: legacyProof } });
+  const consent = ['--transfer-approved-by', owner, '--reason', 'Owner consents to reapply the exact legacy IPA test build'];
+  const ipaFlags = ['--bundle', bundle, '--approved-card', card, '--artifact', ipa, '--sha256', ipaPin];
+  seedLegacy();
+  update({ coreAppURL: 'file:///private/var/containers/Bundle/Application/legacy/Fixture.app/' });
+  const legacyStart = calls().length;
+  blocked('ARTIFACT_MISMATCH', 'reprove-own-build', 'iphone11', ...ipaFlags.slice(0, -2), '--sha256', 'f'.repeat(64), ...consent);
+  blocked('PROTECTED_APP', 'reprove-own-build', 'iphone11', ...flags, ...consent);
+  assert.equal(row().project, owner, 'an unproven equivalence cannot adopt the slot');
+  assert.ok(!calls().slice(legacyStart).some(call => call.args.includes('install') || call.args.includes('uninstall')));
+  const legacyIPA = pass('reprove-own-build', 'iphone11', ...ipaFlags, ...consent);
+  assert.equal(legacyIPA.installProof.sha256, ipaPin);
+  assert.equal(legacyIPA.installProof.appSha256, pin, 'the exact recorded IPA supplies the missing app digest');
+  assert.equal(row().replacement.installedProof.appSha256, pin);
+  assert.equal(row().replacement.owner, owner);
+  assert.equal(legacyIPA.dataContainerPreserved, true);
+  assert.ok(!calls().slice(legacyStart).some(call => call.args.includes('uninstall') || call.args.includes('launch')));
+  seedLegacy();
+  appendCards({ event: 'artifact-pin-supplement', card, ipaSha256: ipaPin, appSha256: pin,
+    evidence: 'fixture verified exact IPA to app mapping' });
+  const legacyApp = pass('reprove-own-build', 'iphone11', ...flags, ...consent);
+  assert.equal(legacyApp.installProof.sha256, pin);
+  assert.equal(legacyApp.installProof.appSha256, pin, 'the approved supplement proves the extracted app equivalent');
+  assert.equal(row().replacement.owner, owner);
   const freshURL = 'file:///private/var/containers/Bundle/Application/fresh/Fixture.app/';
   update({ coreAppURLAfterInstall: freshURL, iosContainerAfterInstall: '/private/var/mobile/Containers/Data/Application/fresh' });
   blocked('BACKUP_REQUIRED', 'fresh-container-reinstall', 'iphone11', ...flags);

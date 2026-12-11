@@ -2587,11 +2587,19 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('PROTECTED_APP', 'requires this task and card\'s recorded borrowed own test build');
       }
       const approval = await accountApproval(opts, 'install', true);
-      await approval.check({ installedSha256: priorProof.sha256, installedAppSha256: priorProof.appSha256, requireTestPin: true });
       const installPath = stagedApp ?? opts.artifact;
       if (!stagedApp && await device.hash(opts.artifact) !== opts.sha256) fail('ARTIFACT_MISMATCH', 'artifact digest differs from its pin');
       const appSha256 = await device.hash(installPath);
-      if (appSha256 !== (priorProof.appSha256 ?? priorProof.sha256)) fail('ARTIFACT_MISMATCH', 'reinstall must use the same recorded test artifact');
+      // Staging verifies the IPA bytes against opts.sha256 before extracting the app.
+      // Legacy proofs may pin only those IPA bytes; derive their app pin only from
+      // that exact archive, or from the card's approved IPA-to-app equivalence.
+      const exactLegacyIPA = !priorProof.appSha256 && stagedApp && opts.sha256 === priorProof.sha256;
+      const installedAppSha256 = priorProof.appSha256 ?? (exactLegacyIPA ? appSha256 : undefined);
+      const { artifactEquivalence } = await approval.check({ installedSha256: priorProof.sha256,
+        installedAppSha256, requireTestPin: true });
+      const recordedAppSha256 = installedAppSha256 ?? artifactEquivalence?.find(match =>
+        match.field === 'installedSha256' && match.ipaSha256 === priorProof.sha256)?.appSha256 ?? priorProof.sha256;
+      if (appSha256 !== recordedAppSha256) fail('ARTIFACT_MISMATCH', 'reinstall must use the same recorded test artifact');
       const candidate = await device.artifact(installPath, true);
       const { app, identity } = await verifiedSlotIdentity(opts.bundle, row);
       if (candidate.bundle !== opts.bundle || candidate.name !== app.name || candidate.version !== app.version
@@ -2651,7 +2659,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (fresh) {
         absence = await removeVerified({ bundle: opts.bundle, ...expected }, app, { preserveLoan: true, card: opts['approved-card'] });
       }
-      await approval.check({ installedSha256: priorProof.sha256, installedAppSha256: priorProof.appSha256, requireTestPin: true });
+      await approval.check({ installedSha256: priorProof.sha256, installedAppSha256, requireTestPin: true });
       if (await device.hash(installPath) !== appSha256) fail('ARTIFACT_MISMATCH', 'artifact changed before native install');
       checkLease();
       if (JSON.stringify(registryRow(opts.bundle)) !== JSON.stringify({ bundle: opts.bundle, ...expected })) fail('TRANSFER_REQUIRED', 'borrowed registry changed before install');
