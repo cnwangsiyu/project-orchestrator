@@ -866,7 +866,31 @@ try {
       linkTask('fixture','claude-link-fixture','fixture','trae');
       fs.writeFileSync(path.join(taskDir,'task.md'),'Do not inline this task prose across providers.\nLocal commit only; no push.\n');
     }
-    const transport=path.join(root,'scripts/test/fixtures/reroute-transport.mjs');
+    const sharedTransport=path.join(root,'scripts/test/fixtures/reroute-transport.mjs');
+    let transport=sharedTransport;
+    if(label.startsWith('rpc-')) {
+      transport=path.join(tmp,'queue-control-timeout-transport.mjs');
+      fs.writeFileSync(transport,`import ${JSON.stringify(new URL('fixtures/reroute-transport.mjs',import.meta.url).href)};
+import fs from 'node:fs';
+import {queueDecisionFile} from ${JSON.stringify(new URL('../lib/queue-decision.mjs',import.meta.url).href)};
+const config=JSON.parse(process.env.REROUTE_FIXTURE),flag=name=>{const at=process.argv.indexOf('--'+name);return at<0?null:process.argv[at+1];};
+const account=flag('account'),model=flag('model'),source=account===(config.sourceAccount??'trae')&&model===config.source;
+const original=WebSocket.prototype.send;
+WebSocket.prototype.send=function(raw){
+ const m=JSON.parse(raw),sourceRead=source&&m.method==='thread/read'&&m.params.threadId==='fixture';
+ let state;try{state=JSON.parse(fs.readFileSync(queueDecisionFile({account,thread:'fixture',turn:'turn'})));}catch{}
+ const record=()=>fs.appendFileSync(config.rpc,JSON.stringify({pid:process.pid,model,account,...m})+'\\n');
+ if(sourceRead&&state?.status==='choosing'){
+  if(config.queueReadTimeouts&&(this.queueReadTimeouts??0)<config.queueReadTimeouts){this.queueReadTimeouts=(this.queueReadTimeouts??0)+1;record();return;}
+  if(config.queueReadDelayMs){setTimeout(()=>original.call(this,raw),config.queueReadDelayMs);return;}
+ }
+ if(source&&m.method==='turn/interrupt'&&m.params.threadId==='fixture'&&config.queueInterruptTimeout&&!this.queueInterruptDropped){
+  this.queueInterruptDropped=true;if(config.queueInterruptTimeout==='ack-lost')this.interrupted=true;record();return;
+ }
+ return original.call(this,raw);
+};
+`);
+    }
     const rejectedDispatch=['dispatch-rejected','thread-dispatch-rejected','accepted-dispatch-rejected'].includes(label);
     const firstAuto=label.endsWith('first-auto'), midAuto=['mid-auto','mid-strong-auto'].includes(label);
     const strongQueue=['strong-first-auto','mid-strong-auto'].includes(label), mid=label.startsWith('mid-');
