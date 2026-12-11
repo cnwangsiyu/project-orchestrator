@@ -289,7 +289,7 @@ if(op==='run') {
   const delimiter='python3 -c ';
   const python=d.command.slice(d.command.indexOf(delimiter)+delimiter.length,matcher.index-1)
     .slice(1,-1).replaceAll("'\\''","'");
-  const fixture="\ndef fixture(data):\n    def invoke(data, unit, index):\n        start=time.monotonic()\n        code=subprocess.run(['bash','-c',data['command'].replace('{units}',shlex.quote(unit))],cwd=data['workspace']).returncode\n        return dict(unit=unit,exit=code,durationSec=time.monotonic()-start)\n    sys.exit(run_workers(data, invoke))\n";
+  const fixture="\ndef fixture(data):\n    durations=json.loads("+JSON.stringify(JSON.stringify(c.workerDurations||{}))+")\n    def invoke(data, unit, index):\n        start=time.monotonic()\n        code=subprocess.run(['bash','-c',data['command'].replace('{units}',shlex.quote(unit))],cwd=data['workspace']).returncode\n        return dict(unit=unit,exit=code,durationSec=durations.get(unit,time.monotonic()-start))\n    sys.exit(run_workers(data, invoke))\n";
   const source=python.replace(/\n(?:run|fixture)\(d\)\n$/,fixture+'fixture(d)\n');
   if(c.workerHarness==='trees')fs.unlinkSync(path.join(d.workspace,'transfer-excluded.txt'));
   const entry=c.workerHarness==='fallback'
@@ -555,16 +555,20 @@ async function unitScenarios() {
 }
 
 async function workerScenarios() {
-  const f = fixture({ dynamic: true, workerHarness: true });
   const names = ['first.test.js', 'second.test.js', 'third.test.js', 'fourth.test.js'];
+  // The first run records samples that the explicit two-shard run uses.
+  // Keep the synthetic workload's weights independent of host scheduling.
+  const workerDurations = Object.fromEntries(names.map((name, index) => [name, index + 1]));
+  const f = fixture({ dynamic: true, workerHarness: true, workerDurations });
   for (const name of names) fs.writeFileSync(path.join(f.repo, name), '// fixture\n');
   git(f.repo, 'add', '.');
   git(f.repo, 'commit', '-qm', 'batch units');
   const id = await storeIdentity(f.repo, 'fixture');
   const timings = path.join(f.shared, 'timings');
   fs.mkdirSync(timings);
-  fs.writeFileSync(path.join(timings, id + '.json'), JSON.stringify({
-    units: Object.fromEntries(names.map((name, index) => [name, { durationSec: index+1 }])),
+  const historyFile = path.join(timings, id + '.json');
+  fs.writeFileSync(historyFile, JSON.stringify({
+    units: Object.fromEntries(names.map(name => [name, { durationSec: workerDurations[name] }])),
   }));
   const list = path.join(f.dir, 'units.txt');
   fs.writeFileSync(list, names.join('\n') + '\n');
@@ -581,6 +585,11 @@ async function workerScenarios() {
   assert.ok(result.summary.shards[0].attempts[0].workerBudget.memoryBytes > 2*1024**3);
   assert.equal(result.summary.shards[0].attempts[0].workerBudget.reservedMemoryBytes, 2*1024**3);
   returned(f);
+  const learned = JSON.parse(fs.readFileSync(historyFile, 'utf8')).units;
+  for (const name of names) {
+    assert.equal(learned[name].durationSec, workerDurations[name], name);
+    assert.equal(learned[name].samples, 1, name);
+  }
   const explicit = await run(f, [...args, '--shards', '2'], 'test -f {units}');
   ok(explicit);
   assert.deepEqual(explicit.summary.shardPlan.workers, [2, 2]);
