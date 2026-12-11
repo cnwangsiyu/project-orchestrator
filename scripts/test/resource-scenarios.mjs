@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { attribute, category, commandName, GIB, parseCpu, parseCwd, parsePs, parseSwap, parseVm, readJsonl, readRegistry } from '../lib/resource-data.mjs';
+import { attribute, category, commandName, GIB, parseCpu, parseCwd, parsePs, parseSwap, parseVm, readJsonl, readRegistry, readBoardTasks } from '../lib/resource-data.mjs';
+import { resourceUtilisation } from '../lib/resource-utilisation.mjs';
 import { parseHeavyCheck } from '../lib/resource-locks.mjs';
 import { appendSample, collect } from '../resource-sample.mjs';
 import { review, reviewRemoteEntryScripts } from '../resource-review.mjs';
@@ -44,6 +45,31 @@ try {
     owners = attribute([{ pid: 30, ppid: 1, cwd: '/tmp/owned-repo/.claude/worktrees/t1-build', _command: 'node' }, { pid: 31, ppid: 30, _command: 'clang' }], registry);
     assert.equal(owners.get(30).task, 'T1'); assert.equal(owners.get(30).evidence, 'inferred-worktree-id');
     assert.equal(owners.get(31).inferred, true);
+  });
+  await test('current boards retain queue coverage despite oversized historical metadata', () => {
+    const root = path.join(tmp, 'boards'), legacy = path.join(tmp, 'legacy-boards');
+    const dir = path.join(root, 'p'); fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'ledger.md'), 'x'.repeat(2 ** 21 + 1));
+    fs.writeFileSync(path.join(dir, 'board.json'), JSON.stringify({ schemaVersion: 1, project: 'p', tasks: [
+      { id: 'T1', state: 'done', deps: [] }, { id: 'T2', state: 'queued', deps: ['T1'] },
+      { id: 'T3', state: 'waiting-user', deps: [] }, { id: 'T4', state: 'queued', deps: ['missing'] },
+    ] }));
+    fs.mkdirSync(path.join(legacy, 'p'), { recursive: true });
+    fs.writeFileSync(path.join(legacy, 'p', 'board.json'), 'invalid stale board');
+    const state = readBoardTasks({ roots: [root, legacy], now: sample(0).t });
+    assert.equal(state.complete, true); assert.equal(state.tasks.length, 4);
+    assert.equal(state.tasks.find(t => t.task === 'T2').ready, true);
+    assert.equal(state.tasks.find(t => t.task === 'T3').waitReason, 'user');
+    assert.equal(state.tasks.find(t => t.task === 'T4').ready, false);
+    const logs = [0, 1].map(i => sample(i, { attributionComplete: false, taskStateComplete: true, tasks: state.tasks,
+      heavyGate: parseHeavyCheck('dynamic_gate=OPEN dynamic_reason=headroom dynamic_claims=0 dynamic_reserved=0 dynamic_memory_floor_gib=4 dynamic_load5=2 dynamic_available_gib=20', 0) }));
+    const u = resourceUtilisation(logs, { now: logs[1].t, since: logs[0].t });
+    assert.ok(u.cpu.readinessObservedHours > 0); assert.ok(u.queue.observedHours > 0);
+    assert.ok(u.cpu.gateObservedHours > 0); assert.equal(u.cpu.hoursOverGate, 0);
+    logs[1].taskStateComplete = false;
+    assert.equal(resourceUtilisation(logs, { now: logs[1].t, since: logs[0].t }).queue.hours, null);
+    fs.writeFileSync(path.join(dir, 'board.json'), '{');
+    assert.equal(readBoardTasks({ roots: [root] }).complete, false);
   });
   await test('actual ledger + explicit metadata + later route reopens finished task', async () => {
     const root = path.join(tmp, 'orchestrator'), dir = path.join(root, 'p'); fs.mkdirSync(path.join(dir, 'tasks', 'T1'), { recursive: true });
@@ -94,6 +120,15 @@ try {
     assert.equal((await sampleGate(legacy + dynamic, 0)).state, 'UNKNOWN');
     assert.equal((await sampleGate(legacy + dynamic.replace('CLOSED', 'bad'), 5)).state, 'UNKNOWN');
   });
+  await test('weighted gate accepts only documented CPU diagnostic suffixes', () => {
+    const line = 'dynamic_gate=OPEN dynamic_reason=headroom dynamic_claims=2 dynamic_reserved=[0,0,0] dynamic_memory_floor_gib=7.68 dynamic_load5=5.29 dynamic_available_gib=52.48';
+    const suffix = ' (idle_cores=9.115 requested_cores=4 margin_cores=1 available_cores=8.115 reserved_cores=0 starting_cores=0 admitted_builds=0 holders=[])';
+    const gate = parseHeavyCheck(line + suffix, 0);
+    assert.equal(gate.state, 'OK'); assert.equal(gate.load5, 5.29); assert.equal(gate.memoryGateGiB, 7.68);
+    assert.equal(parseHeavyCheck(line + suffix, 5).state, 'UNKNOWN');
+    assert.equal(parseHeavyCheck(line + ' unexpected=diagnostic', 0).state, 'UNKNOWN');
+    assert.equal(parseHeavyCheck(line + suffix.replace('idle_cores=9.115', 'idle_cores=bad'), 0).state, 'UNKNOWN');
+  });
   await test('denied, timed-out, malformed probes retain partial UNKNOWN data', async () => {
     const options = { registry: { complete: true, errors: [], tasks: [], mappings: [], projects: [] },
       leases: { held: [], registered: ['heavy-build', 'heavy-lane-1', 'heavy-lane-2'], complete: true, errors: [] },
@@ -106,6 +141,8 @@ try {
       'hub listeners': { stdout: '', exitCode: 1 }, ccache: 'Hits: 0\nMisses: 10\n' };
     const healthy = await collect({ ...options, probe: (label) => readings[label] });
     assert.equal(healthy.complete, true); assert.deepEqual(healthy.failedProbes, []);
+    assert.equal(healthy.probeTimeouts['heavy-check'], 10000);
+    assert.ok(Number.isFinite(healthy.heavyGate.observedAt));
     for (const label of ['ps', 'cwd', 'CPU', 'memory pages', 'memory pressure', 'swap', 'memorystatus', 'heavy-check', 'hub listeners']) {
       for (const failure of ['denied', 'timeout', 'malformed', 'invalid']) {
         const data = await collect({ ...options, probe: (name) => {

@@ -7,6 +7,8 @@ import path from 'node:path';
 import { spawnSync, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { evaluate, defaults } from '../lib/tool-guard-rules.mjs';
+import { prePushHook } from '../lib/tool-guard-git.mjs';
+import { pushLandingMain } from '../lib/landing-git.mjs';
 import { sharedCliEnv, kitSuitePreamble } from '../lib/worker-launch.mjs';
 import { suiteRegistry } from '../lib/suite-registry.mjs';
 import { clockSource, DAYTIME } from './fixtures/fixture-clock.mjs';
@@ -17,7 +19,7 @@ const cli = path.join(root, 'scripts/hooks/tool-guard.mjs'), shims = path.join(r
 const fakeClock = path.join(temp, 'day-clock.mjs');
 fs.writeFileSync(fakeClock, clockSource(DAYTIME, 'process'));
 const env = { NODE_OPTIONS: `--import=${fakeClock}`, PATH: process.env.PATH, TMPDIR: temp, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', HOME: home, RULES_SHARED: shared, ORCHESTRATOR_PROJECT: 'vak', CODEX_WORKER_THREAD: '' };
-const config = { ...defaults, H2: true };
+const config = defaults;
 const input = { tool: 'Bash', host: 'Bytedances-Mac-mini-main.local', cwd: root, background: false };
 const bash = (cmd, action, rule, extra = {}, cfg = config) => {
   const r = evaluate({ ...input, command: cmd, ...extra }, cfg);
@@ -26,9 +28,14 @@ const bash = (cmd, action, rule, extra = {}, cfg = config) => {
 };
 const call = (args, body, extra = {}) => spawnSync(process.execPath, [cli, ...args], { input: typeof body === 'string' ? body : JSON.stringify(body), env, encoding: 'utf8', ...extra });
 const event = (command, changes) => ({ session_id: 'test-orch', hook_event_name: 'PreToolUse', cwd: root, tool_name: 'Bash', tool_input: { command }, ...changes });
+const eventsFile = path.join(shared, 'tool-guard-events.ndjson'), errorsFile = path.join(shared, 'hook-errors.log');
+const statsFile = path.join(shared, 'tool-guard-stats.json');
+const receipts = () => fs.readFileSync(eventsFile, 'utf8').trim().split('\n').map(JSON.parse);
+const refLine = (ref, { from = 'HEAD', local = 'a', remote = 'b', width = 40 } = {}) => `${from} ${local.repeat(width)} ${ref} ${remote.repeat(width)}\n`;
 const git = (cwd, ...args) => { const r = spawnSync('git', ['-C', cwd, ...args], { env, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
 try {
-  assert.equal(defaults.H2, false, 'H2 stays off until owner enables it');
+  assert.equal(defaults.H2, true, 'H2 ships on for the kit pilot');
+  assert.equal(defaults.nativeHooks, false);
   const registered = suiteRegistry(root).find(suite => suite.name === 'tool-guard-scenarios.mjs');
   assert.ok(registered, 'tool guard scenarios are in the shared suite registry');
   assert.ok(registered.args.includes('--import'), 'shared direct-suite hint preload is retained');
@@ -51,6 +58,11 @@ try {
   bash('git push origin main', 'block', 'H2'); bash('git push -u origin HEAD:refs/heads/master', 'block', 'H2');
   bash(`git -C '${root}' push origin main`, 'block', 'H2', { cwd: other });
   for (const c of ['git push origin topic','git push upstream main','git push origin main:topic','git push -n origin main','git push origin refs/tags/main','git push origin tag main']) bash(c, 'allow');
+  const view = path.join(temp, 'active-kit'); fs.mkdirSync(view);
+  const gitfile = path.join(temp, 'kit-gitfile');
+  fs.writeFileSync(gitfile, `gitdir: ${git(root, 'rev-parse', '--absolute-git-dir')}\n`);
+  fs.symlinkSync(gitfile, path.join(view, '.git'));
+  bash('git push origin main', 'block', 'H2', { cwd: view });
   bash('git push origin main', 'allow', undefined, { cwd: other }); bash('git push origin main', 'allow', undefined, { env: { KIT_LAND: '1' } });
   for (const c of ['pkill -f sample','/usr/bin/killall worker','false || pkill sample','kill -9 "$(pgrep worker)"','pgrep test | xargs -n 1 kill -TERM', 'kill -9 -1','(pkill target)', 'printf "%s" "$(pkill test)"','bash -c "pkill worker"']) bash(c, 'block', 'H3');
   for (const c of ['echo "never pkill"', 'rg "killall|pkill" f','pgrep -fl worker','kill 123','kill -9 11',"echo '$(pkill x)'",'pgrep foo | xargs echo kill',"cat <<'EOF'\nkill $(pgrep x)\npkill worker\nEOF\ntrue",'cat x # pkill worker','git status >pkill']) bash(c, 'allow');
@@ -61,10 +73,28 @@ try {
   for (const c of ['claude --bg','claude --bg --permission-mode bypassPermissions','claude --bg --remote-control', `node scripts/launch-claude-worker.mjs '{}' claude --bg prompt`]) bash(c, 'block', 'H5');
   for (const c of ['claude','claude --help','claude mcp add --bg','claude plugin list','claude --bg --remote-control --permission-mode=bypassPermissions prompt','node scripts/launch-claude-worker.mjs --stop session']) bash(c, 'allow');
   for (const [rule, cmd] of Object.entries({ H1: suites, H2: 'git push origin main', H3: 'pkill example', H5: 'claude --bg' })) bash(cmd, 'allow', undefined, {}, { ...config, [rule]: false });
-  assert.equal(call([], '{broken').status, 0); assert.ok(fs.existsSync(path.join(shared, 'hook-errors.log')));
-  const pre = call([], event('killall fixture')); assert.equal(pre.status, 2); assert.equal(pre.stdout, ''); assert.match(pre.stderr, /pgrep -f <pattern>.*ps -o pid,comm -p <pid>.*kill <pid>/); assert.doesNotMatch(pre.stderr, /pgrep -fl/);
-  assert.equal(call(['--dry-run'], event('killall fixture')).status, 0);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(shared, 'tool-guard-stats.json'))).H3.blocks, 1);
+  for (const [body, reason, args] of [
+    ['', 'input-empty'],
+    ['{fixture-private-value', 'invalid-json'],
+    ['{'.repeat(524289), 'input-too-large'],
+    [[], 'invalid-envelope'],
+    [event('fixture-private-value', { cwd: null }), 'invalid-bash'],
+    [event('fixture-private-value', { tool_input: { command: 42 } }), 'invalid-bash'],
+    ['fixture-private-value', 'invalid-git-refs', ['--pre-push', 'origin']],
+  ]) {
+    const verdict = call(args ?? [], body);
+    assert.equal(verdict.status, 0); assert.equal(verdict.stdout + verdict.stderr, '');
+    assert.match(fs.readFileSync(errorsFile, 'utf8').trim().split('\n').at(-1), new RegExp(` tool-guard input ${reason}$`));
+    assert.equal(receipts().at(-1).reasonCode, reason);
+    assert.equal(receipts().at(-1).outcome, 'fail-open');
+  }
+  const pre = call([], event('killall fixture-private-value')); assert.equal(pre.status, 2); assert.equal(pre.stdout, ''); assert.match(pre.stderr, /pgrep -f <pattern>.*ps -o pid,comm -p <pid>.*kill <pid>/); assert.doesNotMatch(pre.stderr, /pgrep -fl/);
+  const beforeReplay = receipts().length;
+  assert.equal(call(['--dry-run'], event('killall fixture-private-value')).status, 0);
+  assert.equal(receipts().length, beforeReplay);
+  assert.equal(call([], event('killall fixture-private-value'), { env: { ...env, TOOL_GUARD_SELF_TEST: '1' } }).status, 2);
+  assert.equal(receipts().at(-1).selfTest, true);
+  assert.equal(JSON.parse(fs.readFileSync(statsFile)).H3.blocks, 1);
   const questions = [{ question: 'If no response?', options: [{ label: 'One' }, { label: 'Two' }] }];
   const card = event('', { tool_name: 'AskUserQuestion', session_title: 'Video Agent Kit 主对话', tool_input: { questions }, tool_use_id: 'u-1' });
   const bun = path.join(path.dirname(process.execPath), 'bun');
@@ -94,11 +124,68 @@ try {
   await record('vak-only', 'vak'); await record('lynx-only', 'lynx');
   assert.match(fs.readFileSync(path.join(shared, 'board/cards.ndjson'), 'utf8'), /"project":"video-agent"/);
   assert.match(fs.readFileSync(path.join(shared, 'board/cards.ndjson'), 'utf8'), /"project":"lynx-view"/);
-  assert.equal(call(['--native'], event('pkill fixture')).stdout, '');
-  const cfgFile = path.join(shared, 'tool-guard.json'); fs.writeFileSync(cfgFile, JSON.stringify({ H2: true, nativeHooks: true }));
+  const beforeNative = receipts().length;
+  assert.equal(call(['--native'], event('git push origin main')).stdout, '');
+  assert.equal(receipts().length, beforeNative, 'native hooks remain inert by default');
+  const cfgFile = path.join(shared, 'tool-guard.json');
+  fs.writeFileSync(cfgFile, JSON.stringify({ nativeHooks: true }));
   assert.equal(JSON.parse(call(['--native'], event('pkill fixture')).stdout).hookSpecificOutput.permissionDecision, 'deny');
-  assert.equal(call(['--pre-push','origin'], 'HEAD 00 refs/heads/master 11\n').status, 2);
-  assert.equal(call(['--pre-push','origin'], 'HEAD 00 refs/heads/topic 11\n').status, 0);
+  fs.unlinkSync(cfgFile);
+
+  // Exercise the registered pre-push protocol directly. No git push and no transport.
+  const integration = path.join(temp, 'integration'), hooks = path.join(temp, 'hooks');
+  git(temp, 'clone', '--quiet', '--shared', '--no-checkout', root, integration);
+  fs.mkdirSync(hooks); fs.writeFileSync(path.join(hooks, 'pre-push'), prePushHook(cli), { mode: 0o755 });
+  git(integration, 'config', '--local', 'core.hooksPath', hooks);
+  const registeredHook = git(integration, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks/pre-push');
+  assert.equal(registeredHook, path.join(hooks, 'pre-push'));
+  assert.equal(fs.existsSync(git(other, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks/pre-push')), false);
+  const mainRef = refLine('refs/heads/main'), selfTest = { ...env, TOOL_GUARD_SELF_TEST: '1' };
+  const runHook = (cwd, body, extra = {}, remote = 'origin') => spawnSync(registeredHook, [remote], {
+    cwd, input: body, env: { ...selfTest, ...extra }, encoding: 'utf8',
+  });
+  function checkHook(run, status, reason) {
+    assert.equal(run.status, status, run.stderr);
+    const { surface, rule, reasonCode, outcome, selfTest } = receipts().at(-1);
+    assert.deepEqual({ surface, rule, reasonCode, outcome, selfTest }, {
+      surface: 'git-pre-push', rule: 'H2', reasonCode: reason, outcome: status ? 'block' : 'allow', selfTest: true,
+    });
+  }
+  checkHook(runHook(integration, mainRef), 1, 'default-branch');
+  checkHook(runHook(integration, refLine('refs/heads/task/fixture') + mainRef), 1, 'default-branch');
+  checkHook(runHook(integration, refLine('refs/heads/master', { from: '(delete)', local: '0', width: 64 })), 1, 'default-branch');
+  checkHook(runHook(integration, refLine('refs/heads/task/fixture-private-value')), 0, 'non-default-ref');
+  checkHook(runHook(integration, mainRef, {}, 'fixture-private-value'), 0, 'non-origin');
+  checkHook(runHook(integration, ''), 0, 'no-updates');
+  checkHook(runHook(other, mainRef), 0, 'not-kit');
+  checkHook(pushLandingMain(integration, (cwd, args, marker) => {
+    assert.deepEqual(args, ['push', '--quiet', 'origin', 'HEAD:refs/heads/main']);
+    return runHook(cwd, mainRef, marker);
+  }), 0, 'canonical-landing');
+  assert.equal(JSON.parse(fs.readFileSync(statsFile)).H2, undefined, 'self-tests never count as catches');
+  fs.writeFileSync(cfgFile, JSON.stringify({ H2: false }));
+  checkHook(runHook(integration, mainRef), 0, 'rule-disabled');
+  fs.unlinkSync(cfgFile);
+
+  const allReceipts = receipts();
+  assert.equal(new Set(allReceipts.map(r => r.eventId)).size, allReceipts.length);
+  for (const r of allReceipts) {
+    assert.deepEqual(Object.keys(r).sort(), ['at', 'eventId', 'outcome', 'reasonCode', 'rule', 'selfTest', 'surface']);
+    assert.match(r.eventId, /^[0-9a-f-]{36}$/); assert.ok(Number.isFinite(Date.parse(r.at)));
+  }
+  for (const file of [eventsFile, errorsFile]) {
+    assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /fixture-private-value|test-orch|u-1|If no response/);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  }
+  // Denials still work when neither the receipt nor the counters can be written.
+  const readonly = path.join(temp, 'no-writes'); fs.mkdirSync(readonly);
+  for (const file of [statsFile, eventsFile, errorsFile]) fs.mkdirSync(path.join(readonly, path.basename(file)));
+  fs.chmodSync(readonly, 0o500);
+  try {
+    assert.equal(runHook(integration, mainRef, { RULES_SHARED: readonly, TOOL_GUARD_SELF_TEST: '0' }).status, 1);
+    assert.equal(call([], event('git push origin main'), { env: { ...env, RULES_SHARED: readonly } }).status, 2);
+  } finally { fs.chmodSync(readonly, 0o700); }
+
   const stub = path.join(temp, 'bin'); fs.mkdirSync(stub);
   for (const name of ['pkill','killall']) {
     fs.writeFileSync(path.join(stub, name), '#!/bin/sh\nexit 42\n', { mode: 0o755 });
@@ -113,8 +200,12 @@ try {
   }
   assert.ok(JSON.parse(fs.readFileSync(path.join(shared, 'tool-guard-stats.json'))).H3.exceptions.every(e => e.reason === 'fixture-child-cleanup'));
   fs.writeFileSync(cfgFile, '{bad'); assert.equal(call([], event('killall fixture')).status, 0);
+  assert.equal(receipts().at(-1).reasonCode, 'settings');
+  assert.match(fs.readFileSync(errorsFile, 'utf8').trim().split('\n').at(-1), / tool-guard settings settings$/);
+  assert.equal(call([], { ...card, tool_input: { questions: [null] } }).status, 0);
+  assert.equal(receipts().at(-1).reasonCode, 'invalid-card');
   // Installer runs against a scratch repo/home only, never our checkout's hooks.
-  for (const f of ['scripts/hooks/install-tool-guard.mjs','scripts/lib/shared-file.mjs','scripts/lib/process-identity.mjs','templates/tool-guard-hooks.json']) {
+  for (const f of ['scripts/hooks/install-tool-guard.mjs','scripts/lib/shared-file.mjs','scripts/lib/process-identity.mjs','scripts/lib/tool-guard-git.mjs','templates/tool-guard-hooks.json']) {
     fs.mkdirSync(path.dirname(path.join(other, f)), { recursive: true }); fs.copyFileSync(path.join(root, f), path.join(other, f));
   }
   const install = (...args) => spawnSync(process.execPath, [path.join(other, 'scripts/hooks/install-tool-guard.mjs'), ...args], { env, encoding: 'utf8' });
@@ -130,5 +221,5 @@ try {
   assert.ok(fs.existsSync(hook)); assert.equal(fs.readdirSync(path.dirname(sf)).filter(n => n.includes('before-tool-guard')).length, 1);
   assert.equal(install('--uninstall').status, 0); assert.deepEqual(JSON.parse(fs.readFileSync(sf)), existing); assert.equal(fs.existsSync(hook), false);
   assert.equal(install('--uninstall').status, 0);
-  console.log('PASS H1–H5, no-op replay, native/shim/git adapters, concurrent cards and reversible scratch install');
+  console.log('PASS H1–H5, no-push H2 pilot, private event receipts, sanitized input, concurrent cards and reversible scratch install');
 } finally { fs.rmSync(temp, { recursive: true, force: true }); }

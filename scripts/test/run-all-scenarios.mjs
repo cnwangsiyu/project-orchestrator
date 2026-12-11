@@ -9,6 +9,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { suiteTarget } from '../lib/suite-placement.mjs';
+import { candidateSuites } from '../lib/suite-candidate.mjs';
+import { runLandingGate } from '../lib/suite-lifecycle.mjs';
 import { selectChangedSuites } from '../lib/suite-selection.mjs';
 import { saveSuiteUsage, suiteMemoryGiB, suiteMemory, suiteCpuProfile } from '../lib/suite-memory.mjs';
 
@@ -16,6 +18,23 @@ const root = path.dirname(path.dirname(path.dirname(fileURLToPath(import.meta.ur
 const runner = path.join(root, 'scripts/test/run-all.mjs');
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'run-all-scenarios-')));
 const memoryDir = path.join(tmp, 'measured-memory');
+const candidateRoot = path.join(tmp, 'candidate');
+fs.mkdirSync(path.join(candidateRoot, 'scripts/lib'), { recursive: true });
+fs.writeFileSync(path.join(candidateRoot, 'scripts/lib/suite-registry.mjs'), `
+import { place } from './placement.mjs';
+export const suitePlacements = { 'new-native-scenarios.mjs': { place } };
+export const suiteRegistry = () => [{ name: 'new-native-scenarios.mjs', place }];
+export const landingSuites = () => ['new-native-scenarios.mjs'];
+`);
+const candidatePlacement = path.join(candidateRoot, 'scripts/lib/placement.mjs');
+fs.writeFileSync(candidatePlacement, "export const place = 'mini2';\n");
+let candidate = candidateSuites(candidateRoot, {}, ['scripts/new.mjs']);
+assert.equal(candidate.suiteTarget('new-native-scenarios.mjs'), 'mini2');
+assert.equal(candidate.registry[0].place, 'mini2');
+assert.deepEqual(candidate.selected, ['new-native-scenarios.mjs']);
+fs.writeFileSync(candidatePlacement, "export const place = 'devbox';\n");
+candidate = candidateSuites(candidateRoot);
+assert.equal(candidate.suiteTarget('new-native-scenarios.mjs'), 'devbox', 'advancing checkout reloads registry dependencies');
 assert.equal(suiteMemoryGiB(memoryDir, 'devbox', ['unknown']), '0.000000001');
 assert.equal(suiteMemoryGiB(memoryDir, 'mini2', ['unknown']), '0.250000000');
 saveSuiteUsage(memoryDir, 'mini2', [{ file: 'native', peakRssBytes: 2**28 }]);
@@ -163,6 +182,38 @@ const repeated = Array(9).fill('resource-scenarios.mjs').join(',');
 const runEnv = env => ({ ...process.env, RULES_SHARED: fs.mkdtempSync(path.join(tmp, 'runner-state-')), SUITE_RES_BIN: fake, SUITE_MINI2_RUN_BIN: fakeMini2, SUITE_MINI2_ADMISSION_TIMEOUT_MS: '0', SUITE_NO_CLAIM_REASON: '', SUITE_REMOTE_CHILD: '', SUITE_LOCATION: '', SUITE_RESULT_STDOUT: '', SUITE_ON: '', SUITE_LAND_GATE: '', ...env });
 const run = (extra = [], env = {}, imports = []) => spawnSync(process.execPath, [...imports.flatMap(file => ['--import', file]), runner, ...extra], { cwd: root, env: runEnv(env), encoding: 'utf8', timeout: 30000 });
 const mainClaims = () => fs.readFileSync(calls, 'utf8').split('\n').filter(line => line && !line.startsWith('status mini2') && !line.startsWith('place ') && !line.startsWith('pool-capacity '));
+
+// The compatibility coordinator lives outside the candidate. Its planning must
+// still discover the new candidate suite and send it to the candidate's host.
+fs.writeFileSync(candidatePlacement, "export const place = 'mini2';\n");
+fs.writeFileSync(path.join(candidateRoot, 'scripts/lib/suite-registry.mjs'), `
+import { place } from './placement.mjs';
+export const suitePlacements = { 'new-native-scenarios.mjs': { place } };
+export const suiteRegistry = () => ['pipeline-invariants.mjs', 'new-native-scenarios.mjs'].map(name => ({
+ name, source: 'scripts/test/' + name, exe: process.execPath, args: ['scripts/test/' + name], ...suitePlacements[name] }));
+export const landingSuites = () => ['new-native-scenarios.mjs'];
+`);
+for (const directory of ['scripts/test', 'scripts/res/test']) fs.mkdirSync(path.join(candidateRoot, directory), { recursive: true });
+for (const name of ['pipeline-invariants.mjs', 'mini2-scenarios.mjs', 'new-native-scenarios.mjs'])
+  fs.writeFileSync(path.join(candidateRoot, 'scripts/test', name), '');
+fs.writeFileSync(path.join(candidateRoot, 'scripts/test/suite-durations.json'), '{}');
+const candidateGit = (...args) => {
+  const result = spawnSync('git', args, { cwd: candidateRoot, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+};
+candidateGit('init', '--quiet');
+candidateGit('add', '.');
+candidateGit('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'candidate fixture');
+const candidateReport = path.join(tmp, 'candidate-placement.json');
+const candidateRun = await runLandingGate(runner, ['--on', 'devbox', '--no-local-retry', '--files', 'new-native-scenarios.mjs', '--report', candidateReport], {
+  cwd: root, env: runEnv({ SUITE_GATE_SOURCE: candidateRoot, FAKE_MINI2_RESULTS: JSON.stringify([
+    { file: 'new-native-scenarios.mjs', pass: true, exit: 0, error: null, durationSec: 0.1 }]) }),
+}, new AbortController().signal);
+assert.equal(candidateRun.status, 0, candidateRun.stderr);
+assert.deepEqual(JSON.parse(fs.readFileSync(candidateReport, 'utf8')).results.map(row => [row.file, row.place]),
+  [['new-native-scenarios.mjs', 'mini2']]);
+fs.writeFileSync(calls, '');
+fs.writeFileSync(mini2Calls, '');
 
 let result = run(['--on', 'local', '--files', repeated]);
 assert.equal(result.status, 0, result.stderr);
