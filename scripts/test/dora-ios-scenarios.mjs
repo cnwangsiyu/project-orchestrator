@@ -355,6 +355,7 @@ try {
   const executable = path.join(tmp, 'bdc'), trace = path.join(tmp, 'trace.json'), fail = path.join(tmp, 'fail');
   const metadataReply = path.join(tmp, 'metadata-reply'), metadataExit = path.join(tmp, 'metadata-exit');
   const processReply = path.join(tmp, 'process-reply');
+  const syslogMode = path.join(tmp, 'syslog-mode');
   const alertReply = path.join(tmp, 'alert-reply'), alertExit = path.join(tmp, 'alert-exit');
   const treeReply = path.join(tmp, 'tree-reply'), treeExit = path.join(tmp, 'tree-exit');
   const slowViewport = path.join(tmp, 'slow-viewport');
@@ -396,7 +397,23 @@ const route=path.join(home,'bdc_config',${JSON.stringify(serial + '-server-remot
 if(verb==='connect'){fs.mkdirSync(path.dirname(route),{recursive:true});fs.writeFileSync(route,'fixture route');}
 if(verb==='disconnect')fs.rmSync(route,{force:true});
 if(verb==='screenshot')fs.writeFileSync(args[1],Buffer.from(${JSON.stringify(png.toString('base64'))},'base64'));
-if(verb==='get-sys-log')fs.writeFileSync(args[args.indexOf('--logfile')+1], 'Fixture [Debug] app os_log marker\\n');
+if(verb==='get-sys-log'){
+  const file=args[args.indexOf('--logfile')+1];
+  if(!fs.existsSync(${JSON.stringify(syslogMode)}))fs.writeFileSync(file, 'Fixture [Debug] app os_log marker\\n');
+  else {
+    const mode=fs.readFileSync(${JSON.stringify(syslogMode)},'utf8');
+    fs.writeFileSync(file,'');
+    const first='Dec 12 00:42:29 fixture Fixture[7] <Notice>: first relay record';
+    if(mode==='exit')process.exit(1);
+    if(mode==='partial')fs.appendFileSync(file,'fixture BDC banner\\n'+first);
+    if(mode==='live'||mode==='drop'){
+      setTimeout(()=>fs.appendFileSync(file,first+'\\n'),150);
+      if(mode==='live')setTimeout(()=>fs.appendFileSync(file,'Dec 12 00:42:30 fixture Fixture[7] <Notice>: startup record\\n'),400);
+      if(mode==='drop')setTimeout(()=>process.exit(1),550);
+    }
+    setInterval(()=>{},1000);
+  }
+}
 const value=verb==='list-devices'?${JSON.stringify(serial)}:verb==='get-deviceinfo'?{[args[args.indexOf('--argument')+1]]:'iPhone18,3'}:null;
 const trialApp=${JSON.stringify(app)};
 if(verb==='install'){
@@ -501,6 +518,30 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
   await client.launch(trial.bundle, 4000);
   await client.launch(trial.bundle, 4000, ['WEBVIEW_STDOUT_LOG=1', 'OS_ACTIVITY_DT_MODE=1']);
   assert.equal(await client.logs({ ...trial, executable: 'Fixture' }, 1, 4000), 'Fixture [Debug] app os_log marker\n');
+  const logApp = { ...trial, executable: 'Fixture' };
+  for (const mode of ['empty', 'partial', 'exit']) {
+    fs.writeFileSync(syslogMode, mode);
+    const capture = client.startLogs(logApp, 1, 4000, { readyMs: 500 });
+    assert.equal(await capture.ready, null, mode);
+    assert.equal(capture.startWindow(), false, mode);
+    await capture.close();
+  }
+  for (const mode of ['live', 'drop']) {
+    fs.writeFileSync(syslogMode, mode);
+    const capture = client.startLogs(logApp, 1, 4500);
+    try {
+      assert.equal(capture.startWindow(), false); // Process spawn is not readiness.
+      assert(Number.isFinite(Date.parse(await capture.ready)), mode);
+      assert.equal(capture.startWindow(), true, mode);
+      if (mode === 'live') assert.match(await capture.finish(), /first relay record\n[^\n]+startup record\n/);
+      else await assert.rejects(capture.finish(), /did not complete the capture window/);
+      assert.equal(capture.startWindow(), false);
+    } finally { await capture.close(); }
+  }
+  fs.unlinkSync(syslogMode);
+  for (const {args} of JSON.parse(fs.readFileSync(trace)).filter(row => row.verb === 'get-sys-log')) {
+    assert(!fs.existsSync(args[args.indexOf('--logfile') + 1]), 'private relay file must be removed after close');
+  }
   const fixtureUrl = 'fixture://openShoot?sticker_id=123';
   await client.openUrl(trial.bundle, fixtureUrl, 4000);
   assert(await client.foreground(trial.bundle, 4000));

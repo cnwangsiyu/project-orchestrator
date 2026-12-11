@@ -194,15 +194,52 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
     need(await bdc.processExists(bundle, timeout) === false, 'owned process is not verified absent before cold launch');
     await gate();
   }
+  function saveLogs(bundle, out, seconds, text) {
+    writeNew(out, text);
+    return { bundle, out, source: 'BDC syslog filtered by the verified IPA executable name', seconds,
+      level: 'provider-default', stdoutCaptured: false, bytes: Buffer.byteLength(text) };
+  }
   async function collectLogs(app, out, seconds) {
     const { bundle } = app;
     await observe(timeout => bdc.app(app, timeout));
     need(await observe(timeout => bdc.processExists(bundle, timeout)), 'test app is not running');
     const text = await observe(timeout => bdc.logs(app, seconds, timeout), false, seconds * 1000 + 10_000);
     need(await observe(timeout => bdc.processExists(bundle, timeout)), 'test app stopped during logs');
-    writeNew(out, text);
-    return { bundle, out, source: 'BDC syslog filtered by the verified IPA executable name', seconds,
-      level: 'provider-default', stdoutCaptured: false, bytes: Buffer.byteLength(text) };
+    return saveLogs(bundle, out, seconds, text);
+  }
+  async function withLaunchCapture(app, out, seconds, diagnostic, run) {
+    if (!out) return run(() => {});
+    const timing = { captureStartAt: null, dispatchAt: null };
+    Object.assign(diagnostic, timing);
+    const captureFailure = (fallback = false) => {
+      const dispatched = timing.dispatchAt !== null;
+      const code = dispatched ? 'LOG_CAPTURE_FAILED' : 'LOG_CAPTURE_NOT_READY';
+      const message = fallback ? 'Dora iOS syslog was no longer live; fallback not dispatched'
+        : dispatched ? 'Dora iOS syslog did not cover the requested dispatch window'
+          : 'Dora iOS syslog was not verified live; launch not dispatched';
+      Object.assign(diagnostic, { captureFailure: code });
+      return Object.assign(new DoraError(message), { code, captureTiming: { ...timing, dispatched } });
+    };
+    let stream;
+    try {
+      await observe(async timeout => {
+        try { stream = bdc.startLogs(app, seconds, timeout, { assertRunning, clock: now }); }
+        catch { throw captureFailure(); }
+        diagnostic.captureStartAt = timing.captureStartAt = await stream.ready;
+        if (!timing.captureStartAt) throw captureFailure();
+      }, false, seconds * 1000 + 60_000);
+      const result = await run(() => {
+        if (!stream.startWindow()) throw captureFailure(timing.dispatchAt !== null);
+        const field = timing.dispatchAt === null ? 'dispatchAt' : 'fallbackDispatchAt';
+        diagnostic[field] = timing[field] = new Date(now()).toISOString();
+      });
+      let text;
+      try { text = await stream.finish(); } catch { throw captureFailure(); }
+      await observe(timeout => bdc.app(app, timeout));
+      need(await observe(timeout => bdc.processExists(app.bundle, timeout)), 'test app stopped during logs');
+      diagnostic.capture = saveLogs(app.bundle, out, seconds, text);
+      return { ...result, ...timing, capture: diagnostic.capture };
+    } finally { await stream?.close(); }
   }
   const foreground = (bundle, record) => observe(timeout => bdc.foreground(bundle, timeout, record));
   const verifiedScreens = new Map();
@@ -419,28 +456,32 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
       verifiedScreens.delete(bundle);
       freshInstalls.delete(bundle);
       tapApp = undefined;
-      const coldStart = terminate ? { terminateSent: await stopExisting(app, card) } : undefined;
-      await observe(async timeout => {
-        await guardApp(app);
-        if (custom) await customLaunchProof(app, card);
-        await gate();
-        if (coldStart) {
-          await requireProcessAbsent(bundle, timeout);
-          coldStart.processAbsent = true;
-        }
-        await bdc.launch(bundle, budget(35_000), env);
+      const diagnostics = ownBuild ? { bundle, ownBuild, ...(env.length && { environment: env }) } : { bundle };
+      if (ownBuild) receipt.lastDiagnosticLaunch = diagnostics;
+      const result = await withLaunchCapture(app, out, seconds, diagnostics, async markDispatch => {
+        const coldStart = terminate ? { terminateSent: await stopExisting(app, card) } : undefined;
+        if (coldStart) diagnostics.coldStart = coldStart;
+        await observe(async timeout => {
+          await guardApp(app);
+          if (custom) await customLaunchProof(app, card);
+          await gate();
+          if (coldStart) {
+            await requireProcessAbsent(bundle, timeout);
+            coldStart.processAbsent = true;
+          }
+          const dispatchBudget = budget(35_000);
+          markDispatch();
+          await bdc.launch(bundle, dispatchBudget, env);
+        });
+        return diagnostics;
       });
-      const diagnostics = ownBuild ? { ownBuild, ...(env.length && { environment: env }), ...(coldStart && { coldStart }) } : {};
-      if (ownBuild) receipt.lastDiagnosticLaunch = { bundle, ...diagnostics };
-      if (out) diagnostics.capture = await collectLogs(app, out, seconds);
-      if (out) receipt.lastDiagnosticLaunch.capture = diagnostics.capture;
       if (proof) {
         const before = await observe(timeout => bdc.alert(bundle, timeout));
-        if (before.text) return { bundle, ...diagnostics, outcome: 'PROMPT_OBSERVED', prompt: await captureAlert(bundle, proof, before, 0) };
-        return { bundle, ...diagnostics, outcome: 'ACKNOWLEDGED', probe: before.probe ?? 'no-alert' };
+        if (before.text) return { ...result, outcome: 'PROMPT_OBSERVED', prompt: await captureAlert(bundle, proof, before, 0) };
+        return { ...result, outcome: 'ACKNOWLEDGED', probe: before.probe ?? 'no-alert' };
       }
       const alerts = await iosAlerts(bdc, bundle, app.name, observe);
-      return { bundle, ...diagnostics, outcome: 'ACKNOWLEDGED', alerts };
+      return { ...result, outcome: 'ACKNOWLEDGED', alerts };
     },
     async 'open-url'(opts) {
       const { bundle, url, 'fallback-url': fallback, 'alert-proof': proof, 'cold-start': coldStart, 'approved-card': card, out } = opts;
@@ -465,99 +506,101 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
         && app.urlSchemes?.includes(scheme), 'Dora open-url requires a custom URL scheme declared by the verified IPA');
       if (fallback) need(parsed.search && fallback === url.split('?')[0],
         'Dora fallback must be the same custom URL route without its query');
-      let cold;
-      tapApp = undefined;
-      const diagnosticCold = coldStart === 'diagnostic';
-      const terminateSent = terminate ? await stopExisting(app, card) : undefined;
-      const dispatch = target => observe(async timeout => {
-        if (!coldStart && !terminate) need(await bdc.foreground(bundle, timeout), 'the owned app is not in the foreground before URL dispatch');
-        await gate();
-        await guardApp(app);
-        if (ownBuild) await customLaunchProof(app, card);
-        await gate();
-        if (terminate) {
-          freshInstalls.delete(bundle);
-          terminatedApps.delete(bundle);
-          terminationAttempts.delete(bundle);
-          await requireProcessAbsent(bundle, timeout);
-          cold = { bundle, terminateSent, processAbsent: true };
-          (receipt.coldUrlDispatches ??= []).push(cold);
-        } else if (coldStart) {
-          const attempt = terminationAttempts.get(bundle);
-          const stoppedAt = diagnosticCold ? attempt?.at : terminatedApps.get(bundle);
-          const freshInstall = freshInstalls.delete(bundle) && !diagnosticCold;
-          terminatedApps.delete(bundle);
-          terminationAttempts.delete(bundle);
-          need(freshInstall || stoppedAt !== undefined && now() - stoppedAt >= 0 && now() - stoppedAt <= 120_000,
-            diagnosticCold ? 'diagnostic URL dispatch requires a recent owned termination attempt from this lease'
-              : 'cold URL dispatch requires a fresh install or recent verified termination from this lease');
-          let processAbsent;
-          if (diagnosticCold) {
-            try {
-              const running = await bdc.processExists(bundle, Math.min(timeout, 8_000));
-              processAbsent = typeof running === 'boolean' ? !running : unknown;
-            } catch { processAbsent = unknown; }
-          } else {
-            need(await bdc.processExists(bundle, timeout) === false, 'owned process is not verified absent before cold URL dispatch');
-            processAbsent = true;
-          }
+      const diagnostics = { bundle, ...(ownBuild && { ownBuild }) };
+      if (ownBuild) receipt.lastDiagnosticLaunch = diagnostics;
+      return withLaunchCapture(app, out, seconds, diagnostics, async markDispatch => {
+        let cold;
+        tapApp = undefined;
+        const diagnosticCold = coldStart === 'diagnostic';
+        const terminateSent = terminate ? await stopExisting(app, card) : undefined;
+        const dispatch = target => observe(async timeout => {
+          if (!coldStart && !terminate) need(await bdc.foreground(bundle, timeout), 'the owned app is not in the foreground before URL dispatch');
           await gate();
-          cold = freshInstall ? { bundle, freshInstall: true, processAbsent }
-            : diagnosticCold ? { bundle, terminationAttemptAt: new Date(stoppedAt).toISOString(),
-            terminationReadback: attempt.running, processAbsent }
-            : { bundle, terminatedAt: new Date(stoppedAt).toISOString(), processAbsent };
-          (receipt.coldUrlDispatches ??= []).push(cold);
-        } else {
-          freshInstalls.delete(bundle);
-          terminatedApps.delete(bundle);
-          terminationAttempts.delete(bundle);
+          await guardApp(app);
+          if (ownBuild) await customLaunchProof(app, card);
+          await gate();
+          if (terminate) {
+            freshInstalls.delete(bundle);
+            terminatedApps.delete(bundle);
+            terminationAttempts.delete(bundle);
+            await requireProcessAbsent(bundle, timeout);
+            cold = { bundle, terminateSent, processAbsent: true };
+            (receipt.coldUrlDispatches ??= []).push(cold);
+          } else if (coldStart) {
+            const attempt = terminationAttempts.get(bundle);
+            const stoppedAt = diagnosticCold ? attempt?.at : terminatedApps.get(bundle);
+            const freshInstall = freshInstalls.delete(bundle) && !diagnosticCold;
+            terminatedApps.delete(bundle);
+            terminationAttempts.delete(bundle);
+            need(freshInstall || stoppedAt !== undefined && now() - stoppedAt >= 0 && now() - stoppedAt <= 120_000,
+              diagnosticCold ? 'diagnostic URL dispatch requires a recent owned termination attempt from this lease'
+                : 'cold URL dispatch requires a fresh install or recent verified termination from this lease');
+            let processAbsent;
+            if (diagnosticCold) {
+              try {
+                const running = await bdc.processExists(bundle, Math.min(timeout, 8_000));
+                processAbsent = typeof running === 'boolean' ? !running : unknown;
+              } catch { processAbsent = unknown; }
+            } else {
+              need(await bdc.processExists(bundle, timeout) === false, 'owned process is not verified absent before cold URL dispatch');
+              processAbsent = true;
+            }
+            await gate();
+            cold = freshInstall ? { bundle, freshInstall: true, processAbsent }
+              : diagnosticCold ? { bundle, terminationAttemptAt: new Date(stoppedAt).toISOString(),
+              terminationReadback: attempt.running, processAbsent }
+              : { bundle, terminatedAt: new Date(stoppedAt).toISOString(), processAbsent };
+            (receipt.coldUrlDispatches ??= []).push(cold);
+          } else {
+            freshInstalls.delete(bundle);
+            terminatedApps.delete(bundle);
+            terminationAttempts.delete(bundle);
+          }
+          const dispatchBudget = budget(35_000);
+          markDispatch();
+          try {
+            await bdc.openUrl(bundle, target, dispatchBudget);
+            if (cold) cold.dispatchAcknowledged = true;
+          } catch (error) {
+            if (!diagnosticCold) throw error;
+            cold.dispatchAcknowledged = false;
+            cold.dispatchDiagnostic = safeMessage(error);
+          }
+        });
+        let fallbackUsed = false;
+        try { await dispatch(url); } catch (error) {
+          if (!fallback || error.message !== 'BDC command did not confirm success') throw error;
+          const before = await observe(timeout => bdc.alert(bundle, timeout));
+          need(!before.text && !before.probe, 'Dora fallback refused because the alert state is not clear');
+          fallbackUsed = true;
+          await dispatch(fallback);
         }
-        const dispatchBudget = budget(35_000);
-        try {
-          await bdc.openUrl(bundle, target, dispatchBudget);
-          if (cold) cold.dispatchAcknowledged = true;
-        } catch (error) {
-          if (!diagnosticCold) throw error;
-          cold.dispatchAcknowledged = false;
-          cold.dispatchDiagnostic = safeMessage(error);
+        let evidence;
+        let inForeground = false, initialProbeError;
+        try { inForeground = await foreground(bundle, value => { evidence = value; }); }
+        catch (error) {
+          if (!proof) throw error;
+          initialProbeError = error.code === 'TIMEOUT' ? 'TIMEOUT' : 'UNVERIFIED';
         }
+        let alerts;
+        if (!inForeground && proof) {
+          const recovery = { bundle, initialForeground: false, ...(evidence && { initialEvidence: evidence }),
+            ...(initialProbeError && { initialProbeError }) };
+          (receipt.openUrlPermissionRecovery ??= []).push(recovery);
+          await own(bundle);
+          alerts = await capturePermissions(app, proof);
+          need(alerts.length > 0, 'the owned app was not verified in the foreground after URL dispatch; no approved permission prompt');
+          evidence = undefined;
+          inForeground = await foreground(bundle, value => { evidence = value; });
+          recovery.finalForeground = inForeground;
+          if (evidence) recovery.finalEvidence = evidence;
+        }
+        need(inForeground, 'the owned app was not verified in the foreground after URL dispatch');
+        if (cold) cold.finalForeground = true;
+        if (cold) diagnostics.coldStart = cold;
+        return { ...diagnostics, scheme, outcome: 'ACKNOWLEDGED', foreground: true, evidence,
+          ...(alerts && { alerts }), ...(fallback && { fallbackUsed }) };
       });
-      let fallbackUsed = false;
-      try { await dispatch(url); } catch (error) {
-        if (!fallback || error.message !== 'BDC command did not confirm success') throw error;
-        const before = await observe(timeout => bdc.alert(bundle, timeout));
-        need(!before.text && !before.probe, 'Dora fallback refused because the alert state is not clear');
-        fallbackUsed = true;
-        await dispatch(fallback);
-      }
-      let evidence;
-      let inForeground = false, initialProbeError;
-      try { inForeground = await foreground(bundle, value => { evidence = value; }); }
-      catch (error) {
-        if (!proof) throw error;
-        initialProbeError = error.code === 'TIMEOUT' ? 'TIMEOUT' : 'UNVERIFIED';
-      }
-      let alerts;
-      if (!inForeground && proof) {
-        const recovery = { bundle, initialForeground: false, ...(evidence && { initialEvidence: evidence }),
-          ...(initialProbeError && { initialProbeError }) };
-        (receipt.openUrlPermissionRecovery ??= []).push(recovery);
-        await own(bundle);
-        alerts = await capturePermissions(app, proof);
-        need(alerts.length > 0, 'the owned app was not verified in the foreground after URL dispatch; no approved permission prompt');
-        evidence = undefined;
-        inForeground = await foreground(bundle, value => { evidence = value; });
-        recovery.finalForeground = inForeground;
-        if (evidence) recovery.finalEvidence = evidence;
-      }
-      need(inForeground, 'the owned app was not verified in the foreground after URL dispatch');
-      if (cold) cold.finalForeground = true;
-      if (ownBuild) receipt.lastDiagnosticLaunch = { bundle, ownBuild, ...(cold && { coldStart: cold }) };
-      const capture = out ? await collectLogs(app, out, seconds) : undefined;
-      if (capture) receipt.lastDiagnosticLaunch.capture = capture;
-      return { bundle, scheme, outcome: 'ACKNOWLEDGED', foreground: true, evidence,
-        ...(alerts && { alerts }), ...(fallback && { fallbackUsed }), ...(cold && { coldStart: cold }),
-        ...(ownBuild && { ownBuild }), ...(capture && { capture }) };
     },
     async terminate({ bundle, diagnostic }) {
       timeFor(100_000);
@@ -740,7 +783,8 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
 }
 
 const reply = (socket, result) => { if (!socket.destroyed) socket.end(json(result)); };
-const failure = error => ({ status: 'FAILED', failure: safeMessage(error) });
+const failure = error => ({ status: 'FAILED', failure: safeMessage(error),
+  ...(error.captureTiming && { code: error.code, ...error.captureTiming }) });
 
 async function serve(io, { root, serial, context, stop, assertRunning, taskDir, readyFile, receiptFile, autoRenew, emit = () => {} }) {
   const { actions, reserve } = leaseActions(io, { root, serial, context, stop, assertRunning, taskDir });

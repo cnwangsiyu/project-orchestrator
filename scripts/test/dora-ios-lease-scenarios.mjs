@@ -33,7 +33,7 @@ const installReply = (text, code = 0) => classifyInstallReply({ code, output: Bu
 
 function fixture({ exists = false, reply = installReply('Install successfully'), absentAfter = false, invalidApp = false,
   denied = false, revokedAfterStage = false, stageBundle, lostAfterInstall = false, badIdentity = false, leaveForeground = false,
-  leaseMs = 1_800_000 } = {}) {
+  leaseMs = 1_800_000, clock = () => 1_800_000_000_000 } = {}) {
   const trace = [], installed = new Set(exists ? [bundle] : []), staged = [];
   const stage = id => {
     trace.push('stage');
@@ -42,7 +42,7 @@ function fixture({ exists = false, reply = installReply('Install successfully'),
     staged.push(ipa);
     return { ...identity, bundle: id, ipa };
   };
-  let clean, foreground = false, live = true, deadlineAt = 1_800_000_000_000 + leaseMs, foregroundReads = 0;
+  let clean, foreground = false, live = true, deadlineAt = clock() + leaseMs, foregroundReads = 0;
   const gate = async () => { if (!live) throw Error('lease lost'); };
   const bdc = {
     async devices() { await gate(); },
@@ -55,6 +55,7 @@ function fixture({ exists = false, reply = installReply('Install successfully'),
     async type(_, value) { trace.push('type'); assert.equal(value, 'Fixture text'); },
     async swipe(_, points) { trace.push('swipe'); assert.equal(points.length, 4); },
     async logs() { trace.push('logs'); return 'Fixture log line\n'; },
+    startLogs() { trace.push('capture-start'); return { ready: Promise.resolve(null), async close() { trace.push('capture-close'); } }; },
     async stage() { return stage(stageBundle ?? bundle); },
     async installStaged(ipa) {
       assert(fs.existsSync(ipa));
@@ -85,7 +86,7 @@ function fixture({ exists = false, reply = installReply('Install successfully'),
     renew: async seconds => { trace.push('renew'); return deadlineAt += seconds * 1000; },
     setCleanup: fn => { clean = fn; },
   };
-  const { actions } = leaseActions(io, { root, serial, context, now: () => 1_800_000_000_000,
+  const { actions } = leaseActions(io, { root, serial, context, now: clock,
     assertRunning: () => {}, authorize: async () => {
       trace.push('card');
       if (denied || revokedAfterStage && staged.length) throw Error('scope refused');
@@ -110,14 +111,19 @@ try {
     await f.actions.install(appOpts);
     const launch = f.bdc.launch;
     f.bdc.launch = async (id, timeout, values) => { assert.deepEqual(values, env); await launch(id, timeout); };
-    f.bdc.logs = async (app, seconds) => {
+    f.bdc.startLogs = (app, seconds) => {
       assert.equal(app.bundle, bundle); assert.equal(seconds, 300);
-      return 'fixture debug os_log entry\n';
+      f.trace.push('capture-ready');
+      return { ready: Promise.resolve('2027-01-15T07:59:59.000Z'), startWindow: () => true,
+        async finish() { return 'fixture debug os_log entry\n'; }, async close() { f.trace.push('capture-close'); } };
     };
     const out = path.join(dir, 'launch-syslog.log');
     const result = await f.actions.launch({ bundle, env, out, seconds: '300', 'terminate-existing': 'true' });
     assert.equal(result.ownBuild.source, 'compiled-unattended-marker');
     assert.deepEqual(result.coldStart, { terminateSent: false, processAbsent: true });
+    assert(Date.parse(result.captureStartAt) < Date.parse(result.dispatchAt));
+    assert.equal(f.receipt.lastDiagnosticLaunch.dispatchAt, result.dispatchAt);
+    assert(f.trace.indexOf('capture-ready') < f.trace.indexOf('launch'));
     assert.equal(result.capture.level, 'provider-default');
     assert.equal(result.capture.stdoutCaptured, false);
     assert.equal(fs.readFileSync(out, 'utf8'), 'fixture debug os_log entry\n');
@@ -137,6 +143,76 @@ try {
     f.bdc.terminate = async () => {}; // An acknowledged stop without absence cannot launch a URL.
     await assert.rejects(f.actions['open-url']({ bundle, url, 'terminate-existing': 'true' }), /not verified absent/);
     assert.equal(coldDispatches, 1);
+    await f.clean();
+  }
+  {
+    // T506 v4 phone 2: command entered at 16:41:16.617Z; the first relay
+    // record was Dec 12 00:42:29 device-local (16:42:29Z). Keep that gap
+    // on a virtual clock and deliver the first record only when asked.
+    const enteredAt = Date.parse('2026-12-11T16:41:16.617Z');
+    const firstLine = '2026-12-11T16:42:29.000Z';
+    const url = 'fixturescheme://open?fixture=1';
+    let clock = enteredAt;
+    const f = fixture({ clock: () => clock });
+    f.bdc.stage = async () => ({ ...f.stage(bundle), urlSchemes: ['fixturescheme'], unattendedMarker: 'TTK_UNATTENDED_TEST' });
+    await f.actions.install(appOpts);
+    let ready, begin;
+    const started = new Promise(resolve => { begin = resolve; });
+    f.bdc.startLogs = () => {
+      f.trace.push('capture-start');
+      const streamReady = new Promise(resolve => { ready = resolve; });
+      begin();
+      return { ready: streamReady, startWindow: () => true,
+        async finish() { return 'Dec 12 00:42:29 fixture Fixture[7] <Notice>: pre-dispatch marker\n'; },
+        async close() { f.trace.push('capture-close'); } };
+    };
+    f.bdc.openUrl = async () => { f.trace.push('open-url'); await f.bdc.launch(); };
+    const out = path.join(dir, 'timing-regression.log');
+    const result = f.actions['open-url']({ bundle, url, out, seconds: '120', 'terminate-existing': 'true' });
+    await started;
+    assert(!f.trace.includes('open-url') && !fs.existsSync(out));
+    clock = Date.parse(firstLine);
+    ready(firstLine);
+    clock += 150;
+    const report = await result;
+    assert.equal(report.captureStartAt, firstLine);
+    assert.equal(report.dispatchAt, new Date(clock).toISOString());
+    assert.equal(f.receipt.lastDiagnosticLaunch.captureStartAt, firstLine);
+    assert.equal(f.receipt.lastDiagnosticLaunch.dispatchAt, report.dispatchAt);
+    assert.equal(report.foreground, true);
+    assert.match(fs.readFileSync(out, 'utf8'), /^Dec 12 00:42:29/);
+    assert.equal(f.trace.at(-1), 'capture-close');
+    for (const [verb, options, captureStartAt] of [
+      ['launch', {}, null], ['open-url', { url }, firstLine],
+    ]) {
+      const out = path.join(dir, `not-ready-${verb}.log`);
+      f.bdc.startLogs = () => ({ ready: Promise.resolve(captureStartAt), startWindow: () => false,
+        async close() { f.trace.push('capture-close'); } });
+      const before = f.trace.filter(value => ['open-url', 'launch'].includes(value)).length;
+      await assert.rejects(f.actions[verb]({ bundle, ...options, out }), error => {
+        assert.equal(error.code, 'LOG_CAPTURE_NOT_READY');
+        assert.deepEqual(error.captureTiming, { captureStartAt, dispatchAt: null, dispatched: false });
+        return true;
+      });
+      assert.equal(f.trace.filter(value => ['open-url', 'launch'].includes(value)).length, before);
+      assert.equal(f.trace.at(-1), 'capture-close');
+      assert(!fs.existsSync(out));
+    }
+    const fallbackOut = path.join(dir, 'fallback-closed.log');
+    let windows = 0, attempts = 0;
+    f.bdc.startLogs = () => ({ ready: Promise.resolve(firstLine), startWindow: () => ++windows === 1,
+      async close() { f.trace.push('capture-close'); } });
+    f.bdc.openUrl = async () => { attempts++; throw Error('BDC command did not confirm success'); };
+    await assert.rejects(f.actions['open-url']({ bundle, url, out: fallbackOut, 'fallback-url': url.split('?')[0] }), error => {
+      assert.equal(error.code, 'LOG_CAPTURE_FAILED');
+      assert.equal(error.captureTiming.dispatched, true);
+      assert.equal(error.captureTiming.dispatchAt, new Date(clock).toISOString());
+      assert.equal(error.captureTiming.fallbackDispatchAt, undefined);
+      return true;
+    });
+    assert.equal(attempts, 1);
+    assert.equal(windows, 2);
+    assert(!fs.existsSync(fallbackOut));
     await f.clean();
   }
   {
@@ -840,6 +916,26 @@ with zipfile.ZipFile(filename, 'w') as z:
   });
   assert.equal(long.status, 'PASS'); assert.equal(durationSeen, 14400);
   await assert.rejects(doraLeaseCli('dora-lease', [...args, '--minutes', '241'], config), /1..240/);
+
+  occupied = false; foreign = false; releaseUnverified = false; generation = 'quiet-generation';
+  const quietReady = path.join(dir, 'quiet-ready.json'), quietReceipt = path.join(dir, 'quiet-release.json');
+  const quiet = doraLeaseCli('dora-lease', ['--minutes', '15', '--ready', quietReady, '--receipt', quietReceipt, ...args], config);
+  for (let i = 0; i < 100 && !fs.existsSync(quietReady); i++) await pause(25);
+  const quietSession = JSON.parse(fs.readFileSync(quietReady)).session;
+  const sendQuiet = (verb, opts) => doraLeaseCli(verb, ['--session', quietSession, ...args, ...opts], config);
+  assert.equal((await sendQuiet('install', installArgs)).status, 'PASS');
+  const quietOut = path.join(dir, 'quiet.log');
+  const refused = await sendQuiet('launch', [...launchArgs, '--out', quietOut]);
+  assert.deepEqual(refused, { status: 'FAILED', failure: 'Dora iOS syslog was not verified live; launch not dispatched',
+    code: 'LOG_CAPTURE_NOT_READY', captureStartAt: null, dispatchAt: null, dispatched: false,
+    action: 'launch', releaseReceipt: quietReceipt });
+  await quiet;
+  assert(!fs.existsSync(quietOut));
+  const quietReadback = JSON.parse(fs.readFileSync(quietReceipt));
+  assert.equal(quietReadback.lastDiagnosticLaunch.captureFailure, 'LOG_CAPTURE_NOT_READY');
+  assert.equal(quietReadback.lastDiagnosticLaunch.dispatchAt, null);
+  assert.equal(quietReadback.installs[0].cleanup, 'uninstalled; absence verified');
+  assert.equal(quietReadback.cleanup.release, 'generation absent');
 
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
 

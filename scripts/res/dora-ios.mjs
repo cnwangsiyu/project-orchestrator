@@ -208,6 +208,29 @@ export function privateBdc(profile) {
     return result.output;
   };
   const flags = timeout => ['--udid', selected, '--companion', endpoint, '--timeout', String(Math.max(1, Math.floor(timeout / 1000)))];
+  const syslogArgs = (app, file, timeout) => {
+    need(typeof app.executable === 'string' && /^[A-Za-z0-9_. -]{1,240}$/.test(app.executable), 'IPA executable name is unavailable for filtered logs');
+    // The global --log flag is a BDC diagnostic level, not a device syslog level.
+    return ['get-sys-log', '--process', app.executable, '--logfile', file, '--bundleId', app.bundle, ...flags(timeout)];
+  };
+  const logLimit = 24 * 1024 * 1024;
+  function logStat(file) {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    need(!stat || stat.isFile() && stat.size <= logLimit, 'BDC did not produce bounded app-filtered logs');
+    return stat;
+  }
+  function hasRelayRecord(file, size) {
+    if (!size) return false;
+    const head = Buffer.alloc(Math.min(size, 64 * 1024));
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    try {
+      const read = fs.readSync(fd, head);
+      // BDC 1.0.0.44 opens the file before any record is received. Require a
+      // complete syslog line, not a file, banner, diagnostic or partial write.
+      const end = head.subarray(0, read).lastIndexOf(0x0a);
+      return end >= 0 && /^[A-Z][a-z]{2} +\d{1,2} \d\d:\d\d:\d\d(?:\.\d+)? +[^\r\n]+\[\d+\]/m.test(head.toString('utf8', 0, end));
+    } finally { fs.closeSync(fd); }
+  }
   async function viewport(bundle, timeout) {
     const tree = iosElementTree(payload(await run(['get-element-tree', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout)));
     const frames = new Map();
@@ -334,19 +357,69 @@ export function privateBdc(profile) {
       return foregroundIs(output.toString().trim(), bundle, record);
     },
     async logs(app, seconds, timeout) {
-      need(typeof app.executable === 'string' && /^[A-Za-z0-9_. -]{1,240}$/.test(app.executable), 'IPA executable name is unavailable for filtered logs');
       const file = path.join(scratch, randomUUID() + '.log');
       try {
-        try {
-          // Keep every severity the device relay emits. BDC's global --log
-          // flag controls its own diagnostics, not the iOS log stream level.
-          await run(['get-sys-log', '--process', app.executable, '--logfile', file,
-            '--bundleId', app.bundle, ...flags(timeout)], Math.min(seconds * 1000, timeout), false);
-        } catch (error) { if (error.code !== 'TIMEOUT') throw error; }
-        const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-        need(stat?.isFile() && stat.size <= 24 * 1024 * 1024, 'BDC did not produce bounded app-filtered logs');
+        try { await run(syslogArgs(app, file, timeout), Math.min(seconds * 1000, timeout), false); }
+        catch (error) { if (error.code !== 'TIMEOUT') throw error; }
+        need(logStat(file), 'BDC did not produce bounded app-filtered logs');
         return maskLogText(fs.readFileSync(file, 'utf8')).text;
       } finally { fs.rmSync(file, { force: true }); }
+    },
+    startLogs(app, seconds, timeout, { assertRunning = () => {}, readyMs = 20_000, clock = Date.now } = {}) {
+      const file = path.join(scratch, randomUUID() + '.log');
+      const args = syslogArgs(app, file, timeout);
+      const controller = new AbortController();
+      const deadline = performance.now() + timeout - 1000; // BDC rounds down to whole seconds.
+      const readyDeadline = performance.now() + readyMs;
+      let exited = false, cutoff, windowTimer, windowEnded = false, monitor, captureStartAt, resolveReady;
+      const ready = new Promise(resolve => { resolveReady = resolve; });
+      const active = () => !exited && !controller.signal.aborted && performance.now() < (cutoff ?? deadline);
+      const done = command(profile.bdc.path, args, 'private BDC syslog', {
+        env, timeout, signal: controller.signal, onExit: () => { exited = true; },
+      }).then(() => false, error => windowEnded && error.code === 'ABORTED').finally(() => {
+        exited = true;
+        clearInterval(monitor);
+        clearTimeout(windowTimer);
+        resolveReady(null);
+      });
+      monitor = setInterval(() => {
+        try {
+          assertRunning();
+          const stat = logStat(file);
+          if (captureStartAt === undefined) {
+            if (!active() || performance.now() >= readyDeadline) controller.abort();
+            else if (hasRelayRecord(file, stat?.size)) {
+              captureStartAt = new Date(clock()).toISOString();
+              resolveReady(captureStartAt);
+            }
+          }
+        } catch { controller.abort(); }
+      }, 50);
+      return {
+        ready,
+        startWindow() {
+          if (!captureStartAt || !active()) return false;
+          if (cutoff === undefined) {
+            if (performance.now() + seconds * 1000 >= deadline) return false;
+            cutoff = performance.now() + seconds * 1000;
+            windowTimer = setTimeout(() => {
+              if (exited || controller.signal.aborted) return;
+              windowEnded = true;
+              controller.abort();
+            }, seconds * 1000);
+          }
+          return true;
+        },
+        async finish() {
+          need(await done && logStat(file), 'BDC syslog stream did not complete the capture window');
+          return maskLogText(fs.readFileSync(file, 'utf8')).text;
+        },
+        async close() {
+          controller.abort();
+          await done;
+          fs.rmSync(file, { force: true });
+        },
+      };
     },
     async alert(bundle, timeout) {
       let observed;
