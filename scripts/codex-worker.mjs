@@ -89,7 +89,7 @@ import { hubCodeStatus } from './lib/hub-revision.mjs';
 import { readTurnState, reconcileTurnEvents } from './lib/worker-turn.mjs';
 import { parseRouteArgs, routeFlag, rerouteWorker, REROUTE_EXIT, queueParkRelaunch, exclusionEvidence, turnHasWork, notificationHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
 import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice, deferQueueChoice, settleQueueChoice, queueChoiceResult, linkQueueChoiceCutover, recoverQueueChoice, flushQueueChoiceEvents,
-  queueSourceArgs, queueRouteContext, initialQueueSwitchDue, automaticQueueOption, queueOptionPlan, queueOptionDispatchable, queueChoiceSafety, QUEUE_NO_MOVEMENT_MIN } from './lib/queue-decision.mjs';
+  queueSourceArgs, queueRouteContext, initialQueueSwitchDue, automaticQueueOption, queueOptionPlan, assertQueueOptionDispatchable, queueChoiceSafety, choiceRecoveryText, queueChoiceRecovery, QUEUE_CHOICE_REJECTION, QUEUE_NO_MOVEMENT_MIN } from './lib/queue-decision.mjs';
 import { readQueueCutover, readQueueCutoverTurn, stopQueueCutoverTurn, reconcileQueueCutovers } from './lib/queue-cutover.mjs';
 import { recordTerminalAttempt, recordCutoverTerminal } from './lib/attempt-reconciliation.mjs';
 import { queueHandoffDue,queueHasNotMoved,queueRemainingWait,queueRetryDelayMs } from './lib/queue-patience.mjs';
@@ -192,10 +192,16 @@ if (argv[0] === 'reset-credit-use') {
 }
 if (argv[0] === 'queue-choice') {
   const {requestQueueChoice,noticeRow}=await import('./lib/queue-decision.mjs');
+  const requested=earlyOpts.option??'best';
+  let row;
   const respond = result => {
     const { exitCode, option, applied = false, pending = false, reason } = result;
-    if (reason) process.stderr.write(`queue-choice: ${reason}\n`);
-    process.stdout.write(JSON.stringify({ exitCode, applied, pending, reason, requested:earlyOpts.option ?? 'best',
+    const recovery=!applied&&!pending&&row ? {...queueChoiceRecovery(row,earlyOpts.notice,requested),...result} : result;
+    const {retryCommand,relaunchCommand,relaunchInstructions}=recovery;
+    const details=exitCode===QUEUE_CHOICE_REJECTION.noEligible ? [...new Set(result.optionDiagnostics?.flatMap(d=>d.reasons??[])??[])] : [];
+    if (reason) process.stderr.write(`queue-choice: ${reason}${details.length?` (${details.join('; ')})`:''}${!applied?choiceRecoveryText(recovery):''}\n`);
+    process.stdout.write(JSON.stringify({ exitCode, applied, pending, reason, requested,
+      retryCommand,relaunchCommand,relaunchInstructions,
       option, choiceId:result.choiceId, successorThread:result.successorThread, resultFile:pending?result.resultFile:undefined,
       resultCommand:pending?result.resultCommand:undefined,resultInstructions:pending?result.resultInstructions:undefined,
       reasonCode:result.reasonCode, optionDiagnostics:result.optionDiagnostics,currentOptions:result.currentOptions,availableActions:result.availableActions,needsUserOK:result.route?.needsUserOK })+'\n');
@@ -204,11 +210,12 @@ if (argv[0] === 'queue-choice') {
   try {
     if (!!earlyOpts.best === !!earlyOpts.option) throw Error('specify exactly one of --best and --option');
     const owner=resolveOwner(earlyOpts.owner);
-    const row=account && earlyOpts.thread && earlyOpts.turn ? {account,thread:earlyOpts.thread,turn:earlyOpts.turn,owner}
+    const source=account && earlyOpts.thread && earlyOpts.turn ? {account,thread:earlyOpts.thread,turn:earlyOpts.turn,owner}
       : noticeRow(earlyOpts.notice,owner);
-    if ((account && row.account!==account) || (earlyOpts.thread && row.thread!==earlyOpts.thread) || (earlyOpts.turn && row.turn!==earlyOpts.turn))
+    if ((account && source.account!==account) || (earlyOpts.thread && source.thread!==earlyOpts.thread) || (earlyOpts.turn && source.turn!==earlyOpts.turn))
       throw Error('notice does not match the requested source turn');
-    const result=requestQueueChoice(row,earlyOpts.notice,earlyOpts.best ? 'best' : earlyOpts.option,
+    row=source;
+    const result=requestQueueChoice(row,earlyOpts.notice,requested,
       earlyOpts['user-ok'],Date.now(),{deferSwitchValidation:true});
     if (!result.pending) respond(result);
     else {
@@ -2588,8 +2595,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         option=best;
       }
       const route = context && queueOptionPlan(context,ownerRow,sourceQueue,option.candidateId,state.noticeId,state.choice.userOK,requireFloor);
-      if(route&&!queueOptionDispatchable(route))
-        throw Object.assign(Error('selected option now requires approval or is unavailable; original queue retained'),{exitCode:8});
+      if(context) assertQueueOptionDispatchable(route,option,'replacement route refused');
       const interrupt = async (checkSuccessor = () => {}, markInterrupting = () => {}) => {
         await checkSuccessor();
         const current=await readSourceTurn();
@@ -2600,15 +2606,16 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
           const liveQueue = withQueueDrain(currentQueue(), at);
           if (automatic && option.lowPriorityImprovementRequired && automaticQueueOption(ownerRow, liveQueue, ownerLaunch, liveContext, state.noticeId, queuePolicy(at))?.id !== option.id)
             throw Error('automatic replacement no longer improves on the live queue; original queue retained');
-          if (!queueOptionDispatchable(queueOptionPlan(liveContext, ownerRow, liveQueue, option.candidateId, state.noticeId, state.choice.userOK, requireFloor)))
-            throw Object.assign(Error('selected option now requires approval or is unavailable; original queue retained'),{exitCode:8});
+          assertQueueOptionDispatchable(queueOptionPlan(liveContext, ownerRow, liveQueue, option.candidateId, state.noticeId, state.choice.userOK, requireFloor),
+            option,'replacement refused on recheck before source interruption');
         }
         checkSuccessor.assertCurrent?.();
         const after=await interruptSource({midTurn,hasSuccessor:option.type==='switch'&&!midTurn,
           onSent:()=>{markInterrupting();cancelSent=true;},started:()=>itemRevision!==startRevision||!midTurn&&workStarted});
         if (!after.result) {
           terminalTurn=after.turn??null;
-          throw Error(after.working?'source began work during interruption':'source interruption was not confirmed');
+          throw Error(after.turn?.status==='completed'?'source completed before interruption was confirmed'
+            :after.working?'source began work during interruption':'source interruption was not confirmed');
         }
         cutoverResult=after.result;
         cancellationConfirmed = cutoverResult!=='interruption-unconfirmed';
@@ -2635,6 +2642,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         settleQueueChoice(ownerRow,'parked',Date.now(),option,null,{choiceId:state.choice.id,relaunchCommand});outcomeSkip=true;tracker?.result('stalled',{reason:'owner parked queued turn',mayRun:false});
         console.log(`queue-choice: parked; no replacement launched. To relaunch:\n${relaunchCommand}`);finish(0);return;
       }
+      let dispatchRefusal, applied=false;
       const code = await rerouteWorker({args:sourceArgs,depth:REROUTE_DEPTH,sourceKind:PROF?.kind,reason:'queue-too-slow',
         prompt:text || (opts.brief ? 'Read ' + opts.brief + ' and follow it.' : ''),
         from:{vendor:'codex',model:ownerRow.model,effort:ownerRow.effort,account:ownerRow.account,position:sourceQueue.position,
@@ -2643,13 +2651,15 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
         opts:{...opts,...overlapOptions,owner:ownerRow.owner,
           revalidateQueueRoute:()=>{
             const current=queueOptionPlan(queueRouteContext(ownerRow,ownerLaunch),ownerRow,sourceQueue,option.candidateId,state.noticeId,state.choice.userOK,requireFloor);
-            if(!queueOptionDispatchable(current))throw Object.assign(Error('saved replacement plan is no longer dispatchable'),{exitCode:8});
+            assertQueueOptionDispatchable(current,option,'saved replacement route refused');
             return current;
           },
           onQueueCompletedSuccessor:()=>{cutoverResult='completed-successor-retained';cancellationConfirmed=true;terminalTurn=null;},
           onQueueLateInterrupt:()=>{cutoverResult='confirmed-late-interrupt';cancellationConfirmed=true;terminalTurn=null;},
           queueSelection:{option,noticeId:state.noticeId,owner:state.choice.owner,decidedBy:automatic?'auto':'owner',
-          selectRoute:()=>route,midTurn,commitSource:interrupt,onCutoverCreated:id=>linkQueueChoiceCutover(ownerRow,state.choice.id,id),onApplied:successorThread=>{
+          selectRoute:()=>route,midTurn,commitSource:interrupt,onCutoverCreated:id=>linkQueueChoiceCutover(ownerRow,state.choice.id,id),
+          onRefusal:message=>{dispatchRefusal=message;},onApplied:successorThread=>{
+            applied=true;
             settleQueueChoice(ownerRow,'selected',Date.now(),option,null,{choiceId:state.choice.id,successorThread});
             if(automatic) appendEvent({...ownerRow,event:'message',kind:'queue-stalled',wake:true,
               noticeId:state.noticeId,decidedBy:'auto',text:`Automatic queue decision for ${ownerRow.name} after ${state.noticeCount} notices; selected ${option.model}/${option.effort}@${option.account}.`});
@@ -2660,22 +2670,30 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
           tracker?.result('re-routed',{reason:'queue-too-slow',mayRun:!cancellationConfirmed,finalLine:''});
           try { if(cancellationConfirmed) await redactEndedTurn(); } finally { detachHub();exitCode=null;tracker?.end(0); }
         }});
-      if(!cutoverResult) throw Object.assign(Error('replacement was not dispatched; original queue retained'),{exitCode:code||7});
+      if(!applied) {
+        if(cancellationConfirmed) terminalTurn=deferredCompletion?.turn??await readSourceTurn().catch(()=>null);
+        throw Object.assign(Error(dispatchRefusal??`replacement acceptance was not confirmed (dispatch exit ${code})`),{exitCode:code||7});
+      }
       await finish(code);
     } catch(e) {
       if (cancelSent && !cancellationConfirmed) recordQueueAudit('queue-cancellation', {thread:threadId,turn:turnId,
         firstWorkAt:firstWorkObservedAt,waitMinutes:(Date.now()-state.since)/60000,cancellationResult:terminalTurn?.status ?? 'unconfirmed'});
       terminalTurn ??= e.sourceTurn ?? deferredCompletion?.turn;
+      const failChoice = status => {
+        const result=settleQueueChoice(ownerRow,e.rollbackUnconfirmed?'blocked':status,Date.now(),null,
+          {exitCode:e.exitCode??7,reason:e.message},{choiceId:state.choice.id});
+        const label=terminalTurn?.status==='completed'?'queue-choice-not-applied':'queue-choice-blocked';
+        console.error(`${label}: ${e.message}${result?choiceRecoveryText(result):''}`);
+      };
       if(terminalTurn&&!reporting) {
         handingOff=false;reporting=true;queueSince=observedQueueSince=null;
-        settleQueueChoice(ownerRow,'ended',Date.now(),null,{exitCode:e.exitCode??7,reason:e.message},{choiceId:state.choice.id});
+        failChoice('ended');
         if(PROF?.home)saveQueue(PROF.home,threadId,{state:'completing',turnId,reporting:true,workStarted,at:Date.now()});
         try{await report(threadId,terminalTurn,final,usage);}catch(error){console.error(`codex-worker: report failed: ${error.message}`);finish(1);}return;
       }
       const stillRunning = cancelSent && !cancellationConfirmed && (await readSourceTurn().catch(()=>null))?.status==='inProgress';
       const ended=cancelSent&&!stillRunning||reporting||done||queueSince==null;
-      console.error(`queue-choice-blocked: ${e.message}`);
-      settleQueueChoice(ownerRow,e.rollbackUnconfirmed?'blocked':ended?'ended':'waiting',Date.now(),null,{exitCode:e.exitCode??7,reason:e.message},{choiceId:state.choice.id});
+      failChoice(ended?'ended':'waiting');
       if (e.rollbackUnconfirmed) tracker?.update({status:'blocked',reason:e.message,mayRun:true});
       // Work may have ended the queue episode, not the source turn. Keep the
       // retained original followed so its actual result still gets delivered.
@@ -3316,6 +3334,7 @@ try {
     else console.log('reroute-skipped: start failure left an active, progressed or unconfirmed turn');
   }
   process.stderr.write(`codex-worker: ${maskPasswordStyleValues(msg).text}\n`);
-  if(stagedQueueSuccessor&&!activeTurn&&e.rpcError&&process.connected)await new Promise(resolve=>process.send({kind:'reroute-successor-rejected'},()=>resolve()));
+  if(stagedQueueSuccessor&&!activeTurn&&e.rpcError&&process.connected)await new Promise(resolve=>process.send({
+    kind:'reroute-successor-rejected',method:e.rpcMethod,code:e.rpcError.code},()=>resolve()));
   await finish(1);
 }
