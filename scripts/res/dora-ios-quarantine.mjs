@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { sameProject } from '../lib/project-aliases.mjs';
-import { need } from './dora-common.mjs';
+import { epoch, matchGeneration, need } from './dora-common.mjs';
 import { writeNew } from './dora-lease-common.mjs';
 import { snapshot, assertSame, clearJournalMarker, replaceJournal } from './dora-journal.mjs';
 import { bundlePattern } from './dora-ios-app.mjs';
@@ -50,6 +50,24 @@ export function beginIosQuarantine(root, target, receipt, context) {
     },
     finish(uncertain) { check(); if (!uncertain) clearJournalMarker(marker, initial); },
   };
+}
+
+export function foreignIosOccupation(current, occupied, state, now = Date.now()) {
+  const { usage, session_id: generation, occupier, serial, id, occupied_at, to_release_at } = current.session;
+  if (usage !== 2 || typeof occupier !== 'string' || !occupier.trim()) return;
+  const observedAt = new Date(now).toISOString();
+  if (typeof generation === 'string' && /^[A-Za-z0-9._:-]{1,120}$/.test(generation)
+    && generation !== state.providerGeneration && (!occupied || matchGeneration(current, occupied, generation))) {
+    return { id: generation, observedAt };
+  }
+  // Dora redacts a foreign session_id in public detail but still returns its
+  // occupation record. Require this exact phone, no current-account row, and
+  // a live occupation that started after the journaled generation expired.
+  const started = epoch(occupied_at);
+  if (generation === '' && !occupied && serial === state.serial && Number.isSafeInteger(id) && id > 0
+    && started > Date.parse(state.expiresAt) && started <= now && now < epoch(to_release_at)) {
+    return { id, idSource: 'provider-record-id', occupiedAt: new Date(started).toISOString(), observedAt };
+  }
 }
 
 export function openIosQuarantine(root, context, prior) {

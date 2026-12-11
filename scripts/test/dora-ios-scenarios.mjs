@@ -354,6 +354,7 @@ const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fixture-priva
 try {
   const executable = path.join(tmp, 'bdc'), trace = path.join(tmp, 'trace.json'), fail = path.join(tmp, 'fail');
   const metadataReply = path.join(tmp, 'metadata-reply'), metadataExit = path.join(tmp, 'metadata-exit');
+  const processReply = path.join(tmp, 'process-reply');
   const alertReply = path.join(tmp, 'alert-reply'), alertExit = path.join(tmp, 'alert-exit');
   const treeReply = path.join(tmp, 'tree-reply'), treeExit = path.join(tmp, 'tree-exit');
   const slowViewport = path.join(tmp, 'slow-viewport');
@@ -388,6 +389,7 @@ const t=fs.existsSync(${JSON.stringify(trace)})?JSON.parse(fs.readFileSync(${JSO
 t.push({verb,args,home,overrides:Object.keys(process.env).filter(k=>k.startsWith('BDC_'))});fs.writeFileSync(${JSON.stringify(trace)},JSON.stringify(t));
 if(verb==='get-deviceinfo'&&fs.existsSync(${JSON.stringify(metadataExit)}))process.exit(2);
 if(verb==='get-deviceinfo'&&fs.existsSync(${JSON.stringify(metadataReply)})){process.stdout.write(fs.readFileSync(${JSON.stringify(metadataReply)}));process.exit(0);}
+if(verb==='check-process'&&fs.existsSync(${JSON.stringify(processReply)})){process.stdout.write(fs.readFileSync(${JSON.stringify(processReply)}));process.exit(0);}
 if(verb==='get-sysalert-text'){process.stdout.write(fs.readFileSync(${JSON.stringify(alertReply)}));process.exit(fs.existsSync(${JSON.stringify(alertExit)})?1:0);}
 if(verb==='get-element-tree'){if(fs.existsSync(${JSON.stringify(slowViewport)}))await new Promise(resolve=>setTimeout(resolve,2000));process.stdout.write(fs.readFileSync(${JSON.stringify(treeReply)}));process.exit(fs.existsSync(${JSON.stringify(treeExit)})?1:0);}
 const route=path.join(home,'bdc_config',${JSON.stringify(serial + '-server-remote')});
@@ -504,6 +506,19 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
   assert(await client.foreground(trial.bundle, 4000));
   await client.terminate(trial.bundle, 4000);
   assert.equal(await client.processExists(trial.bundle, 4000), false);
+  // The pinned BDC prints a bare PID or a bundle-specific sentinel even with
+  // --option json. Captured via its CheckProcess RPC on loopback after T506.
+  for (const [reply, running] of [['381\n', true], [`${trial.bundle} not exist!\n`, false],
+    ['{"code":0,"data":{"result":"381"}}', true], ['{"result":false}', false]]) {
+    fs.writeFileSync(processReply, reply);
+    assert.equal(await client.processExists(trial.bundle, 4000), running);
+  }
+  for (const reply of ['0\n', '-2\n', '381.5\n', '2147483648\n', 'org.example.other not exist!\n',
+    `${trial.bundle} not exist!\nunexpected extra output\n`, 'null', '{"code":499,"data":false}']) {
+    fs.writeFileSync(processReply, reply);
+    await assert.rejects(client.processExists(trial.bundle, 4000), /process state is unverified|command did not confirm success/);
+  }
+  fs.unlinkSync(processReply);
   await client.uninstall(trial.bundle, 4000);
   assert((await client.screenshot(4000)).equals(png));
   await assert.rejects(client.info('LoginFixture', 4000), /unsupported/);

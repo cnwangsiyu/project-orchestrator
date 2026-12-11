@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { dora, DoraError, need, safeMessage, detail, findOccupied, matchGeneration } from './dora-common.mjs';
-import { beginIosQuarantine, requireNoIosQuarantine, openIosQuarantine } from './dora-ios-quarantine.mjs';
+import { beginIosQuarantine, requireNoIosQuarantine, openIosQuarantine, foreignIosOccupation } from './dora-ios-quarantine.mjs';
 import { doraDeviceLock, leaseIdentity, matchesLeaseIdentity, readDoraGrant, withLeaseOwner, writeNew } from './dora-lease-common.mjs';
 import { bundlePattern, guardDoraIosApp } from './dora-ios-app.mjs';
 import { checkBdc, idPattern, installTimeoutFor, maxInstallTimeout, runDoraIosLease, safeOutput, serialPattern, versionPattern, viewportTimeout } from './dora-ios.mjs';
@@ -904,14 +904,15 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
         recovery.check();
         const current = detail(await call('get', '--serial', target.serial), target.serial);
         const occupied = await findOccupied(call, target.serial);
-        const { usage, session_id: generation, occupier } = current.session;
         if (matchGeneration(current, occupied, recovery.state.providerGeneration)) resume = recovery.state.providerGeneration;
-        else if (usage === 2 && typeof generation === 'string' && /^[A-Za-z0-9._:-]{1,120}$/.test(generation)
-          && generation !== recovery.state.providerGeneration && typeof occupier === 'string' && occupier.length > 0
-          && (!occupied || matchGeneration(current, occupied, generation))) {
-          running();
-          return recovery.reconcileReleased({ id: generation, observedAt: new Date().toISOString() }, receiptFile, context);
-        } else need(usage === 1 && !occupied, 'cleanup phone is in use by another occupation');
+        else {
+          const foreign = foreignIosOccupation(current, occupied, recovery.state);
+          if (foreign) {
+            running();
+            return recovery.reconcileReleased(foreign, receiptFile, context);
+          }
+          need(current.session.usage === 1 && !occupied, 'cleanup phone is in use by another occupation');
+        }
       }
       checkClient(profile);
       if (!recovery) requireNoIosQuarantine(root, target.serial);

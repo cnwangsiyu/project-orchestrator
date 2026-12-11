@@ -310,9 +310,14 @@ export function privateBdc(profile) {
       let observed = payload(await run(['check-process', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout));
       if (observed && typeof observed === 'object' && Object.keys(observed).length === 1 && Object.hasOwn(observed, 'result'))
         observed = observed.result;
-      const exists = observed === 'true' ? true : observed === 'false' ? false : observed;
-      need(typeof exists === 'boolean', 'BDC process state is unverified');
-      return exists;
+      // BDC 1.0.0.44 prints the PID even with --option json, or emits an
+      // exact bundle-qualified absence line for its -1 sentinel. An empty
+      // protobuf reply prints 0, which cannot prove absence.
+      if (observed === false || observed === 'false' || observed === `${bundle} not exist!`) return false;
+      if (observed === true || observed === 'true') return true;
+      const pid = typeof observed === 'string' && /^[1-9]\d{0,9}$/.test(observed) ? Number(observed) : observed;
+      need(Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff, 'BDC process state is unverified');
+      return true;
     },
     async terminate(bundle, timeout) {
       await run(['terminate', '--bundleId', bundle, ...flags(timeout)], timeout);
