@@ -68,7 +68,7 @@ withWdaFixture(({ lease, register, update, pass, blocked, blockedAfterForeground
   const launched = pass('launch', id, '--bundle', bundle, '--check-alerts-only');
   assert.equal(launched.alertReadback, 'CLEAR');
   assert.equal(launched.foreground, true);
-  assert.equal(launched.alertRecovery.lastReadback.reasonCode, 'WDA_RUNNER_STATUS_TIMEOUT');
+  assert.equal(launched.alertRecovery.lastReadback.reasonCode, 'WDA_RUNNER_STATUS_UNREACHABLE');
   assert.equal(launched.alertRecovery.lastReadback.lastReadback.reasonCode, 'ENDPOINT_UNREACHABLE');
   const launchTrace = calls().slice(launchStart);
   assert.equal(launchTrace.filter(({ tool, args }) => tool === 'xcrun' && args[3] === 'launch').length, 1);
@@ -135,7 +135,23 @@ withWdaFixture(({ lease, register, update, pass, blocked, blockedAfterForeground
   assert.equal(pass('wda-status', id).sessionBound, true);
   assert.ok(calls().slice(warmStart).some(({ tool, args }) => tool === 'wda' && args[1] === '/window/size'),
     'warm status calibrates the same display as guarded taps');
-  update({ wdaRunnerPid: 201, wdaWidth: 320 });
+  const busyStart = calls().length;
+  update({ wdaStatusDelayMs: 5250 });
+  const busy = pass('wda-status', id, '--wda-session', 'FWDA');
+  assert.equal(busy.recovery, undefined);
+  for (const ready of [busy.bindingReadiness, busy.readiness]) {
+    assert.equal(ready.runnerStatusMs.length, 2, 'the second /status request can finish after four seconds');
+    assert.ok(ready.runnerStatusMs[1] >= 5000);
+    assert.ok(Number.isFinite(ready.calibrationMs) && Number.isFinite(ready.sessionSettingsMs));
+  }
+  update({ wdaStatusDelayMs: undefined, wdaStatusHang: true });
+  const stillRunning = JSON.parse(blocked('WDA_UNAVAILABLE', 'wda-status', id, '--wda-session', 'FWDA').stdout);
+  assert.equal(stillRunning.details.reasonCode, 'WDA_RUNNER_STATUS_TIMEOUT');
+  assert.equal(stillRunning.details.runnerProcessCount, 1);
+  assert.equal(read().wdaRunnerPid, 201, 'timeout alone must not replace an owned live runner');
+  assert.ok(!calls().slice(busyStart).some(({ tool, args }) => tool === 'pymobiledevice3' && args.includes('xcuitest')
+    || tool === 'xcrun' && args[3] === 'terminate' || tool === 'wda' && args[0] === 'POST'));
+  update({ wdaStatusHang: undefined, wdaRunnerPid: 201, wdaWidth: 320 });
   const uncalibrated = JSON.parse(blocked('WDA_UNAVAILABLE', 'wda-status', id).stdout);
   assert.equal(uncalibrated.details.stage, 'bound-readback');
   assert.match(uncalibrated.details.reason, /display differs/);

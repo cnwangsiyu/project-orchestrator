@@ -1250,7 +1250,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (session && !namePattern.test(session)) fail('USAGE', 'invalid WDA session id');
     const alerts = fs.readFileSync(path.join(here, 'res/device-wda-alerts.py'), 'utf8');
     const nextCommand = `res device wda-status ${id} --wda-bundle ${wda.bundle} --by ${context.by} --project ${context.project} --task ${context.task}`;
-    let recovery;
+    let recovery, bindingReadiness;
     const invokeWda = (mode, request, timeout = 55_000) => invoke('python3', ['-B', '-c', alerts + '\n' + source,
       lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, toolLookup,
         ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode], { timeout });
@@ -1308,7 +1308,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (!failure) {
         const check = await invokeWda('tap', { checkBinding: true, bundle: targetBundle ?? 'auto' });
         try { failure = JSON.parse(check.stdout); } catch {}
-        if (check.code === 0 && !check.timedOut && failure?.status === 'PASS') break;
+        if (check.code === 0 && !check.timedOut && failure?.status === 'PASS') {
+          bindingReadiness = failure.readiness;
+          break;
+        }
         failure ??= { status: 'WDA_UNAVAILABLE', reasonCode: check.timedOut ? 'READBACK_TIMEOUT' : 'INVALID_READBACK_RESPONSE',
           stage: 'bound-readback', reason: 'bound WDA settings were unreadable' };
       }
@@ -1318,8 +1321,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         || !cold && failure.status === 'WDA_START_FAILED' && failure.stage === 'runner-status')
         && !['RUNNER_IDENTITY_MISMATCH', 'HOST_TOOL_MISSING'].includes(failure.reasonCode)
         && !/listener.*(?:ownership|owned iproxy)/.test(failure.reason ?? '');
-      if (attempt || !recoverable) fail(failure.status ?? 'WDA_UNAVAILABLE', failure.reason ?? 'WDA binding refused',
-        { ...failure, recovery, nextCommand });
+      const statusTimeout = failure.reasonCode === 'WDA_RUNNER_STATUS_TIMEOUT'
+        || failure.stage === 'runner-status' && failure.lastReadback?.reasonCode === 'WDA_RUNNER_STATUS_TIMEOUT';
+      // A status timeout is not proof the runner died. If its verified process
+      // is still present, fail closed without replacing it on a busy page.
+      const runnerProcessCount = statusTimeout ? (await device.pids(wda.bundle, await verifyRegistration())).length : undefined;
+      if (attempt || !recoverable || runnerProcessCount) fail(failure.status ?? 'WDA_UNAVAILABLE', failure.reason ?? 'WDA binding refused',
+        { ...failure, ...(runnerProcessCount !== undefined && { runnerProcessCount }), recovery, nextCommand });
       recovery = { restarted: true, attempts: 1,
         cause: (failure.stage === 'runner-status' ? failure.lastReadback?.reasonCode : undefined) ?? failure.reasonCode ?? failure.status,
         stage: failure.stage, ...(failure.lastReadback && { lastReadback: failure.lastReadback }) };
@@ -1331,6 +1339,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (!cold) reusableSession = { session, bundle: wda.bundle };
     runnerBackend = wdaHelper(selected, session, { recovery, nextCommand });
     runnerBackend.recovery = recovery;
+    runnerBackend.bindingReadiness = bindingReadiness;
     runnerBackend.rebind = async (options, bundle) => {
       await verifyRegistration();
       await releaseIosWda();
@@ -2462,7 +2471,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const backend = await iosWda(opts);
       const view = await backend('tap', { checkBinding: true, bundle: 'auto' });
       if (view.status !== 'PASS') fail('WDA_SESSION_UNAVAILABLE', 'WDA session settings could not be verified');
-      return { status: 'PASS', sessionBound: true, ...(reusableSession && { reusableSession }), ...(backend.recovery && { recovery: backend.recovery }) };
+      return { status: 'PASS', sessionBound: true, readiness: view.readiness, bindingReadiness: backend.bindingReadiness,
+        ...(reusableSession && { reusableSession }), ...(backend.recovery && { recovery: backend.recovery }) };
     },
     ...observabilityActions({ id, profile, lease, checkLease, native, fds }),
     reboot: async () => {
