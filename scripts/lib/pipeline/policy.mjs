@@ -17,6 +17,8 @@ export const traeSolPreferredModel = 'gpt-6.2-sol';
 export const traeSolOrderDecision = '2026-12-07';
 // Shared by TRAE admission, company availability and confirmed no-work handoff.
 export const QUEUE_NO_WORK_DEADLINE_MIN = 20;
+// Watcher dispatch preference, not a deadline for interrupting a live turn.
+export const WATCHER_START_PREFERENCE_MIN = 3;
 export const traeStrongModels = Object.freeze({
   'gpt-6.2-sol': 'gpt-6.2-sol',
   'gpt-6-astra': 'gpt-6.2-astra',

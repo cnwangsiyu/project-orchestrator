@@ -23,8 +23,8 @@ def scenario(listener_after=0, failures=0, bootstrap=False, verify_fails=False):
         return len(probes) > listener_after
 
     class Client(wda.BoundWda):
-        def verify_runner(self, bundle):
-            assert bundle == 'fixture.runner'
+        def verify_runner(self, bundle, *, timeout):
+            assert bundle == 'fixture.runner' and timeout == 4
             if verify_fails:
                 advance(4)
                 raise ConnectionResetError(54, 'peer reset')
@@ -73,7 +73,7 @@ assert result['lastReadback']['reasonCode'] == 'ENDPOINT_TIMEOUT'
 assert len(probes) == 1 and len(requests) == 3 and 12 <= elapsed < 13
 
 result, probes, requests, elapsed = scenario(verify_fails=True)
-assert result['reasonCode'] == 'WDA_RUNNER_STATUS_TIMEOUT', result
+assert result['reasonCode'] == 'WDA_RUNNER_STATUS_UNREACHABLE', result
 assert result['lastReadback']['stage'] == 'runner-status'
 assert result['lastReadback']['reasonCode'] == 'ENDPOINT_UNREACHABLE'
 assert result['lastReadback']['osErrno'] == 54
@@ -81,4 +81,106 @@ assert not requests and 12 <= elapsed < 13
 
 result, probes, requests, elapsed = scenario(bootstrap=True)
 assert result['status'] == 'PASS' and not requests
-print('offline WDA acquisition and calibration budgets passed')
+
+
+def status_probe(replies):
+    clock, budgets = [0.0], []
+    proxy = Mock()
+    proxy.poll.return_value = None
+    client = wda.BoundWda(proxy, 0, 'fixture', 320, 568)
+    replies = iter(replies)
+
+    def advance(seconds):
+        clock[0] += seconds
+
+    def verify(bundle, *, timeout):
+        assert bundle == 'fixture.runner'
+        budgets.append(timeout)
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        advance(min(reply, timeout))
+        if reply > timeout:
+            raise socket.timeout('slow status')
+        return {'value': {'build': {'bundleId': bundle}}}
+
+    with patch.object(wda.time, 'sleep', side_effect=advance), \
+            patch.object(wda.time, 'monotonic', side_effect=lambda: clock[0]), \
+            patch.object(client, 'verify_runner', side_effect=verify):
+        try:
+            wda.wait_runner_status(client, 'fixture.runner')
+            result = {'status': 'PASS'}
+        except wda.ReadbackError as error:
+            result = wda.readback_failure(error, 'bound-readback')
+    return result, budgets, clock[0], client.readiness
+
+
+result, budgets, elapsed, readiness = status_probe([6, 9])
+assert result['status'] == 'PASS', result
+assert budgets == [4, 15.75], budgets
+assert readiness['runnerStatusMs'] == [4000, 9000] and elapsed == 13.25
+
+result, budgets, elapsed, readiness = status_probe([60, 60])
+assert result['reasonCode'] == 'WDA_RUNNER_STATUS_TIMEOUT', result
+assert result['lastReadback']['reasonCode'] == 'ENDPOINT_TIMEOUT'
+assert len(budgets) == 2 and elapsed == 20
+
+result, budgets, elapsed, readiness = status_probe([ConnectionResetError()] * 3)
+assert result['reasonCode'] == 'WDA_RUNNER_STATUS_UNREACHABLE', result
+assert result['lastReadback']['reasonCode'] == 'ENDPOINT_UNREACHABLE'
+assert len(budgets) == 3 and elapsed <= 1
+
+result, budgets, elapsed, readiness = status_probe([6, ConnectionResetError(), ConnectionResetError()])
+assert result['reasonCode'] == 'WDA_RUNNER_STATUS_TIMEOUT', result
+assert result['lastReadback']['reasonCode'] == 'ENDPOINT_UNREACHABLE'
+
+result, budgets, elapsed, readiness = status_probe([6, wda.RunnerMismatch('foreign runner')])
+assert result['reasonCode'] == 'RUNNER_IDENTITY_MISMATCH', result
+assert len(budgets) == 2
+
+# Multiple XCTest-active apps are only disambiguated for launch, and only
+# by the automatic selector corroborated against the launched bundle and PID.
+target = {'bundleId': 'com.example.test', 'pid': 200}
+foreign = {'bundleId': 'com.apple.Preferences', 'pid': 444}
+request = dict(bundle=target['bundleId'], pid=target['pid'], name='Test', verifyForeground=True)
+
+
+def clear_launch(apps, active, *, default='auto', locked=False):
+    client = wda.SystemAlert(None, 0, 'fixture', 414, 896)
+    values = {'/appium/settings': dict(defaultActiveApplication=default, autoClickAlertSelector='', defaultAlertAction=''),
+              '/alert/text': wda.no_alert, '/wda/apps/list': apps, '/wda/locked': locked, '/wda/activeAppInfo': active}
+
+    def call(route, **kwargs):
+        if isinstance(values[route], Exception):
+            raise values[route]
+        return values[route]
+
+    client.call = Mock(side_effect=call)
+    try:
+        result = client.sample_alert(request)
+    except wda.TapRefused as error:
+        result = error.result
+    return result, [call.args[0] for call in client.call.call_args_list]
+
+
+result, routes = clear_launch([foreign, target], target)
+assert result['status'] == 'CLEAR' and result['foregroundReadback']['activeAppInfo'] == target
+assert result['foregroundReadback']['source'] == 'wda-active-app-info'
+result, routes = clear_launch([foreign, target], foreign)
+assert result['status'] == 'FOREGROUND_MISMATCH' and result['foregroundReadback']['frontmost']['bundle'] == foreign['bundleId']
+for apps, active, options, selector_called in [
+    ([foreign, target], {**target, 'pid': 888}, {}, True),
+    ([foreign, target], {'bundleId': target['bundleId']}, {}, True),
+    ([foreign, target], wda.ReadbackError('unsupported', 'WDA_HTTP_404'), {}, True),
+    ([foreign, target], target, {'default': target['bundleId']}, False),
+    ([foreign, target], target, {'locked': True}, False),
+    ([foreign, {**target, 'pid': 888}], target, {}, False),
+    ([foreign, target, {**target, 'pid': 888}], target, {}, False),
+    ([{**foreign, 'pid': target['pid']}, target], target, {}, False),
+    ([foreign, target, None], target, {}, False),
+]:
+    result, routes = clear_launch(apps, active, **options)
+    assert result['status'] == 'FOREGROUND_MISMATCH', result
+    assert ('/wda/activeAppInfo' in routes) == selector_called, routes
+
+print('offline WDA acquisition, calibration and launch evidence passed')

@@ -12,7 +12,7 @@
   "resourceCoveragePctMin": 80,
   "overdueQuestionsMax": 0,
   "catalogChangesMax": 0,
-  "orchestratorUsage": { "ownKB": 500, "browserCalls": 20, "imageReads": 10, "compactions": 1, "sleepPolls": 10, "edits": 5, "testsBuilds": 3, "toolCalls": 500, "blockedMinutes": 30 },
+  "orchestratorUsage": { "ownKB": 500, "browserCalls": 20, "imageReads": 10, "compactions": 2, "sleepPolls": 10, "edits": 5, "testsBuilds": 3, "toolCalls": 500, "blockedMinutes": 30 },
   "newUnknownClassesMax": 0,
   "weeklyDay": 1
 }

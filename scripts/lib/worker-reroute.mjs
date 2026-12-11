@@ -125,14 +125,17 @@ async function startQueueSuccessor(script, args, beforeCutover, cutoverIdentity,
         } catch (e) { rejected=e; if(child&&!exited)child.kill('SIGTERM'); }
       }
       if (message?.kind === 'reroute-successor' && message.thread && message.turn) acknowledge(message);
-      if (message?.kind === 'reroute-successor-rejected') dispatchRejected=true;
+      if (message?.kind === 'reroute-successor-rejected') {
+        const method=['thread/start','turn/start'].includes(message.method)?message.method:'replacement submission';
+        dispatchRejected=`hub rejected ${method}${Number.isInteger(message.code)?` (RPC ${message.code})`:''}`;
+      }
       if (message?.kind === 'reroute-successor-failed') rejected=Error('replacement failed before source interruption');
     },
   }).then(result => { exited = result; return result; });
   try {
     receipt = await Promise.race([
       accepted,
-      running.then(result => { throw Error(`replacement exited ${result.code} before hub acceptance`); }),
+      running.then(result => { throw rejected??Error(`replacement exited ${result.code} before hub acceptance${dispatchRejected?`: ${dispatchRejected}`:''}`); }),
       new Promise((_,reject) => {
         const setupSec = Number(process.env.CODEX_WORKER_SETUP_MAX_SEC ?? 300);
         timer=setTimeout(() => reject(Error('replacement hub acceptance timed out')), (Math.max(300,setupSec||0)+15)*1000);
@@ -178,7 +181,7 @@ async function startQueueSuccessor(script, args, beforeCutover, cutoverIdentity,
   } finally { clearTimeout(timer); }
 }
 
-export async function queueParkRelaunch({args, depth, from, opts, turn, prompt}) {
+export async function queueParkRelaunch({args, depth, from, opts, turn, prompt, recordName}) {
   const cwd=path.resolve(opts.cwd??routeFlag(args,'cwd')??'.');
   const taskDir=checkedMaskPath(queueDispatchTaskDir({taskDir:opts['task-dir']??routeFlag(args,'task-dir'),cwd,name:opts.name}));
   let routeArgs=addExclusionRefs(nextRouteArgs(args,{...from,queueSourceFromReceipt:true},depth),
@@ -190,7 +193,8 @@ export async function queueParkRelaunch({args, depth, from, opts, turn, prompt})
   const continuationPrompt=[successorPreamble({name:opts.name,taskDir,brief:opts.brief??routeFlag(args,'brief'),out:opts.out,
     from,reason,sameProvider:false,queueHandoff:from.workStarted?{cwd,turn}:null}),maskSuccessorMessage(prompt)].join('\n\n');
   const scripts=fileURLToPath(new URL('../',import.meta.url));
-  const recordFile=path.join(taskDir,'reroute.json');
+  if(recordName&&path.basename(recordName)!==recordName)throw Error('recovery record must be a task-local filename');
+  const recordFile=path.join(taskDir,recordName??'reroute.json');
   const launch=`const fs=require('node:fs'),cp=require('node:child_process');
 const route=JSON.parse(fs.readFileSync(0,'utf8'));
 if(route.blocked||route.deferred||route.needsUserOK?.length||route.redeemFirst||!route.pick?.workerArgs)throw Error('route did not return a runnable worker: '+(route.needsUserOK?.join('; ')||route.why||route.kind||'unavailable'));
@@ -222,6 +226,7 @@ export function exclusionEvidence(args, opts, from, reason, accountWide = false)
 export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, prompt, opts, policy = false, claim,
   onHandoff = () => {} }) => {
   const selection=opts.queueSelection;
+  const refuse=(message,code)=>{selection?.onRefusal?.(message);return code;};
   const fresh = !selection?.resume;
   const cutover=selection?.commitSource ?? opts.queueCommitSource;
   const sizeHandoff = reason === 'thread-too-large';
@@ -229,7 +234,8 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const cursorDenial = reason === 'cursor-quota-exhausted';
   const modelDenial = reason === 'ttadk-model-expired';
   const missingModel = reason === MODEL_NOT_FOUND;
-  if (!args || !selection && !missingModel && (routeFlag(args, 'background') || opts.background)) return REROUTE_EXIT.stopped;
+  if (!args) return refuse('saved route arguments are unavailable',REROUTE_EXIT.stopped);
+  if (!selection && !missingModel && (routeFlag(args, 'background') || opts.background)) return REROUTE_EXIT.stopped;
   if (typeof opts.cwd === 'string') args = setRouteFlag(args, 'cwd', path.resolve(opts.cwd));
   if (typeof opts.name === 'string') args = setRouteFlag(args, 'name', opts.name);
   if (typeof opts.owner === 'string') args = setRouteFlag(args, 'owner', opts.owner);
@@ -241,10 +247,10 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     if (typeof opts['task-dir'] === 'string') args = setRouteFlag(args, 'task-dir', opts['task-dir']);
     else if (typeof predecessorLaunch?.defaults?.['task-dir'] === 'string') args = setRouteFlag(args, 'task-dir', predecessorLaunch.defaults['task-dir']);
   }
-  if (depth >= 2) { console.log('reroute-depth-limit: at most 2 automatic re-routes per task'); return REROUTE_EXIT.limit; }
-  if (policy && !routeFlag(args, 'security') && !routeFlag(args, 'adversarial')) return REROUTE_EXIT.stopped;
+  if (depth >= 2) { console.log('reroute-depth-limit: at most 2 automatic re-routes per task'); return refuse('at most two reroute hops per task',REROUTE_EXIT.limit); }
+  if (policy && !routeFlag(args, 'security') && !routeFlag(args, 'adversarial')) return refuse('policy reroute needs a security or adversarial route',REROUTE_EXIT.stopped);
   const held = heldTaskResources(args, opts.name);
-  if (held) { console.log(`reroute-blocked: ${held}`); return REROUTE_EXIT.stopped; }
+  if (held) { console.log(`reroute-blocked: ${held}`); return refuse(held,REROUTE_EXIT.stopped); }
   const alternative = reason === 'queue-too-slow' ? opts.queueAlternative : null;
   const strongHandoff = !policy && (selection && !selection.midTurn || !selection && alternative?.decision === traeStrongDecision
     && from.waitedMin >= QUEUE_NO_WORK_DEADLINE_MIN)
@@ -261,7 +267,10 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const taskDir = queueDispatchTaskDir({taskDir:routeFlag(args,'task-dir'),cwd:opts.cwd??routeFlag(args,'cwd'),name:opts.name});
   const dispatch=cutover?acquireQueueDispatch({owner:opts.owner??selection?.owner,project:opts.project??routeFlag(args,'project'),taskDir,
     cwd:opts.cwd,name:opts.name,role:opts.role,category:args[0]},{inherited:opts.queueDispatchReceipt}):null;
-  if(cutover&&!dispatch){console.log('reroute-blocked: another controller holds this task dispatch claim');return REROUTE_EXIT.stopped;}
+  if(cutover&&!dispatch){
+    const message='task dispatch claim is held or reserved by another controller';
+    console.log(`reroute-blocked: ${message}`);return refuse(message,REROUTE_EXIT.stopped);
+  }
   try {
   next=setRouteFlag(next,'task-dir',taskDir);
   if (!sizeHandoff) next=addExclusionRefs(next, selection?.noticeId ? `queue:${selection.noticeId}`
@@ -308,8 +317,9 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     replaceRegularFile(file, JSON.stringify(state, null, 2) + '\n');
   };
   if (claim && !claim()) {
-    console.log('reroute-skipped: a handoff was already claimed or the source turn changed; reconcile the prior attempt before replacement');
-    return REROUTE_EXIT.stopped;
+    const message='handoff claim is no longer valid; reconcile the prior attempt before replacement';
+    console.log(`reroute-skipped: ${message}`);
+    return refuse(message,REROUTE_EXIT.stopped);
   }
   let route;
   try {
@@ -351,15 +361,18 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
       console.error(`reroute-recovery-unwritten: ${writeError.message}; ${JSON.stringify(state.recovery)}`);
     }
     console.log(`reroute-failed: ${e.message}; recovery: ${path.join(taskDir, 'reroute.json')}`);
-    return state.exitCode;
+    return refuse(`replacement route failed: ${e.message}`,state.exitCode);
   }
   if (route.blocked || route.needsUserOK?.length || route.redeemFirst) {
     state.status = 'needs-user'; state.exitCode = REROUTE_EXIT.needsUser; persist();
-    console.log(`reroute-needs-user: ${JSON.stringify(route)}`); return REROUTE_EXIT.needsUser;
+    const reason=route.redeemFirst?'replacement requires a redemption first':route.needsUserOK.join('; ')
+      || route.plan?.reasons?.map(r=>r.code).filter(Boolean).join('; ') || 'replacement route is blocked';
+    console.log(`reroute-needs-user: ${JSON.stringify(route)}`); return refuse(reason,state.exitCode);
   }
   if (route.deferred || route.deferUntil || !route.pick) {
     state.status = 'deferred'; state.exitCode = REROUTE_EXIT.deferred; persist();
-    console.log(`reroute-needs-user: deferred; ${JSON.stringify(route)}`); return REROUTE_EXIT.deferred;
+    const reason=route.deferUntil?`replacement dispatch deferred until ${route.deferUntil}`:route.deferred?'replacement dispatch is deferred':'replacement route has no worker pick';
+    console.log(`reroute-needs-user: deferred; ${JSON.stringify(route)}`); return refuse(reason,state.exitCode);
   }
   // A legacy controller has no checked comparison with the live queue. Do
   // not replace it with a scarce queue just because the excluded route can launch.
@@ -387,11 +400,17 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     && route.plan.primary?.candidate.accountId === pick.account
     && (pick.company || personalAccounts.includes(pick.account) && !pick.company);
   const scopedOwnerSelection = selection?.decidedBy === 'owner' && !!pick.approvalRef;
-  if (strongHandoff && !strongNext && !scopedOwnerSelection
-    || picks.some((p) => (!p.company && !standingPersonal(p) && !(p === pick && (denialReplacement || strongNext || eligiblePersonal)) && !(selection&&p.approvalRef))
-    || !(selection&&p.vendor==='claude')&&(p.vendor !== 'codex' || !p.workerArgs)
-    || (policy && /^(gpt|claude)/i.test(p.model))) || route.signing) {
-    const message = 'replacement did not pass the queue dispatch scope checks; original queue retained';
+  const scopeFailure = (p) => {
+    const lane=`${p.account}/${p.model}`;
+    if (!p.company && !standingPersonal(p) && !(p === pick && (denialReplacement || strongNext || eligiblePersonal)) && !(selection&&p.approvalRef))
+      return `${lane} has no scoped personal-quota approval`;
+    if (!(selection&&p.vendor==='claude')&&(p.vendor !== 'codex' || !p.workerArgs)) return `${lane} has no supported worker launcher`;
+    if (policy && /^(gpt|claude)/i.test(p.model)) return `${lane} is excluded by the policy reroute`;
+  };
+  const scopeError = route.signing ? 'signing work is protected' : strongHandoff && !strongNext && !scopedOwnerSelection
+    ? 'selected lane is missing the checked strong-queue continuation or scoped owner approval' : picks.map(scopeFailure).find(Boolean);
+  if (scopeError) {
+    const message = `replacement did not pass the queue dispatch scope checks: ${scopeError}; original queue retained`;
     state.status = 'needs-user'; state.exitCode = REROUTE_EXIT.needsUser;
     if (selection) state.error = { stage: 'dispatch', message };
     persist();
@@ -404,10 +423,11 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   // acknowledge the exact source stop before starting any provider work.
   const sourceFirst=!!selection?.midTurn;
   const sourceWorkspace=path.resolve(opts.cwd??predecessor?.cwd??route.plan?.task?.cwd??'.');
-  if(sourceFirst && path.resolve(routeFlag(pick.workerArgs??[],'cwd')??route.plan?.task?.cwd??sourceWorkspace)!==sourceWorkspace) {
+  const successorWorkspace=path.resolve(routeFlag(pick.workerArgs??[],'cwd')??route.plan?.task?.cwd??sourceWorkspace);
+  if(sourceFirst && successorWorkspace!==sourceWorkspace) {
     state.status='needs-user';state.exitCode=REROUTE_EXIT.needsUser;
-    state.error={stage:'dispatch',message:'mid-turn route changed workspace; original queue retained'};
-    persist();console.log(`reroute-needs-user: ${state.error.message}`);return REROUTE_EXIT.needsUser;
+    state.error={stage:'dispatch',message:`mid-turn route changed workspace from ${sourceWorkspace} to ${successorWorkspace}; original queue retained`};
+    persist();console.log(`reroute-needs-user: ${state.error.message}`);return refuse(state.error.message,state.exitCode);
   }
   let stoppedSource, sourceResult;
   if (!strongNext && !pick.company) console.log(selection?`why: owner selected personal ${to.account}; queue decision ${selection.noticeId}; approval ${pick.approvalRef}`
@@ -643,7 +663,10 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     state.recovery.claudeArgs=[...claudeArgs, `${workspacePrompt}\n\n${message}`];state.recovery.cwd=cwd;persist();
     const audit=await runNode(path.join(scripts,'launch-audit.mjs'),['--name',opts.name,'--project',metadata.project,
       '--vendor','claude','--account',to.account,'--model',pick.model,'--effort',pick.effort,'--user-ok',pick.approvalRef, '--cwd', workspace, '--task-dir', taskDir]);
-    if(audit.code!==0){state.status='launch-failed';state.exitCode=audit.code;persist();return audit.code;}
+    if(audit.code!==0){
+      state.status='launch-failed';state.exitCode=audit.code;persist();
+      return refuse(`Claude replacement launch audit refused the selected route (exit ${audit.code})`,audit.code);
+    }
     announcePreamble();
     const launched=await runNode(path.join(scripts,'launch-claude-worker.mjs'),[...claudeArgs, `${workspacePrompt}\n\n${handover}`],{cwd,onMessage});
     if (cutover && launched.code===0) {
@@ -660,7 +683,9 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
       }
     }
     state.status=launched.code===0?'following-background':'launch-failed';state.exitCode=launched.code;persist();
-    if(launched.code===0 && !cutover) selection.onApplied?.();return launched.code;
+    if(launched.code!==0) return refuse(`Claude replacement launcher exited ${launched.code} before acceptance`,launched.code);
+    if(!cutover) selection.onApplied?.();
+    return launched.code;
   }
   const childArgs = [...pick.workerArgs];
   if(selection?.resume) {

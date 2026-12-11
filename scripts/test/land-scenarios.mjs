@@ -7,12 +7,13 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { migrate, currentRelease, installation, undoPlan, undo } from '../lib/kit-releases.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { land, landingRulesMode } from '../land.mjs';
+import { git as landingGit } from '../lib/landing-git.mjs';
 import { devboxSuitePlan, admittedSuiteSlots } from '../lib/suite-placement.mjs';
 import { recordWorkerItem, readWorkerItems } from '../lib/worker-disposition.mjs';
 import { landingHoldFile } from '../skill-autoupdate.mjs';
 
-function assertPlan(count, hosts, expected) {
-  const { reason, ...plan } = devboxSuitePlan(count, hosts);
+function assertPlan(count, hosts, expected, cpu, limits) {
+  const { reason, ...plan } = devboxSuitePlan(count, hosts, cpu, limits);
   assert.deepEqual(plan, expected);
   assert.ok(reason.length);
   assert.ok(plan.shards * plan.parallel <= Math.max(1, count));
@@ -30,6 +31,14 @@ assertPlan(5, () => 10, { shards: 1, parallel: 5 });
 // CPU permits 36 workers, but available memory admits only ten reservations.
 assertPlan(230, cores => cores <= 36 && 2 * cores <= 20 ? 1 : 0, { shards: 1, parallel: 10 });
 assertPlan(230, () => 0, { shards: 1, parallel: 1 });
+// A previously planned width of 21 reserves 54.75 measured cores, but each
+// host can admit only 20. Both automatic and explicit layouts must shrink.
+const expensiveCpu = { measured: 230, total: 230, cores: workers => workers * 2.5 + 2.25 };
+assertPlan(230, cores => cores <= 20 ? 3 : 0, { shards: 3, parallel: 7 }, expensiveCpu);
+assertPlan(230, cores => cores <= 20 ? 3 : 0, { shards: 1, parallel: 7 }, expensiveCpu, { shards: 1, parallel: 21 });
+assertPlan(230, cores => cores <= 16 ? 3 : 0, { shards: 2, parallel: 16 }, undefined, { shards: 2 });
+assertPlan(230, cores => cores <= 16 ? 3 : 0, { shards: 1, parallel: 16 }, undefined, { parallel: 48 });
+assertPlan(1, () => null, { shards: 1, parallel: 1 });
 const candidates = ['large', 'small'].map(host => ({ machine: `devbox:${host}`, eligible: true, reason: 'open', spareCores: 1 }));
 assertPlan(230, cores => admittedSuiteSlots(candidates, {
   large: { gate: 'headroom', claims: Math.floor(36 / cores) },
@@ -119,6 +128,12 @@ const report=args[args.indexOf('--report')+1];
 const candidate=fs.readFileSync('task.txt','utf8').startsWith('changed 0');
 const resume=report.includes('/continuation-');
 const stoppedFlake=behavior.startsWith('flake-stop');
+if (behavior==='flake-stop-partial-infra' && resume) {
+ fs.writeFileSync(report, JSON.stringify({results:names.map(file=>file==='mini2-scenarios.mjs'
+  ? {file,pass:false,status:'INFRA RETRYABLE',reason:'resource-busy',exit:null,error:'REMOTE_UNAVAILABLE',place:'mini2'}
+  : {file,pass:true,exit:0,error:null,place:'devbox'})}));
+ process.exit(75);
+}
 if (behavior==='invalid-receipt' || (behavior==='flake-stop-invalid' && resume)) {
  fs.writeFileSync(report, JSON.stringify({results:{file:names[0],pass:false}}));
  process.exit(1);
@@ -138,13 +153,17 @@ if (behavior==='not-run') {
  process.exit(0);
 }
 const failed=timedOut || behavior==='pre-existing' || (['caused','baseline-unavailable','baseline-dirty'].includes(behavior) && candidate)
+  || (behavior==='candidate-relocated-flake' && candidate && first)
  || ((stoppedFlake || ['flake','mixed-flake','isolation-unavailable','isolation-dirty'].includes(behavior)) && candidate && first);
 const results=names.map(file=>{
  if (stoppedFlake && first && file!=='pipeline-invariants.mjs')
   return {file,pass:false,status:'NOT RUN',reason:'prior-failure',exit:null,error:null,place:file==='mini2-scenarios.mjs'?'mini2':'devbox'};
  const bad=failed || behavior==='mixed-flake' && candidate && file==='other-scenarios.mjs'
   || behavior==='flake-stop-fail' && file==='other-scenarios.mjs';
- return {file,pass:!bad,exit:timedOut?null:bad?1:0,error:timedOut?'ETIMEDOUT':null,place:behavior==='local'?'local':'devbox'}; });
+  const native = behavior.startsWith('candidate-') && file.startsWith('candidate-native-')
+   || behavior==='candidate-relocated-flake' && candidate;
+  return {file,pass:!bad,exit:timedOut?null:bad?1:0,error:timedOut?'ETIMEDOUT':null,
+   place:behavior==='local'?'local':native && behavior!=='candidate-wrong-place'?'mini2':'devbox'}; });
 fs.writeFileSync(args[args.indexOf('--report')+1], JSON.stringify({results}));
 if (results.some(row=>!row.pass)) process.exit(1);
 `);
@@ -299,6 +318,41 @@ console.log('usage: good');
     assert.equal(failing.remoteHead(), failing.previous);
     assert.equal(log(failing.dir, 'board-log'), '');
   }
+  const nativeNames = ['candidate-native-a-scenarios.mjs', 'candidate-native-b-scenarios.mjs'];
+  const candidateRegistry = `
+import { suiteRegistry as original } from ${JSON.stringify(new URL('../lib/suite-registry.mjs', import.meta.url).href)};
+export const suitePlacements = Object.fromEntries(${JSON.stringify(nativeNames)}.map(name => [name, { place: 'mini2' }]));
+export const suiteRegistry = (root, timeouts) => original(root, timeouts).map(suite => ({ ...suite, ...suitePlacements[suite.name] }));
+export const landingSuites = () => ${JSON.stringify(nativeNames)};
+`;
+  for (const behavior of ['candidate-placement', 'candidate-wrong-place']) {
+    const candidate = fixture(`R-${behavior}`, behavior, 'task.txt', undefined, {
+      'scripts/lib/suite-registry.mjs': candidateRegistry,
+      ...Object.fromEntries(nativeNames.map(name => [`scripts/test/${name}`, ''])),
+    });
+    const checked = await candidate.invoke({ suites: undefined, 'no-switch': true });
+    const args = JSON.parse(log(candidate.dir, 'gate-args').trim());
+    assert.deepEqual(args[args.indexOf('--files') + 1].split(','), nativeNames, 'candidate selects its own new suites');
+    assert.equal(args[args.indexOf('--shards') + 1], '1');
+    assert.equal(args[args.indexOf('--parallel') + 1], '1', 'native-only candidate has no Linux workers to size');
+    if (behavior === 'candidate-placement') {
+      assert.ifError(checked.error);
+      assert.match(checked.lines, /SUITES OK 2 passing remote receipts/);
+      assert.equal(fs.readdirSync(path.join(candidate.shared, 'kit-landings/receipts')).length, 2);
+    } else {
+      assert.match(checked.lines, /GATE FAIL.*incomplete or non-remote suite receipt/);
+      assert.equal(candidate.remoteHead(), candidate.previous);
+      assert.equal(fs.readdirSync(path.join(candidate.shared, 'kit-landings/receipts')).length, 0);
+    }
+  }
+  const relocated = fixture('R-candidate-relocated-flake', 'candidate-relocated-flake', 'task.txt', undefined, {
+    'scripts/lib/suite-registry.mjs': candidateRegistry.replaceAll(JSON.stringify(nativeNames), JSON.stringify(['pipeline-invariants.mjs'])),
+  });
+  const recovered = await relocated.invoke({ 'no-switch': true });
+  assert.ifError(recovered.error);
+  assert.match(recovered.lines, /pipeline-invariants.mjs: FLAKE \(passed in isolation\)/);
+  assert.equal(log(relocated.dir, 'gate-log').match(/gate/g).length, 3,
+    'candidate failure on Mini2 is compared to the devbox baseline and isolated on Mini2');
   for (const [behavior, classification] of [['pre-existing', 'pre-existing'], ['pre-existing-timeout', 'pre-existing'], ['caused', 'caused by this change'], ['baseline-unavailable', 'UNCONFIRMED'], ['baseline-dirty', 'UNCONFIRMED']]) {
     const failing = fixture(`R-explain-${behavior}`, behavior);
     const bad = await failing.invoke();
@@ -337,6 +391,16 @@ console.log('usage: good');
   assert.equal(continuedArgs.length, 4);
   assert.equal(continuedArgs.at(-1)[continuedArgs.at(-1).indexOf('--files') + 1], 'other-scenarios.mjs');
   assert.ok(!continuedArgs.at(-1).includes('--stop-on-failure'));
+  const partialContinuation = fixture('R-flake-stop-partial-infra', 'flake-stop-partial-infra', 'task.txt', undefined,
+    { 'scripts/test/mini2-scenarios.mjs': '' });
+  const incompleteContinuation = await partialContinuation.invoke({
+    suites: 'pipeline-invariants.mjs,other-scenarios.mjs,mini2-scenarios.mjs', 'no-switch': true });
+  assert.equal(incompleteContinuation.error?.exitCode, 75, incompleteContinuation.lines);
+  assert.match(incompleteContinuation.lines, /GATE RETRY.*mini2: resource-busy/);
+  const continuationReceipts = path.join(partialContinuation.shared, 'kit-landings/receipts');
+  assert.deepEqual(fs.readdirSync(continuationReceipts).map(file =>
+    JSON.parse(fs.readFileSync(path.join(continuationReceipts, file))).suite), ['other-scenarios.mjs'],
+  'a continuation pass is reusable even when a peer remains infra-incomplete; flakes stay excluded');
   for (const [behavior, expected, count] of [
     ['invalid-receipt', /GATE RETRY.*expected a results array/, 1],
     ['mini2-unavailable', /GATE RETRY.*mini2: host-unreachable/, 1],
@@ -488,11 +552,21 @@ exit 1
   assert.equal(g(brokenReadbacks.live, 'rev-parse', 'HEAD'), brokenReadbacks.previous);
   assert.equal(JSON.parse(fs.readFileSync(landingHoldFile(brokenReadbacks.shared, brokenReadbacks.live))).revision, brokenReadbacks.sha);
   assert.equal(log(brokenReadbacks.dir, 'board-log'), '');
-  const manual = spawnSync(path.join(normal.shared, 'kit-landings', fs.readdirSync(path.join(normal.shared, 'kit-landings'))[0], 'hooks/pre-push'), ['origin'], {
-    input: 'HEAD abc refs/heads/main def\n', env: { ...process.env, KIT_LAND: '' }, stdio: ['pipe', 'ignore', 'pipe'], encoding: 'utf8',
+  const integrationRoot = path.join(normal.shared, 'kit-landings', fs.readdirSync(path.join(normal.shared, 'kit-landings')).find(name => name.startsWith('R-short-sha-')));
+  const integration = path.join(integrationRoot, 'integration');
+  // Use the landing Git environment, not the remote suite runner's hook override.
+  const hook = landingGit(integration, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks/pre-push');
+  assert.equal(hook, path.join(integrationRoot, 'hooks/pre-push'));
+  const manual = spawnSync(hook, ['origin'], {
+    cwd: integration, input: `HEAD ${'a'.repeat(40)} refs/heads/main ${'b'.repeat(40)}\n`,
+    env: { ...process.env, KIT_LAND: '', TOOL_GUARD_SELF_TEST: '1' }, encoding: 'utf8',
   });
-  assert.equal(manual.status, 0);
-  assert.match(manual.stderr, /WARN: use scripts\/land\.mjs/);
+  assert.equal(manual.status, 0, manual.stderr);
+  assert.equal(manual.stderr, '');
+  const guardReceipt = JSON.parse(log(normal.shared, 'tool-guard-events.ndjson').trim().split('\n').at(-1));
+  assert.equal(guardReceipt.surface, 'git-pre-push');
+  assert.equal(guardReceipt.reasonCode, 'not-kit', 'synthetic landing repo is outside the H2 pilot');
+  assert.equal(guardReceipt.selfTest, true);
   console.log('PASS land: dry-run, short SHA, conflict, suite/receipt failure, both kinds of main movement and live rollback');
 } finally {
   // Generated release directories are intentionally read-only.

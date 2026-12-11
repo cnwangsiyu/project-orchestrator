@@ -59,6 +59,19 @@ for independent reviewer seats.
 Dry output is a preview. For a manual harness-tracked launch, use the live route's
 printed `launch:` command, keeping its wrappers and arguments intact.
 
+For a **new watcher turn** that only observes an already-running job and reports checkpoints,
+add `--watcher` to its normal route (e.g. `scripts/launch --route build-run --watcher ...`).
+Give it a distinct task name and directory with the existing job/PID, progress and report
+paths, and the next stage or deadline to report. Do not relaunch, switch or interrupt the
+underlying job. `wait --thread … --turn …` reattaches to an existing hub turn without another
+model launch; a same-thread `turn` uses the original account and is not a new routed watcher.
+The watcher route prefers the shortest qualified company start within three minutes, using
+normal order for ties. If none is measured short, admitted company lanes with unknown ETA
+can still serve; if none qualifies, the normal route and approval policy applies. This is a
+start preference, not a new live handoff deadline. Prefer exit/event notifications. If
+passive job/log polling is necessary, default to 30–60 seconds, shortening only for a
+specific stage or deadline; leave required safety and cleanup checks unchanged.
+
 For Claude-in-Chrome, the launcher starts `node scripts/browser-identity.mjs serve --once` on the
 target machine and gives the URL/expected token to the worker. It proves the machine in a new tab
 before task actions, trying current connected ids; no exact token match is BLOCKED. Names,

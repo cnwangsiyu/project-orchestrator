@@ -202,3 +202,29 @@ of scope. The lane-3 contract request is separate and must not be confused with 
 ## Never-Ask Dependency Installation
 
 Project dependencies and build tools fetched through normal package managers and registries (npm/pnpm/yarn, pip/uv, gradle/maven, CocoaPods/SPM, cargo, go modules, brew formulae, and SDK/toolchain components the build asks for) are installed directly into the task workspace or user-level caches, without a card or question. No secrets/credentials, production changes without a card, unapproved personal quota, or system security changes; a required login the worker lacks is BLOCKED.
+
+## H2 kit-only pilot
+
+The kit's managed Git pre-push hook and `scripts/land.mjs`'s private integration
+clone use the same H2 adapter. H2 is on by default for the pilot; it rejects
+updates to `origin`'s `main`/`master` from a kit checkout unless the canonical
+landing entry point is making the push. Task branches and unrelated repos are
+not blocked. The existing Claude Bash hook also checks explicit kit pushes.
+Existing H1/H3/H4/H5 settings are unchanged; native Codex/TRAE adapters stay off.
+To pause the pilot, merge `"H2": false` into `_shared/tool-guard.json`; do not
+replace other settings or register a hook in another repo.
+
+`_shared/tool-guard-events.ndjson` contains rule decisions, Git pre-push outcomes,
+and fail-open errors. Records contain only UTC time, a random event ID, surface,
+rule (if known), a fixed reason code, outcome, and `selfTest`. Do not pass live
+commands to test the guard: use the transport-free suite fixtures. A hook
+invocation with `TOOL_GUARD_SELF_TEST=1` still makes its normal decision and logs
+a marked receipt, but does not update `_shared/tool-guard-stats.json`. Filter
+`outcome == "block" && !selfTest` for new operational catches; lifetime counters
+cannot retroactively distinguish pre-pilot self-tests. `--dry-run` is read-only
+and does not emit receipts. Unwritable telemetry does not change a decision.
+
+New `hook-errors.log` lines distinguish empty, oversized, unreadable, invalid
+JSON, invalid envelopes, bad Bash/card input, and invalid Git ref records from
+settings, evaluation, deadline, and counter failures. These are diagnostics, not
+catches. Old `input` lines lacked subcodes and cannot identify the original shape.

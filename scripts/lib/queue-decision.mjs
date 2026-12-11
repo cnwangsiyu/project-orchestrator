@@ -48,7 +48,8 @@ const candidateReasons = (route,c) => {
   if(route?.signing)reasons.push('SIGNING_PROTECTED');
   if(route?.deferred||route?.deferUntil)reasons.push('DISPATCH_DEFERRED');
   if(route?.redeemFirst)reasons.push('REDEMPTION_REQUIRED');
-  if(route?.validation?.checks.some(p=>!p.ok))reasons.push('SCOPE_VALIDATION_FAILED');
+  if(route?.exclusionError)reasons.push(route.exclusionError);
+  for(const check of route?.validation?.checks??[]) if(!check.ok)reasons.push(check.reason?.code??check.ruleId);
   return [...new Set(reasons.length?reasons:['NO_EXECUTABLE_DISPATCH'])];
 };
 function capacitySkipReason(estimate) {
@@ -215,6 +216,13 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
 export const queueOptionDispatchable = (route, {allowApproval = false} = {}) => !!route
   && !route.exclusionError && !route.signing && !route.redeemFirst && !route.deferred && !route.deferUntil && !route.validation?.checks.some(p=>!p.ok)
   && (allowApproval && route.needsUserOK.length > 0 || !!route.pick?.command && !route.blocked && !route.needsUserOK.length);
+
+export function assertQueueOptionDispatchable(route, option, stage) {
+  if(queueOptionDispatchable(route)) return;
+  const reasons=candidateReasons(route,{id:option.candidateId});
+  const exitCode=route?.deferred||route?.deferUntil ? 9 : 8;
+  throw Object.assign(Error(`${stage}: ${option.lane} ${option.effort}: ${reasons.join('; ')}`),{exitCode});
+}
 
 export function queueOptions(row,queue,launch,now=Date.now(),context=queueRouteContext(row,launch,now),decisionId='queue-preview',policy=context.snapshot.personalFallback) {
   const eligibleRows=[], automaticRows=[], options=[], diagnostics=[], groups=new Map(), healthyCurrent=new Set();
@@ -442,6 +450,7 @@ export function notifyQueueOwner(row,queue,launch,{now=Date.now(),policy=queuePo
       optionKinds[option.id] = option.type === 'switch' ? (option.company ? 'company' : 'personal') : option.type;
     const prepared={autoOption,resetAt,nextOptionCheckAt,optionIds,laneUnavailable,
       optionDiagnostics:options.diagnostics??[],choiceResults:old?.choiceResults,choiceResultEvents:old?.choiceResultEvents,
+      retryNoticeIds:same ? [...new Set([...(old.retryNoticeIds??[]),...(old.failedNoticeId?[old.failedNoticeId]:[])])].slice(-8) : [],
       autoFailures:same ? old.autoFailures : 0, stallAnnounced:!!stalled,
       explicitWait:snoozed ? {...wait,optionIds:[...new Set([...wait.optionIds,...optionIds])],resetReported:wait.resetReported || resetPassed} : null,optionKinds,row,since:queue.since,queue,launch,options,noticeId,noticeCount:count,lastNoticeAt:now,status:'waiting',pendingNotice:true};
     // Commands are usable when the event becomes visible. A crash before emit
@@ -472,12 +481,69 @@ export function noticeRow(noticeId, owner) {
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
     const state=read(path.join(dir,name));
-    if(state?.noticeId!==noticeId)continue;
+    if(state?.noticeId!==noticeId && !state?.retryNoticeIds?.includes(noticeId))continue;
     if(state.row?.owner!==owner)throw rejectChoice('wrongOwner','wrong owner: notice is owned by another orchestrator');
     return state.row;
   }
   throw rejectChoice('stale',`stale notice: ${noticeId} is not recorded in ${dir}; use the command from the current notice`);
 }
+
+function choiceRecovery(state, requested, status, {manual=false}={}) {
+  const {row, launch, noticeId}=state;
+  const retryCommand=status==='waiting' && requested ? command([process.execPath,`${root}/scripts/codex-worker.mjs`,
+    'queue-choice','--notice',noticeId,'--owner',row.owner,...(requested==='best'?['--best']:['--option',requested])]) : undefined;
+  try {
+    const defaults=launch?.defaults??{};
+    let args=queueSourceArgs(row,launch).args;
+    for(const flag of ['auto-reroute-depth','fresh','dry','table','json']) args=setRouteFlag(args,flag,null);
+    for(const flag of ['cwd','name','owner','project','task-dir']) {
+      const value=defaults[flag]??routeFlag(args,flag)??row[flag]??(flag==='task-dir'&&defaults.brief?path.dirname(defaults.brief):null);
+      if(value) args=setRouteFlag(args,flag,value);
+    }
+    if (manual) {
+      const interruptCommand=command([process.execPath,`${root}/scripts/codex-worker.mjs`,'--account',row.account,
+        'interrupt','--thread',row.thread,'--turn',row.turn,'--owner',row.owner]);
+      const recovery = `import fs from 'node:fs';
+import {queueSourceArgs} from ${JSON.stringify(new URL('./queue-decision.mjs',import.meta.url).href)};
+import {readQueueCutoverTurn,readQueueCutover} from ${JSON.stringify(new URL('./queue-cutover.mjs',import.meta.url).href)};
+import {queueParkRelaunch,turnHasRunningTools} from ${JSON.stringify(new URL('./worker-reroute.mjs',import.meta.url).href)};
+const s=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));
+if(s.noticeId!==process.argv[2]&&!s.retryNoticeIds?.includes(process.argv[2]))throw Error('queue episode changed; use its current notice');
+if(['selected','parked'].includes(s.status)||s.choice)throw Error('a choice is applied or pending; follow its receipt');
+const cutoverId=process.argv[3];
+if(cutoverId){const c=readQueueCutover(s.row.owner,cutoverId);if(!c||c.starting&&!c.successor)throw Error('successor dispatch is unconfirmed');
+if(c.successor){const next=await readQueueCutoverTurn(c.successor);if(!['interrupted','cancelled','failed','completed'].includes(next?.status))throw Error('successor must be terminal before relaunch');
+if(next.status==='completed')throw Error('collect the completed successor result before considering more work');}}
+const turn=await readQueueCutoverTurn(s.row);
+if(!['interrupted','cancelled'].includes(turn?.status)||!Array.isArray(turn.items)||turnHasRunningTools(turn))throw Error('source interruption and tool state must be confirmed; collect a completed source result');
+const d=s.launch?.defaults??{},args=queueSourceArgs(s.row,s.launch).args;
+console.log(await queueParkRelaunch({args,depth:Math.min(Number(d['auto-reroute-depth']??0),1),turn,
+from:{account:s.row.account,model:s.row.model,effort:s.row.effort,threadId:s.row.thread,turnId:s.row.turn,
+workStarted:!!s.queue.workStarted,cancellationResult:s.queue.workStarted?'confirmed-interrupted':'confirmed-interrupted-no-work'},
+opts:{...d,owner:s.row.owner,name:s.row.name},prompt:'Read '+(d.brief??'the original task brief')+' and follow it; continue the existing work.',
+recordName:'queue-choice-recovery.'+s.noticeId+'.json'}));`;
+      return {retryCommand,interruptCommand,relaunchCommand:command([process.execPath,'--input-type=module','-e',recovery,
+        queueDecisionFile(row),noticeId,state.choiceCutoverId??'']),
+        relaunchInstructions:'Manual fallback: run interruptCommand for the exact source turn. After it succeeds, run relaunchCommand to verify source/successor readback and print the route.mjs command with --exclude-lane, preserved history and a handoff; run that printed command only if the task still needs work.'};
+    }
+    return {retryCommand,relaunchCommand:command([process.execPath,`${root}/scripts/route.mjs`,...setRouteFlag(args,'worker',true)]),
+      relaunchInstructions:'Only if the task still needs work and every involved turn is confirmed terminal, run relaunchCommand to get a fresh, checked launch command.'};
+  } catch {
+    // A legacy notice without any recoverable routing scope cannot safely relaunch.
+    return {retryCommand};
+  }
+}
+
+export function queueChoiceRecovery(row, noticeId, requested) {
+  const state=read(queueDecisionFile(row));
+  if(state && state.noticeId===noticeId && state.row?.owner===row.owner) return choiceRecovery(state,requested,state.status);
+  return {};
+}
+
+export const choiceRecoveryText = ({retryCommand,interruptCommand,relaunchCommand,relaunchInstructions}) =>
+  (retryCommand ? `\nRetry against this notice after resolving the refusal:\n${retryCommand}` : '')
+  + (interruptCommand ? `\nInterrupt the exact source turn:\n${interruptCommand}` : '')
+  + (relaunchCommand ? `\n${relaunchInstructions}\n${relaunchCommand}` : '');
 
 const matchesChoice = (choice, requested) => requested===choice.option?.id || requested===choice.requestedOptionId
   || requested==='best' && choice.decidedBy==='auto';
@@ -528,7 +594,8 @@ export function recoverQueueChoice(row,lockOptions,{checkUnclaimedAt}={}) {
     if (cutover && cutover.status!=='rolled-back' && (cutover.successor || cutover.starting || cutover.status==='blocked')) return state;
     const result={exitCode:7,applied:false,pending:false,reason:state.status==='waiting'
       ? 'no live follower remained to apply the choice; no replacement dispatched, choose again'
-      : 'choice controller exited before replacement acceptance; source retained, choose again'};
+      : 'choice controller exited before replacement acceptance; source retained, choose again',
+      ...choiceRecovery(state,state.choice.requestedOptionId,'waiting')};
     const choiceResults=state.choice?.id ? {...state.choiceResults,[state.choice.id]:result} : state.choiceResults;
     const next={...state,status:'waiting',choice:null,choicePid:null,choiceProcess:null,choiceCutoverId:null,choiceResults,
       choiceResultEvents:recordChoiceResultEvent(state,state.choice,result)};
@@ -551,7 +618,8 @@ export function requestQueueChoice(row,noticeId,optionId,userOK=null,now=Date.no
   if(!policy?.enabled)throw Error('queue notice policy is disabled; reconcile with legacy controls');
   const lockOptions=deferSwitchValidation?{timeoutMs:1000}:undefined;
   const file=queueDecisionFile(row);let state=recoverQueueChoice(row,lockOptions);
-  if(!state||state.noticeId!==noticeId)throw rejectChoice('stale','stale notice: it was removed or superseded by a newer queue episode');
+  if(state?.noticeId!==noticeId && state?.retryNoticeIds?.includes(noticeId)) noticeId=state.noticeId;
+   if(!state||state.noticeId!==noticeId)throw rejectChoice('stale','stale notice: it was removed or superseded by a newer queue episode');
   if(state.row?.owner!==row.owner)throw rejectChoice('wrongOwner','wrong owner: notice is owned by another orchestrator');
   if(state.status==='ended') {
     const queue=readQueue(queueHome(row),row.thread);
@@ -613,7 +681,7 @@ export function requestQueueChoice(row,noticeId,optionId,userOK=null,now=Date.no
       optionIds:latest.optionIds ?? [], resetAt:latest.resetAt > now ? latest.resetAt : null } : null;
     const busy = !queueWaiting(fresh) || queueBusy(fresh, now);
     const choiceId = explicitWait ? null : randomUUID();
-    writeJson(file,{...latest,explicitWait,nextOptionCheckAt:now,autoOption:null,choice:explicitWait ? null : {
+    writeJson(file,{...latest,explicitWait,nextOptionCheckAt:now,retryAt:null,autoOption:null,choice:explicitWait ? null : {
       id:choiceId,optionId:option.id,option,requestedOptionId:optionId,userOK:option.id===optionId?userOK:null,at:now,owner:row.owner,deferred:busy }});
     return explicitWait ? {exitCode:0,option,applied:true,pending:false,
       ...(best ? {reason:'no runnable replacement meets the task quality floor; keeping the existing queue'} : {})} : {
@@ -674,7 +742,7 @@ function publishQueueChoiceEvents(file, state=read(file)) {
       severity:result.applied?'info':'risk',wake:true,choiceId,noticeId,
       text:result.applied
         ? `Queue choice applied: task=${task} source=${row.thread}/${row.turn}; replacement ${result.option?.lane??'selected'} thread=${result.successorThread??'unknown'} (choice ${choiceId}).`
-        : `Queue choice not applied: ${result.reason}; task=${task} thread=${row.thread} (choice ${choiceId}).`},
+        : `Queue choice not applied: ${result.reason}; task=${task} thread=${row.thread} (choice ${choiceId}).${choiceRecoveryText(result)}`},
     `queue-choice-result:${choiceId}`);
     if (event) ids.push(choiceId);
   }
@@ -711,13 +779,19 @@ export function settleQueueChoice(row,status,now=Date.now(),selected,failure,{ch
     if(!s || (choiceId && (s.status!=='choosing'||s.choice?.id!==choiceId))
       || (!choiceId && status==='ended' && s.status!=='waiting') || ['selected','parked'].includes(s.status)) return null;
     const applied=['selected','parked'].includes(status), choice=s.choice;
+    const cutover=s.choiceCutoverId&&readQueueCutover(s.row.owner,s.choiceCutoverId);
+    const unresolved=!applied&&cutover&&cutover.status!=='rolled-back'
+      && (cutover.successor||cutover.starting||cutover.sourceInterruptOutstanding);
+    if(!applied&&failure&&unresolved)status='blocked';
     const result=applied ? {exitCode:0,applied:true,pending:false,option:selected??choice?.option,status,successorThread,relaunchCommand} : {
-      exitCode:failure?.exitCode??7,applied:false,pending:false,reason:failure?.reason??'source turn left the queue; no choice was applied' };
+      exitCode:failure?.exitCode??7,applied:false,pending:false,reason:failure?.reason??'source turn left the queue; no choice was applied',
+      ...(choice ? choiceRecovery(s,choice.requestedOptionId,status,{manual:failure?.code==='QUEUE_CONTROL_TIMEOUT'}) : {}) };
     const choiceResults=choice?.id ? Object.fromEntries(Object.entries({...s.choiceResults,[choice.id]:result}).slice(-8)) : s.choiceResults;
     const autoFailures=(s.autoFailures??0)+(status==='waiting' && failure && choice?.decidedBy==='auto'?1:0);
     const retryAt = status==='waiting' && failure ? now + queueRetryDelayMs(autoFailures) : null;
     const choiceResultEvents=recordChoiceResultEvent(s,choice,result);
-    writeJson(file,{...s,status,lastNoticeAt:now,nextOptionCheckAt:retryAt??s.nextOptionCheckAt,retryAt,autoFailures,choice:null,choicePid:null,choiceProcess:null,choiceCutoverId:null,choiceResults,choiceResultEvents,
+    writeJson(file,{...s,status,lastNoticeAt:now,nextOptionCheckAt:retryAt??s.nextOptionCheckAt,retryAt,autoFailures,choice:null,choicePid:null,choiceProcess:null,choiceCutoverId:unresolved?s.choiceCutoverId:null,choiceResults,choiceResultEvents,
+      failedNoticeId:failure&&choice?s.noticeId:s.failedNoticeId,
       ...(applied?{choiceExecutedAt:now,decision:selected?{...choice,option:selected,optionId:selected.id,successorThread,relaunchCommand}:{...choice,successorThread,relaunchCommand}}:{})});
     return choice ? {choice,result,row:s.row,queuedEvent:!!choiceResultEvents?.[choice.id],noticeId:s.noticeId} : null;
   });
@@ -725,6 +799,7 @@ export function settleQueueChoice(row,status,now=Date.now(),selected,failure,{ch
     try {publishQueueChoiceEvents(file);} catch { /* The watcher retries the durable result event. */ }
   } else if(settled && !settled.result.applied) appendEvent({...settled.row,event:'message',kind:'queue-choice-failed',severity:'risk',
     wake:settled.choice.decidedBy!=='auto'||(readQueueDecision(row)?.autoFailures??0)<=1,
-    text:`Queue choice not applied: ${settled.result.reason}; task=${settled.row.name} thread=${row.thread}.`,
+    text:`Queue choice not applied: ${settled.result.reason}; task=${settled.row.name} thread=${row.thread}.${choiceRecoveryText(settled.result)}`,
     noticeId:settled.noticeId,choiceId:settled.choice.id});
+  return settled?.result;
 }

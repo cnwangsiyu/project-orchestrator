@@ -57,12 +57,13 @@ class BoundWda:
         self.session = '/session/' + session
         self.width = width
         self.height = height
+        self.readiness = dict(runnerStatusMs=[])
 
     def call(self, route, data=None, *, no_alert_ok=False):
         return self.request(self.session + route, data, bound=self.strict_session, no_alert_ok=no_alert_ok)
 
-    def request(self, route, data=None, *, bound=False, no_alert_ok=False, envelope=False, max_bytes=4 * 1024 * 1024):
-        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=4)
+    def request(self, route, data=None, *, bound=False, no_alert_ok=False, envelope=False, max_bytes=4 * 1024 * 1024, timeout=4):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
         try:
             conn.connect()
             if self.proxy.poll() is not None:
@@ -91,9 +92,9 @@ class BoundWda:
         finally:
             conn.close()
 
-    def verify_runner(self, bundle):
+    def verify_runner(self, bundle, *, timeout=4):
         try:
-            status = self.request('/status', envelope=True)
+            status = self.request('/status', envelope=True, timeout=timeout)
             build = status['value']['build']
             identifiers = [build[field] for field in ('bundleId', 'bundleIdentifier', 'productBundleIdentifier')
                            if field in build] if isinstance(build, dict) else []
@@ -232,6 +233,38 @@ def owns_listener(proxy, port):
     return proxy.poll() is None
 
 
+def wait_runner_status(client, runner):
+    phase = 'runner-status'
+    deadline = time.monotonic() + 20
+    timed_out = False
+    for attempt in range(3):
+        if client.proxy.poll() is not None:
+            raise ReadbackError('owned USB WDA forward exited', 'WDA_FORWARD_EXITED')
+        started = time.monotonic()
+        # A busy runner may need more than four seconds for a single reply.
+        # Give the next GET the remaining budget instead of repeating 4s reads.
+        timeout = min(deadline - started, 20 if timed_out else 4)
+        try:
+            if timeout <= 0:
+                raise TimeoutError('WDA runner status deadline elapsed')
+            try:
+                status = client.verify_runner(runner, timeout=timeout)
+            finally:
+                client.readiness['runnerStatusMs'].append(round((time.monotonic() - started) * 1000))
+            if time.monotonic() > deadline:
+                raise TimeoutError('WDA runner status deadline elapsed')
+            return status
+        except (OSError, http.client.HTTPException) as error:
+            last = readback_failure(error, phase)
+            timed_out |= last['reasonCode'] == 'ENDPOINT_TIMEOUT'
+            pause = (attempt + 1) * 0.25
+            if attempt == 2 or time.monotonic() + pause >= deadline:
+                reason, code = ('WDA runner identity readback timed out', 'WDA_RUNNER_STATUS_TIMEOUT') if timed_out else (
+                    'WDA runner status endpoint did not respond', 'WDA_RUNNER_STATUS_UNREACHABLE')
+                raise ReadbackError(reason, code, last_readback=dict(last, **client.readiness)) from None
+            time.sleep(pause)
+
+
 @contextmanager
 def usb_wda(client_type, target, session, width, height, *, calibrate=True, runner=None, bootstrap=False, tool_lookup=None):
     with socket.socket() as reserved:
@@ -257,28 +290,27 @@ def usb_wda(client_type, target, session, width, height, *, calibrate=True, runn
         else:
             raise ReadbackError('WDA USB endpoint unavailable')
         if not bootstrap:
-            # Listener startup must not consume the readback budget. Each HTTP
-            # request has a four-second timeout; allow slow calibration retries.
-            deadline = time.monotonic() + (12 if calibrate else 2.4)
+            if runner is not None:
+                wait_runner_status(client, runner)
+            # Neither listener startup nor runner status consumes the
+            # existing calibration readback budget.
+            phase = 'display-calibration' if calibrate else 'session-settings'
+            start = time.monotonic()
+            deadline = start + (12 if calibrate else 2.4)
             while True:
                 if proxy.poll() is not None:
                     raise ReadbackError('owned USB WDA forward failed')
                 try:
-                    phase = 'runner-status'
-                    if runner is not None:
-                        client.verify_runner(runner)
-                    phase = 'display-calibration' if calibrate else 'session-settings'
                     match = client.call('/window/size' if calibrate else '/appium/settings')
+                    client.readiness['calibrationMs'] = round((time.monotonic() - start) * 1000)
                     break
                 except (OSError, http.client.HTTPException) as error:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        reason, code = {
-                            'runner-status': ('WDA runner identity readback timed out', 'WDA_RUNNER_STATUS_TIMEOUT'),
-                            'display-calibration': ('WDA display calibration timed out', 'WDA_CALIBRATION_TIMEOUT'),
-                            'session-settings': ('WDA session settings readback timed out', 'WDA_SESSION_SETTINGS_TIMEOUT'),
-                        }[phase]
-                        raise ReadbackError(reason, code, last_readback=readback_failure(error, phase)) from None
+                        reason, code = ('WDA display calibration timed out', 'WDA_CALIBRATION_TIMEOUT') if calibrate else (
+                            'WDA session settings readback timed out', 'WDA_SESSION_SETTINGS_TIMEOUT')
+                        last = dict(readback_failure(error, phase), **client.readiness)
+                        raise ReadbackError(reason, code, last_readback=last) from None
                     time.sleep(min(0.2, remaining))
         if (calibrate and not bootstrap and (match.get('width'), match.get('height')) != (width, height)) or proxy.poll() is not None:
             raise ReadbackError('WDA display differs from calibrated profile')
@@ -354,6 +386,7 @@ class TestTap(BoundWda):
                 or conf.get('autoClickAlertSelector') != ''
                 or conf.get('defaultAlertAction') != ''):
             raise TapRefused('IOS_TAP_UNAVAILABLE')
+        return conf['defaultActiveApplication']
 
     def buttons(self):
         try:
@@ -362,18 +395,37 @@ class TestTap(BoundWda):
         except ReadbackError:
             return []  # Older WDA: use verified SpringBoard source for the actual decision.
 
+    def foreground_evidence(self, bundle, on_screen, locked, alert, launched_at_ms):
+        readback = dict(activeApps=[], frontmost=None, locked=locked if type(locked) is bool else 'UNVERIFIED',
+                        alert=alert)
+        if isinstance(on_screen, list):
+            for item in on_screen[:8]:
+                observed = item.get('bundleId') if isinstance(item, dict) else None
+                observed_pid = item.get('pid') if isinstance(item, dict) else None
+                if isinstance(observed, str) and re.fullmatch(r'[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+', observed) and len(observed) <= 254:
+                    kind = 'springboard' if observed == 'com.apple.springboard' else 'target' if observed == bundle else 'other-app'
+                    readback['activeApps'].append(dict(bundle=observed, pid=observed_pid if type(observed_pid) is int and observed_pid > 0 else None,
+                                                       kind=kind))
+            if len(on_screen) == len(readback['activeApps']) == 1:
+                readback['frontmost'] = readback['activeApps'][0]
+        elapsed = max(0, time.time_ns() // 1_000_000 - launched_at_ms) if type(launched_at_ms) is int else 'UNVERIFIED'
+        return dict(foregroundReadback=readback, elapsedSinceLaunchMs=elapsed)
+
     def guard(self, bundle, pid, name):
         self.binding(bundle)
         on_screen = self.call('/wda/apps/list')
         locked = self.call('/wda/locked')
         alert = self.call('/alert/text', no_alert_ok=True)
+        front = on_screen[0] if isinstance(on_screen, list) and len(on_screen) == 1 else None
         if alert is not no_alert:
             summary = alert_summary(alert.splitlines() if isinstance(alert, str) else [], name)
-            raise TapRefused('ALERT_PRESENT', buttons=self.buttons(), **summary)
-        if (not isinstance(on_screen, list) or len(on_screen) != 1
-                or on_screen[0].get('bundleId') != bundle or on_screen[0].get('pid') != pid
-                or locked is not False):
-            raise TapRefused('FOREGROUND_MISMATCH')
+            labels = self.buttons()
+            raise TapRefused('ALERT_PRESENT', buttons=labels, **summary, **self.foreground_evidence(
+                bundle, on_screen, locked, dict(present=True, kind=summary['alertKind'], buttons=labels), None))
+        if (not isinstance(front, dict) or front.get('bundleId') != bundle
+                or type(front.get('pid')) is not int or front['pid'] != pid or locked is not False):
+            raise TapRefused('FOREGROUND_MISMATCH', **self.foreground_evidence(
+                bundle, on_screen, locked, dict(present=False), None))
 
     def sample(self, kind, value, *, name_fallback=False):
         apps = self.call('/elements', {'using': 'class name', 'value': 'XCUIElementTypeApplication'})
@@ -432,8 +484,10 @@ def run_tap(target, session, request, width, height):
     if request.get('checkBinding') is True:
         try:
             with usb_wda(TestTap, target, session, width, height, runner=request['runnerBundle'], tool_lookup=request.get('toolLookup')) as client:
+                started = time.monotonic()
                 client.binding(request['bundle'])
-                return dict(status='PASS')
+                readiness = dict(client.readiness, sessionSettingsMs=round((time.monotonic() - started) * 1000))
+                return dict(status='PASS', readiness=readiness)
         except TapRefused as exc:
             return exc.result
         except wda_errors as exc:
@@ -513,13 +567,65 @@ def run_tap(target, session, request, width, height):
 
 
 class SystemAlert(TestTap):
+    def check_foreground(self, req, *, allow_overlay, active_application, alert_clear=False):
+        bundle, pid = req['bundle'], req['pid']
+        apps = self.call('/wda/apps/list')
+        locked = self.call('/wda/locked')
+        evidence = self.foreground_evidence(bundle, apps, locked,
+                                            dict(present=False if alert_clear else 'UNVERIFIED'), req.get('launchedAtMs'))
+        readback = evidence['foregroundReadback']
+        candidates = readback['activeApps']
+        if readback['frontmost'] is not None:
+            readback['source'] = 'wda-apps-list'
+        if locked is False and isinstance(apps, list) and len(apps) == len(candidates):
+            owned = [app for app in candidates if app['bundle'] == bundle or app['pid'] == pid]
+            if owned == [dict(bundle=bundle, pid=pid, kind='target')]:
+                if len(candidates) == 1:
+                    return evidence
+                if active_application == 'auto' and all(app['pid'] is not None for app in candidates):
+                    # The active list is not ordered front-to-back. Ask WDA's
+                    # automatic display selector and corroborate its answer with the list.
+                    try:
+                        active = self.call('/wda/activeAppInfo')
+                        selected_bundle = active.get('bundleId') if isinstance(active, dict) else None
+                        selected_pid = active.get('pid') if isinstance(active, dict) else None
+                        if (isinstance(selected_bundle, str) and len(selected_bundle) <= 254
+                                and re.fullmatch(r'[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+', selected_bundle)
+                                and type(selected_pid) is int and selected_pid > 0):
+                            readback['activeAppInfo'] = dict(bundleId=selected_bundle, pid=selected_pid)
+                            matches = [app for app in candidates if app['bundle'] == selected_bundle and app['pid'] == selected_pid]
+                            if len(matches) == 1:
+                                readback.update(frontmost=matches[0], source='wda-active-app-info')
+                                if matches == owned:
+                                    return evidence
+                        else:
+                            readback['activeAppInfo'] = None
+                    except wda_errors as exc:
+                        readback['activeAppInfoStatus'] = readback_failure(exc, 'active-app-info')['reasonCode']
+                # This only admits a prompt to the existing system-alert proof;
+                # the clear readback never grants foreground from overlay membership.
+                if allow_overlay and len(candidates) == 2 and any(app['kind'] == 'springboard' and app['pid'] for app in candidates):
+                    return evidence
+        if not alert_clear:
+            # Diagnostic only: do not read the UI tree or resolve an alert button on a mismatch.
+            try:
+                text = self.call('/alert/text', no_alert_ok=True)
+                readback['alert'] = dict(present=text is not no_alert)
+                if text is not no_alert:
+                    labels = self.buttons()
+                    lines = text.splitlines() if isinstance(text, str) else []
+                    readback['alert'].update(kind=alert_summary(lines, req['name'])['alertKind'], buttons=labels)
+            except wda_errors:
+                pass
+        raise TapRefused('FOREGROUND_MISMATCH', **evidence)
+
     def sample_alert(self, req):
-        self.binding(req['bundle'])
+        active_application = self.binding(req['bundle'])
         alert = self.call('/alert/text', no_alert_ok=True)
         if alert is no_alert:
-            if req.get('verifyForeground'):
-                self.guard(req['bundle'], req['pid'], req['name'])
-            return None
+            evidence = self.check_foreground(req, allow_overlay=False, active_application=active_application,
+                                             alert_clear=True) if req.get('verifyForeground') else {}
+            return dict(status='CLEAR', **evidence)
         if req.get('checkOnly'):
             raise TapRefused('ALERT_PRESENT', alertKind='not-inspected')
         lines = alert.splitlines() if isinstance(alert, str) else []
@@ -542,7 +648,8 @@ class SystemAlert(TestTap):
         if not isinstance(apps, list) or any(not isinstance(app, dict) for app in apps):
             refuse()
         if not any(app.get('bundleId') == bundle and type(app.get('pid')) is int and app['pid'] == pid for app in apps):
-            refuse(summary['alertKind'], reason='approved app not frontmost')
+            refuse(summary['alertKind'], reason='approved app not frontmost', **self.foreground_evidence(
+                bundle, apps, None, dict(present=True, kind=summary['alertKind'], buttons=labels), req.get('launchedAtMs')))
         if (len(apps) != 2
                 or sum(app.get('bundleId') == springboard and type(app.get('pid')) is int and app['pid'] > 0 for app in apps) != 1
                 or self.call('/wda/locked') is not False):
@@ -595,9 +702,13 @@ def run_alert(target, session, request, width, height):
     status = 'IOS_TAP_UNAVAILABLE'
     try:
         with usb_wda(SystemAlert, target, session, width, height, runner=request['runnerBundle'], tool_lookup=request.get('toolLookup')) as client:
+            if request.get('foregroundOnly'):
+                active_application = client.binding(request['bundle'])
+                client.check_foreground(request, allow_overlay=True, active_application=active_application)
+                return dict(status='FOREGROUND_READY')
             first = client.sample_alert(request)
-            if first is None:
-                return dict(status='CLEAR')
+            if first.get('status') == 'CLEAR':
+                return first
             time.sleep(0.3)
             second = client.sample_alert(request)
             if first != second or request.get('proof', first['proof']) != first['proof']:
@@ -745,11 +856,11 @@ def manage_session(tool, target, override, config, width, height):
                         else line for line in diagnostic.splitlines())[-2048:]
                     raise SessionFailure('WDA_START_FAILED', 'xctest', reason, reasonCode=reason_code, exitCode=process.returncode, diagnostic=safe)
                 try:
-                    status = client.verify_runner(runner)
+                    status = client.verify_runner(runner) if process else wait_runner_status(client, runner)
                     break
                 except RunnerMismatch:
                     raise SessionFailure('RUNNER_IDENTITY_MISMATCH', 'runner-status', 'WDA status does not match the registered runner bundle') from None
-                except (WdaUnavailable, OSError, http.client.HTTPException) as exc:
+                except (ReadbackError, OSError, http.client.HTTPException) as exc:
                     if not process or time.monotonic() >= deadline:
                         raise SessionFailure('WDA_START_FAILED', 'runner-status', 'Registered XCTest runner did not become ready', reasonCode='RUNNER_NOT_READY',
                                              lastReadback=readback_failure(exc, 'runner-status')) from None
