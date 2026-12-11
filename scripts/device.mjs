@@ -60,8 +60,8 @@ const options = {
   'replacement-status': ['bundle'],
   uninstall: ['bundle', 'name', 'approved-card', 'backup-artifact'],
   install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'reclaim-for', 'approved-card', 'unattended-proof', 'fresh-container', 'backup-artifact', 'owner-waived-restore', 'waiver-reason', 'no-auto-alerts'],
-  launch: ['bundle', 'name', 'activity', 'env', 'arg', 'out', 'seconds', 'approved-card', 'offline-ok', 'check-alerts-only', ...alertOptions],
-  'open-url': ['bundle', 'name', 'url', 'approved-card', 'receipt', 'offline-ok', 'dvt-url-argument'],
+  launch: ['bundle', 'name', 'activity', 'env', 'arg', 'payload-url', 'terminate-existing', 'out', 'seconds', 'approved-card', 'offline-ok', 'check-alerts-only', ...alertOptions],
+  'open-url': ['bundle', 'name', 'url', 'env', 'terminate-existing', 'out', 'seconds', 'approved-card', 'receipt', 'offline-ok', 'dvt-url-argument'],
   dumpsys: ['bundle', 'name', 'service', 'out', 'approved-card'],
   'dismiss-debug-dialog': ['bundle', 'name', 'approved-card', 'out'],
   keyevent: ['bundle', 'name', 'key', 'approved-card', 'out'],
@@ -111,7 +111,7 @@ function parse(verb, args, global = false, warn = console.error) {
       const flag = /^--[a-z][a-z0-9-]*$/.test(args[i]) ? ' ' + args[i] : '';
       fail('USAGE', `unknown option${flag} for ${verb}`);
     }
-    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'audio', 'perfetto', 'clear', 'reuse-only', 'dvt-url-argument', 'no-input', 'wda'].includes(name)) {
+    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'terminate-existing', 'audio', 'perfetto', 'clear', 'reuse-only', 'dvt-url-argument', 'no-input', 'wda'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -662,7 +662,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     } else console.error(`res device: ${id}: ${offline}; ${developer === true ? 'iOS developer trust needs a network.' : 'signing class unverified.'} ${remedy}`);
   }
 
-  async function accountApproval(opts, action, packageOperation, replacement) {
+  async function accountApproval(opts, action, packageOperation, replacement, ownLaunch = false) {
     const cardId = opts['approved-card'];
     const allowed = device.ios ? accountActions : androidCardActions;
     const iosTap = device.ios && ['tap', 'alert'].includes(action);
@@ -670,10 +670,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       || !namePattern.test(cardId ?? '')) {
       fail('PROTECTED_APP', `${id} requires an answered --approved-card for ${action}`);
     }
-    if (opts.env || opts.arg || opts.activity) {
+    if ((!ownLaunch && opts.env) || opts.arg || opts.activity) {
       fail('PROTECTED_APP', 'account app launch accepts no custom environment, arguments or activity');
     }
-    if (action === 'open-url' && (!/^[a-z][a-z0-9+.-]*:\/\/[^\s]+$/i.test(opts.url ?? '')
+    if (!ownLaunch && action === 'open-url' && (!/^[a-z][a-z0-9+.-]*:\/\/[^\s]+$/i.test(opts.url ?? '')
       || /^(?:file|javascript|data):/i.test(opts.url))) {
       fail('PROTECTED_APP', 'URL must match the read-only navigation URL recorded on the approval card');
     }
@@ -685,7 +685,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     });
     if (approval.error) fail('PROTECTED_APP', approval.error);
     const scope = {
-      ...(action === 'open-url' && { url: opts.url }),
+      ...(action === 'open-url' && !ownLaunch && { url: opts.url }),
+      ...(ownLaunch && { requireTestPin: true }),
       ...(action === 'keyevent' && { key: opts.key }),
       ...(action === 'tap' && { selector: opts.uiSelector }),
       ...(iosTap && { requireTestPin: true }),
@@ -706,7 +707,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return decision;
     };
     const decision = await check();
-    return { cardId, check, decision, requiresInstalledSha: approval.requiresInstalledSha };
+    return { cardId, check, decision, requiresInstalledSha: ownLaunch || approval.requiresInstalledSha };
   }
 
   const registryRows = () => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]));
@@ -984,11 +985,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
     }
     const accountHost = isAccountHost(bundle, name);
+    const customLaunch = ['launch', 'open-url'].includes(action) && (opts.env || opts['payload-url']
+      || opts['terminate-existing'] || opts.out && Number(opts.seconds) > 60);
+    const ownLaunch = device.ios && accountHost && !!customLaunch;
+    if (ownLaunch && (!profile.inPlaceOnlyApps?.includes(bundle) || profile.protectedApps.includes(bundle))) {
+      fail('PROTECTED_APP', 'custom launch requires a supported own test build slot');
+    }
     const interactive = ['wake', 'launch', 'open-url', 'tap', 'text', 'alert', 'screenshot'].includes(action);
     // The registered kit diagnostic target permits lifecycle checks only, not Settings input or package operations.
     const settingsLifecycle = id === 'iphone11' && bundle === 'com.apple.Preferences' && name === 'Settings'
       && context.project === 'orchestrator' && ['launch', 'terminate'].includes(action)
       && !opts.arg && !opts.env && !opts.out && !opts['approved-card'] && !opts['auto-alerts']
+      && !opts['payload-url'] && !opts['terminate-existing']
       && registryRow(bundle)?.project === 'orchestrator';
     const separatelyProtected = !settingsLifecycle && (profile.protectedApps.includes(bundle) || /^com\.apple\./i.test(bundle)
       || !interactive && action !== 'verify-developer' && matchesProtectedBundle(bundle));
@@ -996,7 +1004,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const leaseUi = interactive && accountHost && !opts['approved-card'];
     const ownUi = ['tap', 'text', 'alert'].includes(action) && (!protectedApp || leaseUi)
       || !device.ios && !protectedApp && androidOwnedDiagnostics.includes(action);
-    if (accountHost && interactive && (opts.activity || opts.arg || opts.env)) fail('PROTECTED_APP', 'account apps do not accept custom launch options');
+    if (accountHost && interactive && (opts.activity || opts.arg || opts.env && !ownLaunch)) fail('PROTECTED_APP', 'account apps do not accept custom launch options');
+    if (ownLaunch && (opts.env ?? []).some(pair => {
+      const [variable, ...value] = pair.split('=');
+      return !profile.ownBuildLaunch?.environment?.[variable]?.includes(value.join('='));
+    })) fail('PROTECTED_APP', 'own test build launch environment is not allowlisted');
     const iosTap = device.ios && ['tap', 'alert'].includes(action);
     if ((iosTap || device.ios && action === 'text') && (protectedApp && !leaseUi || /^com\.apple\./i.test(bundle) || /^(?:com\.apple\.)?springboard$/i.test(name))) {
       fail('PROTECTED_APP', 'iOS tap permits only a project-owned test app and runner');
@@ -1022,15 +1034,17 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     const approvedAndroidPreflight = !device.ios && action === 'preflight' && !!opts['approved-card'];
     if (launchOnly) {
-      approval = await accountApproval(opts, action, false);
+      approval = await accountApproval(opts, action, false, undefined, ownLaunch);
     } else if (pinnedDvt && iosTap) {
       approval = await accountApproval(opts, action, false);
     } else if (unattended && (!protectedApp || accountHost && profile.inPlaceOnlyApps?.includes(bundle))) {
       // The proof changes package/stop admission only, never the launch guard.
+    } else if (ownLaunch) {
+      approval = await accountApproval(opts, action, false, undefined, true);
     } else if (leaseUi) {
       // Navigation is lease-scoped; package and diagnostic actions still use their card paths.
     } else if (!device.ios && action === 'screenrecord' && (!protectedApp || accountHost)) {
-      approval = await accountApproval(opts, action, false);
+      approval = await accountApproval(opts, action, false, undefined, ownLaunch);
     } else if ((androidAccountAction || approvedAndroidPreflight) && accountHost) {
       approval = await accountApproval(opts, action, false);
     } else if (!ownUi && !device.ios && (androidScopedActions.has(action) || androidAccountAction && opts['approved-card'])) {
@@ -1145,6 +1159,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (!app && (action !== 'install' || protectedApp && !cardId && !unattended || replacement && !replacement.reclaim?.removedBorrower)) fail('APP_MISSING', 'requires the identified app to be installed',
       !device.ios && action === 'launch' ? { expectedUser: 0, foreground: UNKNOWN } : undefined);
     if (ownUi && actualName !== guardName) fail('APP_GUARD_REFUSED', 'operation requires the exact registered display name');
+    let ownLaunchProof;
+    if (ownLaunch) {
+      const proof = launchOnly?.installedProof ?? row?.installProof;
+      if (!proof || proof.cardId !== cardId || proof.project !== context.project || proof.task !== context.task
+        || !matchesInstallProof(proof, installedProofIdentity(app, await device.signingIdentity(app)))) {
+        fail('PROTECTED_APP', 'custom launch requires the matching installed own test build proof and its test-pinned card');
+      }
+      await approval.check({ installedSha256: proof.sha256, installedAppSha256: proof.appSha256, requireTestPin: true });
+      ownLaunchProof = proof;
+    }
     if (action === 'prepare-replacement' && app.sha256 && !app.split) await approval.check({ restoreSha256: app.sha256 });
     if (launchOnly) {
       const proof = launchOnly.installedProof;
@@ -1154,8 +1178,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       await approval.check({ installedSha256: proof.sha256, installedAppSha256: proof.appSha256, requireTestPin: true });
     } else if (approval?.requiresInstalledSha && !packageOperation) {
       const identity = device.ios && iosInstallIdentity(app);
-      const installed = identity && (cache.get(bundle, identity)
-        ?? (['terminate', 'screenshot'].includes(action) ? await persistedIOSProof(opts, app, row) : undefined));
+      const installed = ownLaunchProof ?? (identity && (cache.get(bundle, identity)
+        ?? (['terminate', 'screenshot'].includes(action) ? await persistedIOSProof(opts, app, row) : undefined)));
       const installedSha256 = device.ios ? installed?.sha256 : !app.split && app.sha256;
       const allowInstalledRestore = action === 'terminate' || !device.ios && ['launch', 'dumpsys', 'screenshot', 'screenrecord'].includes(action);
       approval.decision = await approval.check({ installedSha256, allowInstalledRestore, installedAppSha256: installed?.appSha256 });
@@ -1166,8 +1190,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     else if (cardId && !packageOperation || leaseUi && ['wake', 'launch', 'open-url', 'screenshot'].includes(action)) {
       logAccountAction(action, bundle, cardId);
     }
-    if (launchOnly) return { ...app, launchOnlyClaim: launchOnlyRow };
-    return ownedOpenUrl ? { ...app, urlClaim: row } : app;
+    const verifiedApp = ownLaunchProof ? { ...app, ownLaunchProof, ownLaunchClaim: row } : app;
+    if (launchOnly) return { ...verifiedApp, launchOnlyClaim: launchOnlyRow };
+    return ownedOpenUrl ? { ...verifiedApp, urlClaim: row } : verifiedApp;
   }
 
   function checkUrlClaim(app) {
@@ -2020,6 +2045,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   async function launch(opts, app, core = !device.legacy, wake = false) {
+    if (opts['payload-url']) {
+      if (opts.url) fail('USAGE', 'use only one launch URL');
+      opts = { ...opts, url: opts['payload-url'] };
+    }
+    if ((opts['payload-url'] || opts.url && opts.out) && (!device.ios || !core)
+      || opts['terminate-existing'] && !device.ios) {
+      fail('USAGE', 'payload URL and cold launch console options require iOS CoreDevice');
+    }
+    if (opts.url && !ownedUrlScheme(opts.url)) fail('USAGE', 'launch requires a valid URL with an allowed scheme');
     if (opts.out) (!device.ios && opts['approved-card'] ? taskOutputAvailable : outputAvailable)(opts.out);
     const env = Object.fromEntries((opts.env || []).map(pair => {
       const match = pair.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
@@ -2028,9 +2062,37 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }));
     const args = opts.arg ?? [];
     if (!device.ios) return launchAndroid(opts, app, env, args);
+    const consoleTimeout = opts.out && !wake ? seconds(opts.seconds,
+      app.ownLaunchProof ? Math.min(300, profile.ownBuildLaunch?.maxConsoleSeconds ?? 60)
+        : isAccountHost(app.bundle, app.name) ? 60 : 300) : 25_000;
+    if (Date.now() + consoleTimeout >= lease.deadline) fail('USAGE', 'launch duration must fit within the current device lease');
+    const verifyOwnLaunch = async () => {
+      if (!app.ownLaunchProof) return;
+      checkLease();
+      if (JSON.stringify(registryRow(app.bundle)) !== JSON.stringify(app.ownLaunchClaim)
+        || !matchesInstallProof(app.ownLaunchProof, installedProofIdentity(
+          await device.installed(app.bundle), await device.signingIdentity(app)))) {
+        fail('PROTECTED_APP', 'installed own test build identity or registration changed before launch');
+      }
+    };
+    await verifyOwnLaunch();
+    if (opts['payload-url'] && !app.ownLaunchProof) {
+      const scheme = ownedUrlScheme(opts.url);
+      if (!registryRow(app.bundle)?.urlSchemes?.includes(scheme) && !(await device.iosUrlSchemes(opts.bundle)).includes(scheme)) {
+        fail('URL_SCHEME_UNVERIFIED', 'URL scheme is not declared or registered for this iOS bundle');
+      }
+    }
     checkLaunchOnlyClaim(app);
+    let coldStart;
+    if (opts['terminate-existing']) {
+      coldStart = await stop(opts, app);
+      await verifyOwnLaunch();
+      checkLaunchOnlyClaim(app);
+      if ((await device.pids(opts.bundle, app, true)).length) fail('STOP_UNVERIFIED', 'owned app restarted before cold launch');
+    }
     const privateValues = [...Object.values(env), ...args, ...(opts.url ? [opts.url] : [])];
     const dvtUrl = opts['dvt-url-argument'];
+    const captureStarted = performance.now();
     let result;
     if (core) {
       result = await device.devicectl(['process', 'launch', '--device', lease.target,
@@ -2039,12 +2101,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         ...(Object.keys(env).length ? ['--environment-variables', JSON.stringify(env)] : []),
         ...(app.urlClaim ? ['--activate'] : []), ...(opts.url ? ['--payload-url', opts.url] : []),
         opts.bundle, ...(args.length ? ['--', ...args] : [])],
-       { timeout: opts.out && !wake ? seconds(opts.seconds) : 25_000, stagger: true, contention: true, operation: true, privateValues });
+       { timeout: consoleTimeout, stagger: true, contention: true, operation: true, privateValues });
     } else {
       result = await device.dvt(['launch', '--no-kill-existing', ...(opts.out && !wake ? ['--stream'] : []),
         ...Object.entries(env).flatMap(([key, value]) => ['--env', `${key}=${value}`]),
         [opts.bundle, ...(dvtUrl ? ['--res-open-url', opts.url] : args)].map(shellQuote).join(' ')],
-       { timeout: opts.out && !wake ? seconds(opts.seconds) : 25_000, operation: true, privateValues });
+       { timeout: consoleTimeout, operation: true, privateValues });
     }
     if (opts.out && !wake) writeNew(opts.out, consoleEvidence(result));
     const boundedConsole = opts.out && !wake && result.timedOut;
@@ -2063,7 +2125,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       return { bundle: opts.bundle, installedVersion: app.version, pids, foreground: UNKNOWN, dispatch: 'dvt-launch-argument' };
     }
-    return { bundle: opts.bundle, installedVersion: app.version, pids, foreground: UNKNOWN, console: opts.out && !wake ? path.resolve(opts.out) : undefined };
+    return { bundle: opts.bundle, installedVersion: app.version, pids, foreground: UNKNOWN, console: opts.out && !wake ? path.resolve(opts.out) : undefined,
+      ...(coldStart && { coldStart }), ...(app.ownLaunchProof && { ownBuild: { source: 'installed-test-pin', sha256: app.ownLaunchProof.sha256 },
+        ...(opts.out && !wake && { consoleSeconds: consoleTimeout / 1000,
+          consoleCapture: { elapsedSeconds: (performance.now() - captureStarted) / 1000, timedOut: result.timedOut === true } }) }) };
   }
 
   async function launchTest(opts, action) {
