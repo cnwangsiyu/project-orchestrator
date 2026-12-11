@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
 const en = (title, yes = 'Allow', no = "Don't Allow") => ({ title, buttons: [yes, no] });
@@ -193,3 +194,52 @@ withDeviceFixture(({ lease, update, register, bundle, app, pass, blocked, regist
   assert.equal(fs.readFileSync(registryPath, 'utf8'), versionedOwnerBefore);
 });
 console.log('device-kit ios-alert scenarios passed');
+
+
+withDeviceFixture(({ dir, env, lease, register, update, registryPath, bundle, label, app, blocked }) => {
+  const runner = 'org.example.fixture.wda';
+  lease('iphone11'); register('iphone11');
+  const registry = JSON.parse(fs.readFileSync(registryPath));
+  registry.devices.iphone11[runner] = { project: 'shared', task: 'fixture', name: 'Fixture WDA', version: '1.0/1', at: 1 };
+  fs.writeFileSync(registryPath, JSON.stringify(registry));
+  update({ wdaTap: true, wdaBundle: runner, iosPID: 200, wdaForeground: 'com.apple.springboard',
+    wdaSystemAlerts: [camera] });
+  const helper = fileURLToPath(new URL('../res/device-wda.py', import.meta.url));
+  const request = { bundle, name: label, pid: 200, runnerBundle: runner, dismiss: false, verifyForeground: true };
+  const direct = () => spawnSync('python3', ['-B', helper, 'FAKEIOS11', 'FWDA', JSON.stringify(request), '414', '896', 'alert'],
+    { env, cwd: dir, encoding: 'utf8', timeout: 20000 });
+  request.foregroundOnly = true;
+  const first = direct();
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(JSON.parse(first.stdout).status, 'FOREGROUND_MISMATCH', first.stdout);
+  assert.doesNotMatch(first.stderr, /NameError|JSONDecodeError/);
+  delete request.foregroundOnly;
+  update({ wdaForeground: bundle });
+  const retry = direct();
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.equal(JSON.parse(retry.stdout).status, 'READY');
+  assert.equal(JSON.parse(retry.stdout).kind, 'camera');
+  update({ wdaSystemAlerts: [], wdaObservation: true, interactionXml:
+    '<AppiumAUT><XCUIElementTypeApplication name="Device Fixture" width="414" height="896">' +
+    '<XCUIElementTypeWindow name="fixture.window" width="414" height="896"/>' +
+    '</XCUIElementTypeApplication></AppiumAUT>' });
+  for (const op of ['tree', 'screenshot']) {
+    const observed = spawnSync('python3', ['-B', helper, 'FAKEIOS11', 'FWDA',
+      JSON.stringify({ ...request, op }), '414', '896', 'observe'], { env, cwd: dir, encoding: 'utf8', timeout: 20000 });
+    assert.equal(observed.status, 0, observed.stderr);
+    const view = JSON.parse(observed.stdout);
+    assert.equal(view.status, 'PASS', observed.stdout);
+    if (op === 'tree') assert.equal(view.hierarchy.length, 2);
+    else assert.ok(view.png);
+  }
+  update({ wdaNonJsonAlert: true });
+  const badReply = direct();
+  const typed = JSON.parse(badReply.stdout);
+  assert.equal(typed.status, 'IOS_TAP_UNAVAILABLE');
+  assert.equal(typed.lastReadback.reasonCode, 'WDA_INVALID_RESPONSE');
+  assert.doesNotMatch(badReply.stderr, /NameError|JSONDecodeError/);
+  const kit = blocked('IOS_TAP_UNAVAILABLE', 'alert', 'iphone11', ...app, '--button', 'Allow',
+    '--wda-bundle', runner, '--wda-session', 'FWDA');
+  assert.doesNotMatch(kit.stderr, /JSONDecodeError|SyntaxError/);
+  console.log('PASS direct WDA policy loading, foreground retry and typed non-JSON reply');
+});
