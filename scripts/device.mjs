@@ -2579,10 +2579,20 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         && (opts.reason?.trim().length ?? 0) >= 12;
       const borrowed = loan?.phase === 'active' && loan.owner !== context.project
         && row.project === context.project && row.task === context.task && !row.reclaim;
-      const priorProof = adopting ? returned.installProof : loan?.launchOnly ? loan.installedProof : row.installProof;
+      const pending = row.iosInstallPending;
+      const pendingRecovery = !fresh && ['fresh-container-reinstall', 'reapplied-pinned-artifact'].includes(pending?.source)
+        && projectView().same(pending.project, context.project) && pending.task === context.task
+        && pending.approvedCard === opts['approved-card'] && provenancePattern.test(pending.sha256 ?? '');
+      if (pending && !pendingRecovery) fail('INSTALL_UNVERIFIED', 'pending install belongs to another task/card or requires re-proof');
+      // Settlement deliberately drops unverified installed proof. The recorded
+      // pending input pin still permits this borrower to repeat the same approved
+      // install with owner consent, followed by fresh installed readback.
+      const priorProof = (adopting ? returned.installProof : loan?.launchOnly ? loan.installedProof : row.installProof)
+        ?? (pendingRecovery ? { sha256: pending.sha256, appSha256: pending.appSha256,
+          project: context.project, task: context.task, cardId: pending.approvedCard } : undefined);
       if ((!adopting && !borrowed) || row.reclaim || fresh && row.iosInstallPending
         || !priorProof || priorProof.project !== context.project || priorProof.task !== context.task
-        || priorProof.cardId !== opts['approved-card'] || !matchesInstallProof(priorProof, priorProof.identity)
+        || priorProof.cardId !== opts['approved-card'] || !pendingRecovery && !matchesInstallProof(priorProof, priorProof.identity)
         || loan?.launchOnly && loan.approvedCard !== opts['approved-card']) {
         fail('PROTECTED_APP', 'requires this task and card\'s recorded borrowed own test build');
       }
@@ -2600,24 +2610,31 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const recordedAppSha256 = installedAppSha256 ?? artifactEquivalence?.find(match =>
         match.field === 'installedSha256' && match.ipaSha256 === priorProof.sha256)?.appSha256 ?? priorProof.sha256;
       if (appSha256 !== recordedAppSha256) fail('ARTIFACT_MISMATCH', 'reinstall must use the same recorded test artifact');
+      if (pendingRecovery && opts.sha256 !== pending.sha256 && appSha256 !== pending.appSha256
+        && !artifactEquivalence?.some(match => match.ipaSha256 === pending.sha256 && match.appSha256 === appSha256)) {
+        fail('ARTIFACT_MISMATCH', 'pending recovery must use its recorded artifact pin or approved IPA-to-app mapping');
+      }
       const candidate = await device.artifact(installPath, true);
-      const { app, identity } = await verifiedSlotIdentity(opts.bundle, row);
-      if (candidate.bundle !== opts.bundle || candidate.name !== app.name || candidate.version !== app.version
-        || candidate.team !== identity.team || candidate.applicationId !== identity.applicationId
+      const app = await device.installed(opts.bundle, { fresh: true });
+      const identity = app && installedProofIdentity(app, await device.signingIdentity(app));
+      if (!app || app.bundle !== opts.bundle || !textLine(app.name) || !textLine(app.version)
+        || !verifiableInstallIdentity(identity)) fail('IDENTITY_UNVERIFIED', 'installed slot identity could not be verified before re-proof');
+      if (candidate.bundle !== opts.bundle || candidate.team !== identity.team || candidate.applicationId !== identity.applicationId
         || !validIOSIdentity(candidate, opts.bundle)
-        || ['bundle', 'name', 'version', 'team', 'applicationId'].some(field => priorProof.identity[field] !== identity[field])) {
+        || priorProof.identity && ['bundle', 'team', 'applicationId'].some(field => priorProof.identity[field] !== candidate[field])
+        || fresh && (app.name !== row.name || app.version !== row.version)) {
         fail('ARTIFACT_MISMATCH', 'borrowed slot and pinned artifact metadata differ', {
-          differingFields: ['bundle', 'name', 'version', 'team', 'applicationId'].filter(field =>
-            candidate[field] !== identity[field] || priorProof.identity[field] !== identity[field]),
+          differingFields: ['bundle', 'team', 'applicationId'].filter(field =>
+            candidate[field] !== identity[field] || priorProof.identity && priorProof.identity[field] !== candidate[field]),
           candidateSigningVerified: validIOSIdentity(candidate, opts.bundle),
         });
       }
       if (fresh && !matchesInstallProof(priorProof, identity)) fail('PROTECTED_APP', 'fresh-container requires a current installed own-build proof');
-      const appGuard = () => runLocal('bash', [path.join(here, 'device-app-guard.sh'), '--device', id,
-        '--bundle', opts.bundle, '--project', adopting ? row.project : context.project,
-        '--expect-name', row.name, '--actual-name', app.name, '--actual-version', app.version],
+      const appGuard = expected => runLocal('bash', [path.join(here, 'device-app-guard.sh'), '--device', id,
+        '--bundle', opts.bundle, '--project', expected.project,
+        '--expect-name', expected.name, '--actual-name', app.name, '--actual-version', app.version],
         { env: { ...process.env, DEVICE_APP_RES: res } });
-      appGuard();
+      if (fresh) appGuard(row);
       if (fresh) {
         await verifyWipeBackup(opts, app);
         const backupSha256 = await device.hash(opts['backup-artifact']);
@@ -2630,7 +2647,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const unchanged = async expected => {
         checkLease();
         if (JSON.stringify(registryRow(opts.bundle)) !== JSON.stringify({ bundle: opts.bundle, ...expected })
-          || !matchesInstallProof({ ...priorProof, identity }, installedProofIdentity(
+          || JSON.stringify(identity) !== JSON.stringify(installedProofIdentity(
             await device.installed(opts.bundle, { fresh: true }), await device.signingIdentity(app)))) {
           fail('APP_GUARD_REFUSED', 'borrowed slot changed before reinstall');
         }
@@ -2640,9 +2657,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         await stop(opts, app);
         await unchanged(row);
         if ((await device.pids(opts.bundle, app, true)).length) fail('STOP_UNVERIFIED', 'own test app restarted before removal');
-        appGuard();
+        appGuard(row);
       }
-      let expected = { ...row, iosInstallPending: { sha256: opts.sha256, approvedCard: opts['approved-card'],
+      let expected = { ...row, name: app.name, version: app.version,
+        iosInstallPending: { sha256: opts.sha256, appSha256, approvedCard: opts['approved-card'],
         project: context.project, task: context.task, source: fresh ? 'fresh-container-reinstall' : 'reapplied-pinned-artifact' } };
       if (adopting) {
         expected = { ...expected, project: context.project, task: context.task, replacement: {
@@ -2655,6 +2673,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       await updateDeviceApp(opts.bundle, row, current => { for (const key of Object.keys(current)) delete current[key]; Object.assign(current, expected); });
       await unchanged(expected);
+      if (!fresh) appGuard(expected);
       let absence;
       if (fresh) {
         absence = await removeVerified({ bundle: opts.bundle, ...expected }, app, { preserveLoan: true, card: opts['approved-card'] });
@@ -2669,15 +2688,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         { timeout: 240_000, operation: true }), 'own-build reinstall');
       const actual = await device.installed(opts.bundle, { fresh: true });
       const actualIdentity = actual && installedProofIdentity(actual, await device.signingIdentity(actual));
-      if (!actualIdentity || !verifiableInstallIdentity(actualIdentity)
-        || ['bundle', 'name', 'version', 'team', 'applicationId'].some(field => actualIdentity[field] !== identity[field])
-        || !fresh && actualIdentity.container !== identity.container || await device.hash(installPath) !== appSha256) {
-        fail('INSTALL_UNVERIFIED', 'reinstalled metadata, data container or staged digest differs; later steps cancelled');
+      const differingFields = ['bundle', 'name', 'version', 'team', 'applicationId'].filter(field => actualIdentity?.[field] !== candidate[field]);
+      const stagedDigestVerified = await device.hash(installPath) === appSha256;
+      if (!actualIdentity || !verifiableInstallIdentity(actualIdentity) || differingFields.length || !stagedDigestVerified) {
+        fail('INSTALL_UNVERIFIED', 'post-install identity does not match the pinned input; later steps cancelled', {
+          differingFields, installedIdentityVerified: !!actualIdentity && verifiableInstallIdentity(actualIdentity), stagedDigestVerified });
       }
       const proof = { schema: 1, sha256: opts.sha256, appSha256, cardId: opts['approved-card'], project: context.project,
         task: context.task, identity: actualIdentity, observedAt: new Date().toISOString(), source: 'reapplied-pinned-artifact' };
       await updateDeviceApp(opts.bundle, expected, current => {
         delete current.iosInstallPending;
+        current.name = actual.name;
+        current.version = actual.version;
         if (fresh || current.freshLaunchPending) current.freshLaunchPending = proof.observedAt;
         if (current.replacement?.launchOnly) current.replacement.installedProof = proof;
         else current.installProof = proof;
@@ -2689,7 +2711,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       logAccountAction(fresh ? 'fresh-container-reinstall' : 'reprove-own-build', opts.bundle, opts['approved-card'], ` source=reapplied-pinned-artifact sha256=${opts.sha256}`);
       const receipt = { device: id, bundle: opts.bundle, version: actual.version, freshContainer: fresh,
         appActions: true, ...(absence && { absence }), installProof: proof, previousIdentity: identity,
-        contentRead: false, dataContainerPreserved: !fresh };
+        contentRead: false, metadataRefreshed: true, pendingInstallCleared: !!pending,
+        dataContainerPreserved: !fresh && identity.container ? actualIdentity.container === identity.container : null };
       if (opts.receipt) writeNew(opts.receipt, json(receipt));
       return receipt;
     });
