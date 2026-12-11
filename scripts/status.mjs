@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { sameProject } from './lib/project-aliases.mjs';
+import { retiredBoardProject, sameBoardProject } from './lib/board-projects.mjs';
 import { isMain } from './lib/is-main.mjs';
 import { parseOptions, redact } from './lib/task-storage.mjs';
 import { workerFacts } from './lib/task-board.mjs';
@@ -12,11 +12,11 @@ export async function main(argv = process.argv.slice(2)) {
   const { opts, pos } = parseOptions(argv, { values: ['project'], booleans: ['json'] });
   if (pos.length) throw Error('usage: status.mjs [--project p] [--json]');
   const facts = await workerFacts(), queue = readQueue();
-  const projects = opts.project ? [opts.project] : allStatusProjects(facts, queue), pages = [];
+  const projects = opts.project ? (retiredBoardProject(opts.project) ? [] : [opts.project]) : allStatusProjects(facts, queue), pages = [];
   const resources = projects.length ? resourceStatus() : null;
   for (const project of projects) pages.push(await projectStatus(project, { facts, queue,
-    resources: { ...resources, holds: resources.holds.filter(hold => sameProject(hold.project, project)) } }));
-  console.log(opts.json ? JSON.stringify(redact(opts.project ? pages[0] : pages), null, 2) : statusText(pages) || 'No project boards.');
+    resources: { ...resources, holds: resources.holds.filter(hold => sameBoardProject(hold.project, project)) } }));
+  console.log(opts.json ? JSON.stringify(redact(opts.project ? pages[0] ?? null : pages), null, 2) : statusText(pages) || 'No project boards.');
   if (!opts.json) {
     try { console.log('\nFleet (24h):\n' + fleetBoxLines(readFleet()).join('\n')); }
     catch { console.log('\nFleet (24h): unavailable (resource history or registry missing/invalid).'); }

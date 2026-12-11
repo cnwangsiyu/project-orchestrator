@@ -39,6 +39,8 @@ try {
   const scripts = path.join(tmp, 'scripts'), lib = path.join(scripts, 'lib');
   fs.mkdirSync(scripts);
   fs.cpSync(new URL('../lib', import.meta.url), lib, { recursive: true });
+  fs.mkdirSync(path.join(scripts, 'board'), { recursive: true });
+  fs.copyFileSync(new URL('../board/projects.json', import.meta.url), path.join(scripts, 'board/projects.json'));
   const record = path.join(tmp, 'calls.jsonl');
   fs.writeFileSync(path.join(lib, 'state.mjs'), `export const readProfiles=()=>({company:{kind:'ttadk'},personal:{kind:'chatgpt'}});
     export const readState=()=>{throw Error('forbidden broad refresh/export path');};
