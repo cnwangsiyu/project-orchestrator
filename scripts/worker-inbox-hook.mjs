@@ -3,10 +3,9 @@ import fs from 'node:fs/promises';
 import { REPLY_LANGUAGE_REMINDER } from './lib/reply-language.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { orchestrator } from './lib/hook-context.mjs';
 import { writeHookHeartbeat } from './lib/hook-heartbeat.mjs';
 import { readHookInbox } from './lib/hook-inbox.mjs';
-import { readHookSession } from './lib/hook-session.mjs';
+import { readInboxIdentity } from './lib/hook-session.mjs';
 import { readHookInput } from './lib/hook-input.mjs';
 import { validRulesSession, readSeen, withRulesDelivery, hookOutput, cleanupRulesDelivery } from './lib/rules-delivery.mjs';
 import { validOwner, deliverAsync, hasWatcherAsync, hookEventLine, followerAlive } from './lib/worker-events.mjs';
@@ -44,18 +43,20 @@ try {
     await inputStamp;
     process.exit(0);
   }
-  const archived = await readHookSession(input.session_id, { budgetMs: 80, beforeHistory: inputStamp });
-  if (!archived || !await orchestrator(input, archived)) {
-    await inputStamp;
+  const identity = await readInboxIdentity(input, { beforeHistory: inputStamp });
+  const identityStamp = identity.reason ? Promise.resolve(inputStamp).then(() =>
+    writeHookHeartbeat(input.session_id, 'identityUnknown', startedAt, { identityReason: identity.reason })) : inputStamp;
+  if (!identity.deliver) {
+    await identityStamp;
     process.exit(0);
   }
   const stampSuccess = async () => {
-    await inputStamp;
-    await writeHookHeartbeat(input.session_id, input.hook_event_name, startedAt);
+    await identityStamp;
+    if (!identity.reason) await writeHookHeartbeat(input.session_id, input.hook_event_name, startedAt);
   };
   // Slow/corrupt rules history must not starve the independent inbox. Retry rules on the next hook.
   let rulesAvailable = false, rulesTimer;
-  const seen = await Promise.race([
+  const seen = identity.reason ? {} : await Promise.race([
     Promise.resolve(inputStamp).then(() => readSeen()).then(value => { rulesAvailable = true; return value; }).catch(() => ({})),
     new Promise(resolve => { rulesTimer = setTimeout(() => resolve({}), 15); }),
   ]);
@@ -71,7 +72,7 @@ try {
     if (scanned.complete) await stampSuccess();
     process.exit(0);
   }
-  if (start && process.env.CLAUDE_ENV_FILE) {
+  if (start && !identity.reason && process.env.CLAUDE_ENV_FILE) {
     // Append only the public owner ID; never read or copy the environment file.
     await fs.appendFile(process.env.CLAUDE_ENV_FILE, `\nexport ORCHESTRATOR_OWNER='${owner}'\n`);
   }

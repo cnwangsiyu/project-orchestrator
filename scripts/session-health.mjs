@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { rulesShared } from './lib/global-rules.mjs';
-import { lastSuccessfulHeartbeat, readHookHeartbeat } from './lib/hook-heartbeat.mjs';
+import { lastHookAttempt, lastSuccessfulHeartbeat, readHookHeartbeat } from './lib/hook-heartbeat.mjs';
 import { orchestratorRoster, orchestratorTitle, registeredWorker } from './lib/hook-context.mjs';
 import { validRulesSession } from './lib/rules-delivery.mjs';
 import { lockWakeRequest, readWakeRequest, wakeRequestFile } from './lib/session-health-paths.mjs';
@@ -172,9 +172,15 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
       ]);
       const hb = time(lastSuccessfulHeartbeat(heartbeat, sessionId));
       const lastHeartbeat = Number.isFinite(hb) && hb <= now ? hb : undefined;
+      const hookAttempt = time(lastHookAttempt(heartbeat, sessionId));
+      const lastAttempt = Number.isFinite(hookAttempt) && hookAttempt <= now ? hookAttempt : undefined;
       const started = time(agent.startedAt ?? state.createdAt);
-      const heartbeatBaseline = lastHeartbeat ?? Math.max(Number.isFinite(started) ? started : 0, monitoringSince);
+      const heartbeatBaseline = lastAttempt ?? lastHeartbeat ?? Math.max(Number.isFinite(started) ? started : 0, monitoringSince);
+      // A completed turn should have run the hook. An attempt proves liveness,
+      // but only a successful Stop below can confirm recovery after a respawn.
       const hooksDead = lastEnd - heartbeatBaseline > DEAD;
+      const hookIdentityReason = !hooksDead && lastAttempt !== undefined && heartbeat.event === 'identityUnknown'
+        ? heartbeat.identityReason ?? 'identity-unavailable' : null;
       const overdue = await overdueInbox(sessionId, now, inbox);
       const overdueResults = overdue.filter(row => row.event !== 'message' && row.event !== 'question');
       const oldestOverdueResultAt = overdueResults.reduce((oldest, row) => Math.min(oldest, row.t), Infinity);
@@ -199,10 +205,11 @@ export async function scanSessionHealth({ run = runClaude, clock = Date.now,
       if (hookAlertKey && before?.hookAlertKey !== hookAlertKey) {
         appendWorkerAlert({ owner: sessionId, project, account: 'monitor', runId: hookAlertKey, name: title.trim(),
           event: 'message', kind: 'hook-health', severity: 'risk', wake: true,
-          text: `No successful Stop/SessionStart inbox hook for >30 min of recorded turn activity (baseline ${iso(heartbeatBaseline)}). Check hook status and workspace trust; use codex-worker mine --owner ${sessionId} to recover undisposed results.` }, hookAlertKey);
+          text: `No inbox hook attempt for >30 min of recorded turn activity (baseline ${iso(heartbeatBaseline)}). Check hook status and workspace trust; use codex-worker mine --owner ${sessionId} to recover undisposed results.` }, hookAlertKey);
       }
       const row = { id, sessionId, title: title.trim(), project, lastActivity: iso(lastActivity), hookAlertKey,
-        lastHeartbeat: iso(lastHeartbeat), hooksDead, hooksDeadSince: hooksDead ? iso(heartbeatBaseline) : null,
+        lastHeartbeat: iso(lastHeartbeat), lastHookAttempt: iso(lastAttempt), hookIdentityReason,
+        hooksDead, hooksDeadSince: hooksDead ? iso(heartbeatBaseline) : null,
         overdue: overdue.length, overdueResults: overdueResults.length, oldestOverdueResultAt: iso(oldestOverdueResultAt),
         overdueWorkers: workers, attentionAction: hooksDead ? '检查主对话 Stop / SessionStart Hook 和工作区信任'
           : overdue.length ? `运行 codex-worker mine --owner ${sessionId}，优先处理列出的消息` : null, busy: !idle(agent, state), unresolvedSince,
