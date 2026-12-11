@@ -319,6 +319,8 @@ else if (tool === 'xcrun') {
       const value = key => data.match(new RegExp('<key>' + key + '</key><string>([^<]+)</string>'))[1];
       s.coreName = value('CFBundleDisplayName');
       s.coreVersion = value('CFBundleShortVersionString') + '/' + value('CFBundleVersion');
+      if (s.coreNameAfterInstall) s.coreName = s.coreNameAfterInstall;
+      if (s.coreVersionAfterInstall) s.coreVersion = s.coreVersionAfterInstall;
       if (s.coreAppURLAfterInstall) s.coreAppURL = s.coreAppURLAfterInstall;
       if (s.iosContainerAfterInstall) s.iosContainer = s.iosContainerAfterInstall;
       if (s.lockRegistryOnInstall) fs.mkdirSync(path.join(process.env.RES_DIR, 'device-apps.json.lock'));

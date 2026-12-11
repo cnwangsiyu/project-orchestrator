@@ -7,6 +7,121 @@ import { spawnSync } from 'node:child_process';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 import { defaultLoanDurationMs } from '../res/device-app-state.mjs';
 
+// T505 fresh-container-v12 and kit9852-v12: the native fresh install leaves
+// the returned loan's IPA-only proof stale; the next in-place install can move
+// the data container again. Use the actual sequence, metadata and path IDs.
+withDeviceFixture(({ res, env, dir, by, project, task, lease, register, update, calls, pass, blocked,
+  packageDir, plist, sha256, addCard, registryPath }) => {
+  const bundle = 'com.ss.iphone.ugc.TrillInhouse1', owner = 'video-agent', ownerTask = 'W1429';
+  env.FIXTURE_BUNDLE = bundle;
+  env.FIXTURE_NAME = 'TikTok T-Staff';
+  lease('iphone11');
+  register('iphone11');
+  const content = plist.replace('com.example.device.fixture', bundle).replace('Device Fixture', 'TikTok T-Staff')
+    .replace('<string>2.0</string>', '<string>48.1.0</string>').replace('<string>2</string>', '<string>481000</string>')
+    .replace('</dict>', '<key>CFBundleExecutable</key><string>Fixture</string></dict>');
+  const executable = 'T505 native fresh reinstall fixture';
+  fs.writeFileSync(path.join(packageDir, 'Info.plist'), content);
+  fs.writeFileSync(path.join(packageDir, 'Fixture'), executable);
+  const appPin = sha256(JSON.stringify([['Fixture', 'file', sha256(executable)], ['Info.plist', 'file', sha256(content)]]));
+  const ipa = path.join(dir, 'T508.ipa');
+  assert.equal(spawnSync('python3', ['-c', 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],"w"); z.writestr("Payload/TikTokInhouse.app/Info.plist",sys.argv[2]); z.writestr("Payload/TikTokInhouse.app/Fixture",sys.argv[3]); z.close()', ipa, content, executable]).status, 0);
+  const ipaPin = sha256(fs.readFileSync(ipa)), card = 'C-native-fresh-V12';
+  addCard(card, { devices: ['iphone11'], deviceTestPackage: bundle, testArtifactSha256: appPin });
+  const flags = ['--bundle', bundle, '--approved-card', card, '--artifact', ipa, '--sha256', ipaPin];
+  const consent = ['--transfer-approved-by', owner, '--reason', 'Owner consents to reapply the exact previously borrowed T508 build'];
+  const oldURL = 'file:///private/var/containers/Bundle/Application/4E495629-4E55-4F7A-AFD2-3CBE9145188D/TikTokInhouse.app/';
+  const freshURL = 'file:///private/var/containers/Bundle/Application/FC4789B6-91DD-4AEF-B213-705F7942EFBE/TikTokInhouse.app/';
+  const finalURL = 'file:///private/var/containers/Bundle/Application/reproved/TikTokInhouse.app/';
+  const container = name => '/private/var/mobile/Containers/Data/Application/' + name;
+  update({ coreAppURL: oldURL, iosContainer: container('recorded') });
+  const original = pass('install', 'iphone11', ...flags);
+  const legacyProof = { ...original.installProof };
+  delete legacyProof.appSha256;
+  const row = () => JSON.parse(fs.readFileSync(registryPath)).devices.iphone11[bundle];
+  const seedLoan = proof => register('iphone11', project, '48.1.0/481000', task, { replacement: {
+    phase: 'active', launchOnly: true, owner, task: ownerTask, name: env.FIXTURE_NAME, approvedBy: owner,
+    approvedCard: card, installedProof: proof, loanExpiresAt: new Date(Date.now() + defaultLoanDurationMs).toISOString() } });
+  const settle = () => {
+    const got = spawnSync(res, ['device-app', 'loan-settle', '--device', 'iphone11', '--bundle', bundle,
+      '--project', project, '--reason', 'T505 diagnostic ended; metadata-only return to recorded owner'], { env, encoding: 'utf8' });
+    assert.equal(got.status, 0, got.stderr);
+  };
+  seedLoan(legacyProof);
+  settle();
+  assert.equal(row().returnedLoan.installProof.identity.url, oldURL);
+  const native = (...args) => {
+    const got = spawnSync('xcrun', ['devicectl', 'device', ...args], { env, encoding: 'utf8' });
+    assert.equal(got.status, 0, got.stderr);
+    return got.stdout;
+  };
+  const inventory = name => {
+    const output = native('info', 'apps', '--device', 'FAKEIOS11');
+    fs.writeFileSync(path.join(dir, name + '.json'), output);
+    return JSON.parse(output).result.apps.filter(app => app.bundleIdentifier === bundle);
+  };
+  // Raw native operations are confined to this fixture's fake tools and state.
+  native('uninstall', 'app', '--device', 'FAKEIOS11', bundle);
+  assert.deepEqual(inventory('absent'), []);
+  update({ coreAppURLAfterInstall: freshURL, iosContainerAfterInstall: container('native-fresh') });
+  native('install', 'app', '--device', 'FAKEIOS11', packageDir);
+  assert.equal(inventory('native-fresh')[0].url, freshURL);
+  assert.equal(row().returnedLoan.installProof.identity.url, oldURL, 'native reinstall leaves the registry proof stale');
+  register('iphone11', owner, '47.0.0/470000', ownerTask, { returnedLoan: row().returnedLoan });
+  const installedLabel = 'TikTok T-Staff (device label)';
+  update({ coreName: 'TikTok stale inventory', coreVersion: '47.0.0/470000', coreNameAfterInstall: installedLabel,
+    coreAppURLAfterInstall: finalURL, iosContainerAfterInstall: container('reproved') });
+  const start = calls().length;
+  const reproved = pass('reprove-own-build', 'iphone11', ...flags, ...consent);
+  assert.equal(reproved.previousIdentity.url, freshURL);
+  assert.equal(reproved.previousIdentity.container, container('native-fresh'));
+  assert.equal(reproved.installProof.identity.url, finalURL);
+  assert.equal(reproved.installProof.identity.container, container('reproved'));
+  assert.equal(reproved.installProof.identity.name, installedLabel);
+  assert.equal(reproved.installProof.identity.version, '48.1.0/481000');
+  assert.equal(reproved.installProof.appSha256, appPin);
+  assert.equal(reproved.dataContainerPreserved, false, 'in-place reproof accepts and reports a changed container');
+  assert.equal(row().name, installedLabel);
+  assert.equal(row().version, '48.1.0/481000');
+  assert.equal(row().iosInstallPending, undefined);
+  assert.ok(!calls().slice(start).some(call => call.args.includes('uninstall') || call.args.includes('launch')));
+
+  // A failed post-install readback, then metadata-only settlement, reproduces
+  // the live 9852 state: pending IPA/card/task pin, returned loan, no installProof.
+  update({ coreVersionAfterInstall: '48.1.0/WRONG' });
+  const failure = blocked('INSTALL_UNVERIFIED', 'reprove-own-build', 'iphone11', ...flags);
+  assert.deepEqual(JSON.parse(failure.stdout).details.differingFields, ['version']);
+  assert.ok(row().iosInstallPending);
+  settle();
+  assert.equal(row().returnedLoan.installProof, undefined);
+  const state = JSON.parse(fs.readFileSync(registryPath));
+  delete state.devices.iphone11[bundle].iosInstallPending.appSha256; // legacy 9852 marker
+  fs.writeFileSync(registryPath, JSON.stringify(state));
+  const recoveryStart = calls().length;
+  blocked('ARTIFACT_MISMATCH', 'reprove-own-build', 'iphone11', ...flags.slice(0, -2), '--sha256', 'f'.repeat(64), ...consent);
+  assert.ok(row().iosInstallPending);
+  assert.ok(!calls().slice(recoveryStart).some(call => call.args.includes('install')));
+
+  // The same bundle is blocked even for a different project holding the phone;
+  // the device itself remains available for ordinary information readback.
+  lease('iphone11', { project: 'lynx-view', task: 'T406' });
+  const other = verb => spawnSync(res, ['device', verb, 'iphone11', '--by', by, '--project', 'lynx-view', '--task', 'T406',
+    ...(verb === 'alert' ? ['--bundle', bundle, '--name', env.FIXTURE_NAME, '--accept'] : [])], { env, encoding: 'utf8' });
+  assert.equal(JSON.parse(other('alert').stdout).status, 'INSTALL_UNVERIFIED');
+  assert.equal(other('info').status, 0);
+  lease('iphone11');
+  update({ coreVersionAfterInstall: null, coreAppURLAfterInstall: freshURL, iosContainerAfterInstall: container('recovered') });
+  const recovered = pass('reprove-own-build', 'iphone11', ...flags, ...consent);
+  assert.equal(recovered.pendingInstallCleared, true);
+  assert.equal(recovered.installProof.appSha256, appPin);
+  assert.equal(recovered.installProof.identity.container, container('recovered'));
+  assert.equal(row().replacement.owner, owner);
+  assert.equal(row().iosInstallPending, undefined);
+  assert.equal(row().version, '48.1.0/481000');
+  assert.ok(!calls().slice(recoveryStart).some(call => call.args.includes('launch') || call.args.includes('uninstall')));
+  console.log('PASS T505 native fresh reinstall → stale IPA proof → refreshed metadata/container; settled pending recovery');
+}, { removals: [['xcrun', 'FAKEIOS11', 'com.ss.iphone.ugc.TrillInhouse1']] });
+
 withDeviceFixture(({ res, dir, env, context, project, task, lease, register, update, calls,
   pass, blocked, packageDir, plist, sha256, approval, addCard, card, appendCards, registryPath }) => {
   const device = 'iphone11', bundle = 'com.ss.iphone.ugc.TrillInhouse1', owner = 'video-agent';
