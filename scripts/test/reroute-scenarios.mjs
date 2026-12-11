@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Run the full matrix through run-all.mjs --files reroute-scenarios.mjs for its registered suite budget.
 import { reviewArgs, fixtureReviewBrief } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';

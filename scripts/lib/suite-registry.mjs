@@ -26,6 +26,10 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // alone but hit the 360-second deadline in a loaded landing shard.
       // Keep every probe and use the same workload budget as the tier matrix.
       ...(f === 'route-scenarios.mjs' ? { timeout: 600_000 } : {}),
+      // The serial reroute followers and settlement cases took 517-550s
+      // in isolation and reached the 600s watchdog in a loaded landing shard.
+      // Budget the full matrix separately; the fixture still bounds each child.
+      ...(f === 'reroute-scenarios.mjs' ? { timeout: 900_000 } : {}),
       // This serial device-tool fixture takes 287–290s even in focused runs.
       // Leave headroom for shared Mini2 without extending its individual checks.
       ...(f === 'device-kit-ios-scenarios.mjs' ? { timeout: 420_000 } : {}),
