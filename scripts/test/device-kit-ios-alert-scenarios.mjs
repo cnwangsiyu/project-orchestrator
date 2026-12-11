@@ -154,6 +154,19 @@ withDeviceFixture(({ dir, env, lease, register, update, registryPath, bundle, la
   assert.equal(retry.status, 0, retry.stderr);
   assert.equal(JSON.parse(retry.stdout).status, 'READY');
   assert.equal(JSON.parse(retry.stdout).kind, 'camera');
+  update({ wdaSystemAlerts: [], wdaObservation: true, interactionXml:
+    '<AppiumAUT><XCUIElementTypeApplication name="Device Fixture" width="414" height="896">' +
+    '<XCUIElementTypeWindow name="fixture.window" width="414" height="896"/>' +
+    '</XCUIElementTypeApplication></AppiumAUT>' });
+  for (const op of ['tree', 'screenshot']) {
+    const observed = spawnSync('python3', ['-B', helper, 'FAKEIOS11', 'FWDA',
+      JSON.stringify({ ...request, op }), '414', '896', 'observe'], { env, cwd: dir, encoding: 'utf8', timeout: 20000 });
+    assert.equal(observed.status, 0, observed.stderr);
+    const view = JSON.parse(observed.stdout);
+    assert.equal(view.status, 'PASS', observed.stdout);
+    if (op === 'tree') assert.equal(view.hierarchy.length, 2);
+    else assert.ok(view.png);
+  }
   update({ wdaNonJsonAlert: true });
   const badReply = direct();
   const typed = JSON.parse(badReply.stdout);
