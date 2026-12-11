@@ -302,10 +302,16 @@ fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
   write(heartbeatFile(untrusted.sessionId), { sessionId: untrusted.sessionId, event: 'Input',
     at: at(now + 248 * M), lastSuccessAt: at(now - 41 * M) });
   const streamingInput = await scan(248.5 * M);
-  assert.equal(forAgent(streamingInput, untrusted).hooksDead, true, 'input alone is not a successful hook');
-  assert.equal(forAgent(streamingInput, untrusted).manualRespawnReason, reason,
-    'an incomplete input heartbeat cannot confirm a successful Stop or clear recovery');
-  assert.equal(forAgent(streamingInput, untrusted).recoveryPending, true);
+  assert.equal(forAgent(streamingInput, untrusted).hooksDead, false, 'a recent Input proves liveness');
+  assert.equal(forAgent(streamingInput, untrusted).lastHookAttempt, at(now + 248 * M));
+  assert.equal(forAgent(streamingInput, untrusted).lastHeartbeat, at(now - 41 * M));
+  assert.equal(forAgent(streamingInput, untrusted).confirmedRecoveryAt, null, 'Input cannot confirm recovery');
+  write(heartbeatFile(untrusted.sessionId), { sessionId: untrusted.sessionId, event: 'identityUnknown',
+    at: at(now + 248 * M), identityReason: 'identity-timeout', lastSuccessAt: at(now - 41 * M), lastSuccessEvent: 'Stop' });
+  const degraded = forAgent(await scan(248.5 * M), untrusted);
+  assert.equal(degraded.hooksDead, false);
+  assert.equal(degraded.hookIdentityReason, 'identity-timeout');
+  assert.equal(degraded.confirmedRecoveryAt, null);
   writeHeartbeat(untrusted, now + 248 * M);
   const manuallyRecovered = await scan(249 * M);
   assert.equal(forAgent(manuallyRecovered, untrusted).needsAttention, false);
@@ -344,8 +350,13 @@ fs.rename = async (src, dest) => {
   saveWorkerContext({ owner: refused.sessionId, thread: native.sessionId, account: 'claude', followerCommand: 'claude',
     runId: 'native-fixture', name: native.name, project: 'fixture' });
   const beforeScenarios = respawns.length;
-  await scan(250 * M);
-  await scan(251 * M);
+  const attempted = await scan(250 * M);
+  for (const row of [refused, crashed]) {
+    assert.equal(forAgent(attempted, row).hooksDead, false, 'arrival alone means the hook ran');
+    recordEnd(row, now + 250 * M);
+  }
+  const staleAttempts = await scan(251 * M);
+  for (const row of [refused, crashed]) assert.equal(forAgent(staleAttempts, row).hooksDead, true);
   assert.equal(respawns.length, beforeScenarios, 'hook failures do not dispatch another worker');
   for (const row of [untrusted, refused, crashed]) {
     assert.equal(readEvents().filter(event => event.owner === row.sessionId && event.kind === 'hook-health').length, 1);

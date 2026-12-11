@@ -207,7 +207,10 @@ export function classifyBoardHealth({ sessionHealth = [], continuation = [], mac
     const project = row.project ?? projectForTitle(row.title, projectIds);
     if (row.hooksDead) {
       const since = Date.parse(row.hooksDeadSince);
-      issues.push({ level: 'bad', reason: `对话仍有活动，收件箱 Hook 超过 30 分钟未成功运行${Number.isFinite(since) ? `（自 ${healthDate.format(since)}）` : ''}` });
+      issues.push({ level: 'bad', reason: `对话仍有活动，收件箱 Hook 超过 30 分钟未运行${Number.isFinite(since) ? `（自 ${healthDate.format(since)}）` : ''}` });
+    } else if (row.hookIdentityReason) {
+      issues.push({ level: 'warn', reason: row.hookIdentityReason === 'identity-timeout'
+        ? '收件箱 Hook 运行了但身份校验超时' : '收件箱 Hook 运行了但无法校验身份' });
     }
     const unresolved = Date.parse(row.unresolvedSince);
     if (row.manualRespawnReason) {
