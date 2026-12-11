@@ -221,6 +221,9 @@ The legacy files stay untouched as evidence and are not reimported. After deploy
 both imports; do not use an older board writer afterward. Routing nightly review attempts share
 `nightly-review-YYYY-MM-DD`; the worker records still retain their individual attempt identities.
 
+The seven-day cutoff uses worker lifecycle timestamps, falling back to finish, activity and start
+times when an event timestamp is absent. Rewriting a cached worker row does not make it recent.
+
 Worker-only tasks with only finished/unknown facts strictly older than seven days are not ready
 and do not generate task nudges. This does not hide authored tasks or clear worker dispositions.
 The config marks `secretary` retired: historical worker facts cannot re-register it in dashboards,
