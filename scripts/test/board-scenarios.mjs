@@ -31,7 +31,9 @@ const firstOverdueAt = offset => new Date(now - halfHour - offset).toISOString()
 const healthy = { title: 'VAK 主对话', project, overdue: 0 };
 for (const [fields, level, reason] of [
   [{}, 'ok'],
-  [{ hooksDead: true, hooksDeadSince: firstOverdueAt(0) }, 'bad', /收件箱 Hook 超过 30 分钟未成功运行（自 .+）/],
+  [{ hooksDead: true, hooksDeadSince: firstOverdueAt(0) }, 'bad', /收件箱 Hook 超过 30 分钟未运行（自 .+）/],
+  [{ hookIdentityReason: 'identity-timeout' }, 'warn', /收件箱 Hook 运行了但身份校验超时/],
+  [{ hookIdentityReason: 'history-unavailable' }, 'warn', /收件箱 Hook 运行了但无法校验身份/],
   [{ needsAttention: true, unresolvedSince: firstOverdueAt(1) }, 'bad', /超过 30 分钟未解决/],
   [{ needsAttention: true, unresolvedSince: firstOverdueAt(0), recoveryPending: true }, 'warn', /等待重启/],
   [{ overdueResults: 2, oldestOverdueResultAt: firstOverdueAt(1) }, 'bad', /2 个结果逾期.*超过 30 分钟/],
@@ -81,7 +83,7 @@ for (const [input, level, reasons] of [
   [{ machines: [{ name: '测试机', faults: ['res-failed'] }], cards: [{}] }, 'bad',
     ['资源状态读取失败（测试机）', '1 件事等你确认']],
   [{ sessionHealth: [{ ...healthy, recoveryPending: true }, { title: '测试主对话', hooksDead: true }] }, 'bad',
-    ['测试主对话（对话仍有活动，收件箱 Hook 超过 30 分钟未成功运行）', 'VAK 主对话（等待重启后的对话轮次完成）']],
+    ['测试主对话（对话仍有活动，收件箱 Hook 超过 30 分钟未运行）', 'VAK 主对话（等待重启后的对话轮次完成）']],
 ]) assert.deepEqual(classifyBoardHealth(input, now).health, { level, reasons });
 
 const reset = now + 2 * 3600_000;

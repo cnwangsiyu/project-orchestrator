@@ -31,6 +31,11 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // the fast sweep host). Keep every oracle and allow host CPU variation;
       // its individual fixture CLI calls retain a 10-second deadline.
       ...(f === 'tier-routing-scenarios.mjs' ? { timeout: 600_000 } : {}),
+      // The complete invariant workload passes alone in 206–208 seconds, but
+      // the three-worker landing shard hit 300 seconds after all 10,000
+      // snapshots, before its 1,000 stateful sequences finished. Keep every
+      // case and assertion; give this CPU-heavy fixture the tier matrix budget.
+      ...(f === 'pipeline-invariants.mjs' ? { timeout: 600_000 } : {}),
     }));
   const devbox = suites.find(suite => suite.name === 'devbox-run-scenarios.mjs');
   if (devbox) suites.push({ ...devbox, name: 'devbox-run-scenarios.mjs:concurrency', targeted: true,
