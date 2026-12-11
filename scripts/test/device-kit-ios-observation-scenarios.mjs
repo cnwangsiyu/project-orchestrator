@@ -227,6 +227,28 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
     const mismatchStart = calls().length;
     blocked('FOREGROUND_MISMATCH', 'screenshot', id, '--out', bad);
     assert.ok(!calls().slice(mismatchStart).some(({ tool, args }) => tool === 'pymobiledevice3' && args.includes('screenshot')));
+    // T505 v4: the recorder is presented but a system overlay takes focus.
+    const springboard = { bundleId: 'com.apple.springboard', pid: 150 };
+    const permission = { title: '“Device Fixture” Would Like to Access the Camera', message: 'Record video',
+      buttons: ['Don’t Allow', 'Allow'], sourceApp: 'Device Fixture', sourceOnly: true, sheet: true,
+      activeApps: [springboard, { bundleId: bundle, pid: 200 }] };
+    update({ wdaActiveAppInfo: springboard, wdaSystemAlerts: [permission] });
+    const recorderMismatch = calls().length;
+    const readback = () => JSON.parse(blocked('FOREGROUND_MISMATCH', 'screenshot', id, ...app, ...wda, '--out', bad).stdout)
+      .details.foregroundReadback;
+    const overlay = readback();
+    assert.deepEqual(overlay.frontmost, { bundle: springboard.bundleId, pid: springboard.pid, kind: 'springboard' });
+    assert.deepEqual(overlay.sourceRoots, ['Device Fixture']);
+    assert.equal(overlay.alert.title, permission.title);
+    assert.equal(overlay.alert.text, `${permission.title}\n${permission.message}`);
+    assert.deepEqual(overlay.alert.buttons, permission.buttons);
+    update({ wdaSystemAlerts: [{ ...permission, secure: true }] });
+    const privateOverlay = readback().alert;
+    assert.deepEqual([privateOverlay.title, privateOverlay.text, privateOverlay.buttons], ['[MASKED]', '[MASKED]', ['[MASKED]']]);
+    assert.ok(!calls().slice(recorderMismatch).some(({ tool, args }) =>
+      tool === 'wda' && (args[0] !== 'GET' || args[1] === '/screenshot') || tool === 'pymobiledevice3' && args.includes('screenshot')));
+    assert.ok(!fs.existsSync(bad));
+    update({ wdaSystemAlerts: [], wdaActiveAppInfo: undefined });
     update({ ...home, wdaForeground: undefined, wdaSwitchAt: 2, wdaBadImage: false });
     const switchStart = calls().length;
     blocked('FOREGROUND_MISMATCH', 'screenshot', id, ...app, ...wda, '--out', bad);

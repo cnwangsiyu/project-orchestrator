@@ -145,10 +145,11 @@ foreign = {'bundleId': 'com.apple.Preferences', 'pid': 444}
 request = dict(bundle=target['bundleId'], pid=target['pid'], name='Test', verifyForeground=True)
 
 
-def clear_launch(apps, active, *, default='auto', locked=False):
+def clear_launch(apps, active, *, default='auto', locked=False, scoped=False):
     client = wda.SystemAlert(None, 0, 'fixture', 414, 896)
     values = {'/appium/settings': dict(defaultActiveApplication=default, autoClickAlertSelector='', defaultAlertAction=''),
-              '/alert/text': wda.no_alert, '/wda/apps/list': apps, '/wda/locked': locked, '/wda/activeAppInfo': active}
+              '/alert/text': wda.no_alert, '/wda/apps/list': apps, '/wda/locked': locked, '/wda/activeAppInfo': active,
+              '/source': '<XCUIElementTypeApplication name="Settings"/>'}
 
     def call(route, **kwargs):
         if isinstance(values[route], Exception):
@@ -157,7 +158,7 @@ def clear_launch(apps, active, *, default='auto', locked=False):
 
     client.call = Mock(side_effect=call)
     try:
-        result = client.sample_alert(request)
+        result = client.sample_alert(dict(request, borrowedPermission=scoped, mixedPermissionTree=scoped))
     except wda.TapRefused as error:
         result = error.result
     return result, [call.args[0] for call in client.call.call_args_list]
@@ -181,6 +182,23 @@ for apps, active, options, selector_called in [
 ]:
     result, routes = clear_launch(apps, active, **options)
     assert result['status'] == 'FOREGROUND_MISMATCH', result
-    assert ('/wda/activeAppInfo' in routes) == selector_called, routes
+    assert routes.count('/wda/activeAppInfo') == int(selector_called), routes
+    assert '/source' not in routes, routes
+
+# The scoped alert scan already has a source snapshot. Include its root on
+# mismatch, without refreshing the selector or the tree to build the receipt.
+result, routes = clear_launch([foreign, target], foreign, scoped=True)
+assert result['status'] == 'FOREGROUND_MISMATCH', result
+assert result['foregroundReadback']['activeAppInfo'] == foreign
+assert result['foregroundReadback']['sourceRoots'] == ['Settings']
+assert routes.count('/wda/activeAppInfo') == routes.count('/source') == 1, routes
+
+# An observation mismatch on a locked device must not inspect its lock screen.
+client = wda.TestTap(None, 0, 'fixture', 414, 896)
+client.call = Mock()
+result = client.mismatch_evidence(target['bundleId'], [foreign], True)
+assert result['foregroundReadback']['frontmost']['bundle'] == foreign['bundleId']
+assert 'sourceRoots' not in result['foregroundReadback']
+client.call.assert_not_called()
 
 print('offline WDA acquisition, calibration and launch evidence passed')
