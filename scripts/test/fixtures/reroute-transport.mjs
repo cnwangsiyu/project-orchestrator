@@ -478,9 +478,6 @@ if(claim){claim.release();process.exitCode=0;}else{console.error('task dispatch 
               // The synthetic successor stays live through rollback. Finish
               // the original only after the unconfirmed stop is recorded.
               if(state?.status!=='blocked')return;
-              let diagnostic;try{diagnostic=JSON.parse(fs.readFileSync(path.join(flag('task-dir'),'reroute.json')));}catch{return;}
-              const cutover=readQueueCutover(flag('owner'),diagnostic.queueCutoverId);
-              if(cutover?.status!=='blocked')return;
             } else if(config.overlap) {
               const cutover=readQueueCutover(flag('owner'),state?.choiceCutoverId);
               if(cutover?.status!=='rolled-back-following')return;
