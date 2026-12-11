@@ -403,8 +403,10 @@ try {
   assert.ok(secondArgs.derived && secondArgs.args.includes('--needs-git-write'), 'seats without standalone argv retain the Git requirement');
   fs.rmSync(queueDecisionFile(f.row)); fs.rmSync(process.env.ROUTE_LOG_FILE);
   let notice=notifyQueueOwner(f.row,f.queue,f.launch,{now,policy,context:f.context,emit});
-  const short=hookEventLine({...notice,summary:'long description '.repeat(200)});
-  assert.ok(short.length<=500 && short.endsWith('\n'+notice.choiceCommand));
+  const choiceCommand=`codex-worker queue-choice --notice ${notice.noticeId} --best --owner ${owner}`;
+  const short=hookEventLine({...notice,choiceCommand,summary:'long description '.repeat(200)});
+  assert.ok(short.length<=500 && short.endsWith('\n'+choiceCommand));
+  assert.ok(hookEventLine(notice).endsWith('\n'+notice.choiceCommand),'absolute devbox paths must not truncate an executable command');
   assert.ok(notice.text.startsWith(notice.choiceCommand));
   assert.ok(notice.choiceCommand.includes('--notice '+notice.noticeId+' --best'));
   assert.equal(notice.wake,true);assert.match(notice.text,/queued 6.0 min position=100 drain=0/);
@@ -708,6 +710,14 @@ try {
   assert.equal(refusal.exitCode,10);assert.equal(refusal.reasonCode,'hopLimit');
   assert.deepEqual(refusal.availableActions.slice(0,2).map(o=>o.action),['wait','park']);
   assert.match(refusal.availableActions.at(-1).command,/route\.mjs.*--worker/);
+  const refused=spawnSync(process.execPath,[path.join(root,'scripts/codex-worker.mjs'),'queue-choice','--notice',switching.noticeId,
+    '--owner',owner,'--best'],{env:process.env,encoding:'utf8',timeout:5000});
+  assert.equal(refused.status,10,refused.stderr);
+  const recovery=JSON.parse(refused.stdout);
+  assert.match(recovery.reason,/at most two reroute hops/);
+  assert.match(recovery.relaunchCommand,/route\.mjs.*--worker/);
+  assert.ok(refused.stderr.includes(recovery.relaunchCommand));
+  assert.doesNotMatch(recovery.relaunchCommand,/--auto-reroute-depth/);
   f=fixture(true);fs.rmSync(queueDecisionFile(f.row),{force:true});
   const exhausted=f.raw.accounts.find(a=>a.id==='trae');exhausted.quota=[{bucketId:SOL,usage:{used:100,limit:100,remaining:0,depleted:true,resetsAt:now+60*min}}];
   const immediateQueue={...f.queue,since:now,lastAdvanceAt:now,position:295};
@@ -750,7 +760,8 @@ try {
   for(const [label,selection,ttReady] of [['dispatch-rejected',null,true],['accepted-dispatch-rejected',null,true],
     ['thread-dispatch-rejected',null,true],...['work-then-interrupt-0','work-then-interrupt-700','work-then-interrupt-1500','overlap-newer-no-committed-work','overlap-productive-source-stops','overlap-productive-source-refuses'].map(label=>[label,{account:'ttadk'},true]),['late-interrupt-4600',{account:'ttadk'},true],['late-interrupt-unavailable',{account:'ttadk'},true],['late-interrupt-8000',{account:'ttadk'},true],['late-interrupt-30000',{account:'ttadk'},true],['late-interrupt-owner',{account:'ttadk'},true],['late-interrupt-130000',{account:'ttadk'},true],['late-interrupt-tool',{account:'ttadk'},true],['late-interrupt-foreign',{account:'ttadk'},true],['late-interrupt-completed-first',{account:'ttadk'},true],['late-interrupt-completed-first-source-failed',{account:'ttadk'},true],['cancel-delayed',{account:'ttadk'},true],['cancel-late-work',{account:'ttadk'},true],['first-auto',null,true],['hard-first-auto',null,true],['depleted-first-auto',null,true],['deadline-first-auto',null,true],['strong-first-auto',null,true],['mid-auto',null,true],['mid-strong-auto',null,true],['no-switch',null,false],['continued',null,false],['work-started',null,false],['legacy-disabled',null,true],
     ['mid-wait',null,false],['mid-threshold',null,false],['mid-repeat',null,false],['mid-resume',{model:TERRA},false],
-    ['mid-fresh',{account:'ttadk'},true],['mid-park',{id:'park'},true],['mid-tool-running',null,false],
+    ['mid-fresh',{account:'ttadk'},true],['mid-best',{account:'trae',model:SOL},true],
+    ['mid-best-rejected',{account:'trae',model:SOL},true],['mid-park',{id:'park'},true],['mid-tool-running',null,false],
     ['mid-tool-race',null,false],['mid-stale',null,false],
     ['mid-deferred',{id:'park'},false],['mid-no-fresh',{id:'park'},false],['mid-ended-pending',{id:'park'},false],['mid-reporting',null,false],['mid-items-only',null,false],['mid-server-request',null,false],
     ['mid-complete-race',{id:'park'},false],
@@ -785,7 +796,19 @@ try {
     const firstAuto=label.endsWith('first-auto'), midAuto=['mid-auto','mid-strong-auto'].includes(label);
     const strongQueue=['strong-first-auto','mid-strong-auto'].includes(label), mid=label.startsWith('mid-');
     const bestSecondHop=label==='best-second-hop', hardAuto=label==='hard-first-auto';
-    const sourceModel=bestSecondHop?'gpt-5.6-sol':hardAuto?ASTRA:SOL, sourceEffort=hardAuto?'xhigh':'high';
+    const midBest=label==='mid-best'||label==='mid-best-rejected', bestRejected=label==='mid-best-rejected';
+    const sourceModel=midBest?'gpt-6.2-sol':bestSecondHop?'gpt-5.6-sol':hardAuto?ASTRA:SOL, sourceEffort=hardAuto?'xhigh':'high';
+    if(midBest) {
+      addLane(f,'trae',sourceModel,{readyAt:null,queueState:'queued',position:100,mode:'low-priority'});
+      addLane(f,'ttadk',sourceModel,{readyAt:episodeNow+5*min});
+      Object.assign(f.raw.lanes.find(l=>l.id===`trae:${SOL}`),{readyAt:episodeNow,queueState:'ready',position:0,mode:'priority',loadPercent:10});
+      const usage=used=>({used,limit:100,resetsAt:episodeNow+90*min});
+      f.raw.accounts.find(a=>a.id==='trae').quota=[{bucketId:sourceModel,priority:'depleted',usage:usage(100)},
+        {bucketId:SOL,priority:'available',usage:usage(0)}];
+      const sourceArgs=JSON.parse(f.launch.defaults['route-args']);sourceArgs[0]='implement';
+      f.launch.defaults['route-args']=JSON.stringify(sourceArgs);
+      fs.writeFileSync(process.env.ROUTE_SNAPSHOT_FILE,JSON.stringify(f.raw));
+    }
     if(bestSecondHop) {
       addLane(f,'trae',sourceModel,{readyAt:null,queueState:'queued',position:100,mode:'low-priority'});
       f.raw.lanes.find(l=>l.id===`trae:${SOL}`).selectable=false;
@@ -825,14 +848,14 @@ try {
     const cancelCase=label.startsWith('cancel-')||overlap||lateInterrupt;
     const fixtureCancel = {'cancel-silent':'silent','cancel-delayed':'delayed','cancel-late-work':'work-race','cancel-unconfirmed':'unconfirmed','cancel-failed':'failed','cancel-unverified-rollback':'work-race'}[label];
     const manualInterrupt=selection && selection.id!=='wait' && !['mid-no-fresh','mid-ended-pending'].includes(label);
-    const expectInterrupt=label!=='work-during-readback'&&label!=='dispatch-filter-rejected'&&(firstAuto||label==='legacy-disabled'||manualInterrupt);
+    const expectInterrupt=!bestRejected&&label!=='work-during-readback'&&label!=='dispatch-filter-rejected'&&(firstAuto||label==='legacy-disabled'||manualInterrupt);
     // This subprocess watchdog also covers routing, startup, and result cleanup
     // at low scheduling priority. Queue/cutover deadlines are asserted below.
     const followerTimeoutMs=60000;
     // Don't let a fake natural completion race the approval/choice subprocesses
     // or the follower's next queue poll. Only passive cases complete on a timer.
     const config={source:sourceModel,rpc,quiet:true,quietKeepAliveMs:followerTimeoutMs,queueAgeMin:age,
-      queueChooseBest:bestSecondHop,
+      queueChooseBest:bestSecondHop||midBest,
       waitForPendingReceipt:label==='ttadk'||label==='dispatch-filter-rejected',
       complete:overlapRetainsSource||['cancel-silent','cancel-late-work','cancel-unverified-rollback'].includes(label)||!selection&&!expectInterrupt,completeDelayMs:label==='cancel-silent' ? 8500 : ['cancel-late-work','cancel-unverified-rollback'].includes(label) ? 14500 : 3500,
       completeAfterOwnerChoice:!!selection&&!expectInterrupt,
@@ -858,7 +881,7 @@ try {
     if (label==='mid-no-fresh') config.noFreshQueue=true;
     if (label==='mid-ended-pending') config.endWithPending=true;
     if(label==='mid-complete-race')config.cancel='completed';
-    if(label==='dispatch-filter-rejected')config.rejectSelectedOptionBeforeInterrupt=true;
+    if(label==='dispatch-filter-rejected'||bestRejected)config.rejectSelectedOptionBeforeInterrupt=true;
     const r=spawnSync(process.execPath,args,{env:{...process.env,REROUTE_FIXTURE:JSON.stringify(config)},encoding:'utf8',timeout:followerTimeoutMs});
     if(r.error?.code==='ETIMEDOUT') {
       let state, dispatch;
@@ -915,7 +938,7 @@ try {
         assert.equal(result?.status,3,result?.stderr??label);
         const pending=JSON.parse(result.stdout);
         assert.equal(pending.pending,true);
-        assert.equal(decision.choiceResults[pending.choiceId]?.applied,label!=='work-during-readback',label);
+        assert.equal(decision.choiceResults[pending.choiceId]?.applied,!bestRejected&&label!=='work-during-readback',label);
       }
     }
     if(rejectedDispatch) {
@@ -958,7 +981,7 @@ try {
     }
     if(label==='mid-tool-race')assert.ok(readEvents().some(e=>e.noticeId===decision.noticeId && e.owner===owner && e.wake
       && /Confirm live turn status before interrupting/.test(e.summary)), 'unconfirmed snapshots permit an owner reminder, not interruption');
-    if(['mid-resume','mid-fresh'].includes(label)) {
+    if(['mid-resume','mid-fresh','mid-best'].includes(label)) {
       const turns=calls.filter(c=>c.method==='turn/start');
       assert.equal(turns.length,2,'exactly one fresh worker continues a mid-turn source');
       const sourceRead=calls.findIndex((c,i)=>i>calls.indexOf(sourceInterrupts[0])&&c.method==='thread/read'&&c.params.threadId==='fixture');
@@ -968,6 +991,27 @@ try {
       assert.match(prompt,/git status --short/);
       assert.match(prompt,/git diff --stat HEAD/);
       assert.equal(turns[1].params.cwd,turns[0].params.cwd);
+    }
+    if(midBest) {
+      const {choiceId,requested,option}=JSON.parse(calls.find(c=>c.method==='fixture/choice-result').stdout);
+      assert.equal(requested,'best');
+      assert.deepEqual([option.account,option.model,option.effort],['trae',SOL,'high']);
+      const receipt=decision.choiceResults[choiceId];
+      const event=readEvents().find(e=>e.choiceId===choiceId&&e.wake);
+      if(bestRejected) {
+        assert.equal(receipt.exitCode,8);
+        assert.match(receipt.reason,/recheck before source interruption.*(?:LANE_NOT_EVIDENCED|selected tuple is no longer)/);
+        assert.match(receipt.retryCommand,/queue-choice.*--best/);
+        assert.match(receipt.relaunchCommand,/route\.mjs.*implement.*--worker/);
+        assert.match(receipt.relaunchInstructions,/every involved turn is confirmed terminal/);
+        assert.ok(event?.text.includes(receipt.reason)&&event.text.includes(receipt.relaunchCommand));
+        assert.ok(r.stderr.includes(receipt.relaunchCommand));
+        assert.equal(calls.filter(c=>c.method==='thread/start').length,1,'refusal leaves only the original turn');
+        assert.match(fs.readFileSync(out,'utf8'),/DONE original/);
+      } else {
+        assert.equal(receipt.successorThread,'fresh-successor-trae');
+        assert.equal(event?.kind,'queue-choice-applied');
+      }
     }
     if(label==='mid-park') {
       const receipt=Object.values(decision.choiceResults).at(-1);
