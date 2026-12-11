@@ -412,6 +412,7 @@ try {
     ['newer-canonical', cancelled, queued, cancelled],
     ['updatedAt-fallback', { ...queued, stateUpdatedAt: null, updatedAt: stateOld }, { ...cancelled, stateUpdatedAt: null }, cancelled],
     ['mixed-timestamps', { ...queued, stateUpdatedAt: null, updatedAt: stateOld }, cancelled, cancelled],
+    ['alias-updatedAt-fallback', queued, { ...cancelled, stateUpdatedAt: null }, cancelled],
     ['newer-worker-state', queued, { ...cancelled, stateSource: 'worker' }, cancelled],
     ['equal-timestamps', cancelled, { ...queued, stateUpdatedAt: stateNew }, cancelled],
   ]) {
@@ -427,7 +428,7 @@ try {
     assert.equal(snapshot.board.tasks.length, 2, `${label}: duplicate task ids collapse`);
     for (const task of snapshot.board.tasks) assert.deepEqual([task.state, task.note, task.next, task.blocker],
       [expected.state, expected.note, expected.next, expected.blocker], `${label}: state fields stay together`);
-    if (label === 'updatedAt-fallback') {
+    if (label === 'alias-updatedAt-fallback') {
       fs.writeFileSync(path.join(caseRoot, primary, 'board.json'), JSON.stringify(snapshot.board));
       fs.mkdirSync(path.join(caseRoot, 'routing'));
       fs.writeFileSync(path.join(caseRoot, 'routing/board.json'), JSON.stringify({ schemaVersion: 1, project: 'routing',
