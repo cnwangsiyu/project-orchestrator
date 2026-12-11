@@ -2102,7 +2102,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       await owned(opts, action);
       const retryOpts = opts.out ? { ...opts, out: opts.out + '.foreground-retry.log' } : opts;
       try {
-        const result = await launchTestAttempt(retryOpts, action);
+        const result = await launchTestAttempt(retryOpts, action, true);
         return { ...result, foregroundRetry: { attempts: 2, reason: 'FOREGROUND_MISMATCH', stopped,
           ...(opts.out && { firstConsole: opts.out }) } };
       } catch (retryError) {
@@ -2114,7 +2114,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return first;
   }
 
-  async function launchTestAttempt(opts, action) {
+  async function launchTestAttempt(opts, action, freshReadback = false) {
     const readOnly = opts['check-alerts-only'] || device.ios && opts.bundle === 'com.apple.Preferences' && !opts['no-auto-alerts'];
     if (readOnly && !device.ios) fail('USAGE', '--check-alerts-only applies only to iOS launch');
     const app = await owned(opts, action);
@@ -2144,9 +2144,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     if (readOnly && !wda) fail('WDA_UNAVAILABLE', alertsUnavailable);
     checkLease();
+    const retryLaunchedAtMs = freshReadback ? Date.now() : undefined;
     const launched = await launch(opts, app);
     if (!wda) return { ...launched, alertsUnavailable };
-    const launchedAtMs = Date.parse(timestamp().executedAt);
+    const launchedAtMs = retryLaunchedAtMs ?? Date.parse(timestamp().executedAt);
     // An intentional console attachment can outlast the foreground wait.
     const elapsed = opts.out ? 0 : Math.max(0, Date.now() - launchedAtMs);
     const launchReadback = { launchedAtMs, deadline: performance.now() + Math.max(0, 40_000 - elapsed) };

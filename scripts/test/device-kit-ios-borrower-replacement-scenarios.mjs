@@ -237,7 +237,8 @@ withDeviceFixture(({ dir, env, project, task, lease, register, update, calls, pa
   const registry = JSON.parse(fs.readFileSync(registryPath));
   registry.devices.iphone11[runner] = { project: 'shared', task: 'fixture', name: 'Fixture WDA', version: '1.0/1', at: 1 };
   fs.writeFileSync(registryPath, JSON.stringify(registry));
-  update({ wdaTap: true, wdaBundle: runner, wdaMismatchFirstLaunch: true, nativeLaunchCount: 0, iosPID: 0 });
+  update({ wdaTap: true, wdaBundle: runner, wdaMismatchFirstLaunch: true,
+    wdaMismatchFirstLaunchUnlocked: true, nativeLaunchCount: 0, iosPID: 0 });
   const retryStart = calls().length;
   const launchFlags = ['--bundle', bundle, '--approved-card', card, '--check-alerts-only',
     '--env', 'OS_ACTIVITY_DT_MODE=1', '--wda-bundle', runner, '--wda-session', 'FWDA'];
@@ -249,7 +250,7 @@ withDeviceFixture(({ dir, env, project, task, lease, register, update, calls, pa
   assert.equal(retryCalls.filter(call => call.tool === 'xcrun' && call.args[3] === 'launch').length, 2);
   assert.ok(retryCalls.some(call => call.args[3] === 'terminate' && call.args.includes('--pid')));
   assert.ok(!retryCalls.some(call => call.tool === 'wda' && /click|tap/.test(call.args[1])));
-  update({ nativeLaunchCount: 0, wdaLocked: false, wdaForeground: bundle });
+  update({ nativeLaunchCount: 0, wdaMismatchFirstLaunchUnlocked: false, wdaLocked: false, wdaForeground: bundle });
   const ordinaryStart = calls().length;
   blocked('FOREGROUND_MISMATCH', 'launch', 'iphone11', ...launchFlags);
   assert.equal(calls().slice(ordinaryStart).filter(call => call.tool === 'xcrun' && call.args[3] === 'launch').length, 1);

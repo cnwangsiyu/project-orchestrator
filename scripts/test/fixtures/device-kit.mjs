@@ -327,7 +327,7 @@ else if (tool === 'xcrun') {
     } else if (args[3] === 'launch') {
       if (s.wdaMismatchFirstLaunch) {
         s.nativeLaunchCount = (s.nativeLaunchCount ?? 0) + 1;
-        s.wdaLocked = s.nativeLaunchCount === 1;
+        s.wdaLocked = s.nativeLaunchCount === 1 && !s.wdaMismatchFirstLaunchUnlocked;
         s.wdaForeground = s.nativeLaunchCount === 1 ? 'com.apple.springboard' : bundle;
       }
       if (s.iOSMode === 'verify') error('CoreDeviceError 10002: Unable to Verify App');
