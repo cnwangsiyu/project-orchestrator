@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { RES_TEST_BUDGET_MS, RES_SUITE_TIMEOUTS } from '../res/test/run.mjs';
 import { landingSuites, suiteRegistry } from '../lib/suite-registry.mjs';
 import { redactLogFile } from '../lib/log-redaction.mjs';
-import { suiteTarget, mini2SuiteSource, suiteParallelism, devboxSuitePlan, openSuiteHosts, suiteCpuReason } from '../lib/suite-placement.mjs';
+import { suiteTarget, mini2SuiteSource, suiteParallelism, devboxSuitePlan, openSuiteHosts } from '../lib/suite-placement.mjs';
 import { guardedSuiteCommand } from '../lib/suite-admission.mjs';
 import { suiteBroker, suiteCancellation } from '../lib/suite-lifecycle.mjs';
 import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts } from '../lib/suite-receipts.mjs';
@@ -158,23 +158,19 @@ const execute = (exe, argv, options) => new Promise(resolve => {
       error: error && !Number.isInteger(error.code) ? error : null, stdout, stderr }));
 });
 
-const suiteHostCounts = new Map();
 function devboxLayout(names) {
   const count = names.length;
   const cpu = suiteCpuProfile(memoryHistory, 'devbox', names);
-  const livePlan = () => devboxSuitePlan(count, (cores, parallel) => {
+  // Recheck explicit widths too: res partitioning and newer measurements can
+  // make the gate's earlier per-slot estimate too large. Cache only this probe
+  // round so later layouts see current reservations and host headroom.
+  const suiteHostCounts = new Map();
+  return devboxSuitePlan(count, (cores, parallel) => {
     const memory = suiteMemoryGiB(memoryHistory, 'devbox', names, parallel);
     const key = `${cores}:${memory}`;
     if (!suiteHostCounts.has(key)) suiteHostCounts.set(key, openSuiteHosts(res, cores, memory));
     return suiteHostCounts.get(key);
-  }, cpu);
-  if (!requestedShards && !requestedParallel) return livePlan();
-  const planned = requestedParallel ? null : livePlan();
-  const workers = requestedParallel ?? planned.shards * planned.parallel;
-  const shards = Math.min(requestedShards ?? 1, count);
-  return { shards, parallel: requestedParallel ?? Math.max(1, Math.floor(workers / shards)),
-    reason: requestedParallel ? `explicit parallel width; runner rechecks live CPU/memory admission; ${suiteCpuReason(cpu)}`
-      : `explicit shard count; ${planned.reason}` };
+  }, cpu, { shards: requestedShards, parallel: requestedParallel });
 }
 
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;

@@ -220,6 +220,84 @@ const agentConflict = nightlyRecipients({globalRules: {acknowledgements: [
 assert.equal(agentConflict.length, 2, 'agent title match must also respect a different known project');
 console.log('PASS unknown-recipient reasons and project isolation for acknowledgement and agent title matches');
 
+// Dec 8/9: retain the captured counts and proposal-to-finding links, replacing session IDs,
+// question names and proposal text with synthetic equivalents. Replay the usage collector's old shape.
+const captured = JSON.parse(fs.readFileSync(new URL('./fixtures/nightly-action-ownership.json', import.meta.url), 'utf8'));
+const fakeSession = prefix => `${prefix}-0000-4000-8000-000000000000`;
+const captureFindingId = id => id.replace(/^inbox-p90\/([0-9a-f]{8})$/, (_, prefix) => `inbox-p90/${fakeSession(prefix)}`);
+const snapshotReview = { globalRules: { acknowledgements: captured.historicalAcknowledgements.map(({prefix, ...ack}) => ({...ack, session: fakeSession(prefix)})) } };
+const snapshotAgents = captured.agents.map(({prefix, ...agent}) => ({...agent, sessionId: fakeSession(prefix)}));
+const snapshotRecipients = nightlyRecipients(snapshotReview, snapshotAgents);
+const [vak, webview, lynx, rules] = snapshotAgents;
+for (const [index, snap] of captured.snapshots.entries()) {
+  const usage = {orchestrators: snap.usage};
+  const input = { ...base, day: snap.day, review: snapshotReview, agents: snapshotAgents, usage };
+  const otherFindings = snap.otherFindings.map(({id, itemCounts, ownerPrefix, ...f}) => ({ ...f, id: captureFindingId(id),
+    owner: ownerPrefix ? fakeSession(ownerPrefix) : null, class: id.split('/')[0], evidence: ['snapshot'],
+    items: Object.entries(itemCounts ?? {}).flatMap(([prefix, count]) => Array.from({length: count}, (_, j) => ({owner: fakeSession(prefix), name: `Question ${j + 1}`}))) }));
+  const replay = (config) => {
+    const result = computeNightly({...input, config});
+    const usageFindings = result.findings.filter(f => f.class.startsWith('usage-'));
+    assert.ok(usageFindings.length > 0);
+    for (const f of usageFindings) assert.equal(f.owner, snapshotAgents.find(a => f.id.endsWith('/' + a.name)).sessionId, f.id);
+    return {...result, findings: [...otherFindings, ...usageFindings]};
+  };
+  const actions = snap.actions.map(([orchestrator, ...findingIds], i) => ({orchestrator: /^[0-9a-f]{8}$/.test(orchestrator) ? fakeSession(orchestrator) : orchestrator,
+    findingIds: findingIds.map(captureFindingId), text: `proposal-${i};`}));
+  const plan = (result, proposed = actions) => deliveryPlan(result, {actions: proposed}, snapshotRecipients, '/report');
+  const originalThreshold = replay({...thresholds, orchestratorUsage: {...thresholds.orchestratorUsage, compactions: 1}});
+  const historical = plan(originalThreshold);
+  const rejected = index === 0 ? [] : [4, 9]; // VAK targeting a global finding; rules action mixed in project findings.
+  assert.deepEqual(historical.droppedActions.map(a => a.index), rejected, snap.day);
+  assert.equal(historical.unresolved.length, 0);
+  actions.forEach((action, i) => {
+    const deliveries = historical.messages.filter(m => m.text.includes(action.text));
+    if (rejected.includes(i)) assert.equal(deliveries.length, 0);
+    else {
+      const addressed = snapshotRecipients.find(r => r.aliases.includes(action.orchestrator));
+      assert.deepEqual(deliveries.map(m => m.owner), [addressed.owner], `${snap.day} proposal ${i}`);
+    }
+  });
+  assert.ok(historical.messages.find(m => m.owner === rules.sessionId).text.includes('resource-over-gate-hours'));
+  assert.ok(!historical.messages.find(m => m.owner === vak.sessionId).text.includes('resource-over-gate-hours'));
+
+  const current = replay(thresholds);
+  assert.ok(!current.findings.some(f => f.id === `usage-compactions/${webview.name}`), '2 does not exceed the limit');
+  assert.equal(current.findings.find(f => f.id === `usage-compactions/${vak.name}`).value, index === 0 ? 3 : 8);
+  assert.equal(current.findings.some(f => f.id === `usage-compactions/${lynx.name}`), index === 1);
+  assert.deepEqual(plan(current).droppedActions.map(a => a.index), index === 0 ? [6, 8] : [2, 4, 9]);
+  const stillLegitimate = actions[index === 0 ? 6 : 2].findingIds.filter(id => current.findings.some(f => f.id === id));
+  const split = plan(current, [{orchestrator: webview.sessionId, findingIds: stillLegitimate, text: 'webview-only action'}]);
+  assert.equal(split.droppedActions.length, 0);
+  assert.match(split.messages.find(m => m.owner === webview.sessionId).text, /webview-only action/);
+}
+
+const prefix = vak.sessionId.slice(0, 8);
+const collision = {...vak, sessionId: `${prefix}-1111-4000-8000-000000000000`};
+const retired = {name: 'mini 工作秘书', sessionId: fakeSession('77777777')};
+const agents = [vak, collision, rules, retired];
+const unsafe = computeNightly({...base, agents, usage: {orchestrators: [
+  {name: 'Ambiguous', id: prefix, compactions: 3},
+  {name: 'Known', id: prefix, sessionId: vak.sessionId, compactions: 3},
+  {name: retired.name, id: retired.sessionId.slice(0, 8), compactions: 3},
+  {name: 'Missing', id: 'abcdef99', compactions: 3},
+]}});
+const scoped = unsafe.findings.filter(f => f.class === 'usage-compactions');
+assert.deepEqual(scoped.map(f => f.owner), [null, vak.sessionId, null, null]);
+const unsafePlan = deliveryPlan({...unsafe, findings: scoped}, {actions: [
+  {orchestrator: vak.name, findingIds: ['usage-compactions/Known'], text: 'ambiguous title'},
+  {orchestrator: prefix, findingIds: ['usage-compactions/Known'], text: 'short recipient'},
+  {orchestrator: retired.name, findingIds: [`usage-compactions/${retired.name}`], text: 'retired recipient'},
+  {orchestrator: rules.sessionId, findingIds: ['usage-compactions/Ambiguous'], text: 'not a global finding'},
+  {orchestrator: vak.sessionId, findingIds: ['usage-compactions/Known'], text: 'exact active session'},
+]}, nightlyRecipients(null, agents), '/report');
+assert.deepEqual(unsafePlan.droppedActions.map(a => a.reason), ['ambiguous recipient', 'unknown recipient', 'retired recipient', 'model action must reference only findings owned by its recipient']);
+assert.deepEqual(unsafePlan.unresolved.map(a => a.reason), ['ambiguous usage owner', 'retired usage owner', 'unmatched usage owner']);
+assert.deepEqual(unsafePlan.messages.map(m => m.owner), [vak.sessionId]);
+assert.match(unsafePlan.messages[0].text, /exact active session/);
+assert.doesNotMatch(unsafePlan.messages[0].text, /ambiguous title|short recipient|retired recipient|not a global finding/);
+console.log('PASS Dec 8/9 replay, shared compaction boundary, and fail-closed ownership');
+
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nightly-delivery-'));
 const saved = process.env.RULES_SHARED; process.env.RULES_SHARED = tmp;
 try {

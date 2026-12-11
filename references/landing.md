@@ -71,8 +71,9 @@ verified process identity, terminal result and log live under
 owner and prints `CHAIN FOLLOW` with its state file while running. A terminal request prints
 `CHAIN REPLAY <status> from <time>; no new gate ran; pass --retry to start a fresh gate`
 and returns that recorded result without printing old gate output. `--retry` archives the old
-terminal receipt and log, starts a fresh chain for the identical request, and bypasses passing
-suite receipt reuse for that attempt. On a running chain it follows the existing owner.
+terminal receipt and log and starts a new chain for the identical request. It reuses verified
+passing suite receipts whose inputs still match, running only failed or incomplete suites.
+On a running chain it follows the existing owner.
 Closing or killing the caller
 leaves that owner and its gate running. `--cancel` on the same command signals only
 the verified owner, waits for the gate's existing cleanup path and records failure.
@@ -129,7 +130,8 @@ and Node version match a receipt from an ancestor commit, an identical tree, or 
 preflight for a pinned task commit included in the candidate’s task history. Opaque
 module expressions and Python sibling imports use conservative wider closures.
 Missing files also enter the fingerprint. The runner publishes reusable receipts only after its cleanup broker confirms completion. Mutable, tampered, unrelated-history,
-failed, local, flaky and NOT RUN receipts cannot supply a passing result. A partial
+failed, local, flaky and NOT RUN receipts cannot supply a passing result. Verified passes
+are saved even when other suites leave the aggregate gate infrastructure-incomplete. A partial
 native gate therefore reuses passing devbox suites and still dispatches the missing
 native checks; owner acceptance remains necessary for resource-busy native skips.
 

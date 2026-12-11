@@ -11,8 +11,8 @@ import { devboxSuitePlan, admittedSuiteSlots } from '../lib/suite-placement.mjs'
 import { recordWorkerItem, readWorkerItems } from '../lib/worker-disposition.mjs';
 import { landingHoldFile } from '../skill-autoupdate.mjs';
 
-function assertPlan(count, hosts, expected) {
-  const { reason, ...plan } = devboxSuitePlan(count, hosts);
+function assertPlan(count, hosts, expected, cpu, limits) {
+  const { reason, ...plan } = devboxSuitePlan(count, hosts, cpu, limits);
   assert.deepEqual(plan, expected);
   assert.ok(reason.length);
   assert.ok(plan.shards * plan.parallel <= Math.max(1, count));
@@ -30,6 +30,14 @@ assertPlan(5, () => 10, { shards: 1, parallel: 5 });
 // CPU permits 36 workers, but available memory admits only ten reservations.
 assertPlan(230, cores => cores <= 36 && 2 * cores <= 20 ? 1 : 0, { shards: 1, parallel: 10 });
 assertPlan(230, () => 0, { shards: 1, parallel: 1 });
+// A previously planned width of 21 reserves 54.75 measured cores, but each
+// host can admit only 20. Both automatic and explicit layouts must shrink.
+const expensiveCpu = { measured: 230, total: 230, cores: workers => workers * 2.5 + 2.25 };
+assertPlan(230, cores => cores <= 20 ? 3 : 0, { shards: 3, parallel: 7 }, expensiveCpu);
+assertPlan(230, cores => cores <= 20 ? 3 : 0, { shards: 1, parallel: 7 }, expensiveCpu, { shards: 1, parallel: 21 });
+assertPlan(230, cores => cores <= 16 ? 3 : 0, { shards: 2, parallel: 16 }, undefined, { shards: 2 });
+assertPlan(230, cores => cores <= 16 ? 3 : 0, { shards: 1, parallel: 16 }, undefined, { parallel: 48 });
+assertPlan(1, () => null, { shards: 1, parallel: 1 });
 const candidates = ['large', 'small'].map(host => ({ machine: `devbox:${host}`, eligible: true, reason: 'open', spareCores: 1 }));
 assertPlan(230, cores => admittedSuiteSlots(candidates, {
   large: { gate: 'headroom', claims: Math.floor(36 / cores) },
@@ -119,6 +127,12 @@ const report=args[args.indexOf('--report')+1];
 const candidate=fs.readFileSync('task.txt','utf8').startsWith('changed 0');
 const resume=report.includes('/continuation-');
 const stoppedFlake=behavior.startsWith('flake-stop');
+if (behavior==='flake-stop-partial-infra' && resume) {
+ fs.writeFileSync(report, JSON.stringify({results:names.map(file=>file==='mini2-scenarios.mjs'
+  ? {file,pass:false,status:'INFRA RETRYABLE',reason:'resource-busy',exit:null,error:'REMOTE_UNAVAILABLE',place:'mini2'}
+  : {file,pass:true,exit:0,error:null,place:'devbox'})}));
+ process.exit(75);
+}
 if (behavior==='invalid-receipt' || (behavior==='flake-stop-invalid' && resume)) {
  fs.writeFileSync(report, JSON.stringify({results:{file:names[0],pass:false}}));
  process.exit(1);
@@ -337,6 +351,16 @@ console.log('usage: good');
   assert.equal(continuedArgs.length, 4);
   assert.equal(continuedArgs.at(-1)[continuedArgs.at(-1).indexOf('--files') + 1], 'other-scenarios.mjs');
   assert.ok(!continuedArgs.at(-1).includes('--stop-on-failure'));
+  const partialContinuation = fixture('R-flake-stop-partial-infra', 'flake-stop-partial-infra', 'task.txt', undefined,
+    { 'scripts/test/mini2-scenarios.mjs': '' });
+  const incompleteContinuation = await partialContinuation.invoke({
+    suites: 'pipeline-invariants.mjs,other-scenarios.mjs,mini2-scenarios.mjs', 'no-switch': true });
+  assert.equal(incompleteContinuation.error?.exitCode, 75, incompleteContinuation.lines);
+  assert.match(incompleteContinuation.lines, /GATE RETRY.*mini2: resource-busy/);
+  const continuationReceipts = path.join(partialContinuation.shared, 'kit-landings/receipts');
+  assert.deepEqual(fs.readdirSync(continuationReceipts).map(file =>
+    JSON.parse(fs.readFileSync(path.join(continuationReceipts, file))).suite), ['other-scenarios.mjs'],
+  'a continuation pass is reusable even when a peer remains infra-incomplete; flakes stay excluded');
   for (const [behavior, expected, count] of [
     ['invalid-receipt', /GATE RETRY.*expected a results array/, 1],
     ['mini2-unavailable', /GATE RETRY.*mini2: host-unreachable/, 1],
