@@ -780,7 +780,7 @@ export function settleQueueChoice(row,status,now=Date.now(),selected,failure,{ch
       || (!choiceId && status==='ended' && s.status!=='waiting') || ['selected','parked'].includes(s.status)) return null;
     const applied=['selected','parked'].includes(status), choice=s.choice;
     const cutover=s.choiceCutoverId&&readQueueCutover(s.row.owner,s.choiceCutoverId);
-    const unresolved=cutover&&!['rolled-back','committed'].includes(cutover.status)
+    const unresolved=!applied&&cutover&&cutover.status!=='rolled-back'
       && (cutover.successor||cutover.starting||cutover.sourceInterruptOutstanding);
     if(!applied&&failure&&unresolved)status='blocked';
     const result=applied ? {exitCode:0,applied:true,pending:false,option:selected??choice?.option,status,successorThread,relaunchCommand} : {
