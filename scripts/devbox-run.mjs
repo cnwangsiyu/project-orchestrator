@@ -2521,7 +2521,7 @@ async function resolveHostRoot(row, state, { deadline, killGrace } = {}) {
   }, deadline === undefined ? undefined : Infinity, state, deadline);
 }
 
-async function prepareSeeds(opts, temp, state) {
+export async function prepareSeeds(opts, temp, state, runGit = execute) {
   for (const input of opts.inputs) {
     if (!input.seed) continue;
     const local = path.resolve(opts.repo, input.seed);
@@ -2560,10 +2560,21 @@ async function prepareSeeds(opts, temp, state) {
       + seedFindings.slice(0, 20).join('; ') + (seedFindings.length > 20 ? `; +${seedFindings.length - 20} more` : '')
       + '. Blank those fields in the seed, or add a repo-level allow entry in references/devbox-run.md for proven non-secrets.');
     if (actual.hash !== (input.archiveHash || input.hash) || input.sizeGiB > 0 && actual.bytes > input.sizeGiB * GiB) throw Error(`seed hash/size mismatch for ${input.name}`);
-    const git = async args => checked(await execute('git', ['-C',seedRepo,...args],{state}), 'seed snapshot');
-    await git(['init','-q']); await git(['add','-f','--','content']);
-    await git(['-c','user.name=Devbox input','-c','user.email=devbox@example.invalid','commit','-qm','Input seed']);
-    const commit = (await git(['rev-parse','HEAD'])).trim();
+    const git = async (command, args, { config = [], timeout = 60_000 } = {}) => {
+      const result = await runGit('git', ['-C', seedRepo, ...config, command, ...args], { state, timeout });
+      const label = `seed snapshot for ${input.name}: git ${command}`;
+      return checked(result, result.timedOut ? `${label} (timed out after ${timeout / 1000}s)` : label);
+    };
+    await git('init', ['-q']);
+    // Large blobs go directly into a pack; loose-object compression alone is not enough.
+    const timeout = Math.min(300_000, 60_000 + 5_000 * Math.ceil(actual.bytes / 100_000_000));
+    await git('add', ['-f', '--', 'content'], { timeout, config: [
+      '-c', 'core.compression=0', '-c', 'pack.compression=0', '-c', 'core.looseCompression=0',
+    ] });
+    await git('commit', ['-qm', 'Input seed'], { config: [
+      '-c', 'user.name=Devbox input', '-c', 'user.email=devbox@example.invalid',
+    ] });
+    const commit = (await git('rev-parse', ['HEAD'])).trim();
     await scanTransfer({sourceRepo:seedRepo,commit,mode:'HEAD',scanId:'id-'+createHash('sha256').update('seed:'+actual.hash).digest('hex'),seed:{sha256:actual.hash,...(isFile ? {name:path.basename(local)} : {})}},'all',[],state);
     if(isFile) input.archiveHash ||= actual.hash;
     input.seedFile = path.join(temp, `seed-${input.name}.tar`);
