@@ -10,11 +10,11 @@ import { fileURLToPath } from 'node:url';
 import { RES_TEST_BUDGET_MS, RES_SUITE_TIMEOUTS } from '../res/test/run.mjs';
 import { landingSuites, suiteRegistry } from '../lib/suite-registry.mjs';
 import { redactLogFile } from '../lib/log-redaction.mjs';
-import { suiteTarget, mini2SuiteSource, devboxSuitePlan, openSuiteHosts } from '../lib/suite-placement.mjs';
+import { suiteTarget, mini2SuiteSource, devboxSuitePlan, openSuiteHosts, suiteCpuReason } from '../lib/suite-placement.mjs';
 import { guardedSuiteCommand } from '../lib/suite-admission.mjs';
 import { suiteBroker, suiteCancellation } from '../lib/suite-lifecycle.mjs';
 import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts } from '../lib/suite-receipts.mjs';
-import { suiteMemoryGiB, saveSuiteMemory } from '../lib/suite-memory.mjs';
+import { suiteCpuProfile, suiteMemoryGiB, saveSuiteUsage } from '../lib/suite-memory.mjs';
 const coordinator = path.dirname(path.dirname(path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)))));
 const watchLand = process.env.SUITE_LAND_GATE === '1';
 const root = watchLand && process.connected && process.env.SUITE_GATE_SOURCE
@@ -159,19 +159,21 @@ const execute = (exe, argv, options) => new Promise(resolve => {
 });
 
 const suiteHostCounts = new Map();
-function devboxLayout(count, names) {
-  const livePlan = () => devboxSuitePlan(count, cores => {
-    const memory = suiteMemoryGiB(memoryHistory, 'devbox', names, cores);
+function devboxLayout(names) {
+  const count = names.length;
+  const cpu = suiteCpuProfile(memoryHistory, 'devbox', names);
+  const livePlan = () => devboxSuitePlan(count, (cores, parallel) => {
+    const memory = suiteMemoryGiB(memoryHistory, 'devbox', names, parallel);
     const key = `${cores}:${memory}`;
     if (!suiteHostCounts.has(key)) suiteHostCounts.set(key, openSuiteHosts(res, cores, memory));
     return suiteHostCounts.get(key);
-  });
+  }, cpu);
   if (!requestedShards && !requestedParallel) return livePlan();
   const planned = requestedParallel ? null : livePlan();
   const workers = requestedParallel ?? planned.shards * planned.parallel;
   const shards = Math.min(requestedShards ?? 1, count);
   return { shards, parallel: requestedParallel ?? Math.max(1, Math.floor(workers / shards)),
-    reason: requestedParallel ? 'explicit parallel width; runner rechecks live CPU/memory admission'
+    reason: requestedParallel ? `explicit parallel width; runner rechecks live CPU/memory admission; ${suiteCpuReason(cpu)}`
       : `explicit shard count; ${planned.reason}` };
 }
 
@@ -207,7 +209,7 @@ function readRemoteBatch(place, names, output, status) {
 
 async function runRemote(place, remoteSuites, mini2Mode = 'shared') {
   const names = remoteSuites.map(suite => suite.name);
-  let { shards, parallel, reason } = place === 'devbox' ? devboxLayout(names.length, names) : { shards: 1, parallel: 1 };
+  let { shards, parallel, reason } = place === 'devbox' ? devboxLayout(names) : { shards: 1, parallel: 1 };
   const splitRes = shards * parallel > 1 && names.includes(resName);
   const split = new Map();
   if (splitRes) split.set(resName, Object.keys(resParts));
@@ -215,7 +217,7 @@ async function runRemote(place, remoteSuites, mini2Mode = 'shared') {
   // Four bounded batches avoid the single 600-second serial fixture watchdog.
   if (names.includes(queueName)) split.set(queueName, Object.keys(queueParts));
   const units = names.flatMap(name => split.get(name) ?? [name]);
-  if (place === 'devbox') ({ shards, parallel, reason } = devboxLayout(units.length, names));
+  if (place === 'devbox') ({ shards, parallel, reason } = devboxLayout(units));
   // There is no shared queue across devboxes. In fail-fast mode dispatch only
   // at most one suite per worker in each wave, then check all receipts
   // before dispatching again. A single slot can refill its own queue directly.
@@ -243,11 +245,13 @@ async function runRemote(place, remoteSuites, mini2Mode = 'shared') {
     const parts = partNames.map(name => results.get(name));
     const verdict = parts.find(isFailure) ?? parts.find(part => !part.pass) ?? parts[0];
     results.set(name, { ...verdict, file: name,
+      peakRssBytes: Math.max(...parts.map(part => part.peakRssBytes ?? 0)),
+      cpuCores: Math.max(...parts.map(part => part.cpuCores ?? 0)),
       durationSec: parts.reduce((sum, part) => sum + part.durationSec, 0), parts });
   }
   const fallback = remoteSuites.filter(({ name }) => missing.has(name) || (split.has(name) && !results.has(name)));
   const finished = names.filter(name => results.has(name)).map(name => results.get(name));
-  saveSuiteMemory(memoryHistory, place, finished);
+  saveSuiteUsage(memoryHistory, place, results.values());
   for (const result of finished.filter(result => !isFailure(result) || strictRemote))
     printResult(result, place, undefined, false);
   return { finished, fallback };
@@ -258,6 +262,8 @@ const mini2Contention = new Set(['held', 'held-or-pending', 'fifo', 'mini2-not-i
 
 async function runMini2(names, out, command, mode) {
   const isolated = mode === 'simulator';
+  // The Mini2 controller admits whole cores; reserve, but do not cap, this serial batch.
+  const cores = Math.ceil(suiteCpuProfile(memoryHistory, 'mini2', names).cores(1));
   const timeout = Number(process.env.SUITE_MINI2_ADMISSION_TIMEOUT_MS ?? 30 * 60_000);
   if (!Number.isFinite(timeout) || timeout < 0 || timeout > 60 * 60_000) throw Error('invalid Mini2 admission timeout');
   const deadline = performance.now() + timeout;
@@ -273,7 +279,7 @@ async function runMini2(names, out, command, mode) {
     console.log(`mini2 fixture evidence: ${attemptOut}`);
     const run = await broker.run(process.execPath, [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--by', by,
       '--repo', source.repo, '--ref', source.ref, '--allowlist', source.allowlist, '--out', attemptOut,
-      '--profile', 'light', '--need', 'cmake-native', '--cores', '1', '--mem-gib', suiteMemoryGiB(memoryHistory, 'mini2', names), '--disk-gib', isolated ? '16' : '2',
+      '--profile', 'light', '--need', 'cmake-native', '--cores', String(cores), '--mem-gib', suiteMemoryGiB(memoryHistory, 'mini2', names), '--disk-gib', isolated ? '16' : '2',
       '--timeout', '120', '--claim-timeout', String(Math.max(0, deadline - performance.now()) / 60_000),
       ...(priority ? ['--priority'] : []), ...(isolated ? ['--isolated-simulators'] : []),
       '--watch-pid', String(process.pid), '--', command],
@@ -309,11 +315,12 @@ async function runRemoteGroups(place, groups, parallel, out, reason, mini2Mode) 
     let transportArgs;
     if (place === 'devbox') {
       const bin = process.env.SUITE_DEVBOX_RUN_BIN || path.join(coordinator, 'scripts/devbox-run.mjs');
-      const cores = Math.min(parallel, Math.max(...groups.map(group => group.length)));
-      console.log(`Devbox fixture plan: ${shards} slot(s), up to ${cores} worker(s) per slot; width=${Math.min(names.length, shards * cores)}; ${reason}`);
+      const workers = Math.min(parallel, Math.max(...groups.map(group => group.length)));
+      const cores = suiteCpuProfile(memoryHistory, place, names).cores(workers);
+      console.log(`Devbox fixture plan: ${shards} slot(s), up to ${workers} worker(s) per slot; width=${Math.min(names.length, shards * workers)}; reserve=${cores} core(s) per slot; ${reason}`);
       transportArgs = [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--repo', root, '--ref', remoteHead,
         '--pool', 'devbox-cn', '--need', 'node', '--shards', String(shards), '--cores', String(cores),
-        '--mem-gib', suiteMemoryGiB(memoryHistory, place, names, cores), '--disk-gib', '2', '--out', out,
+        '--mem-gib', suiteMemoryGiB(memoryHistory, place, names, workers), '--disk-gib', '2', '--out', out,
         '--timeout', '120', '--queue-timeout', process.env.SUITE_DEVBOX_QUEUE_TIMEOUT_MIN ?? '30', ...(priority ? ['--priority'] : []), '--watch-pid', String(process.pid), '--', command];
       console.log(`${place} fixture evidence: ${out}`);
       run = await broker.run(process.execPath, transportArgs,
@@ -465,9 +472,9 @@ async function runAll() {
     fs.writeFileSync(log, output, { mode: 0o600 });
     redactLogFile(log, { force: true });
     const usage = [...(r.stdout ?? '').matchAll(/^SUITE_USAGE_JSON=(.+)$/gm)].at(-1);
-    let peakRssBytes;
-    try { peakRssBytes = JSON.parse(usage?.[1]).peakRssBytes; } catch { /* Failed setup has no measurement. */ }
-    return { file: suite.name, peakRssBytes, pass: r.status === 0 && !r.error, exit: r.status, error: r.error?.code ?? null,
+    let peakRssBytes, cpuCores;
+    try { ({ peakRssBytes, cpuCores } = JSON.parse(usage?.[1])); } catch { /* Failed setup has no measurement. */ }
+    return { file: suite.name, peakRssBytes, cpuCores, pass: r.status === 0 && !r.error, exit: r.status, error: r.error?.code ?? null,
       durationSec: (performance.now() - started) / 1000, log };
   };
   const parallelism = process.env.SUITE_REMOTE_CHILD && ['devbox','mini2'].includes(location)
@@ -496,11 +503,11 @@ async function runAll() {
     if (report) fs.writeFileSync(report, JSON.stringify({ platform: process.platform, node: process.version, revision: receiptRevision, results }, null, 2) + '\n', { mode: 0o600 });
   };
   let failed = results.filter(isFailure).length;
-  saveSuiteMemory(memoryHistory, location, results.filter(row => row.place === location));
+  saveSuiteUsage(memoryHistory, location, results.filter(row => row.place === location));
   writeResults();
   const record = result => {
     result.place = location;
-    saveSuiteMemory(memoryHistory, location, [result]);
+    saveSuiteUsage(memoryHistory, location, [result]);
     results.push(result);
     if (isFailure(result)) failed++;
     writeResults();

@@ -18,8 +18,11 @@ test-specific shims still take precedence; the caller environment is unchanged.
 | `mini2-scenarios.mjs` | mini2 | Includes actual Darwin sandbox, TCP/DNS isolation and nested-sandbox checks. |
 
 Both transports own their remote admission and cleanup. Neither takes a main
-mini lane. The ordinary Mini2 batch reserves one core, memory estimated from
-suite RSS, and 2 GiB disk. Concurrent landings use measured admission and
+mini lane. The ordinary Mini2 batch reserves whole cores from measured suite CPU (one
+core when unknown), memory estimated from suite RSS, and 2 GiB disk. These
+are admission weights, not caps. The serial iOS device fixture has a scoped
+420-second watchdog because focused runs take roughly 290 seconds; other
+fixture budgets and individual checks are unchanged. Concurrent landings use measured admission and
 FIFO; a merely held slot is not a reason to skip an atomic claim.
 
 The Darwin device-kit suites use fixture phone identifiers and tool shims;

@@ -22,20 +22,41 @@ RSS_GRACE_SECONDS = 2
 # The user manager must actually delegate the controllers, not just accept
 # the scope properties. Verify the effective weight and memory limits before bwrap.
 CHECK_SCOPE = """
-import os, pathlib, sys
-name, weight, memory, *command = sys.argv[1:]
+import json, os, pathlib, sys
+name, weight, memory, receipt, *command = sys.argv[1:]
 group = next((line[3:] for line in pathlib.Path('/proc/self/cgroup').read_text().splitlines()
               if line.startswith('0::')), '')
-path = pathlib.Path('/sys/fs/cgroup') / group.lstrip('/')
+mount = pathlib.Path('/sys/fs/cgroup')
+path = mount / group.lstrip('/')
 try:
     if not group or path.name != name:
-        raise ValueError('scope mismatch')
-    if (int((path/'cpu.weight').read_text()) != int(weight)
-            or int((path/'memory.max').read_text()) > int(memory)
-            or int((path/'memory.swap.max').read_text()) != 0):
-        raise ValueError('scope limit mismatch')
-except (OSError, ValueError):
-    sys.exit('devbox workers: scope CPU weight/memory ceilings could not be verified')
+        raise ValueError(f'expected scope {name}, process cgroup {group or "unavailable"}')
+    cpu_weight = int((path/'cpu.weight').read_text())
+    memory_max = int((path/'memory.max').read_text())
+    swap_max = int((path/'memory.swap.max').read_text())
+    if cpu_weight != int(weight) or memory_max > int(memory) or swap_max != 0:
+        raise ValueError(f'expected weight={weight}, memory<={memory}, swap=0; '
+                         f'read weight={cpu_weight}, memory={memory_max}, swap={swap_max}')
+except (OSError, ValueError) as error:
+    sys.exit('devbox workers: scope CPU weight/memory ceilings could not be verified: '+str(error))
+if receipt:
+    def cpu_max(group_path):
+        try:
+            return (group_path/'cpu.max').read_text().strip()
+        except FileNotFoundError:
+            return None
+    try:
+        quotas = []
+        for parent in path.parents:
+            if parent == mount:
+                break
+            quota = cpu_max(parent)
+            if quota and quota.split()[0] != 'max':
+                quotas.append(quota)
+        pathlib.Path(receipt).write_text(json.dumps(dict(mode='cgroup', cpuWeight=cpu_weight,
+            cpuMax=cpu_max(path), ancestorCpuQuotas=quotas, memoryMaxBytes=memory_max, memorySwapMaxBytes=swap_max)))
+    except OSError as error:
+        print('devbox workers: scope readback unavailable: '+str(error), file=sys.stderr, flush=True)
 os.execv(command[0], command)
 """
 
@@ -143,12 +164,12 @@ def cpu_weight(cpu):
     return min(10000, max(1, math.floor(cpu*100)))
 
 
-def scope_command(scope, cpu, memory):
+def scope_command(scope, cpu, memory, receipt=''):
     weight = cpu_weight(cpu)
     return [shutil.which('systemd-run'), '--user', '--scope', '--quiet', '--unit='+scope,
             '--property=CPUWeight='+str(weight),
             '--property=MemoryMax='+str(memory), '--property=MemorySwapMax=0',
-            sys.executable, '-c', CHECK_SCOPE, scope, str(weight), str(memory)]
+            sys.executable, '-c', CHECK_SCOPE, scope, str(weight), str(memory), str(receipt)]
 
 
 def find_bwrap(toolchains):
@@ -349,7 +370,10 @@ def execute_unit(data, unit, index, work):
         code, metrics = run_soft(data['softPrefix'] + [affinity] + args, memory)
         metrics['cpuAffinity'] = affinity
     else:
-        code = subprocess.run(scope_command(scope, cpu, memory)+args, stdin=subprocess.DEVNULL).returncode
+        receipt = control/('scope-u'+str(index)+'.json')
+        code = subprocess.run(scope_command(scope, cpu, memory, receipt)+args, stdin=subprocess.DEVNULL).returncode
+        if receipt.exists():
+            metrics['runtimeResources'] = json.loads(receipt.read_text())
     return dict(unit=unit, exit=code if code >= 0 else 128-code,
                 cpuQuota=cpu, memoryBytes=memory, workspace=identity, limits=limits, **metrics)
 

@@ -6,9 +6,13 @@ export class DoraError extends Error {}
 export const need = (condition, message) => { if (!condition) throw new DoraError(message); };
 export const safeMessage = error => error instanceof DoraError ? error.message : 'Dora operation could not be verified';
 
-export function command(exe, args, label, { env, timeout = 15_000, captureStderr = false, timeoutEvidence, onOutput } = {}) {
+export function command(exe, args, label, { env, timeout = 15_000, captureStderr = false, input, timeoutEvidence, onOutput } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(exe, args, { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(exe, args, { env, detached: true, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
+    if (input !== undefined) {
+      child.stdin.on('error', () => {}); // The command may reject before reading stdin.
+      child.stdin.end(input);
+    }
     const stdout = [], stderr = [];
     let size = 0, failure;
     const stop = (message, code) => {

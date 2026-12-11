@@ -10,7 +10,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { suiteTarget } from '../lib/suite-placement.mjs';
 import { selectChangedSuites } from '../lib/suite-selection.mjs';
-import { saveSuiteMemory, suiteMemoryGiB, suiteMemory } from '../lib/suite-memory.mjs';
+import { suiteRegistry } from '../lib/suite-registry.mjs';
+import { saveSuiteUsage, suiteMemoryGiB, suiteMemory, suiteCpuProfile } from '../lib/suite-memory.mjs';
 
 const root = path.dirname(path.dirname(path.dirname(fileURLToPath(import.meta.url))));
 const runner = path.join(root, 'scripts/test/run-all.mjs');
@@ -18,14 +19,27 @@ const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'run-all-scena
 const memoryDir = path.join(tmp, 'measured-memory');
 assert.equal(suiteMemoryGiB(memoryDir, 'devbox', ['unknown']), '0.000000001');
 assert.equal(suiteMemoryGiB(memoryDir, 'mini2', ['unknown']), '0.250000000');
-saveSuiteMemory(memoryDir, 'mini2', [{ file: 'native', peakRssBytes: 2**28 }]);
+saveSuiteUsage(memoryDir, 'mini2', [{ file: 'native', peakRssBytes: 2**28 }]);
 assert.equal(suiteMemoryGiB(memoryDir, 'mini2', ['native']), '0.500000000');
 assert.equal(suiteMemoryGiB(memoryDir, 'mini2', ['native'], 6), '0.500000000', 'native sizing follows observed RSS rather than a per-core floor');
-saveSuiteMemory(memoryDir, 'devbox', [{ file: 'first', peakRssBytes: 2**28 }, { file: 'second', peakRssBytes: 2**29 }]);
+saveSuiteUsage(memoryDir, 'devbox', [{ file: 'first', peakRssBytes: 2**28 }, { file: 'second', peakRssBytes: 2**29 }]);
 assert.equal(suiteMemoryGiB(memoryDir, 'devbox', ['first', 'second'], 1), '1.000000000');
 assert.equal(suiteMemoryGiB(memoryDir, 'devbox', ['first', 'second'], 2), '1.500000000');
-saveSuiteMemory(memoryDir, 'devbox', [{ file: 'second', peakRssBytes: 1 }]);
+saveSuiteUsage(memoryDir, 'devbox', [{ file: 'second', peakRssBytes: 1 }]);
 assert.equal(suiteMemory(memoryDir, 'devbox', 'second'), 2**29);
+saveSuiteUsage(memoryDir, 'devbox', [
+  { file: 'first', pass: true, exit: 0, cpuCores: 0.48 },
+  { file: 'second', pass: true, exit: 0, cpuCores: 1.13 },
+  { file: 'first', pass: true, exit: 0, cpuCores: 0.1 },
+  { file: 'second', pass: false, exit: 1, cpuCores: 5 },
+]);
+const cpuProfile = suiteCpuProfile(memoryDir, 'devbox', ['first', 'second', 'unknown']);
+assert.equal(cpuProfile.measured, 2);
+assert.equal(cpuProfile.cores(1), 1.25);
+assert.equal(cpuProfile.cores(2), 2.25);
+assert.equal(cpuProfile.cores(3), 2.75);
+assert.equal(suiteCpuProfile(memoryDir, 'mini2', ['first']).measured, 0);
+assert.equal(suiteMemory(memoryDir, 'devbox', 'first'), 2**28);
 const fake = path.join(tmp, 'res');
 const fakeDevbox = path.join(tmp, 'devbox-run.mjs');
 const fakeMini2 = path.join(tmp, 'mini2-run.mjs');
@@ -57,7 +71,8 @@ fs.appendFileSync(${JSON.stringify(devboxCalls)}, JSON.stringify(process.argv.sl
 if (process.env.FAKE_SHARD_EMPTY) {
   process.exitCode = 0;
 } else if (process.env.FAKE_SHARD_PASSES) {
-  const results = process.env.FAKE_SHARD_PASSES.split(',').map(file => ({ file, pass: true, exit: 0, error: null, durationSec: 0.1, log: '/remote/fixture.log' }));
+  const results = process.env.FAKE_SHARD_PASSES.split(',').map(file => ({ file, pass: true, exit: 0, error: null, durationSec: 0.1, log: '/remote/fixture.log',
+    ...(process.env.FAKE_CPU_CORES ? { cpuCores: Number(process.env.FAKE_CPU_CORES) } : {}) }));
   for (const result of results) console.log('PASS [devbox] ' + result.file + ': duration=0.100s exit=0');
   console.log('SUITE_RESULT_JSON=' + Buffer.from(JSON.stringify(results)).toString('base64'));
 } else if (process.env.FAKE_SHARD_FAILURES) {
@@ -203,25 +218,45 @@ if (args[0] !== 'place') {
   const r = spawnSync(${JSON.stringify(fake)}, args, { stdio: 'inherit' });
   process.exit(r.status);
 }
-const open = flag('--cores') <= 36 && flag('--mem-gib') <= Number(process.env.FAKE_SUITE_MEMORY);
+if (flag('--mem-gib') < 0.25) process.exit(2); // res place's cross-pool minimum
+const open = flag('--cores') <= Number(process.env.FAKE_SUITE_CORES || 36) && flag('--mem-gib') <= Number(process.env.FAKE_SUITE_MEMORY);
 console.log(JSON.stringify({ candidates: [{ machine: 'devbox:fixture', eligible: open,
   reason: open ? 'open' : 'memory', spareCores: process.env.FAKE_SUITE_STALE ? null : 36 - flag('--cores') }] }));
 `, { mode: 0o700 });
 const plannerState = path.join(tmp, 'planner-memory-state');
-saveSuiteMemory(path.join(plannerState, 'suite-memory'), 'devbox',
+saveSuiteUsage(path.join(plannerState, 'suite-memory'), 'devbox',
   parallelFiles.split(',').map(file => ({ file, peakRssBytes: 2**28 })));
 for (const [memory, width, stale] of [[72, 2, ''], [0.5, 1, ''], [72, 1, '1']]) {
   result = run(['--on', 'devbox', '--files', parallelFiles], {
     RULES_SHARED: plannerState, SUITE_RES_BIN: liveRes, SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SUITE_MEMORY: String(memory),
-    FAKE_SUITE_STALE: stale,
+    FAKE_SUITE_STALE: stale, FAKE_SHARD_PASSES: parallelFiles,
   });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, new RegExp('width=' + width + '; ' +
+  assert.match(result.stdout, new RegExp('width=' + width + '; reserve=[0-9.]+ core\\(s\\) per slot; ' +
     (stale ? 'no live admitted width' : 'live res CPU/memory/disk admission')));
   const launch = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1));
   assert.equal(launch[launch.indexOf('--cores') + 1], String(width));
   assert.equal(Number(launch[launch.indexOf('--mem-gib') + 1]), 0.5 * width);
 }
+result = run(['--on', 'devbox', '--files', parallelFiles], {
+  SUITE_RES_BIN: liveRes, SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SUITE_MEMORY: '72', FAKE_SHARD_PASSES: parallelFiles,
+});
+assert.equal(result.status, 0, result.stderr);
+assert.match(result.stdout, /width=2;.*live res CPU\/memory\/disk admission/);
+const coldLaunch = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1));
+assert.equal(coldLaunch[coldLaunch.indexOf('--mem-gib') + 1], '0.000000001');
+const measuredPlannerEnv = { RULES_SHARED: plannerState, SUITE_RES_BIN: liveRes,
+  SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SUITE_CORES: '1.5', FAKE_SUITE_MEMORY: '72', FAKE_SHARD_PASSES: parallelFiles };
+result = run(['--on', 'devbox', '--files', parallelFiles, '--shards', '1', '--parallel', '2'],
+  { ...measuredPlannerEnv, FAKE_CPU_CORES: '0.7' });
+assert.equal(result.status, 0, result.stderr);
+assert.match(result.stdout, /reserve=2 core\(s\) per slot;.*CPU history unavailable/);
+result = run(['--on', 'devbox', '--files', parallelFiles], measuredPlannerEnv);
+assert.equal(result.status, 0, result.stderr);
+assert.match(result.stdout, /1 slot\(s\), up to 2 worker\(s\) per slot; width=2; reserve=1.5 core\(s\) per slot;.*measured suite CPU \(2\/2\)/);
+const cpuLaunch = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1));
+assert.equal(cpuLaunch[cpuLaunch.indexOf('--cores') + 1], '1.5');
+assert.equal(cpuLaunch[cpuLaunch.indexOf('--mem-gib') + 1], '1.000000000');
 for (const [options, cores] of [[['--parallel', '2'], 2], [['--shards', '2'], 1]]) {
   const report = path.join(tmp, `parallel-${cores}.json`);
   result = run(['--on', 'devbox', '--files', parallelFiles, '--report', report, ...options],
@@ -233,6 +268,7 @@ for (const [options, cores] of [[['--parallel', '2'], 2], [['--shards', '2'], 1]
   assert.equal(rows.length, 2);
   assert.ok(rows.every(row => row.pass && row.place === 'devbox'));
   assert.ok(rows.every(row => Number.isFinite(row.peakRssBytes) && row.peakRssBytes > 0));
+  assert.ok(rows.every(row => Number.isFinite(row.cpuCores) && row.cpuCores > 0));
   if (cores > 1) assert.equal(new Set(rows.map(row => path.dirname(row.log))).size, 2);
   const launch = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1));
   assert.equal(launch[launch.indexOf('--cores') + 1], String(cores));
@@ -240,7 +276,7 @@ for (const [options, cores] of [[['--parallel', '2'], 2], [['--shards', '2'], 1]
 }
 
 const measuredState = path.join(tmp, 'measured-runner-state');
-saveSuiteMemory(path.join(measuredState, 'suite-memory'), 'devbox', [{ file: 'resource-scenarios.mjs', peakRssBytes: 2**28 }]);
+saveSuiteUsage(path.join(measuredState, 'suite-memory'), 'devbox', [{ file: 'resource-scenarios.mjs', peakRssBytes: 2**28 }]);
 result = run(['--on', 'devbox', '--files', 'resource-scenarios.mjs'], {
   RULES_SHARED: measuredState, SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_PASSES: 'resource-scenarios.mjs',
 });
@@ -369,6 +405,9 @@ for (const name of ['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenar
   'device-kit-ios-tap-scenarios.mjs', 'device-kit-one-shot-scenarios.mjs', 'device-kit-permission-scenarios.mjs']) {
   assert.equal(suiteTarget(name), 'mini2', `${name} exercises the native Darwin device tools`);
 }
+const nativeRegistry = suiteRegistry(root);
+assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-scenarios.mjs').timeout, 420_000);
+assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-alert-scenarios.mjs').timeout, undefined);
 const placementsReport = path.join(tmp, 'placements.json');
 result = run(['--on', 'devbox', '--files', [...formerLocal, 'mini2-scenarios.mjs'].join(','), '--report', placementsReport], {
   SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_PASSES: formerLocal.join(','),
@@ -390,15 +429,23 @@ assert.deepEqual(placementCommand.match(/--files' '([^']+)'/)[1].split(','),
   formerLocal.toSorted((a, b) => (durations[b] || 0) - (durations[a] || 0)), 'remote suites start in measured slow-first order');
 
 const simSuite = 'mini2-isolated-sim-scenarios.mjs';
+const mini2History = path.join(tmp, 'mini2-measured-state');
+saveSuiteUsage(path.join(mini2History, 'suite-memory'), 'mini2', [
+  { file: 'mini2-scenarios.mjs', pass: true, exit: 0, cpuCores: 1.3 },
+  { file: simSuite, pass: true, exit: 0, cpuCores: 0.4 },
+]);
 const policyCalls = fs.readFileSync(mini2Calls, 'utf8').length;
 result = run(['--on', 'devbox', '--priority', '--files', `mini2-scenarios.mjs,${simSuite}`, '--no-local-retry'], {
-  FAKE_MINI2_MATCH_COMMAND: '1',
+  FAKE_MINI2_MATCH_COMMAND: '1', RULES_SHARED: mini2History,
 });
 assert.equal(result.status, 0, result.stderr + result.stdout);
 const policies = fs.readFileSync(mini2Calls, 'utf8').slice(policyCalls).trim().split('\n').map(line => JSON.parse(line).args);
 assert.equal(policies.length, 2);
 assert.ok(policies.every(args => args.includes('--priority') && !args.includes('--idle-only')));
 const [isolated] = policies.filter(args => args.includes('--isolated-simulators'));
+const [ordinary] = policies.filter(args => !args.includes('--isolated-simulators'));
+assert.equal(ordinary[ordinary.indexOf('--cores') + 1], '2');
+assert.equal(isolated[isolated.indexOf('--cores') + 1], '1');
 assert.match(isolated.at(-1), new RegExp(simSuite));
 assert.ok(!isolated.at(-1).includes('mini2-scenarios.mjs'));
 assert.equal(new Set(policies.map(args => args[args.indexOf('--ref') + 1])).size, 1);
@@ -680,9 +727,10 @@ console.log('PASS owner death stops the local suite before returning its exact c
 const reuseDir = path.join(tmp, 'immutable-receipts');
 const reuseOptions = ['--on','devbox','--no-local-retry','--receipt-dir',reuseDir];
 result = run([...reuseOptions,'--files','resource-scenarios.mjs'], {
-  SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_PASSES: 'resource-scenarios.mjs',
+  SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_PASSES: 'resource-scenarios.mjs', FAKE_CPU_CORES: '0.8',
 });
 assert.equal(result.status,0,result.stderr);
+assert.equal(JSON.parse(fs.readFileSync(path.join(reuseDir, fs.readdirSync(reuseDir)[0]), 'utf8')).result.cpuCores, 0.8);
 const beforeReuse = fs.readFileSync(devboxCalls,'utf8');
 result = run([...reuseOptions,'--files','resource-scenarios.mjs'], {
   SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_EMPTY: '1',

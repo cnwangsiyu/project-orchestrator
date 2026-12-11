@@ -172,7 +172,8 @@ export function saveSuiteReceipts(directory, revision, snapshots, rows, subjects
     const snapshot = snapshots.get(row.file);
     if (!snapshot || snapshot.place !== row.place || row.status === 'REUSED' || !passingRemoteRow(row)) continue;
     const result = { file: row.file, pass: true, exit: 0, error: null, place: row.place, durationSec: row.durationSec,
-      ...(Number.isFinite(row.peakRssBytes) && row.peakRssBytes > 0 ? { peakRssBytes: row.peakRssBytes } : {}) };
+      ...(Number.isFinite(row.peakRssBytes) && row.peakRssBytes > 0 ? { peakRssBytes: row.peakRssBytes } : {}),
+      ...(Number.isFinite(row.cpuCores) && row.cpuCores > 0 ? { cpuCores: row.cpuCores } : {}) };
     const raw = JSON.stringify({ version: 1, suite: row.file, revision, subjects, fingerprint: snapshot.fingerprint, result }) + '\n';
     const file = path.join(directory, hash(raw) + '.json');
     try { replaceRegularFile(file, raw, { exclusive: true }); fs.chmodSync(file, 0o400); }
