@@ -300,10 +300,10 @@ Use the owning orchestrator's direct conversation. Prior explicit authorization 
 
 <a id="worker-credential-safety"></a>**Credentials are boundaries.** No worker may read/copy/load/
 inject login sessions, tokens, cookies, CLI auth files, .netrc, browser profiles, outside-project
-API keys or other keychain items, or bypass a login/denial. Installed signed-in CLI commands and
+API keys or other keychain items, or bypass a permission denial. Installed signed-in CLI commands and
 normal ssh/git config/default keys are allowed; do not override GIT_SSH_COMMAND, ssh -F or
 IdentityFile. Project service keys may be used by running project code for that service's
-official API only; never print/copy/export/relocate key material. Missing login/access is BLOCKED,
+official API only; never print/copy/export/relocate key material. Missing credentials are BLOCKED,
 never a session transplant or permission laundering through another worker. Never put internal
 code, logs or private material into public search queries. Full injected wording lives in
 [the digest](references/global-rules.md#worker-rules).

@@ -9,6 +9,10 @@ export function gitRun(cwd, args, env = {}) {
     env: { ...gitEnv, ...env }, encoding: 'utf8', timeout: 180_000, maxBuffer: 32 * 2 ** 20,
   });
 }
+export function pushLandingMain(cwd, run = gitRun) {
+  return run(cwd, ['push', '--quiet', 'origin', 'HEAD:refs/heads/main'], { KIT_LAND: '1' });
+}
+
 export function ancestor(cwd, before, after, env) {
   const r = gitRun(cwd, ['merge-base', '--is-ancestor', before, after], env);
   if (r.status === 0 || r.status === 1) return r.status === 0;
