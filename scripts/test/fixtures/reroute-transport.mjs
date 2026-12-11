@@ -276,7 +276,7 @@ if(claim){claim.release();process.exitCode=0;}else{console.error('task dispatch 
             saveFixtureTurn(threadId,{id:'turn',status:'inProgress',items:[item]});
             notify('item/started',{item});
           }
-          if((config.failOnlyAfterCutover||config.overlap||config.lateInterruptRecovery)&&fixtureQueueSuccessor&&!config.completedFirstSuccessor) {
+          if((config.failOnlyAfterCutover||config.overlap||config.lateInterruptRecovery||config.rollbackUnconfirmed)&&fixtureQueueSuccessor&&!config.completedFirstSuccessor) {
             emitAfterCutover=emit;if(cutoverAcknowledged)setImmediate(emit);
           } else emit();
           return;
@@ -475,12 +475,12 @@ if(claim){claim.release();process.exitCode=0;}else{console.error('task dispatch 
           const timer=setInterval(()=>{
             let state;try{state=JSON.parse(fs.readFileSync(decision));}catch{}
             if(config.rollbackUnconfirmed) {
-              // Complete once the controller starts rollback, so the source
-              // stays alive through interruption and can finish while the
-              // deliberately unconfirmed successor is being checked.
+              // The synthetic successor stays live through rollback. Finish
+              // the original only after the unconfirmed stop is recorded.
+              if(state?.status!=='blocked')return;
               let diagnostic;try{diagnostic=JSON.parse(fs.readFileSync(path.join(flag('task-dir'),'reroute.json')));}catch{return;}
               const cutover=readQueueCutover(flag('owner'),diagnostic.queueCutoverId);
-              if(!Array.isArray(cutover?.rollbackCompletedItems))return;
+              if(cutover?.status!=='blocked')return;
             } else if(config.overlap) {
               const cutover=readQueueCutover(flag('owner'),state?.choiceCutoverId);
               if(cutover?.status!=='rolled-back-following')return;
