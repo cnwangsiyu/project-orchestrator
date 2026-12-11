@@ -22,7 +22,7 @@ import uuid
 from host_records import decision, evidence, completion
 from host_samples import shared, basis, valid
 from dynamic_capacity import headroom, reservation_totals, smaller_bypass, json_safe, numeric_metric, iso_timestamp, decaying_load1
-from sim_boot_cost import sim_boot, sim_boot_active, sim_admission_cost, sim_begin, sim_complete
+from sim_boot_cost import SIM_BOOT_POLICY, sim_boot, sim_boot_active, sim_admission_cost, sim_begin, sim_complete
 from xml.parsers.expat import ExpatError
 
 HOST = "Bytedances-Mac-mini.local"
@@ -276,14 +276,14 @@ def weights(args):
     if any(type(v) not in (int,float) or not math.isfinite(v) or v < 0 for v in result):
         raise ValueError("invalid claim weight")
     if result[0] < 0.25 or result[1] < 0.25: raise ValueError("claim weight below minimum")
-    # Account for the integer parallelism the remote runner will use.
+    # Bill whole cores for placement; the reservation is not a tool setting.
     return (math.ceil(result[0]), *result[1:])
 
 
 def reservation_leases(root):
     holds=lease_holds(root)+list((root/"mini2-pending").glob("*/hold"))
     leases=[read(hold/"lease.json",{}) for hold in holds]
-    # Older fractional reservations also spawned at least one whole worker.
+    # Normalize older fractional reservations without rewriting the lease.
     for lease in leases:
         cost=lease.get("weights")
         if isinstance(cost,list) and len(cost)==3 and numeric_metric(cost[0],True) is not None:
@@ -465,9 +465,10 @@ def metrics(root, now):
 
 def exclusive_gate(root, *, require_empty=False):
     leases = reservation_leases(root)
-    if any(lease.get("idleOnly") or
-           (sim_boot_active(lease) if lease.get("simBoot") is not None else lease.get("maxBootedSimulators",0))
-           for lease in leases):
+    # Legacy simulator callers use the default or retained project set and
+    # take the remote host lock exclusively through cleanup.
+    if any(lease.get("idleOnly") or (lease.get("isolatedSimulators") is not True
+           and (lease.get("maxBootedSimulators", 0) or sim_boot_active(lease))) for lease in leases):
         return "exclusive-mini2-run"
     if require_empty and (leases or pending_cleanup(root) or any((root/"mini2-pending").glob("*/pending.json"))):
         return "mini2-not-idle"
@@ -500,11 +501,13 @@ def refresh_metrics(root):
     return None
 
 
-def admission(root, cfg, now, disk=0, need=(), qualification=False, cost=None, details=None, sim_kind=None):
+def admission(root, cfg, now, disk=0, need=(), qualification=False, cost=None, details=None,
+              sim_kind=None, isolated_simulators=False, idle_only=False):
     if cost is not None: cost=(math.ceil(cost[0]),*cost[1:])
     if reason:=link_gate(root,cfg,now,qualification): return reason
     try:
-        if reason:=exclusive_gate(root, require_empty=SIM_CAP in need and sim_kind!='none'): return reason
+        legacy_boot = SIM_CAP in need and sim_kind != 'none' and not isolated_simulators
+        if reason:=exclusive_gate(root, require_empty=idle_only or legacy_boot): return reason
     except ValueError: return "legacy-or-incomplete-hold"
     sample = metrics(root, now)
     if details is not None: details.update(evidence(sample))
@@ -536,7 +539,6 @@ def admission(root, cfg, now, disk=0, need=(), qualification=False, cost=None, d
         try:
             leases = reservation_leases(root)
             reservations = reservation_totals(leases)
-            if any(sim_boot_active(lease,now) for lease in leases): return "simulator-boot-exclusive"
         except ValueError: return "legacy-or-incomplete-hold"
         charged, available, window = basis(root,HOST,sample,reservations,now,leases)
         if idle_recovery:
@@ -683,13 +685,20 @@ def request_gate(row, required, qualification):
     if not set(required) <= set(approved[1].split(",") if approved else []): return "registry-capability"
 
 
+def queued_admission(root, cfg, now, ticket, qualification=False):
+    cost = ticket["cost"]
+    return admission(root, cfg, now, cost[2], ticket["need"].split(",") if ticket["need"] else [],
+                     qualification, cost=cost, sim_kind=ticket.get("simKind"),
+                     isolated_simulators=ticket.get("isolatedSimulators") is True,
+                     idle_only=ticket.get("idleOnly") is True)
+
+
 def acquire(root, args):
     if not args.by or not args.project or not args.task or not args.purpose or not args.pid or args.pid <= 1:
         raise ValueError("mini2 take requires --by --project --task --for --pid")
     for value in (args.by, args.project, args.task, args.purpose):
         if any(c in value for c in "\t\r\n\0"): raise ValueError("invalid hold field")
     declared = weights(args)
-    cost = declared
     idle_only = getattr(args, "idle_only", False)
     priority = getattr(args, "priority", False)
     cancel_file = getattr(args, "cancel_file", None)
@@ -698,9 +707,18 @@ def acquire(root, args):
     if priority and idle_only: raise ValueError("--priority and --idle-only are mutually exclusive")
     kind=getattr(args,"sim_boot",None) if getattr(args,"sim_boot",None) is not None else ("warm" if SIM_CAP in args.need.split(",") else "none")
     sim_limit = 1 if SIM_CAP in args.need.split(",") and kind!='none' else 0
+    isolated = getattr(args, "isolated_simulators", False)
+    if isolated and (not sim_limit or kind != "cold" or idle_only):
+        raise ValueError("isolated simulator runs require the simulator capability and a cold boot, without idle-only")
+    if isolated:
+        # A fresh device has no demonstrated warm/steady budget. Keep the cold
+        # boot CPU reservation and simulator memory/disk floors until cleanup.
+        declared = (declared[0], max(8, declared[1]), max(16, declared[2]))
+    cost = declared
     pid_start = process_start(args.pid)
     if pid_start is None: raise ValueError("holder is dead")
-    if not math.isfinite(args.timeout) or args.timeout < 0: raise ValueError("invalid timeout")
+    if not math.isfinite(args.timeout) or args.timeout < 0 or (idle_only and args.timeout != 0):
+        raise ValueError("invalid timeout (idle-only requires zero wait)")
     qualification = False
     if args.qualification:
         qualification_file = Path(args.qualification)
@@ -714,7 +732,8 @@ def acquire(root, args):
     ticket = queue/(str(time.time_ns())+"-"+str(uuid.uuid4())+".json")
     deadline = time.monotonic()+args.timeout*60
     atomic(ticket, dict(pid=args.pid, controller=os.getpid(), host=os.uname().nodename, at=time.time(),
-                        cost=cost, need=args.need, bypasses=0, priority=priority))
+                        cost=cost, need=args.need, bypasses=0, simKind=kind, idleOnly=idle_only,
+                        isolatedSimulators=isolated, priority=priority))
     required = args.need.split(",") if args.need else []
     refresh_attempted = False
     refresh_error = None
@@ -746,10 +765,18 @@ def acquire(root, args):
                             (hold/"yield-requested").touch(mode=0o600,exist_ok=True)
                 profile=args.profile or ("light" if set(required)<={"cmake-native"} else "heavy")
                 details=evidence({})
-                boot=None if kind=="none" else sim_boot(kind,metrics(root,time.time()).get("cores"))
-                cost=declared if boot is None else sim_admission_cost(declared,boot)
-                reason=request_gate(row,required,qualification) or admission(root, cfg, time.time(), cost[2], required, qualification, cost=cost if dynamic else None, details=details,sim_kind=kind)
-                if boot is not None and reservation_leases(root): reason="simulator-boot-exclusive"
+                now = time.time()
+                cores = numeric_metric(metrics(root, now).get("cores"), True)
+                boot = sim_boot(kind, cores) if kind != "none" and cores is not None else None
+                if isolated and boot is not None:
+                    boot["reserveCores"] = min(boot["reserveCores"], SIM_BOOT_POLICY[kind]["admissionCores"])
+                cost = declared if boot is None else sim_admission_cost(declared, boot)
+                queued = read(ticket)
+                if queued["cost"] != list(cost): atomic(ticket, {**queued, "cost": cost})
+                reason = request_gate(row, required, qualification) or admission(
+                    root, cfg, now, cost[2], required, qualification, cost=cost if dynamic else None,
+                    details=details, sim_kind=kind, isolated_simulators=isolated, idle_only=idle_only)
+                if reason == "open" and isolated and not dynamic: reason = "dynamic-admission-required"
                 stale=reason=="metrics-stale-or-foreign"
                 if stale:
                     sample_age=age(details["sample"],time.time())
@@ -769,16 +796,13 @@ def acquire(root, args):
                     if not dynamic:
                         reason = "fifo"; break
                     old_cost = older["cost"]
-                    old_reason = admission(root,cfg,time.time(),old_cost[2],older["need"].split(",") if older["need"] else [],qualification,cost=old_cost)
+                    old_reason = queued_admission(root, cfg, now, older, qualification)
                     if not smaller_bypass(cost,old_cost,old_reason,older["bypasses"],MAX_BYPASS):
                         reason = "fifo"; break
                     bypass.append((file,older))
-                exclusive=exclusive_gate(root,require_empty=idle_only)
                 other_waiters=idle_only and any(file != ticket for file in queue.glob("*.json"))
                 if other_waiters and reason in ("open","fifo"):
                     reason="mini2-not-idle"
-                elif reason == "open" and exclusive:
-                    reason=exclusive or "mini2-not-idle"
                 resource = getattr(args,"resource",None) or SLOT
                 if resource != "mini2" and not LEASE_ID.fullmatch(resource): raise ValueError("unknown mini2 resource")
                 if resource not in (SLOT,"mini2") and not dynamic: raise ValueError("dynamic admission disabled")
@@ -801,6 +825,7 @@ def acquire(root, args):
                                     generation=str(uuid.uuid4()), remote_host=HOST, remote_cleanup_required="1", purpose=args.purpose)
                         if idle_only: values["idleOnly"] = True
                         if sim_limit: values["maxBootedSimulators"] = sim_limit
+                        if isolated: values["isolatedSimulators"] = True
                         values["alertOwner"] = cfg["owner"]
                         if boot is not None: values["simBoot"]=boot
                         if details.get("loadBasis"): values["loadBasis"] = details["loadBasis"]
@@ -903,6 +928,7 @@ def main():
     parser.add_argument("--maintenance", choices=("on", "off"))
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--idle-only", action="store_true")
+    parser.add_argument("--isolated-simulators", action="store_true")
     parser.add_argument("--cancel-file", help=argparse.SUPPRESS)
     parser.add_argument("--priority", action="store_true", help="rank this queued lease before normal waiters")
     args = parser.parse_args()
@@ -913,6 +939,8 @@ def main():
             if (not lease or lease.get("by")!=args.by or lease.get("generation")!=args.generation
                     or not local_alive(lease) or lease.get("dispatch")!="bound"):
                 raise ValueError("simulator phase ownership mismatch")
+            if args.action == "sim-boot-complete" and lease.get("isolatedSimulators") is True:
+                raise ValueError("isolated cold reservations remain charged through cleanup")
             value=sim_begin(lease) if args.action=="sim-boot-start" else sim_complete(lease,read(Path(args.receipt),{}))
             atomic(root/"locks"/(args.resource+".d")/"lease.json",value)
             print(json.dumps(value));return

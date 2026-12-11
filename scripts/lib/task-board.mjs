@@ -1,7 +1,8 @@
 import { recordReadyTransitions, READY_POOLS } from './task-readiness.mjs';
 import { BOARD_VERSION, boardFile, readBoard } from './task-board-reader.mjs';
-export { BOARD_VERSION, boardFile, readBoard } from './task-board-reader.mjs';
-import { canonicalProject, projectRenameInProgress, sameProject } from './project-aliases.mjs';
+import { canonicalProject, projectRenameInProgress } from './project-aliases.mjs';
+import { boardTaskId, canonicalBoardProject, nightlyReviewTask, retiredBoardProject, sameBoardProject } from './board-projects.mjs';
+import { archiveFile, persistBoardImports, readBoardSnapshot } from './board-state.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isOwnerAlert, readEvents, workerKey } from './worker-events.mjs';
@@ -9,13 +10,13 @@ import { runningWorkers } from './running-workers.mjs';
 import { rolloutReadPath } from './rollout-redaction.mjs';
 import { acquireLock } from './shared-file.mjs';
 import { typedBlocker, validateBoardBlocker, workerBlocker } from './board-blocker.mjs';
-import { orchRoot, sharedDir, projectDir, publicId, iso, timeOf, oneLine, maskSecrets, readJson, readText,
+import { orchRoot, sharedDir, publicId, iso, timeOf, oneLine, maskSecrets, readJson, readText,
   jsonLines, atomicJson, appendLogLocked } from './task-storage.mjs';
 
+export { archiveFile, boardFile, BOARD_VERSION, readBoard };
 export const TASK_STATES = ['queued', 'running', 'blocked', 'waiting-user', 'review', 'done', 'parked', 'cancelled'];
-export const archiveFile = (project, file = boardFile(project)) => path.join(path.dirname(file), 'board-archive.jsonl');
 const writeBoard = (file, board, previous, now = Date.now()) => {
-  recordReadyTransitions(board, previous, now, jsonLines(readText(path.join(path.dirname(file), 'board-archive.jsonl'))));
+  recordReadyTransitions(board, previous, now, readBoardSnapshot(board.project, { file, withArchive: true }).archive);
   const before = new Map(previous.tasks.map(task => [task.id, task]));
   for (const task of board.tasks) {
     const prior = before.get(task.id);
@@ -43,10 +44,13 @@ const acquireBoardLock = (project, file, suffix, options) => {
   return null;
 };
 export const mutateBoard = (project, fn, options = { timeoutMs: 1800, retryMs: 20 }) => {
+  project = canonicalBoardProject(project);
+  if (retiredBoardProject(project)) throw Error(`retired board project: ${project}`);
   if (projectRenameInProgress(project)) throw Error(`project rename in progress: ${project}`);
   const file = boardFile(project), release = acquireBoardLock(project, file, '', options);
   if (!release) throw Error(projectRenameInProgress(project) ? `project rename in progress: ${project}` : `lock busy: ${file}.lock`);
   try {
+    if (!persistBoardImports(project, file)) throw Error(`legacy board lock busy: ${project}`);
     const board = readBoard(project, file), before = JSON.stringify(board);
     const result = fn(board);
     if (JSON.stringify(board) !== before) { board.updatedAt = iso(Date.now()); writeBoard(file, board, JSON.parse(before), options.now); }
@@ -74,7 +78,7 @@ const ensureTask = (board, id, title, now) => {
   return task;
 };
 export const setTask = (project, id, fields, now = Date.now()) => {
-  publicId(id, 'task');
+  id = boardTaskId(project, publicId(id, 'task'));
   const allowed = ['title', 'state', 'next', 'blocker', 'deps', 'deadline', 'note', 'reaskHours', 'readyPool', 'landingPriority'];
   for (const key of Object.keys(fields)) if (!allowed.includes(key)) throw Error(`not an orchestrator field: ${key}`);
   if (fields.landingPriority !== undefined && typeof fields.landingPriority !== 'boolean') throw Error('invalid landing priority');
@@ -105,7 +109,7 @@ export const setTask = (project, id, fields, now = Date.now()) => {
   }, { timeoutMs: 1800, retryMs: 20, now });
 };
 export const linkTask = (project, id, thread, account) => {
-  publicId(id, 'task'); publicId(thread, 'thread'); if (account) publicId(account, 'account');
+  id = boardTaskId(project, publicId(id, 'task')); publicId(thread, 'thread'); if (account) publicId(account, 'account');
   return mutateBoard(project, board => {
     const task = canonicalTask(board, id) ?? ensureTask(board, id);
     const moved = [];
@@ -134,7 +138,7 @@ export const linkTask = (project, id, thread, account) => {
   });
 };
 export const removeTask = async (project, id, { force = false, facts, now = Date.now() } = {}) => {
-  publicId(id, 'task');
+  id = boardTaskId(project, publicId(id, 'task'));
   facts ??= await workerFacts();
   return mutateBoard(project, board => {
     const task = board.tasks.find(row => row.id === id);
@@ -184,10 +188,10 @@ const routeValue = (launch, flag) => {
 export const launchProject = launch => canonicalProject(launch?.defaults?.project ?? routeValue(launch ?? {}, 'project') ?? launch?.project ?? null);
 export const projectForOwner = (owner, launches = readLaunches()) => owner
   ? launchProject(launches.filter(launch => launch.defaults.owner === owner && launchProject(launch)).sort((a, b) => b.t - a.t)[0]) : null;
-export const resolveProject = (project, launches) => canonicalProject(publicId(project || process.env.ORCHESTRATOR_PROJECT
+export const resolveProject = (project, launches) => canonicalBoardProject(publicId(project || process.env.ORCHESTRATOR_PROJECT
   || projectForOwner(process.env.ORCHESTRATOR_OWNER || process.env.CODEX_WORKER_OWNER, launches) || '', 'project (pass --project or ORCHESTRATOR_PROJECT)'));
 export const boardProjects = () => [...new Set(entries(orchRoot()).filter(entry => entry.isDirectory() && !entry.name.startsWith('_')
-  && fs.existsSync(path.join(orchRoot(), entry.name, 'board.json'))).map(entry => canonicalProject(entry.name)))];
+  && fs.existsSync(path.join(orchRoot(), entry.name, 'board.json'))).map(entry => canonicalBoardProject(entry.name)).filter(project => !retiredBoardProject(project)))];
 
 // Read a bounded tail through a regular, non-symlink file descriptor, never a FIFO or auth/config file.
 const tail = (file, cached, limit = 128 * 1024) => {
@@ -269,8 +273,7 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
   for (const launch of facts.launches) if ((!thread || launch.thread === thread) && (!account || launch.account === account)) {
     if (!groups.has(workerKey(launch))) groups.set(workerKey(launch), []);
   }
-  const update = board => {
-    const history = jsonLines(readText(archiveFile(project)));
+  const update = (board, history) => {
     const archived = new Map(history.map(row => [row.task.id, timeOf(row.archivedAt)]));
     const removed = history.filter(row => row.action === 'remove');
     for (const [key, events] of groups) {
@@ -280,8 +283,8 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
       const existing = board.tasks.find(task => task.auto.workers.some(worker => workerKey(worker) === key || base.runId && worker.runId === base.runId));
       const owner = latest?.owner ?? defaults.owner;
       const inferredProject = launchProject(launch) ?? [...events].reverse().find(event => event.project)?.project ?? projectForOwner(owner, facts.launches);
-      if (!manual && !existing && !sameProject(inferredProject, project)) continue;
-      const inferredId = manual?.id ?? defaults.task ?? latest?.task ?? existing?.id ?? defaults.name ?? latest?.name;
+      if (!manual && !existing && !sameBoardProject(inferredProject, project)) continue;
+      const inferredId = manual?.id ?? boardTaskId(project, defaults.task ?? latest?.task ?? existing?.id ?? defaults.name ?? latest?.name);
       const id = canonicalTask(board, inferredId)?.id ?? inferredId;
       if (!id) continue;
       try { publicId(id, 'task'); }
@@ -295,7 +298,7 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
       // Do not seed a migration with old completions, even if later notes were appended.
       const live = facts.live.threads.find(worker => workerKey(worker) === key);
       if (!existing && !manual && !live && ['finished', 'failed', 'owner-interrupted'].includes(stateRow?.event) && eventAt < now - 86400000) continue;
-      const task = ensureTask(board, id, defaults.name ?? latest?.name ?? id, eventAt || now);
+      const task = ensureTask(board, id, nightlyReviewTask(project, id) ?? defaults.name ?? latest?.name ?? id, eventAt || now);
       // Collapse the provisional start row into its final account/thread identity.
       const prior = task.auto.workers.find(worker => workerKey(worker) === key || base.runId && worker.runId === base.runId);
       if (prior?.eventAt > eventAt) continue;
@@ -354,9 +357,12 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
     }
     for (const task of board.tasks) {
       if (task.aliasOf || ['done', 'cancelled', 'parked'].includes(task.state)) continue;
-      const workers = task.auto.workers.filter(worker => !['rerouted', 'interrupted'].includes(worker.state)), recent = [...workers].sort((a, b) => b.eventAt - a.eventAt)[0];
+      let workers = task.auto.workers.filter(worker => !['rerouted', 'interrupted'].includes(worker.state));
+      const recent = [...workers].sort((a, b) => b.eventAt - a.eventAt)[0];
+      // A nightly retry supersedes the prior attempt for state, not for worker history.
+      if (recent && nightlyReviewTask(project, task.id)) workers = [recent];
       if (task.state === 'waiting-user' && task.queueWait) continue;
-      if (!recent || recent.eventAt <= timeOf(task.stateUpdatedAt)) continue;
+      if (!recent || recent.eventAt <= Math.max(timeOf(task.stateUpdatedAt), task.importedWorkerEventAt ?? 0)) continue;
       // Active peers prevent an earlier finisher from moving a multi-worker task into review.
       const active = workers.filter(worker => worker.state === 'running');
       const failed = workers.filter(worker => ['failed', 'stalled', 'blocked'].includes(worker.state) && worker.eventAt >= (active.length ? Math.max(...active.map(row => row.eventAt)) : 0));
@@ -376,14 +382,16 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
   // Rollout/result I/O and parsing must never hold the board lock. Compare-and-swap
   // against a fresh snapshot so concurrent set/link/remove edits are not overwritten.
   for (let attempt = 0; attempt < 3; attempt++) {
-    const file = boardFile(project), snapshot = readBoard(project, file), before = JSON.stringify(snapshot);
-    const candidate = update(structuredClone(snapshot));
-    recordReadyTransitions(candidate, snapshot, now, jsonLines(readText(archiveFile(project, file))));
+    const file = boardFile(project), { board: snapshot, archive } = readBoardSnapshot(project, { file, withArchive: true });
+    const before = JSON.stringify(snapshot);
+    const candidate = update(structuredClone(snapshot), archive);
+    recordReadyTransitions(candidate, snapshot, now, archive);
     const release = acquireBoardLock(project, file, '', { timeoutMs: 0 });
     if (!release) return readBoard(project);
     try {
-      const current = readBoard(project, file);
-      if (JSON.stringify(current) !== before) continue;
+      if (!persistBoardImports(project, file)) return readBoard(project, file);
+      const { board: current, archive: currentArchive } = readBoardSnapshot(project, { file, withArchive: true });
+      if (JSON.stringify(current) !== before || JSON.stringify(currentArchive) !== JSON.stringify(archive)) continue;
       if (JSON.stringify(candidate) !== before) {
         candidate.updatedAt = iso(now); writeBoard(file, candidate, current, now);
       }
@@ -394,6 +402,7 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
 };
 export const refreshBoard = async (project, options = {}) => {
   project = resolveProject(project, options.facts?.launches);
+  if (retiredBoardProject(project)) return readBoard(project);
   if (projectRenameInProgress(project)) return readBoard(project);
   const file = boardFile(project), pending = `${file}.refresh.pending`;
   const acquire = () => acquireBoardLock(project, file, '.refresh', { timeoutMs: 0, ownerPid: true });

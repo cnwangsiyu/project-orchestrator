@@ -19,14 +19,29 @@ for (const executable of [cli, repl]) {
   fs.writeFileSync(executable, 'fixture executable', { mode: 0o700 });
 }
 fs.mkdirSync(bin);
-fs.writeFileSync(path.join(bin, 'ps'), `#!${process.execPath}\nconsole.log(process.env.HOST_MODE === 'down' ? '/fixture/node ChatGPT for Chrome' : '/fixture/extension-host/macos/arm64/ChatGPT for Chrome');\n`, { mode: 0o700 });
+fs.writeFileSync(path.join(bin, 'ps'), `#!/bin/sh
+[ "$#" -eq 2 ] && [ "$1" = -axo ] && [ "$2" = comm= ] || exit 2
+if [ "$HOST_MODE" = down ]; then
+  printf '%s\\n' '/fixture/node ChatGPT for Chrome'
+else
+  printf '%s\\n' '/fixture/extension-host/macos/arm64/ChatGPT for Chrome'
+fi
+`, { mode: 0o700 });
+// Setup resolves codex on PATH before invoking it. Supply an executable so
+// that an ambient installation cannot bypass the fixture and run for real.
+fs.writeFileSync(path.join(bin, 'codex'), `#!/bin/sh
+[ "$#" -eq 3 ] && [ "$1" = plugin ] && [ "$2" = add ] || exit 2
+printf '%s\\n' "$3" >> "$CODEX_HOME/plugin-add.log"
+`, { mode: 0o700 });
+const expectedPlugins = ['chrome', 'computer-use', 'visualize'].map(name => `${name}@chatgpt-bundled`);
+const installedPlugins = home => fs.readFileSync(path.join(home, 'plugin-add.log'), 'utf8').trim().split('\n');
 const preload = path.join(tmp, 'preload.mjs');
 // Every app filesystem operation is redirected to the fixture bundle. Plugin
 // installs and version queries are simulated; no live config or profile is used.
 fs.writeFileSync(preload, `import fs from 'node:fs';import cp from 'node:child_process';import {syncBuiltinESMExports} from 'node:module';
 const map=p=>typeof p==='string'&&p.startsWith('/Applications/ChatGPT.app')?${JSON.stringify(app)}+p.slice('/Applications/ChatGPT.app'.length):p;
 for(const k of ['existsSync','statSync','accessSync']){const real=fs[k];fs[k]=(p,...a)=>real(map(p),...a);}
-const real=cp.execFileSync;cp.execFileSync=(file,...a)=>file==='/usr/libexec/PlistBuddy'?'26.1117':file==='codex'?'fixture plugin installed':real(file,...a);syncBuiltinESMExports();`);
+const real=cp.execFileSync;cp.execFileSync=(file,...a)=>file==='/usr/libexec/PlistBuddy'?'26.1117':real(file,...a);syncBuiltinESMExports();`);
 
 function setup(id, { manifest = 'healthy', host = 'up', command = 'browser-setup' } = {}) {
   const home = path.join(tmp, id), cfg = path.join(home, 'config.toml');
@@ -55,6 +70,7 @@ try {
   for (const command of ['browser-setup', 'computer-use-setup']) {
     const result = setup(command, { command });
     assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(installedPlugins(result.home), expectedPlugins);
     assert.ok(result.config.includes(`CODEX_CLI_PATH = ${JSON.stringify(installedCli)}`));
     assert.ok(result.config.includes(`CODEX_HOME = "${result.home}"`));
     assert.ok(result.config.includes(`NODE_REPL_TRUSTED_CODE_PATHS = "${result.home}:${result.home}/.codex:`));
@@ -69,6 +85,7 @@ try {
         CODEX_ACCOUNTS: accounts, RULES_SHARED: path.join(result.home, 'shared'), PATH: `${bin}:${process.env.PATH}`, NODE_OPTIONS: '' },
     });
     assert.equal(rerun.status, 0, rerun.stderr);
+    assert.deepEqual(installedPlugins(result.home), [...expectedPlugins, ...expectedPlugins]);
     const updated = fs.readFileSync(cfg, 'utf8');
     assert.equal((updated.match(/CODEX_CLI_PATH =/g) ?? []).length, 1);
     assert.ok(updated.includes(installedCli));

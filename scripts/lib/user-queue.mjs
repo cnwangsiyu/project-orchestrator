@@ -1,4 +1,5 @@
-import { canonicalProject, sameProject } from './project-aliases.mjs';
+import { boardTaskId, canonicalBoardProject, retiredBoardProject, sameBoardProject } from './board-projects.mjs';
+import { persistBoardImports } from './board-state.mjs';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -37,8 +38,10 @@ const waitTask = (board, item, now) => {
   task.state = 'waiting-user'; task.stateSource = 'queue'; task.stateUpdatedAt = task.updatedAt = iso(now);
 };
 const resumeTask = (board, item, items, now) => {
-  const task = board.tasks.find(row => row.id === item.task);
-  if (!task || task.state !== 'waiting-user' || items.some(row => row.id !== item.id && sameProject(row.project, item.project) && row.task === item.task && queueOpen(row))) return;
+  const id = boardTaskId(item.project, item.task);
+  const task = board.tasks.find(row => row.id === id);
+  if (!task || task.state !== 'waiting-user' || items.some(row => row.id !== item.id && sameBoardProject(row.project, item.project)
+    && boardTaskId(row.project, row.task) === id && queueOpen(row))) return;
   if (typedBlocker(task.blocker, { legacy: true })?.type === 'user') task.blocker = '';
   delete task.userWaitSince;
   const workers = task.auto.workers.filter(worker => worker.state !== 'rerouted');
@@ -56,10 +59,12 @@ export const addQuestion = ({ project, question, options, recommended, default: 
   if (!question?.trim() || !Array.isArray(options) || options.length < 2 || options.some(option => !option.trim()) || !defaultAction?.trim()) throw Error('add needs a question, at least two options, and a default');
   if (recommended !== undefined && !options.includes(recommended)) throw Error('recommended must match an option');
   if (!/^\d{4}-\d\d-\d\dT/.test(deadline ?? '') || !Number.isFinite(Date.parse(deadline))) throw Error('deadline needs an ISO timestamp');
+  project = canonicalBoardProject(project);
+  if (task && retiredBoardProject(project)) throw Error(`retired board project: ${project}`);
+  task = boardTaskId(project, task);
   const item = { schemaVersion: 1, event: 'add', id: randomUUID(), t: iso(now), project, question, options,
     recommended: recommended ?? null, default: defaultAction, deadline, task: task ?? null, raisedBy: raisedBy ?? null };
   return withLock(queueFile(), () => {
-    project = canonicalProject(project);
     if (task && !readBoard(project).tasks.some(row => row.id === task)) setTask(project, task, {}, now);
     // Persist the question first so a failed board transition cannot lose a user decision.
     appendLogLocked(queueFile(), [item]);
@@ -77,7 +82,7 @@ export const updateQuestion = (id, event, fields = {}, now = Date.now()) => {
     if (event === 'close' && item.status === 'closed') return item;
     const row = { schemaVersion: 1, id, event, t: iso(now), ...fields };
     appendLogLocked(queueFile(), [row]);
-    if (event === 'close' && item.task) mutateBoard(item.project, board => resumeTask(board, item, items, now));
+    if (event === 'close' && item.task && !retiredBoardProject(item.project)) mutateBoard(item.project, board => resumeTask(board, item, items, now));
     return readQueue().find(value => value.id === id);
   });
 };
@@ -107,7 +112,7 @@ export const deliverAnswers = async ({ owner, project, projectOfOwner, print, no
   // Idle hooks do not create queue directories/locks.
   const snapshot = foldQueue(jsonLines(await asyncText(file)));
   if (!project && snapshot.some(item => item.status === 'answered' && queueOpen(item) && !item.raisedBy)) project = projectOfOwner?.();
-  const matches = item => item.status === 'answered' && queueOpen(item) && (item.raisedBy ? item.raisedBy === owner : sameProject(item.project, project));
+  const matches = item => !retiredBoardProject(item.project) && item.status === 'answered' && queueOpen(item) && (item.raisedBy ? item.raisedBy === owner : sameBoardProject(item.project, project));
   if (!snapshot.some(matches)) return [];
   const release = await tryAsyncLock(file); if (!release) return [];
   const delivered = [], boards = new Map(), releases = [];
@@ -119,6 +124,7 @@ export const deliverAnswers = async ({ owner, project, projectOfOwner, print, no
         if (!boards.has(target)) {
           const boardRelease = await tryAsyncLock(target); if (!boardRelease) continue;
           releases.push(boardRelease);
+          if (!persistBoardImports(item.project, target)) continue;
           boards.set(target, JSON.parse(await asyncText(target)));
         }
       }

@@ -149,6 +149,8 @@ export function treeFrame(line, runId, cores) {
         !['at', 'cpuPercent', 'load1', 'processCount', 'simulatorCount', 'unknown'].every(name => nonnegative(row[name]))) return null;
     const { at, cpuPercent, load1, processCount, simulatorCount, unknown, warning } = row;
     return { runId, cores, at, cpuPercent, load1, processCount, simulatorCount, unknown,
+      ...(nonnegative(row.rssBytes) ? {rssBytes:row.rssBytes} : {}),
+      ...(nonnegative(row.simulatorRssBytes) ? {simulatorRssBytes:row.simulatorRssBytes} : {}),
       warning: warning && nonnegative(warning.at) && nonnegative(warning.cpuPercent) &&
         warning.cpuPercent > cores * 200 && nonnegative(warning.seconds) && warning.seconds >= 30
         ? { at: warning.at, cpuPercent: warning.cpuPercent, seconds: warning.seconds } : null };
@@ -172,6 +174,7 @@ export function args(argv) {
     if (arg === '--help') return { help: true };
     if (arg === '--priority') { opts.priority = true; continue; }
     if (arg === '--idle-only') { opts.idleOnly = true; continue; }
+    if (arg === '--isolated-simulators') { opts.isolatedSimulators = true; continue; }
     if (!['--repo', '--ref', '--snapshot', '--snapshot-sha256', '--project', '--task', '--out', '--by', '--qualification', '--allowlist', '--artifact', '--build-setting', '--parent-lease', '--timeout', '--claim-timeout', '--disk-gib', '--profile', '--watch-pid', '--need', '--cores', '--mem-gib', '--sim-boot', '--sim-project', '--sim-managed-project'].includes(arg)) throw Error('unknown option ' + arg);
     const value = argv[++i]; if (!value) throw Error('missing value ' + arg);
     // mini2 collects exact relative paths only; a glob would fail after the build (VAK W1122).
@@ -182,6 +185,12 @@ export function args(argv) {
   }
   for (const required of ['project', 'task', 'by', 'command']) if (!opts[required]) throw Error('--' + required + ' required');
   if (opts.simBoot!==undefined && !['none','warm','cold'].includes(opts.simBoot)) throw Error('--sim-boot requires none, warm or cold');
+  if (opts.isolatedSimulators) {
+    if (opts.simProject || opts.simManagedProject || opts.parentLease || opts.idleOnly || (opts.simBoot && opts.simBoot !== 'cold'))
+      throw Error('--isolated-simulators requires a new, non-idle, cold lease without a retained simulator');
+    opts.simBoot = 'cold';
+    opts.need = [...new Set([...opts.need.split(','), 'xcode-ios-sim-compile'])].join(',');
+  }
   if (opts.simProject) {
     if (!sameProject(opts.simProject,opts.project,shared()) || (opts.simBoot && opts.simBoot!=='warm')) throw Error('--sim-project must match --project and use a warm boot');
     opts.simProject=opts.project;opts.simBoot='warm';
@@ -205,7 +214,6 @@ export function args(argv) {
   if (opts.priority && (opts.idleOnly || opts.parentLease)) throw Error('--priority requires a queued claim (no parent lease or idle-only)');
   if (opts.idleOnly && (opts.parentLease || +opts.claimTimeout !== 0)) throw Error('--idle-only requires no parent lease and no claim wait');
   if (+opts.timeout > 120) throw Error('mini2 timeout capped at two hours');
-  if (opts.idleOnly && (opts.parentLease || +opts.claimTimeout !== 0)) throw Error('--idle-only requires no parent lease and no claim wait');
   if (!Number.isFinite(+opts.claimTimeout) || +opts.claimTimeout<0 || +opts.claimTimeout>120) throw Error('invalid claim timeout');
   if (opts.repo) opts.repo = fs.realpathSync(opts.repo);
   if (opts.out) opts.out = path.resolve(opts.out);
@@ -240,7 +248,7 @@ export async function main(argv) {
     return reconcileRun(candidate.out,by,{candidate,manual:true,noArtifacts:flags.length===1});
   }
   const opts = args(argv);
-  if (opts.help) { console.log('mini2-run.mjs (--repo PATH --allowlist JSON [--ref worktree] | --snapshot JSON --snapshot-sha256 HEX) --project NAME --task NAME --by HOLDER --out DIR [--artifact FILE] [--build-setting NAME=VALUE]... [--watch-pid PID] [--idle-only | --priority] [--qualification FILE] -- COMMAND'); return 0; }
+  if (opts.help) { console.log('mini2-run.mjs (--repo PATH --allowlist JSON [--ref worktree] | --snapshot JSON --snapshot-sha256 HEX) --project NAME --task NAME --by HOLDER --out DIR [--artifact FILE] [--build-setting NAME=VALUE]... [--watch-pid PID] [--idle-only | [--priority] [--isolated-simulators]] [--qualification FILE] -- COMMAND'); return 0; }
   const maskScope = prepareRunOutput(opts.out, { prefix: 'mini2-run-output-' });
   opts.out = maskScope.directory;
   const temp = fs.mkdtempSync(path.join(opts.out, 'snapshot-'));
@@ -328,6 +336,7 @@ export async function main(argv) {
       lease = JSON.parse(await ctl(['wait-pool', 'mini2', '--by', opts.by, '--project', opts.project, '--task', opts.task,
         '--for', 'unsigned Darwin build', '--pid', String(process.pid), ...(opts.profile?['--profile', opts.profile]:[]), '--disk-gib', String(opts.diskGiB),
         '--timeout',String(opts.claimTimeout), '--cancel-file', claimCancel, ...(opts.idleOnly ? ['--idle-only'] : []), ...(opts.priority ? ['--priority'] : []),
+        ...(opts.isolatedSimulators ? ['--isolated-simulators'] : []),
         '--need', opts.need, ...(opts.simBoot!==undefined?['--sim-boot',opts.simBoot]:[]), ...['cores','memGib'].flatMap(name=>opts[name]===undefined?[]:[name==='cores'?'--cores':'--mem-gib',String(opts[name])]), ...(opts.qualification ? ['--qualification', opts.qualification] : [])])).lease;
     }
     await ctl(['bind', lease.slot, '--by', opts.by, '--generation', lease.generation, '--run-id', runId, '--out', opts.out]);
@@ -335,9 +344,10 @@ export async function main(argv) {
     const data = { runId, slot: lease.slot, dynamic: lease.dynamic, limits: lease.limits, cores: lease.weights[0],
       ...(lease.simBoot ? {simBoot:lease.simBoot,simBootStartsOnExecute:!!opts.simBoot && opts.simBoot!=='none'} : {}),
       ...(lease.maxBootedSimulators ? {maxBootedSimulators:lease.maxBootedSimulators} : {}),
-      ...(opts.idleOnly ? {idleOnly:true} : {}),
+      ...(lease.idleOnly ? {idleOnly:true} : {}),
+      ...(lease.isolatedSimulators ? {isolatedSimulators:true} : {}),
       ...(lease.loadBasis ? {loadBasis:lease.loadBasis} : {}),
-      ...(opts.snapshot ? { snapshot: evidence.snapshot } : { commit: snapshotCommit }), command: opts.command, diskGiB: +opts.diskGiB, timeoutSec: +opts.timeout*60,
+      ...(opts.snapshot ? { snapshot: evidence.snapshot } : { commit: snapshotCommit }), command: opts.command, diskGiB: lease.weights[2], timeoutSec: +opts.timeout*60,
       ...(opts.buildSettings ? { buildSettings: opts.buildSettings } : {}),
       ...(opts.simProject ? {simProject:opts.simProject} : {}),
       ...(opts.simManagedProject ? {simManagedProject:opts.project} : {}),

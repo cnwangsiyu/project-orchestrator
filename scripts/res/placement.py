@@ -102,9 +102,7 @@ def darwin(root, args, machine):
                                     cost=cost if dynamic else None, details=details)
             if reason == "open" and not dynamic and mini.lease_holds(root): reason = "held"
             if reason == "open" and queue_blocks(root/"mini2-waiters", cost,
-                    lambda old: mini.admission(root, mini.config(root), time.time(), old["cost"][2],
-                                               old["need"].split(",") if old["need"] else [],
-                                               cost=old["cost"]), mini.MAX_BYPASS if dynamic else 0):
+                    lambda old: mini.queued_admission(root, mini.config(root), time.time(), old), mini.MAX_BYPASS if dynamic else 0):
                 reason = "fifo"
         charged = details.get("chargedCores")
         spare = details["limits"][0] - charged - cost[0] if charged is not None else None

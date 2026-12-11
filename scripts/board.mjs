@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { isMain } from './lib/is-main.mjs';
+import { boardTaskId } from './lib/board-projects.mjs';
 import { parseOptions, oneLine } from './lib/task-storage.mjs';
 import { resolveProject, setTask, linkTask, removeTask, archiveTasks, refreshBoard, visibleBoard, readBoard, boardProjects } from './lib/task-board.mjs';
 import { BLOCKER_FORMS, invalidBoardBlocker } from './lib/board-blocker.mjs';
@@ -48,7 +49,7 @@ export async function main(argv = process.argv.slice(2)) {
   }
   const board = visibleBoard(await refreshBoard(project, { thread: opts.thread, account: opts.account, nonBlocking: opts.background }));
   if (cmd === 'refresh') return;
-  const tasks = opts.task ? board.tasks.filter(task => task.id === opts.task) : board.tasks;
+  const tasks = opts.task ? board.tasks.filter(task => task.id === boardTaskId(project, opts.task)) : board.tasks;
   if (opts.json) console.log(JSON.stringify({ ...board, tasks }, null, 2));
   else {
     console.log(`${project}: ${tasks.length} task(s)`);

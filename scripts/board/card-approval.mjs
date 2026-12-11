@@ -10,6 +10,8 @@ const bundlePattern = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,253}\.[A-Za-z0-9_-]+$/;
 const shaPattern = /^[a-f0-9]{64}$/;
 const textLine = value => typeof value === 'string' && value.length > 0 && !/[\r\n\0\t]/.test(value);
 const matches = pattern => value => typeof value === 'string' && pattern.test(value);
+const alertKinds = new Set(['microphone', 'camera', 'photos', 'photos-full-access', 'local-network', 'notifications',
+  'tracking', 'contacts', 'location', 'open-in', 'paste']);
 const list = value => Array.isArray(value) ? value : [value];
 export const parseUiSelector = value => {
   if (!textLine(value)) return false;
@@ -44,6 +46,16 @@ function scopeFields(row) {
     const value = row[present[0]];
     scope[field] = ['bundle', 'transport', 'textField', 'uninstall', 'submit', 'doraRenew', 'screenRecord', 'screenRecordMaxSeconds', 'screenRecordKeepOnForegroundLost'].includes(field) ? value : list(value);
   }
+  // Older cards used this field as an annotation. An unrecognized value
+  // must not grant alerts (or inherit a grant), but must not invalidate pins
+  // or other independently checked permissions on the same card.
+  if (Object.hasOwn(row, 'deviceTestAlerts')) {
+    const value = row.deviceTestAlerts;
+    const valid = typeof value === 'boolean' || Array.isArray(value) && value.length > 0
+      && value.every(kind => alertKinds.has(kind))
+      && (!value.includes('photos-full-access') || value.includes('photos'));
+    scope.alerts = valid ? value : false;
+  }
   return scope;
 }
 
@@ -71,8 +83,9 @@ export async function readCardApproval(data, { cardId, project, device, bundle, 
   if (!askScope || !answerScope) return { error: 'approval card contains invalid device test scope' };
   const base = mergeScope(askScope, answerScope);
   const trusted = [base], ignored = [];
+  const scopeSource = asked.title ?? asked.question ?? cardId;
   for (const row of card.scopes ?? []) {
-    if (!same(row.project, project) || !textLine(asked.title) || row.scopeSource !== asked.title) continue;
+    if (!same(row.project, project) || !textLine(scopeSource) || row.scopeSource !== scopeSource) continue;
     const change = scopeFields(row);
     if (!change) continue;
     (row.by === rulesOwner ? trusted : ignored).push(mergeScope(base, change));

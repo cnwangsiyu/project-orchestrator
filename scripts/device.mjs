@@ -73,7 +73,7 @@ const options = {
   text: ['bundle', 'name', 'approved-card', 'selector', 'value', 'submit', 'task-dir', 'out', ...wdaOptions],
   terminate: ['bundle', 'name', 'approved-card', 'unattended-proof', 'replace-approved-by', 'reclaim-for'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
-  screenshot: ['bundle', 'name', 'out', 'approved-card', 'no-input', ...wdaOptions],
+  screenshot: ['bundle', 'name', 'out', 'approved-card', 'no-input', 'wda', ...wdaOptions],
   screenrecord: ['bundle', 'name', 'out', 'approved-card', 'seconds'],
   ...observabilityOptions,
   'safe-state': ['snapshot', 'restore', 'preset', 'observe', 'receipt', 'wda-session', 'wda-bundle', 'wda-name', 'manual-readback', 'reason'],
@@ -113,7 +113,7 @@ function parse(verb, args, global = false, warn = console.error) {
       const flag = /^--[a-z][a-z0-9-]*$/.test(args[i]) ? ' ' + args[i] : '';
       fail('USAGE', `unknown option${flag} for ${verb}`);
     }
-    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'terminate-existing', 'audio', 'perfetto', 'clear', 'reuse-only', 'dvt-url-argument', 'no-input'].includes(name)) {
+    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'terminate-existing', 'audio', 'perfetto', 'clear', 'reuse-only', 'dvt-url-argument', 'no-input', 'wda'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -594,7 +594,7 @@ function audioEvidence(output, bundle, pids) {
   return matches.join('\n');
 }
 
-function controller(id, profile, context, lease, checkLease, native, sharedRead = false, fds = []) {
+function controller(id, profile, context, lease, checkLease, native, sharedRead = false, fds = [], withLogPreparation = action => action()) {
   let executedAt, firstDispatch;
   const ipaAppDigests = new WeakMap();
   const invoke = async (exe, args, config) => {
@@ -1041,6 +1041,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const approvedAndroidPreflight = !device.ios && action === 'preflight' && !!opts['approved-card'];
     if (launchOnly) {
       approval = await accountApproval(opts, action, false, undefined, ownLaunch);
+    } else if (pinnedDvt && iosTap) {
+      approval = await accountApproval(opts, action, false);
     } else if (unattended && (!protectedApp || accountHost && profile.inPlaceOnlyApps?.includes(bundle))) {
       // The proof changes package/stop admission only, never the launch guard.
     } else if (ownLaunch) {
@@ -1206,6 +1208,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
   }
 
+  const pinnedDvt = device.legacy && profile.wda?.launch === 'dvt';
   let closeRunner, runnerBackend, reusableSession;
   async function releaseIosWda() {
     const close = closeRunner;
@@ -1219,8 +1222,26 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   async function selectIosRunner(opts, targetBundle, registered) {
     if (!profile.wda) fail('WDA_UNAVAILABLE', 'no WDA backend for this device');
+    const pin = pinnedDvt && profile.wda.runner;
+    if (pinnedDvt) {
+      if (id !== 'iphone8' || profile.host !== 'main-mini' || profile.wda.settings !== false
+        || profile.wda.viewport?.join(',') !== '375,667' || !bundlePattern.test(pin?.bundle ?? '')
+        || !pin.bundle.endsWith('.xctrunner') || !textLine(pin.name) || !provenancePattern.test(pin.sha256 ?? '')) {
+        fail('IOS_WDA_RUNNER_UNCONFIGURED', 'configure the compatible runner bundle, name, digest and portrait viewport');
+      }
+      if (pin.bundle === targetBundle || opts['wda-bundle'] && opts['wda-bundle'] !== pin.bundle
+        || opts['wda-name'] && opts['wda-name'] !== pin.name) {
+        fail('IOS_WDA_RUNNER_MISMATCH', 'requested runner does not match the iPhone 8 profile');
+      }
+    }
     const rows = (registered ?? registeredRunners()).filter(row => row.bundle !== targetBundle && (!opts['wda-bundle'] || row.bundle === opts['wda-bundle'])
       && (!opts['wda-name'] || row.name === opts['wda-name']));
+    if (pinnedDvt) {
+      const row = rows.find(candidate => candidate.bundle === pin.bundle && candidate.name === pin.name);
+      if (!row) fail('IOS_WDA_RUNNER_NOT_REGISTERED', 'install and register the approved iOS 16 WDA runner in this lease');
+      if (row.project !== context.project) fail('WRONG_OWNER', 'iOS 16 WDA runner must belong to the current lease project');
+      rows.splice(0, rows.length, row);
+    }
     if (!rows.length) fail('OWNER_UNVERIFIED', 'expected a registered WDA runner distinct from the target');
     const source = fs.readFileSync(path.join(here, 'res/device-wda.py'), 'utf8');
     const toolLookup = fs.readFileSync(path.join(here, 'res/device-tools.sh'), 'utf8');
@@ -1234,18 +1255,23 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (!runner) fail('WDA_UNAVAILABLE', 'no registered WDA runner answered with its identity');
     }
     const wda = await device.installed(runner.bundle, { fresh: true });
+    if (!wda && pinnedDvt) fail('IOS_WDA_RUNNER_NOT_INSTALLED', 'the registered iOS 16 runner is not installed');
     if (!wda) fail('RUNNER_MISSING', `registered WDA runner ${runner.bundle} is not installed; report to the rules owner: the shared runner must be rebuilt and re-registered`,
       { bundle: runner.bundle, name: runner.name });
     if (wda.name !== runner.name || wda.version !== runner.version) fail('OWNER_UNVERIFIED', 'installed runner differs from its registration');
+    const identity = pinnedDvt && iosInstallIdentity(wda);
+    if (pinnedDvt && (!identity || cache.get(wda.bundle, identity)?.sha256 !== pin.sha256)) {
+      fail('IOS_WDA_RUNNER_UNVERIFIED', 'install the profile-pinned WDA runner with its verified digest in this lease');
+    }
     return { wda, source, runner, toolLookup };
   }
 
-  function wdaHelper({ wda, source, toolLookup }, session, details = {}) {
+  function wdaHelper({ wda, source, toolLookup }, session, details = {}, runnerMarker) {
     const alerts = fs.readFileSync(path.join(here, 'res/device-wda-alerts.py'), 'utf8');
     return async (mode, request, readBudgetMs) => {
       const extra = ['interaction', 'observe'].includes(mode) ? fs.readFileSync(path.join(here, 'res/device-interaction.py'), 'utf8') : '';
       const result = await invoke('python3', ['-B', '-c', extra + '\n' + alerts + '\n' + source,
-        lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, toolLookup, ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode],
+        lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, runnerMarker, pinnedDvt, toolLookup, ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode],
       { timeout: readBudgetMs ?? (mode === 'observe' ? 20_000 : mode === 'tap' && request.kind === 'text' ? 90_000 : 55_000), operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
       if (readBudgetMs !== undefined && result.timedOut) return { status: 'FOREGROUND_SETTLE_TIMEOUT' };
       const unverified = mode === 'observe' ? ({ tree: 'UI_DUMP_UNAVAILABLE', status: 'WDA_UNAVAILABLE' }[request.op] ?? 'UNVERIFIED_CAPTURE')
@@ -1264,6 +1290,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     };
   }
 
+  async function wdaPids(app) {
+    try { return await device.pids(app.bundle, app); }
+    catch (error) {
+      if (!pinnedDvt || error.kind !== 'COMMAND_FAILED') throw error;
+      fail('IOS_WDA_DVT_PREREQUISITE', 'DVT PID readback failed; check USB trust, Developer Mode and the pinned classic DDI');
+    }
+  }
+
   async function iosWda(opts, targetBundle, registered) {
     if (!profile.wda) fail('IOS_TAP_UNAVAILABLE', 'no WDA backend for this device');
     if (runnerBackend) return runnerBackend;
@@ -1279,14 +1313,17 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       return installed;
     };
-    let cold = !(await device.pids(wda.bundle, wda)).length;
-    let session = opts['wda-session'];
-    if (session && !namePattern.test(session)) fail('USAGE', 'invalid WDA session id');
+    const pids = await wdaPids(wda);
+    let cold = !pids.length;
+    let session = opts['wda-session'], runnerMarker;
+    if (session && !namePattern.test(session)) fail(pinnedDvt ? 'IOS_TAP_UNAVAILABLE' : 'USAGE', 'invalid WDA session id');
+    if (pinnedDvt && !cold && !session) fail('IOS_WDA_SESSION_REQUIRED', 'supply the verified session of the running pinned runner');
+    if (pinnedDvt && session && pids.length !== 1) fail('IOS_TAP_UNAVAILABLE', 'pinned runner has no unique live process');
     const alerts = fs.readFileSync(path.join(here, 'res/device-wda-alerts.py'), 'utf8');
     const nextCommand = `res device wda-status ${id} --wda-bundle ${wda.bundle} --by ${context.by} --project ${context.project} --task ${context.task}`;
     let recovery, bindingReadiness;
     const invokeWda = (mode, request, timeout = 55_000) => invoke('python3', ['-B', '-c', alerts + '\n' + source,
-      lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, toolLookup,
+      lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, pinnedDvt, runnerMarker, toolLookup,
         ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode], { timeout });
     for (let attempt = 0; attempt < 2; attempt++) {
       let failure;
@@ -1295,9 +1332,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         const managed = cold;
         let managedPid;
         let pipe, buffer = '';
-        const args = [lease.target, session || '', JSON.stringify({ runner: wda.bundle, cold, legacy: device.legacy, toolLookup }), ...profile.wda.viewport.map(String), 'session'];
+        const args = [lease.target, session || '', JSON.stringify({ runner: wda.bundle, cold, legacy: device.legacy, pinnedDvt, toolLookup }), ...profile.wda.viewport.map(String), 'session'];
+        const sessionSource = pinnedDvt ? fs.readFileSync(path.join(here, 'res/device-wda-dvt.py'), 'utf8') + '\n' + source : source;
         const job = invoke('sh', ['-c', 'exec python3 -B -c "$1" "$device_tool" "$2" "$3" "$4" "$5" "$6" "$7"',
-          'wda-session', source, ...args], { deviceTool: 'pymobiledevice3', timeout: 160_000,
+          'wda-session', sessionSource, ...args], { deviceTool: 'pymobiledevice3', timeout: 160_000,
           onInput: value => { pipe = value; }, onStdout: chunk => {
             buffer += chunk.toString();
             if (buffer.includes('\n')) ready.resolve(buffer.split('\n')[0]);
@@ -1305,10 +1343,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         job.then(() => ready.resolve(''), ready.reject);
         closeRunner = async () => {
           pipe?.end();
-          await job;
+          const completion = await job;
           if (!managed) return;
-          const remaining = await device.pids(wda.bundle, wda);
-          if (!remaining.length) return;
+          const remaining = await wdaPids(wda);
+          if (!remaining.length && (!pinnedDvt || !runnerMarker || completion.code === 0 && !completion.timedOut)) return;
+          if (pinnedDvt) fail('IOS_WDA_CLEANUP_UNVERIFIED', 'the pinned runner did not stop; do not repeat the action blindly');
           // Closing the host XCTest helper can leave its on-device process behind.
           // Reap only the PID observed after this invocation's successful cold bind.
           if (remaining.length === 1 && remaining[0] === managedPid) {
@@ -1325,14 +1364,24 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           fail('WDA_UNAVAILABLE', 'managed runner cleanup could not be verified', { reasonCode: 'RUNNER_CLEANUP_UNVERIFIED', nextCommand });
         };
         const response = await ready.promise;
-        if (!namePattern.test(response)) {
+        let sessionReadback = response;
+        if (pinnedDvt) {
+          let bound;
+          try { bound = JSON.parse(response); } catch {}
+          if (typeof bound?.marker === 'string' && bound.marker.startsWith(wda.bundle + '.run.')
+            && /^[a-f0-9]{32}$/.test(bound.marker.slice(wda.bundle.length + 5))) {
+            runnerMarker = bound.marker;
+            sessionReadback = bound.session;
+          } else sessionReadback = '';
+        }
+        if (typeof sessionReadback !== 'string' || !namePattern.test(sessionReadback)) {
           try { failure = JSON.parse(response); } catch {}
           pipe?.end();
           const result = await job;
           failure ??= { status: 'WDA_UNAVAILABLE', reasonCode: result.timedOut ? 'BIND_TIMEOUT' : 'INVALID_BIND_RESPONSE',
             stage: 'runner-bind', reason: 'registered XCTest runner did not bind a session' };
         } else {
-          session = response;
+          session = sessionReadback;
           if (managed) {
             const pids = await device.pids(wda.bundle, wda);
             if (pids.length === 1) [managedPid] = pids;
@@ -1355,12 +1404,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         || !cold && failure.status === 'WDA_START_FAILED' && failure.stage === 'runner-status')
         && !['RUNNER_IDENTITY_MISMATCH', 'HOST_TOOL_MISSING'].includes(failure.reasonCode)
         && !/listener.*(?:ownership|owned iproxy)/.test(failure.reason ?? '');
+      if (pinnedDvt && cold && failure.status !== 'IOS_TAP_UNAVAILABLE') {
+        fail('IOS_WDA_DVT_START_FAILED', 'could not verify the pinned iOS 16 runner and its session', { ...failure, nextCommand });
+      }
       const statusTimeout = failure.reasonCode === 'WDA_RUNNER_STATUS_TIMEOUT'
         || failure.stage === 'runner-status' && failure.lastReadback?.reasonCode === 'WDA_RUNNER_STATUS_TIMEOUT';
       // A status timeout is not proof the runner died. If its verified process
       // is still present, fail closed without replacing it on a busy page.
-      const runnerProcessCount = statusTimeout ? (await device.pids(wda.bundle, await verifyRegistration())).length : undefined;
-      if (attempt || !recoverable || runnerProcessCount) fail(failure.status ?? 'WDA_UNAVAILABLE', failure.reason ?? 'WDA binding refused',
+      const runnerProcessCount = !pinnedDvt && statusTimeout ? (await device.pids(wda.bundle, await verifyRegistration())).length : undefined;
+      if (pinnedDvt || attempt || !recoverable || runnerProcessCount) fail(failure.status ?? 'WDA_UNAVAILABLE', failure.reason ?? 'WDA binding refused',
         { ...failure, ...(runnerProcessCount !== undefined && { runnerProcessCount }), recovery, nextCommand });
       recovery = { restarted: true, attempts: 1,
         cause: (failure.stage === 'runner-status' ? failure.lastReadback?.reasonCode : undefined) ?? failure.reasonCode ?? failure.status,
@@ -1371,7 +1423,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       session = undefined;
     }
     if (!cold) reusableSession = { session, bundle: wda.bundle };
-    runnerBackend = wdaHelper(selected, session, { recovery, nextCommand });
+    runnerBackend = wdaHelper(selected, session, { recovery, nextCommand }, runnerMarker);
     runnerBackend.recovery = recovery;
     runnerBackend.bindingReadiness = bindingReadiness;
     runnerBackend.rebind = async (options, bundle) => {
@@ -1417,6 +1469,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (paths) paths.forEach(taskOutputAvailable);
     const base = { bundle: app.bundle, name: app.name, pid, button: opts.button, dismiss, verifyForeground: !!launchReadback,
       ...(launchReadback && { launchedAtMs: launchReadback.launchedAtMs }),
+      ...(pinnedDvt && { grant: app.dvtAlertGrant ?? false }),
       ...(opts['check-alerts-only'] && { checkOnly: true }) };
     const verifyOpenIn = async () => {
       try { return await device.hasUniqueIOSDisplayName(app.bundle, app.name); }
@@ -1520,11 +1573,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       fail('USAGE', 'iOS tap does not use Android row anchors or task-dir; --out requires automatic alerts');
     }
     const uiSelector = kind + ':' + value;
-    const app = await owned(opts, kind === 'type' ? 'text' : 'tap');
-    const pids = await device.pids(app.bundle, app);
+    if (device.legacy && !profile.wda) fail('IOS_WDA_RUNNER_UNCONFIGURED', 'no qualified iPhone 8 WDA profile');
+    if (pinnedDvt && (!['text', 'desc', 'id'].includes(kind) || !opts['approved-card'] || protectedIdentity(opts.bundle, opts.name, context.project))) {
+      fail('PROTECTED_APP', 'iPhone 8 tap requires an owned test app and a card-pinned exact selector');
+    }
+    let grant;
+    const app = await owned(pinnedDvt ? { ...opts, uiSelector } : opts, kind === 'type' ? 'text' : 'tap', undefined,
+      decision => { grant = decision?.scope.alerts; });
+    if (pinnedDvt) app.dvtAlertGrant = grant;
+    const pids = await wdaPids(app);
     if (pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
     const wda = await iosWda(opts, app.bundle);
-    const alerts = !opts['no-auto-alerts'] && iosAlerts(opts, app, pids[0], wda);
+    const alerts = (pinnedDvt ? opts['auto-alerts'] : !opts['no-auto-alerts']) && iosAlerts(opts, app, pids[0], wda);
     const cardId = opts['approved-card'];
     const detail = kind === 'type' ? ' text-input' : ` target=${JSON.stringify(masked(uiSelector))}`;
     logAccountAction('tap', app.bundle, cardId, detail + ' result=PENDING');
@@ -1671,7 +1731,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   async function iosScreenshot(opts, app, pid) {
     const explicit = opts['wda-session'] !== undefined;
-    const requireWda = explicit || opts['wda-bundle'] !== undefined || opts['wda-name'] !== undefined;
+    const requireWda = explicit || opts.wda || opts['wda-bundle'] !== undefined || opts['wda-name'] !== undefined;
     const runners = !explicit && profile.wda ? registeredRunners().filter(row => row.bundle !== app?.bundle) : [];
     let wdaFallback;
     if (requireWda || runners.length) {
@@ -2117,7 +2177,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   async function launchTestAttempt(opts, action, freshReadback = false) {
     const readOnly = opts['check-alerts-only'] || device.ios && opts.bundle === 'com.apple.Preferences' && !opts['no-auto-alerts'];
     if (readOnly && !device.ios) fail('USAGE', '--check-alerts-only applies only to iOS launch');
-    const app = await owned(opts, action);
+    const pinnedAlertLaunch = pinnedDvt && (readOnly || opts['auto-alerts']);
+    if (pinnedAlertLaunch && (!opts['approved-card'] || protectedIdentity(opts.bundle, opts.name, context.project))) {
+      fail('PROTECTED_APP', 'iPhone 8 alert launch requires a card-pinned owned test app');
+    }
+    let grant;
+    const app = await owned(opts, pinnedAlertLaunch ? 'alert' : action, undefined, decision => { grant = decision?.scope.alerts; });
+    if (pinnedAlertLaunch) app.dvtAlertGrant = grant;
     await trustPreflight(app, action, opts);
     if (!device.ios) return launch(opts, app);
     if (app.launchOnlyClaim) {
@@ -2126,7 +2192,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       if (!readOnly) return launch(opts, app);
     }
-    if (opts['no-auto-alerts']) return launch(opts, app);
+    if (opts['no-auto-alerts'] || pinnedDvt && !pinnedAlertLaunch) return launch(opts, app);
     let wda;
     let alertsUnavailable = 'no registered WDA runner';
     try {
@@ -2138,7 +2204,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         wda = backend;
       }
     } catch (error) {
-      if (readOnly || /^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+      if (readOnly || pinnedAlertLaunch || /^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
       alertsUnavailable = error.kind ?? UNKNOWN;
       runnerBackend = undefined;
     }
@@ -2237,6 +2303,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   async function safe(opts, useWda = true) {
+    if (pinnedDvt && wdaOptions.some(name => opts[name] !== undefined)) {
+      fail('WDA_UNAVAILABLE', 'pinned iOS 16 WDA is not calibrated for Settings; use manual or independently qualified readback');
+    }
     for (const file of [opts.snapshot, opts.receipt].filter(Boolean)) outputAvailable(file);
     if (opts.snapshot && (opts.restore || opts.preset)) fail('USAGE', '--snapshot is exclusive with --restore or --preset');
     if (opts.restore && opts.preset) fail('USAGE', 'select either --restore or --preset');
@@ -2854,7 +2923,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         } });
     },
     screenshot: async opts => {
-      if (opts['no-input'] && (!device.ios || !opts.bundle || wdaOptions.some(name => opts[name] !== undefined))) {
+      if (opts['no-input'] && (!device.ios || !opts.bundle || opts.wda || wdaOptions.some(name => opts[name] !== undefined))) {
         fail('USAGE', '--no-input screenshot requires a scoped iOS app and no WDA options');
       }
       const approvedAndroid = !device.ios && (!!opts['approved-card'] || profile.accountBundleNames?.includes(opts.bundle));
@@ -3212,7 +3281,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     },
     alert: async opts => {
       if ([opts.accept, opts.dismiss, opts.button].filter(Boolean).length !== 1) fail('USAGE', 'choose --accept, --dismiss or --button LABEL');
-      const app = await owned(opts, 'alert');
+      if (pinnedDvt && (!opts['approved-card'] || protectedIdentity(opts.bundle, opts.name, context.project))) {
+        fail('PROTECTED_APP', 'iPhone 8 alert handling requires a card-pinned owned test app');
+      }
+      let grant;
+      const app = await owned(opts, 'alert', undefined, decision => { grant = decision?.scope.alerts; });
+      if (pinnedDvt) app.dvtAlertGrant = grant;
       if (!device.ios) {
         const alerts = [];
         const seen = await drainAndroid(opts, app, alerts, undefined, true);
@@ -3228,7 +3302,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         });
       }
       const wda = await iosWda(opts, app.bundle, runners);
-      const pids = await device.pids(app.bundle, app);
+      const pids = await wdaPids(app);
       if (pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
       const alerts = iosAlerts(opts, app, pids[0], wda);
       await alerts.drain(true);
@@ -3919,10 +3993,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       // Both the lease deadline and the native output budget still bound the capture.
       const timeout = seconds(opts.seconds, 7200);
       if (Date.now() + timeout >= lease.deadline) fail('USAGE', 'log duration must fit within the current device lease');
-      const app = await owned(opts, 'logs');
-      const [pid] = await device.pids(opts.bundle, app);
-      if (!pid) fail('APP_NOT_RUNNING', 'launch the exact owned app before collecting logs');
-      checkLaunchOnlyClaim(app);
+      const { app, pid } = await withLogPreparation(async () => {
+        const app = await owned(opts, 'logs');
+        const [pid] = await device.pids(opts.bundle, app);
+        if (!pid) fail('APP_NOT_RUNNING', 'launch the exact owned app before collecting logs');
+        checkLaunchOnlyClaim(app);
+        return { app, pid };
+      });
       const capture = { timeout, operation: true,
         ...(opts.grep && { logGrep: opts.grep, logFormat: device.ios ? 'ios' : 'android' }) };
       let source, result, receiptSince;
@@ -4025,8 +4102,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     let failed, result, receiptFd;
     try {
       if (['screenshot', 'ui-dump'].includes(action)) {
-        const hasWdaFlag = wdaOptions.some(name => opts[name] !== undefined);
+        const hasWdaFlag = opts.wda || wdaOptions.some(name => opts[name] !== undefined);
         if (hasWdaFlag && !device.ios) fail('USAGE', 'WDA flags apply only to iOS');
+        if (opts.wda && opts['wda-session'] !== undefined) fail('USAGE', 'choose --wda or --wda-session for screenshot, not both');
         if ((opts['wda-session'] !== undefined || action === 'ui-dump' && hasWdaFlag)
           && !namePattern.test(opts['wda-session'] ?? '')) fail('USAGE', 'WDA capture requires a valid --wda-session');
       }
@@ -4062,7 +4140,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           try { await close(); }
           catch (error) {
             if (failed) failed.details = { ...failed.details, runnerCleanup: error.kind ?? UNKNOWN };
-            else if (['launch', 'verify-developer', 'tap', 'run-test'].includes(action)) result.runnerCleanupWarning = error.kind ?? UNKNOWN;
+            else if (error.kind === 'IOS_WDA_CLEANUP_UNVERIFIED') {
+              fail(error.kind, error.message, { ...(result?.tapped !== undefined && { tapped: result.tapped }),
+                ...(result?.alerts && { handled: result.alerts }) });
+            } else if (['launch', 'verify-developer', 'tap', 'run-test'].includes(action)) result.runnerCleanupWarning = error.kind ?? UNKNOWN;
             else throw error;
           }
         }
@@ -4293,9 +4374,20 @@ async function operate(verb, id, opts, profile, context, leased) {
     const start = await transport(profile, checkLease, [])('adb', ['start-server'], { timeout: 10_000 });
     if (verb !== 'netroute') requireResult(start, 'ADB server startup');
   }
+  const endpoint = 'endpoint-' + id;
   const iosLogs = profile.platform === 'ios' && verb === 'logs' && !plan;
   const run = async (mode, setAction, fds) => {
-    const actions = controller(id, profile, context, lease, checkLease, transport(profile, checkLease, fds), mode === 'shared', fds);
+    const native = transport(profile, checkLease, fds);
+    let preparation;
+    const withLogPreparation = iosLogs ? action => lock(endpoint, checkLease, async (_label, activeFds) => {
+      // Inventory and PID proof use CoreDevice or DVT. Serialize them with
+      // other active work, but pass only the endpoint and relay to syslog.
+      preparation = transport(profile, checkLease, activeFds);
+      try { return await action(); }
+      finally { preparation = undefined; }
+    }, { mode: 'mutation', label: 'logs-preflight' }) : undefined;
+    const actions = controller(id, profile, context, lease, checkLease,
+      (...args) => (preparation ?? native)(...args), mode === 'shared', fds, withLogPreparation);
     if (leased) return actions[verb](opts);
     if (!plan) {
       const result = await actions[verb](opts);
@@ -4323,16 +4415,19 @@ async function operate(verb, id, opts, profile, context, leased) {
     }
     emit({ completed });
   };
-  const execute = (mode, immediate = false) => lock('endpoint-' + id, checkLease, (setAction, endpointFds) => {
-    // Syslog relay and the already-running USB WDA server use separate services.
-    // Keep a single iOS relay client and exclude cold DVT, mutations and hand-back.
+  const execute = (mode, immediate = false) => lock(endpoint, checkLease, (setAction, endpointFds) => {
+    // Syslog has its own USB service and permits just one live relay client.
     return iosLogs ? lock('ios-syslog-' + id, checkLease, (_label, fds) => run(mode, setAction, [...endpointFds, ...fds]), { label: 'logs' })
       : run(mode, setAction, endpointFds);
   }, { mode, label: verb, immediate });
   let mode = 'exclusive';
   if (iosLogs) mode = 'passive';
-  else if (profile.platform === 'ios' && !plan && (verb === 'wda-status' && opts['reuse-only']
-    || ['screenshot', 'ui-dump', 'snapshot'].includes(verb) && opts['wda-session'] !== undefined)) mode = 'shared';
+  else if (profile.platform === 'ios' && !plan) {
+    if (verb === 'wda-status' && opts['reuse-only']
+      || ['screenshot', 'ui-dump', 'snapshot'].includes(verb) && opts['wda-session'] !== undefined && !opts.wda) mode = 'shared';
+    else if (['launch', 'screenshot', 'tap', 'ui-dump', 'snapshot', 'wda-status'].includes(verb)
+      || verb === 'terminate' && !opts['replace-approved-by'] && !opts['reclaim-for']) mode = 'mutation';
+  }
   else if (profile.platform === 'android' && !plan) {
     if (['logs', 'screenrecord', 'record', 'perf'].includes(verb)) mode = 'passive';
     else if (['screenshot', 'dumpsys'].includes(verb)) mode = 'shared';

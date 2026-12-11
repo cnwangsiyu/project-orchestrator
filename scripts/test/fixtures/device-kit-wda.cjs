@@ -30,6 +30,8 @@ module.exports = ({ port, bundle, s }) => {
     const state = JSON.parse(fs.readFileSync(fixtureState, 'utf8'));
     const scene = state.wdaSystemAlerts?.[0];
     const message = scene?.message ?? 'Fixture purpose';
+    const appPid = s.wdaForegroundPid ?? (s.wdaDvt ? state.legacyPID : s.iosPID);
+    const defaultApp = s.wdaDefault ?? (state.wdaConfigured ? 'auto' : bundle);
     const springboard = { bundleId: 'com.apple.springboard', pid: 150 };
     if (route === '/alert/text' && state.wdaNonJsonAlert) {
       return response.writeHead(500, { 'Content-Type': 'text/plain' }).end('fixture WDA error');
@@ -42,13 +44,19 @@ module.exports = ({ port, bundle, s }) => {
         await new Promise(resolve => setTimeout(resolve, state.wdaStatusDelayMs));
         if (response.destroyed) return;
       }
+      if (s.wdaDvt && !state.wdaBootMarker && !state.wdaRunnerPid) return response.destroy();
+      if (s.wdaDvt && state.wdaBootMarker) {
+        value = { ready: true, build: { productBundleIdentifier: s.wdaForeignEndpoint ? 'org.example.foreign' : state.wdaBootMarker },
+          os: { version: s.wdaOs ?? '16.7.10' } };
+        return response.end(JSON.stringify({ value, sessionId: s.wdaOccupied ? 'EXISTING' : state.wdaCreated ? sessionId : null }));
+      }
       if ((state.wdaXCTestUnavailable || state.wdaRequireUserspace || state.wdaStartDiagnostic) && !state.wdaRunnerPid) return response.writeHead(503).end('{}');
       value = { build: s.wdaStatusBuild === undefined ? { productBundleIdentifier: s.wdaBundle } : s.wdaStatusBuild };
       return response.end(JSON.stringify({ value, sessionId: state.wdaCreated || state.wdaStaleSession ? sessionId : null }));
     } else if (route === '/session' && request.method === 'POST') {
       if (state.wdaSessionRejected) return response.writeHead(500).end(JSON.stringify({ value: { error: 'session not created' } }));
       update({ wdaCreated: true, wdaStaleSession: false });
-      value = { sessionId };
+      value = { sessionId: s.wdaBadStartSession ? 'invalid/session' : sessionId };
     } else if (route === '/wda/tap/0') {
       response.statusCode = 404;
       value = { error: 'unknown command' };
@@ -58,28 +66,29 @@ module.exports = ({ port, bundle, s }) => {
     else if (route === '/element/field/attribute/type') value = s.wdaFieldType ?? 'XCUIElementTypeTextField';
     else if (route === '/element/field/attribute/name' || route === '/element/field/attribute/label') value = s.wdaFieldLabel ?? 'Fixture input';
     else if (route === '/wda/alert/buttons') { if (s.wdaNoButtonsEndpoint) response.statusCode = 404; else value = scene?.buttons ?? [];
-    } else if (route === '/window/size') value = { width: s.wdaWidth ?? 414, height: s.wdaHeight ?? 896 };
+    } else if (route === '/window/size') value = { width: s.wdaWidth ?? (s.wdaDvt ? 375 : 414), height: s.wdaHeight ?? (s.wdaDvt ? 667 : 896) };
     else if (route === '/appium/settings' && state.wdaStaleSession) {
       response.statusCode = 404; value = { error: 'invalid session id' };
     } else if (route === '/appium/settings') {
       if (request.method === 'POST') update({ wdaConfigured: true });
       value = {
-        defaultActiveApplication: s.wdaDefault ?? (state.wdaConfigured ? 'auto' : bundle),
+        defaultActiveApplication: defaultApp,
         autoClickAlertSelector: s.wdaAutoSelector ?? '',
         defaultAlertAction: s.wdaDefaultAlert ?? '',
       };
     } else if (route === '/wda/apps/list') {
       guard++;
       const foreground = state.wdaForeground ?? (guard >= (s.wdaSwitchAt ?? Infinity) ? 'com.apple.springboard' : bundle);
-      value = [{ bundleId: foreground, pid: s.wdaForegroundPid ?? s.iosPID }];
+      value = [{ bundleId: foreground, pid: appPid }];
       if (state.wdaSpringboardSamples > 0) {
         update({ wdaSpringboardSamples: state.wdaSpringboardSamples - 1 });
         value = [springboard];
       }
-      if (scene && !scene.appOwned) value = scene.activeApps ?? [springboard, ...value];
+      if (scene && !scene.appOwned) value = scene.activeApps ?? (s.wdaDvt && !scene.appAlsoForeground ? [springboard] : [springboard, ...value]);
       if (s.wdaAmbiguousForeground) value.push({ bundleId: 'com.example.overlay', pid: 999 });
       if (s.wdaBackgroundApps) value.unshift(...s.wdaBackgroundApps);
     } else if (route === '/wda/activeAppInfo' && s.wdaActiveAppInfo !== undefined) value = s.wdaActiveAppInfo;
+    else if (route === '/wda/activeAppInfo' && s.wdaDvt) value = s.wdaSelectedApp ?? { bundleId: bundle, pid: appPid };
     else if (route === '/wda/locked') value = s.wdaLocked ?? false;
     else if (route === '/alert/text') {
       if (scene) value = [scene.title, message].filter(Boolean).join('\n');
@@ -98,7 +107,7 @@ module.exports = ({ port, bundle, s }) => {
     else if (state.interactionXml && route === '/element/approved-control/attribute/type') value = 'XCUIElementTypeTextField';
     else if (route === '/source' && scene) {
       const sourceMessage = scene.sourceMessage ?? message;
-      value = '<AppiumAUT><XCUIElementTypeApplication name="' + (scene.appOwned ? 'Device Fixture' : 'SpringBoard') +
+      value = '<AppiumAUT><XCUIElementTypeApplication name="' + (scene.appOwned || (s.wdaDvt && scene.appAlsoForeground && defaultApp !== 'auto') ? 'Device Fixture' : 'SpringBoard') +
         '"><XCUIElementTypeAlert visible="true"><XCUIElementTypeStaticText visible="true" label="' +
         escape(scene.title) + '"/>' + (sourceMessage ? '<XCUIElementTypeStaticText visible="true" label="' +
         escape(sourceMessage) + '"/>' : '') + scene.buttons.map(label =>

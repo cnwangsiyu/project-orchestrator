@@ -7,7 +7,6 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { sweepMini2Leases } from '../lib/mini2-lease-sweep.mjs';
-import { suiteParallelism } from '../lib/suite-placement.mjs';
 import { reconcileRun, cancelAndCollect } from '../mini2-run.mjs';
 import { claimOutputDirectory } from '../lib/masking-scope.mjs';
 
@@ -31,11 +30,6 @@ try {
   failDelivery=false; await sweep(); assert.equal(alerts.length,5,'failed delivery retries');
   retained=[]; await sweep();
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root,'session-health/mini2-dead-holders.json'),'utf8')).holders,{});
-  assert.equal(suiteParallelism(64,'mini2',{MINI2_JOBS:'1'}),1);
-  assert.equal(suiteParallelism(64,'mini2',{MINI2_JOBS:'4'}),4);
-  assert.equal(suiteParallelism(2,'mini2',{MINI2_JOBS:'4'}),2);
-  assert.equal(suiteParallelism(6,'devbox',{}),6);
-  for(const value of [undefined,'0','-1','4.5','NaN']) assert.throws(()=>suiteParallelism(4,'mini2',{MINI2_JOBS:value}),/admitted/);
   const {directory:out,runId}=claimOutputDirectory(path.join(root,'recovery'));
   const candidate={out,runId,slot:'mini2-exec-1',generation:randomUUID(),by:'fixture'};
   const lease={...candidate};

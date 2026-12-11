@@ -71,6 +71,8 @@ export function readHubRuntime(home, account) {
       || typeof row.startedTick !== 'string' || !/^\d+$/.test(row.startedTick) || typeof row.hub !== 'string'
       || typeof row.entry !== 'string' || !path.isAbsolute(row.entry) || !(row.revision === null || oid(row.revision)))
       throw Error('invalid hub runtime metadata');
+    if (row.dispatchRevision !== undefined && (!oid(row.dispatchRevision) || typeof row.dispatchScript !== 'string'
+      || !path.isAbsolute(row.dispatchScript))) throw Error('invalid hub dispatch metadata');
     return row;
   } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
@@ -86,13 +88,14 @@ export function hubCodeStatus(home, account, { live = readHubLiveCode(home), now
   try { runtime = readHubRuntime(home, account); } catch { /* Unknown is visible, not assumed current. */ }
   const supervisorAlive = runtime && (!hub || runtime.hub === hub) && alive(runtime.pid);
   const loaded = supervisorAlive ? runtime.revision : null;
-  const mismatch = Boolean(loaded && live?.revision && loaded !== live.revision);
+  const dispatch = supervisorAlive ? runtime.dispatchRevision ?? loaded : null;
+  const mismatch = Boolean(dispatch && live?.revision && dispatch !== live.revision);
   const staleSince = mismatch && live.changedAt != null ? Math.max(runtime.startedAt, live.changedAt) : null;
-  return { loadedRevision: loaded, liveRevision: live?.revision ?? null, pid: supervisorAlive ? runtime.pid : null,
+  return { loadedRevision: loaded, dispatchRevision: dispatch, liveRevision: live?.revision ?? null, pid: supervisorAlive ? runtime.pid : null,
     childPid: supervisorAlive && runtime.childPid && alive(runtime.childPid) ? runtime.childPid : null,
     staleSince, stale: staleSince !== null && now - staleSince > HUB_STALE_MS };
 }
 
 export const hubCodeWarning = (account, code) => code?.stale
-  ? `Hub ${account} has run stale code for over 1 h: loaded=${code.loadedRevision} live=${code.liveRevision}; tell the global-rules owner.`
+  ? `Hub ${account} has run stale code for over 1 h: loaded=${code.loadedRevision} dispatch=${code.dispatchRevision} live=${code.liveRevision}; tell the global-rules owner.`
   : null;
