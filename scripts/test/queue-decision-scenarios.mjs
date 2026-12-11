@@ -711,6 +711,26 @@ try {
   assert.ok(another);assert.throws(()=>requestQueueChoice(f.row,oldNotice.noticeId,'best',null,now+18*min),e=>e.exitCode===12);
   fs.rmSync(queueDecisionFile(f.row));
   console.log('PASS failed notice aliases reapply only in their exact queue episode');
+  f=fixture(true);
+  const unresolvedNotice=notifyQueueOwner(f.row,f.queue,f.launch,{now,policy,context:f.context,emit:e=>e});
+  const unresolvedChoice=requestQueueChoice(f.row,unresolvedNotice.noticeId,'best',null,now);
+  claimQueueChoice(f.row,{policy,since:f.queue.since,now});
+  const {randomUUID}=await import('node:crypto');
+  const {writeQueueCutover,queueCutoverFile}=await import('../lib/queue-cutover.mjs');
+  const {linkQueueChoiceCutover}=await import('../lib/queue-decision.mjs');
+  const cutoverId=randomUUID();
+  writeQueueCutover({id:cutoverId,owner:f.row.owner,status:'starting',source:f.row,starting:{account:'ttadk',thread:'unacknowledged-successor'}});
+  linkQueueChoiceCutover(f.row,unresolvedChoice.choiceId,cutoverId);
+  const unresolvedResult=settleQueueChoice(f.row,'waiting',now,null,{exitCode:7,code:'QUEUE_CONTROL_TIMEOUT',reason:'queue control RPC thread/read timed out after 3 attempts'},
+    {choiceId:unresolvedChoice.choiceId});
+  assert.equal(JSON.parse(fs.readFileSync(queueDecisionFile(f.row))).status,'blocked');
+  assert.throws(()=>requestQueueChoice(f.row,unresolvedNotice.noticeId,'best',null,now),e=>e.exitCode===13);
+  assert.equal(queueNoticeDue(f.row,f.queue,now+20*min,policy),false,'an unconfirmed dispatch cannot produce another choice');
+  const unresolvedRecovery=spawnSync('/bin/sh',['-c',unresolvedResult.relaunchCommand],{encoding:'utf8',timeout:15000,
+    env:{...process.env,NODE_OPTIONS:`--import=${recoveryTransport}`,REROUTE_FIXTURE:JSON.stringify({source:'no-worker',rpc:recoveryRpc,readStatus:'interrupted'})}});
+  assert.notEqual(unresolvedRecovery.status,0);assert.match(unresolvedRecovery.stderr,/successor dispatch is unconfirmed/);
+  fs.rmSync(queueDecisionFile(f.row));fs.rmSync(queueCutoverFile(f.row.owner,cutoverId));
+  console.log('PASS unconfirmed successor dispatch blocks replay and manual relaunch');
   f=fixture(true);fs.rmSync(queueDecisionFile(f.row),{force:true});
   const rooted=notifyQueueOwner(f.row,f.queue,f.launch,{now,policy,context:f.context,emit:e=>e});
   const waitCommand=rooted.options.find(o=>o.id==='wait').command;
