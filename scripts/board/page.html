@@ -55,6 +55,11 @@ body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.7 var(--body)}
 .ask.urgent{border-color:var(--bad);box-shadow:inset 3px 0 var(--bad)}
 .ask b{display:block}.ask span{display:block;font-size:12.5px;color:var(--muted);font-weight:400}
 .recent{font-size:12.5px;color:var(--muted);margin-top:6px}.recent summary,.release summary{cursor:pointer}
+.follow-up{border-top:1px solid var(--line);padding:8px 0;overflow-wrap:anywhere}
+.follow-up h3{font-size:13px;margin:0;font-weight:500}.follow-up h3 b{font-weight:700}
+.follow-up ul{margin:5px 0 0;padding-left:1.25em}.follow-up li,.follow-up summary{font-size:12.5px;padding:3px 0}
+.follow-up summary{cursor:pointer;color:var(--accent)}.follow-up li.needs-user{background:var(--warn-soft);color:var(--ink)}
+.follow-up .needs-user strong{color:var(--warn)}
 .lane{margin-bottom:16px}
 .lane h2{margin:0 0 6px;font-size:14px;font-weight:600;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
 .lane h2 small{font-weight:400;color:var(--muted);font-size:12.5px}
@@ -389,20 +394,72 @@ function renderCards(cards, recent, missing, night) {
     ...recent.map((card) => el('div', 'q', `${projects[card.project] ?? '其他'}：${card.title}`, el('small', '', `${time(card.answeredAt, fullClock)} · ${card.answer || '已回答'}`)))));
   return rows;
 }
-function renderContinuation(rows) {
-  const visible = rows.filter(row => selected === 'all' || row.project === selected);
-  if (!visible.length) return [el('small', 'empty', '暂无项目任务板数据')];
-  const items = visible.flatMap(row => row.workerItems ?? []).sort((first, second) => first.at - second.at);
-  const list = items.length ? el('ul', '', ...items.map(item => el('li', '', item.label))) : null;
-  const summaries = visible.filter(row => row.project).map(row => {
-    const label = Object.hasOwn(projects, row.project) ? projects[row.project] : row.project;
-    if (row.unavailable) return el('p', 'notice', label, ' · 任务板数据不可用');
-    const counts = `待启动 ${row.readyNotStarted} · 结果待处理 ${row.resultsUnprocessed} · 待发卡 ${row.waitingUserUncarded} · 提醒 ${row.nudgedWithoutProgress} 次未推进`;
-    const actions = (row.actions ?? []).map(({ task, action }) => el('li', '', `${task} — ${action}`));
-    return el('div', '', el('p', '', label, ' · ', counts), ...(actions.length ? [el('ul', '', ...actions)] : []));
-  });
-  return list ? [el('b', '', '待处置的工作结果（最早在前）'), list,
-    el('small', '', '用 codex-worker mine --owner <session-id> 查询处置编号。'), ...summaries] : summaries;
+const followUpStatus = {
+  'ready-not-started': '就绪未开工', 'running-without-worker': '标着进行中但没有 worker 在跑',
+  'unclear-blocker': '卡住原因没写清', 'unclear-next': '下一步没写清', review: '等主对话复核',
+  'needs-card': '等主对话发确认卡', 'needs-user': '需要你决定', finished: '结果已出，等主对话处理',
+  failed: 'worker 失败，等主对话处理', 'incomplete-report': '结果不完整，等主对话处理',
+  truncated: '结果不完整，等主对话处理', question: '有问题，等主对话处理', 'result-pending': '等主对话处理',
+};
+const needsDecision = item => item.kind === 'needs-user';
+function followUpAge(at, now) {
+  if (!Number.isFinite(at) || at <= 0 || at > now) return '';
+  const minutes = Math.floor((now - at) / 60_000);
+  const days = Math.floor(minutes / 1440), hours = Math.floor(minutes / 60) % 24, rest = minutes % 60;
+  return days ? `${days} 天${hours ? ` ${hours} 小时` : ''}` : hours ? `${hours} 小时${rest ? ` ${rest} 分钟` : ''}`
+    : minutes ? `${minutes} 分钟` : '不到 1 分钟';
+}
+function renderContinuation(rows, now, expanded = new Set()) {
+  const visible = rows.filter(row => selected === 'all' || row.project === selected)
+    .sort((a, b) => Number(b.items?.some(needsDecision) ?? false) - Number(a.items?.some(needsDecision) ?? false));
+  const groups = [], healthy = [];
+  const oldest = (items, prefix) => {
+    const times = items.map(item => item.at).filter(Number.isFinite);
+    const elapsed = times.length ? followUpAge(Math.min(...times), now) : '';
+    return elapsed ? `（${prefix} ${elapsed}）` : '';
+  };
+  const itemNode = ({ task, title, kind, at }) => {
+    const status = followUpStatus[kind];
+    const chars = [...(title && title !== task ? title : '')];
+    const short = chars.length > 40 ? `${chars.slice(0, 39).join('')}…` : chars.join('');
+    return el('li', kind === 'needs-user' ? 'needs-user' : '', el('b', '', task || '任务编号未知'), short ? ` ${short}` : '',
+      ' · ', kind === 'needs-user' ? el('strong', '', status) : status,
+      ` · ${followUpAge(at, now) || '等待时间不明'}`);
+  };
+  for (const row of visible) {
+    const known = Object.hasOwn(projects, row.project);
+    const label = known ? projects[row.project] : row.project ? '其他主对话' : '未归属主对话';
+    const items = (row.items ?? []).filter(item => Object.hasOwn(followUpStatus, item.kind)).sort((a, b) =>
+      Number(needsDecision(b)) - Number(needsDecision(a)) || (a.at ?? Infinity) - (b.at ?? Infinity));
+    const decisions = items.filter(needsDecision).length;
+    const ready = items.filter(item => item.kind === 'ready-not-started');
+    const resultItems = items.filter(item => item.result && !needsDecision(item));
+    const results = row.items ? resultItems.length : row.resultsUnprocessed ?? row.workerItems?.length ?? 0;
+    const other = items.filter(item => !item.result && !['ready-not-started', 'needs-card'].includes(item.kind)).length;
+    const facts = [decisions > 0 && `${decisions} 件需要你决定`,
+      row.readyNotStarted > 0 && `${row.readyNotStarted} 件就绪未开工${oldest(ready, '最久')}`,
+      results > 0 && `${results} 个结果待处理${oldest(resultItems, results === 1 ? '等了' : '最久等了')}`,
+      row.waitingUserUncarded > 0 && `${row.waitingUserUncarded} 件等主对话发确认卡`,
+      other > 0 && `${other} 件等主对话跟进`,
+      row.nudgedWithoutProgress >= 3 && `已提醒 ${row.nudgedWithoutProgress} 次仍未处理`,
+      row.unavailable && '任务板暂不可用',
+      !row.items && (row.actions?.length || row.workerItems?.length) && '历史快照没有可显示的任务明细'].filter(Boolean);
+    if (!facts.length && !items.length) {
+      if (known) healthy.push(label);
+      continue;
+    }
+    const section = el('section', 'follow-up', el('h3', '', el('b', '', `${label}：`), facts.join(' · ')));
+    if (items.length) section.append(el('ul', '', ...items.slice(0, 5).map(itemNode)));
+    if (items.length > 5) {
+      const details = el('details', '', el('summary', '', `还有 ${items.length - 5} 项`), el('ul', '', ...items.slice(5).map(itemNode)));
+      details.dataset.project = row.project ?? '';
+      details.open = expanded.has(details.dataset.project);
+      section.append(details);
+    }
+    groups.push(section);
+  }
+  if (healthy.length) groups.push(el('small', 'empty', `${healthy.join('、')}：一切正常`));
+  return groups.length ? groups : [el('small', 'empty', '暂无项目任务板数据')];
 }
 
 function renderEvents(events) {
@@ -470,7 +527,9 @@ function render() {
   update($('cards'), [cards, recentCards, blocks.cards?.stale && !blocks.cards.updatedAt, nightMode], ([open, recent, missing, night]) => renderCards(open, recent, missing, night));
   update($('nightDeferredCards'), nightDeferredCards, rows => rows.map(row =>
     el('div', 'ask', el('b', '', row.title), el('span', '', `${projects[row.project] ?? row.project}${row.task ? ` · ${row.task}` : ''} · 夜间暂缓（${row.blocker}）`))));
-  update($('continuation'), [continuation, selected], ([rows]) => renderContinuation(rows));
+  const followUp = $('continuation');
+  update(followUp, [continuation, selected, Math.floor(viewNow() / 60_000)], ([rows]) =>
+    renderContinuation(rows, viewNow(), new Set([...followUp.querySelectorAll('details[open]')].map(node => node.dataset.project))));
   notices('continuationNotice', ['continuation']);
   update($('sessionHealth'), sessionHealth, renderSessionHealth);
   notices('sessionHealthNotice', ['sessionHealth']);
