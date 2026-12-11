@@ -85,6 +85,10 @@ try {
     const options = { rows: [row], profiles: { fixture: { kind: 'trae', home: tmp } },
       size: async () => ({ tokens: 120000, bytes: 100 }) };
     for (const running of [true, null]) assert.equal((await taskWorkerState(scope, { ...options, probe: async () => ({ running }) })).live.length, 1);
+    const mixed = await taskWorkerState(scope, { ...options,
+      rows: [row, { ...row, thread: 'active', runId: 'active-run', seq: 2 }],
+      probe: async r => ({ running: r.thread === 'active' }) });
+    assert.equal(mixed.live.length, 1); assert.equal(mixed.prior, null);
     assert.deepEqual(await taskWorkerState({ ...scope, replace: true }, { ...options,
       probe: async () => { throw Error('replacement must not probe before its own gates'); } }), { live: [], prior: null });
     assert.deepEqual(await taskWorkerState({}, { rows: [], loadProfiles: () => { throw Error('unnamed task must not read profiles'); } }), { live: [], prior: null });

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseTaskSpec, createTaskSpec, routePure, renderPlan, createSnapshot } from './lib/pipeline/index.mjs';
 import { WORKER_NOTES } from './lib/fixed-worker-notes.mjs';
-import { taskWorkerState, assertNoLiveTaskWorker } from './lib/worker-start-guard.mjs';
+import { taskWorkerState } from './lib/worker-start-guard.mjs';
 import { CURSOR_CATEGORIES, needsGitWrite, CURSOR_GIT_WRITE_UNAVAILABLE } from './lib/cursor-lane.mjs';
 import { companyDevice } from './lib/pipeline/common.mjs';
 import { reportCompanyLoginToolProblems } from './lib/company-login-monitor.mjs';
@@ -70,7 +70,6 @@ try {
     const owner = launcherIdentity(task.flags.owner).sessionId;
     const workerScope = { project: task.project, name: task.flags.name, replace: !!task.flags.replace };
     const workers = await taskWorkerState(workerScope);
-    assertNoLiveTaskWorker(workerScope, workers);
     const input = {...task,owner:owner??'UNKNOWN'};
     const checked = (task, now, snapshot) => checkExclusionEvidence(task,{now,snapshot});
     const acquire = evidence => {

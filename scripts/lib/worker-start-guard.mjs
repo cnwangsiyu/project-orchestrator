@@ -39,6 +39,7 @@ export async function taskWorkerState(scope, { rows = readEvents(), probe = runn
     if (status.running !== false) live.push(row);
     else idle.push(row);
   }
+  if (live.length) return { live, prior: null };
   // A prior thread is a suggestion only; turn itself still verifies idle state.
   let prior = null;
   if (idle.some(row => row.thread) && profiles === undefined) {
