@@ -101,6 +101,61 @@ try {
   fs.mkdirSync(path.dirname(marker));
   fs.writeFileSync(path.join(root, 'resources.tsv'), 'iphone11\tdevice\topen\tFAKE-LOCAL-001\tfixture\n');
   {
+    const urls = ['fixturescheme'];
+    const env = ['WEBVIEW_STDOUT_LOG=1', 'OS_ACTIVITY_DT_MODE=1'];
+    const url = 'fixturescheme://studio/create?sticker_id=123';
+    const f = fixture();
+    f.bdc.stage = async () => ({ ...f.stage(bundle), urlSchemes: urls, unattendedMarker: 'TTK_UNATTENDED_TEST' });
+    await assert.rejects(f.actions.launch({ bundle, env }), /no verified install/);
+    await f.actions.install(appOpts);
+    const launch = f.bdc.launch;
+    f.bdc.launch = async (id, timeout, values) => { assert.deepEqual(values, env); await launch(id, timeout); };
+    f.bdc.logs = async (app, seconds) => {
+      assert.equal(app.bundle, bundle); assert.equal(seconds, 300);
+      return 'fixture debug os_log entry\n';
+    };
+    const out = path.join(dir, 'launch-syslog.log');
+    const result = await f.actions.launch({ bundle, env, out, seconds: '300', 'terminate-existing': 'true' });
+    assert.equal(result.ownBuild.source, 'compiled-unattended-marker');
+    assert.deepEqual(result.coldStart, { terminateSent: false, processAbsent: true });
+    assert.equal(result.capture.level, 'provider-default');
+    assert.equal(result.capture.stdoutCaptured, false);
+    assert.equal(fs.readFileSync(out, 'utf8'), 'fixture debug os_log entry\n');
+    let coldDispatches = 0;
+    f.bdc.openUrl = async (id, target) => {
+      assert.equal(id, bundle); assert.equal(target, url); assert.equal(await f.bdc.processExists(bundle), false);
+      coldDispatches++; f.trace.push('open'); await launch();
+    };
+    const before = f.trace.filter(value => value === 'terminate').length;
+    for (const opts of [{ env }, { 'payload-url': 'https://example.test/' }, { seconds: '301', out: path.join(dir, 'unused.log') }]) {
+      await assert.rejects(f.actions.launch({ bundle, 'payload-url': url, ...opts }), /cannot pass launch environment|custom URL scheme|1\.\.300/);
+    }
+    assert.equal(f.trace.filter(value => value === 'terminate').length, before);
+    const cold = await f.actions.launch({ bundle, 'payload-url': url });
+    assert.deepEqual(cold.coldStart, { bundle, terminateSent: true, processAbsent: true, dispatchAcknowledged: true, finalForeground: true });
+    assert(f.trace.indexOf('terminate') < f.trace.indexOf('open'));
+    f.bdc.terminate = async () => {}; // An acknowledged stop without absence cannot launch a URL.
+    await assert.rejects(f.actions['open-url']({ bundle, url, 'terminate-existing': 'true' }), /not verified absent/);
+    assert.equal(coldDispatches, 1);
+    await f.clean();
+  }
+  {
+    const f = fixture();
+    const env = ['WEBVIEW_STDOUT_LOG=1'];
+    await f.actions.install(appOpts);
+    await assert.rejects(f.actions.launch({ bundle, env }), /unattended marker|test-pinned/);
+    writeCards({ ...asked, testArtifactSha256: 'b'.repeat(64) }, answered);
+    await assert.rejects(f.actions.launch({ bundle, env, 'approved-card': id }), /SHA-256 is not approved/);
+    assert(!f.trace.includes('launch'));
+    writeCards(asked, answered);
+    const result = await f.actions.launch({ bundle, env, 'approved-card': id });
+    assert.deepEqual(result.ownBuild, { source: 'installed-test-pin', sha256, card: id });
+    writeCards(asked, answered, { ...answered, approved: false });
+    await assert.rejects(f.actions.launch({ bundle, 'terminate-existing': 'true', 'approved-card': id }), /approval card must be answered/);
+    assert(!f.trace.includes('terminate'));
+    await f.clean();
+  }
+  {
     const f = fixture();
     const stage = f.bdc.stage;
     f.bdc.stage = async (...args) => ({ ...await stage(...args), urlSchemes: ['fixturescheme'] });
@@ -497,7 +552,7 @@ try {
 
   const f = fixture();
   for (const verb of ['launch', 'terminate', 'get-current-app', 'screenshot']) {
-    await assert.rejects(f.actions[verb]({ bundle, out: path.join(dir, 'out.png') }), /no verified install/);
+    await assert.rejects(f.actions[verb]({ bundle, ...(verb === 'screenshot' && { out: path.join(dir, 'out.png') }) }), /no verified install/);
   }
   const installed = await f.actions.install(appOpts);
   assert.equal(installed.install.reported.signer.team, 'AABBCCDDEE');
@@ -552,17 +607,20 @@ app = 'Payload/Fixture.app/'
 with zipfile.ZipFile(filename, 'w') as z:
  z.writestr(app + 'Info.plist', plistlib.dumps(dict(CFBundleIdentifier=bundle, CFBundleName='Fixture', CFBundleShortVersionString='1.0', CFBundleVersion='7', CFBundleExecutable='Fixture', CFBundleURLTypes=[dict(CFBundleURLSchemes=['FixtureScheme', 'invalid scheme'])]), fmt=plistlib.FMT_BINARY))
  z.writestr(app + 'Fixture', b'fixture executable')
- if variant: z.writestr(variant, b'other')`;
+ if variant == 'marker': z.writestr(app + 'Frameworks/Test.framework/Test', bytes.fromhex('cffaedfe') + b'\\0' * 32 + b'TTK_UNATTENDED_TEST')
+ elif variant == 'resource': z.writestr(app + 'marker.txt', b'TTK_UNATTENDED_TEST')
+ elif variant: z.writestr(variant, b'other')`;
   // The provider client is unused while staging. Use the same private ZIP reader as production.
   const client = privateBdc({});
   try {
-    for (const variant of ['', 'Payload/Foreign.app/Info.plist', 'Payload/Fixture.app/info.plist', 'Payload/Fixture.app/../Info.plist']) {
+    for (const variant of ['', 'marker', 'resource', 'Payload/Foreign.app/Info.plist', 'Payload/Fixture.app/info.plist', 'Payload/Fixture.app/../Info.plist']) {
       assert.equal(spawnSync('python3', ['-B', '-c', script, bundle, ipa, variant]).status, 0);
       const pin = createHash('sha256').update(fs.readFileSync(ipa)).digest('hex');
-      if (variant) await assert.rejects(client.stage(ipa, pin), /unambiguous single-app/);
+      if (variant.startsWith('Payload/')) await assert.rejects(client.stage(ipa, pin), /unambiguous single-app/);
       else {
         const { ipa: staged, ...metadata } = await client.stage(ipa, pin);
-        assert.deepEqual(metadata, { ...identity, executable: 'Fixture', urlSchemes: ['fixturescheme'] });
+        assert.deepEqual(metadata, { ...identity, executable: 'Fixture', urlSchemes: ['fixturescheme'],
+          ...(variant === 'marker' && { unattendedMarker: 'TTK_UNATTENDED_TEST' }) });
         assert(fs.readFileSync(staged).equals(fs.readFileSync(ipa)));
         await assert.rejects(client.stage(ipa, sha256), /card pin/);
       }
@@ -578,15 +636,15 @@ with zipfile.ZipFile(filename, 'w') as z:
   // lease lifecycle are owned by the executor, not the CLI client.
   const profile = { scope: 'card-scoped', kind: 'dora-ios', platform: 'ios', minOsMajor: 17, screenshot: 'bdc-screenshot', host: os.hostname(), maxLeaseSec: 1200, country: 'CN', bdc: { version: 'fake' } };
   const startedAt = Math.floor(Date.now() / 1000) * 1000;
-  let clock = startedAt, occupied = false, generation = 'fixture-generation', expiry;
+  let clock = startedAt, occupied = false, generation = 'fixture-generation', expiry, releaseUnverified = false, foreign = false;
   const durations = [], hits = [], row = { serial, model, version: osVersion, os: 2, device_type: 1, country: 'CN' };
   const call = async (verb, ...argv) => {
     hits.push(verb);
-    const session = { usage: occupied ? 2 : 1, occupier: occupied ? 'fixture-owner' : undefined,
+    const session = { usage: occupied ? 2 : 1, occupier: occupied ? (foreign ? 'other-owner' : 'fixture-owner') : undefined,
       session_id: occupied ? generation : undefined, to_release_at: expiry };
     if (verb === 'get') return { device_info: { device: row, device_state: { state: 2 }, device_usage_session: session } };
-    if (verb === 'list') return argv.includes('occupied') ? { devices: occupied ? [{ serial, sessionUsage: 2, sessionOccupier: 'fixture-owner' }] : [],
-      total: +occupied, page: 1, page_size: 24 } : { devices: [{ ...row, type: 1, sessionUsage: 1 }] };
+    if (verb === 'list') return argv.includes('occupied') ? { devices: occupied && !foreign ? [{ serial, sessionUsage: 2, sessionOccupier: 'fixture-owner' }] : [],
+      total: +(occupied && !foreign), page: 1, page_size: 24 } : { devices: [{ ...row, type: 1, sessionUsage: 1 }] };
     if (verb === 'occupy' || verb === 'renew') {
       const duration = Number(argv.at(-1));
       durations.push(duration);
@@ -594,7 +652,7 @@ with zipfile.ZipFile(filename, 'w') as z:
       return { session_id: generation };
     }
     if (verb === 'bdc') return { address: 'fixture.example.test:9999' };
-    if (verb === 'release') { occupied = false; return {}; }
+    if (verb === 'release') { assert(!foreign); if (!releaseUnverified) occupied = false; return {}; }
     throw Error('unexpected provider verb');
   };
   const config = { root, profile, call, checkClient: () => {}, lock: async (kind, check, callback) => {
@@ -635,6 +693,13 @@ with zipfile.ZipFile(filename, 'w') as z:
   const installArgs = ['--bundle', bundle, '--sha256', sha256, '--approved-card', id, '--artifact', ipa];
   assert.equal((await send('install', installArgs)).status, 'PASS');
   assert.equal(iosQuarantines(root).length, 1);
+  const launchArgs = ['--bundle', bundle, '--approved-card', id, '--env', 'WEBVIEW_STDOUT_LOG=1'];
+  await assert.rejects(send('launch', [...launchArgs, '--env', 'WEBVIEW_STDOUT_LOG=1']), /once each/);
+  await assert.rejects(send('open-url', [...launchArgs, '--url', 'fixturescheme://test']), /cannot pass launch environment/);
+  const socketLaunch = await send('launch', [...launchArgs, '--terminate-existing', '--env', 'OS_ACTIVITY_DT_MODE=1']);
+  assert.equal(socketLaunch.status, 'PASS');
+  assert.deepEqual(socketLaunch.environment, ['WEBVIEW_STDOUT_LOG=1', 'OS_ACTIVITY_DT_MODE=1']);
+  assert.deepEqual(socketLaunch.coldStart, { terminateSent: false, processAbsent: true });
   const release = await send('release');
   assert.equal(release.cleanup.release, 'generation absent');
   assert.equal((await run).status, 'PASS');
@@ -658,10 +723,9 @@ with zipfile.ZipFile(filename, 'w') as z:
   assert.equal(lost.cleanup.release, 'generation absent');
   assert.equal(hits.filter(verb => verb === 'release').length, 1);
   assert.equal(JSON.parse(fs.readFileSync(iosQuarantines(root)[0])).receipt, otherReceipt);
-  // Workers can retry from the durable install journal without a card. Another
-  // occupation must finish first; failed recovery must retain the same marker.
+  // App absence was not verified, so a different occupation is not enough.
   const retry = ['--prior', otherReceipt, '--task-dir', dir, ...args];
-  await assert.rejects(doraLeaseCli('dora-cleanup', retry, config), /another occupation/);
+  await assert.rejects(doraLeaseCli('dora-cleanup', retry, config), /does not verify app absence/);
   occupied = false;
   const failed = await doraLeaseCli('dora-cleanup', [...retry, '--receipt', path.join(dir, 'failed-cleanup.json')], {
     ...config, runLease: async () => ({ status: 'FAILED', cleanup: { release: 'generation absent' } }),
@@ -673,6 +737,48 @@ with zipfile.ZipFile(filename, 'w') as z:
   assert.equal(recovered.cleanup.release, 'generation absent');
   assert.equal(iosQuarantines(root).length, 0);
   assert(!await f.bdc.contains(bundle));
+
+  // T506 sequence: uninstall readback passed, release never read back, and
+  // only later does provider detail show someone else's occupation.
+  const staleReceipt = path.join(dir, 'stale-release.json'), staleReady = path.join(dir, 'stale-ready.json');
+  generation = 'unconfirmed-release-generation';
+  releaseUnverified = true;
+  const staleLease = doraLeaseCli('dora-lease', ['--minutes', '15', '--ready', staleReady, '--receipt', staleReceipt, ...args], config);
+  for (let i = 0; i < 100 && !fs.existsSync(staleReady); i++) await pause(25);
+  const staleSession = JSON.parse(fs.readFileSync(staleReady)).session;
+  const staleSend = (verb, opts = []) => doraLeaseCli(verb, ['--session', staleSession, ...args, ...opts], config);
+  assert.equal((await staleSend('install', installArgs)).status, 'PASS');
+  assert.equal((await staleSend('release')).status, 'UNVERIFIED');
+  const stale = await staleLease;
+  assert.equal(stale.cleanup.release, 'UNVERIFIED');
+  assert.equal(stale.installs[0].cleanup, 'uninstalled; absence verified');
+  assert.equal(iosQuarantines(root).length, 1);
+  generation = 'foreign-generation'; foreign = true;
+  const otherSerial = 'FAKE-IOS-002';
+  const selectable = await doraLeaseCli('dora-lease', [...args, '--minutes', '15'], {
+    ...config,
+    call: async (verb, ...opts) => {
+      const listing = await call(verb, ...opts);
+      return { devices: [...listing.devices, { ...listing.devices[0], serial: otherSerial }] };
+    },
+    runLease: async target => { assert.equal(target.serial, otherSerial); return { status: 'PASS', cleanup: {} }; },
+  });
+  assert.equal(selectable.status, 'PASS');
+  assert.equal(iosQuarantines(root).length, 1);
+  const newReceipt = path.join(dir, 'reconciled.json'), count = hits.length;
+  const recoveredStale = await doraLeaseCli('dora-cleanup', ['--prior', staleReceipt, '--receipt', newReceipt, ...args], {
+    ...config,
+    checkClient: () => assert.fail('read-only reconciliation needs no BDC client'),
+    runLease: () => assert.fail('never connect or occupy for read-only reconciliation'),
+  });
+  assert.deepEqual(hits.slice(count), ['get', 'list']);
+  assert.equal(recoveredStale.status, 'PASS');
+  assert.equal(recoveredStale.cleanup.release, 'generation absent');
+  assert.equal(recoveredStale.reconciliation.prior, staleReceipt);
+  assert.equal(recoveredStale.reconciliation.foreignOccupation.id, 'foreign-generation');
+  assert(Number.isFinite(Date.parse(recoveredStale.reconciliation.foreignOccupation.observedAt)));
+  assert.deepEqual(JSON.parse(fs.readFileSync(newReceipt)), recoveredStale);
+  assert.equal(iosQuarantines(root).length, 0);
 
   let durationSeen;
   const long = await doraLeaseCli('dora-lease', [...args, '--minutes', '240'], {

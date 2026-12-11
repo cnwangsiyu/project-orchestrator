@@ -10,6 +10,34 @@ import sys
 import zipfile
 
 
+UNATTENDED = b'TTK_UNATTENDED_TEST'
+MACH = {bytes.fromhex(x) for x in ('feedface', 'cefaedfe', 'feedfacf', 'cffaedfe', 'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca')}
+
+
+def has_unattended_marker(archive, prefix, binary):
+    # Match the kit's iOS compiled marker, not Info.plist, resources or signing material.
+    framework = re.compile(re.escape(prefix) + r'Frameworks/(?:(?P<name>[^/]+)\.framework/(?P=name)|[^/]+\.dylib)')
+    remaining = 2 * 1024**3
+    for item in [binary, *(entry for entry in archive.infolist() if framework.fullmatch(entry.filename))]:
+        if item.file_size < 28 or item.is_dir() or stat.S_ISLNK(item.external_attr >> 16):
+            continue
+        with archive.open(item) as stream:
+            if stream.read(4) not in MACH:
+                continue
+            if item.file_size > remaining:
+                return False
+            remaining -= item.file_size
+            overlap = b''
+            while True:
+                chunk = stream.read(1024**2)
+                if not chunk:
+                    break
+                if UNATTENDED in overlap + chunk:
+                    return True
+                overlap = chunk[-len(UNATTENDED) + 1:]
+    return False
+
+
 def stage(source, destination, pin):
     if not source.endswith('.ipa') or os.path.realpath(source) != source:
         raise ValueError('expected a canonical IPA path')
@@ -74,6 +102,8 @@ def stage(source, destination, pin):
             }
             if 0 < len(schemes) <= 128:
                 result['urlSchemes'] = sorted(schemes)
+        if has_unattended_marker(archive, info.filename[:-len('Info.plist')], binary):
+            result['unattendedMarker'] = UNATTENDED.decode('ascii')
         return result
 
 

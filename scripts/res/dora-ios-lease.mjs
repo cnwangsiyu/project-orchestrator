@@ -24,10 +24,14 @@ res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task 
   launch | terminate | get-current-app --bundle BUNDLE
   cert-info
   terminate --bundle BUNDLE --diagnostic true
+  launch --bundle BUNDLE [--terminate-existing] [--env WEBVIEW_STDOUT_LOG=1] [--env OS_ACTIVITY_DT_MODE=1] [--out /task/launch.log --seconds 1..300]
+  launch --bundle BUNDLE --payload-url APP_DECLARED_CUSTOM_URL [--out /task/launch.log --seconds 1..300]
   launch | alert --bundle BUNDLE --alert-proof /task/prompt.json
   alert --bundle BUNDLE --alert-proof /task/prompt.json --dismiss-apple-verification true
   tap --bundle BUNDLE --x-fraction 0.X --y-fraction 0.Y --alert-proof /task/prompt.json
-  open-url --bundle BUNDLE --url APP_DECLARED_CUSTOM_URL [--cold-start true|diagnostic] [--fallback-url SAME_ROUTE_WITHOUT_QUERY] [--alert-proof /task/prompt.json]
+  open-url --bundle BUNDLE --url APP_DECLARED_CUSTOM_URL [--terminate-existing | --cold-start true|diagnostic] [--fallback-url SAME_ROUTE_WITHOUT_QUERY] [--alert-proof /task/prompt.json] [--out /task/launch.log --seconds 1..300]
+  logs --bundle BUNDLE --out /task/app.log [--seconds 1..300]
+  Launch options require a compiled unattended marker or --approved-card CARD with the exact test pin; --out is app syslog, not stdout.
   screenshot --bundle BUNDLE --out /task/screen.png [--verify-viewport true]
   reboot | renew --minutes 1..240 | release`;
 const unknown = 'UNVERIFIED';
@@ -64,16 +68,36 @@ const validSession = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f
 // use the short system temp path; the random directory and socket are private.
 const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}`);
 
+const launchOptions = ['alert-proof', 'terminate-existing', 'out', 'seconds', 'env'];
+const launchEnv = new Set(['WEBVIEW_STDOUT_LOG=1', 'OS_ACTIVITY_DT_MODE=1']);
+const logDuration = (value = '10') => {
+  need(/^\d{1,3}$/.test(value) && Number(value) > 0 && Number(value) <= 300, 'logs require 1..300 seconds');
+  return Number(value);
+};
+function launchSettings(opts, url) {
+  const { env = [], out, seconds, 'terminate-existing': terminate } = opts;
+  need(Array.isArray(env) && new Set(env).size === env.length && env.every(value => launchEnv.has(value)),
+    'Dora iOS launch environment accepts WEBVIEW_STDOUT_LOG=1 and OS_ACTIVITY_DT_MODE=1 only, once each');
+  need(!url || !env.length, 'BDC open-scheme cannot pass launch environment; use an env-only launch or a cold URL launch');
+  need(terminate === undefined || terminate === 'true', 'invalid terminate-existing option');
+  need(seconds === undefined || out, '--seconds requires --out for launch capture');
+  return { env, seconds: out ? logDuration(seconds) : 0, terminate: terminate === 'true' };
+}
+
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !controllerVerbs.includes(verb) ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'auto-renew-max-minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'dora-verify-url' ? ['task-dir'] : verb === 'install' ? ['diagnostic-log', 'transport', 'url', 'url-file', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only', 'dismiss-apple-verification'] : verb === 'launch' ? ['alert-proof'] : verb === 'open-url' ? ['fallback-url', 'alert-proof', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'auto-renew-max-minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'dora-verify-url' ? ['task-dir'] : verb === 'install' ? ['diagnostic-log', 'transport', 'url', 'url-file', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only', 'dismiss-apple-verification'] : verb === 'launch' ? [...launchOptions, 'payload-url'] : verb === 'open-url' ? [...launchOptions, 'fallback-url', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : [])];
   const opts = Object.create(null);
-  for (let i = 0; i < args.length; i += 2) {
-    const name = args[i]?.slice(2), value = args[i + 1];
-    need(args[i]?.startsWith('--') && [...required, ...optional].includes(name) && !Object.hasOwn(opts, name)
-      && typeof value === 'string' && value.length > 0 && value.length <= 4096 && !/[\x00-\x1f\x7f]/.test(value), leaseUsage);
-    opts[name] = value;
+  for (let i = 0; i < args.length;) {
+    const flag = args[i++], name = typeof flag === 'string' && flag.startsWith('--') && flag.slice(2);
+    need([...required, ...optional].includes(name) && (name === 'env' || !Object.hasOwn(opts, name)), leaseUsage);
+    const next = args[i];
+    const value = name === 'terminate-existing' && (next === undefined || typeof next === 'string' && next.startsWith('--')) ? 'true' : args[i++];
+    need(typeof value === 'string' && value.length > 0 && value.length <= 4096 && !/[\x00-\x1f\x7f]/.test(value), leaseUsage);
+    if (name === 'env') (opts.env ??= []).push(value);
+    else opts[name] = value;
   }
+  if (['launch', 'open-url'].includes(verb)) launchSettings(opts, opts.url ?? opts['payload-url']);
   need(required.every(name => opts[name]) && leaseIdentity.every(name => idPattern.test(opts[name])) && opts.task !== '.' && opts.task !== '..', leaseUsage);
   if (opts.session) need(validSession(opts.session), leaseUsage);
   if (opts.minutes) duration(opts.minutes ?? '30');
@@ -137,12 +161,49 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
     await guardApp(app);
     return app;
   };
-  const own = async bundle => {
+  const own = async (bundle, diagnostic = false) => {
     const app = await ownedApp(bundle);
-    await observe(timeout => bdc.app(app, timeout));
+    const observed = await observe(timeout => bdc.app(app, timeout));
+    if (diagnostic) need(Object.entries(app.reported?.signer ?? {}).every(([field, value]) => observed.signer?.[field] === value),
+      'BDC installed signer evidence changed since the verified install');
     tapApp = bundle;
     return app;
   };
+  async function customLaunchProof(app, cardId) {
+    need(app.verified && app.baselineAbsent && validSha(app.inputSha256), 'custom launch requires this lease’s verified test install');
+    const sha256 = app.inputSha256;
+    if (!cardId && app.unattendedMarker === 'TTK_UNATTENDED_TEST') return { source: 'compiled-unattended-marker', sha256 };
+    need(idPattern.test(cardId ?? ''), 'custom launch requires the staged IPA unattended marker or an answered test-pinned --approved-card');
+    await readDoraGrant(path.join(root, 'board'), { cardId, project: context.project, device: 'dora-ios', bundle: app.bundle, ios: true },
+      { requireTestPin: true, installedSha256: sha256, transport: 'dora-resign' });
+    return { source: 'installed-test-pin', sha256, card: cardId };
+  }
+  async function stopExisting(app, cardId) {
+    const { bundle } = app;
+    return observe(async timeout => {
+      const running = await bdc.processExists(bundle, timeout);
+      need(typeof running === 'boolean', 'owned process state unverified before terminate-existing');
+      if (running) {
+        await guardApp(app); await customLaunchProof(app, cardId); await gate();
+        await bdc.terminate(bundle, budget(35_000));
+      }
+      return running;
+    });
+  }
+  async function requireProcessAbsent(bundle, timeout) {
+    need(await bdc.processExists(bundle, timeout) === false, 'owned process is not verified absent before cold launch');
+    await gate();
+  }
+  async function collectLogs(app, out, seconds) {
+    const { bundle } = app;
+    await observe(timeout => bdc.app(app, timeout));
+    need(await observe(timeout => bdc.processExists(bundle, timeout)), 'test app is not running');
+    const text = await observe(timeout => bdc.logs(app, seconds, timeout), false, seconds * 1000 + 10_000);
+    need(await observe(timeout => bdc.processExists(bundle, timeout)), 'test app stopped during logs');
+    writeNew(out, text);
+    return { bundle, out, source: 'BDC syslog filtered by the verified IPA executable name', seconds,
+      level: 'provider-default', stdoutCaptured: false, bytes: Buffer.byteLength(text) };
+  }
   const foreground = (bundle, record) => observe(timeout => bdc.foreground(bundle, timeout, record));
   const verifiedScreens = new Map();
   const terminatedApps = new Map();
@@ -343,27 +404,53 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
       tapApp = bundle;
       return { install: record };
     },
-    async launch({ bundle, 'alert-proof': proof }) {
-      timeFor(100_000);
-      const app = await own(bundle);
+    async launch(opts) {
+      const { bundle, 'alert-proof': proof, 'payload-url': url, 'approved-card': card, out } = opts;
+      const { env, seconds, terminate } = launchSettings(opts, url);
+      if (url) return actions['open-url']({ ...opts, url, 'terminate-existing': 'true' });
+      if (out) taskOutput(root, context, out, '.log', taskDir);
+      if (proof) alertPaths(proof);
+      const custom = terminate || env.length || seconds;
+      timeFor(100_000 + (terminate ? 75_000 : 0) + (seconds ? seconds * 1000 + 60_000 : 0));
+      const app = await own(bundle, custom);
+      const ownBuild = custom ? await customLaunchProof(app, card) : undefined;
       terminatedApps.delete(bundle);
       terminationAttempts.delete(bundle);
       verifiedScreens.delete(bundle);
-      if (proof) alertPaths(proof);
       freshInstalls.delete(bundle);
       tapApp = undefined;
-      await observe(async () => { await guardApp(app); await gate(); await bdc.launch(bundle, budget(35_000)); });
+      const coldStart = terminate ? { terminateSent: await stopExisting(app, card) } : undefined;
+      await observe(async timeout => {
+        await guardApp(app);
+        if (custom) await customLaunchProof(app, card);
+        await gate();
+        if (coldStart) {
+          await requireProcessAbsent(bundle, timeout);
+          coldStart.processAbsent = true;
+        }
+        await bdc.launch(bundle, budget(35_000), env);
+      });
+      const diagnostics = ownBuild ? { ownBuild, ...(env.length && { environment: env }), ...(coldStart && { coldStart }) } : {};
+      if (ownBuild) receipt.lastDiagnosticLaunch = { bundle, ...diagnostics };
+      if (out) diagnostics.capture = await collectLogs(app, out, seconds);
+      if (out) receipt.lastDiagnosticLaunch.capture = diagnostics.capture;
       if (proof) {
         const before = await observe(timeout => bdc.alert(bundle, timeout));
-        if (before.text) return { bundle, outcome: 'PROMPT_OBSERVED', prompt: await captureAlert(bundle, proof, before, 0) };
-        return { bundle, outcome: 'ACKNOWLEDGED', probe: before.probe ?? 'no-alert' };
+        if (before.text) return { bundle, ...diagnostics, outcome: 'PROMPT_OBSERVED', prompt: await captureAlert(bundle, proof, before, 0) };
+        return { bundle, ...diagnostics, outcome: 'ACKNOWLEDGED', probe: before.probe ?? 'no-alert' };
       }
       const alerts = await iosAlerts(bdc, bundle, app.name, observe);
-      return { bundle, outcome: 'ACKNOWLEDGED', alerts };
+      return { bundle, ...diagnostics, outcome: 'ACKNOWLEDGED', alerts };
     },
-    async 'open-url'({ bundle, url, 'fallback-url': fallback, 'alert-proof': proof, 'cold-start': coldStart }) {
-      timeFor((fallback ? 210_000 : 120_000) + (proof ? 180_000 : 0));
-      const app = await own(bundle);
+    async 'open-url'(opts) {
+      const { bundle, url, 'fallback-url': fallback, 'alert-proof': proof, 'cold-start': coldStart, 'approved-card': card, out } = opts;
+      const { seconds, terminate } = launchSettings(opts, url);
+      need(!terminate || !fallback && coldStart === undefined, '--terminate-existing cannot be combined with --cold-start or --fallback-url');
+      if (out) taskOutput(root, context, out, '.log', taskDir);
+      timeFor((fallback ? 210_000 : 120_000) + (proof ? 180_000 : 0) + (terminate ? 75_000 : 0)
+        + (seconds ? seconds * 1000 + 60_000 : 0));
+      const app = await own(bundle, terminate || seconds);
+      const ownBuild = terminate || seconds ? await customLaunchProof(app, card) : undefined;
       need(coldStart === undefined || ['true', 'diagnostic'].includes(coldStart) && !fallback && proof,
         'cold URL dispatch requires alert proof and cannot fall back');
       if (proof) alertPaths(proof);
@@ -381,12 +468,21 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
       let cold;
       tapApp = undefined;
       const diagnosticCold = coldStart === 'diagnostic';
+      const terminateSent = terminate ? await stopExisting(app, card) : undefined;
       const dispatch = target => observe(async timeout => {
-        if (!coldStart) need(await bdc.foreground(bundle, timeout), 'the owned app is not in the foreground before URL dispatch');
+        if (!coldStart && !terminate) need(await bdc.foreground(bundle, timeout), 'the owned app is not in the foreground before URL dispatch');
         await gate();
         await guardApp(app);
+        if (ownBuild) await customLaunchProof(app, card);
         await gate();
-        if (coldStart) {
+        if (terminate) {
+          freshInstalls.delete(bundle);
+          terminatedApps.delete(bundle);
+          terminationAttempts.delete(bundle);
+          await requireProcessAbsent(bundle, timeout);
+          cold = { bundle, terminateSent, processAbsent: true };
+          (receipt.coldUrlDispatches ??= []).push(cold);
+        } else if (coldStart) {
           const attempt = terminationAttempts.get(bundle);
           const stoppedAt = diagnosticCold ? attempt?.at : terminatedApps.get(bundle);
           const freshInstall = freshInstalls.delete(bundle) && !diagnosticCold;
@@ -456,8 +552,12 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
       }
       need(inForeground, 'the owned app was not verified in the foreground after URL dispatch');
       if (cold) cold.finalForeground = true;
+      if (ownBuild) receipt.lastDiagnosticLaunch = { bundle, ownBuild, ...(cold && { coldStart: cold }) };
+      const capture = out ? await collectLogs(app, out, seconds) : undefined;
+      if (capture) receipt.lastDiagnosticLaunch.capture = capture;
       return { bundle, scheme, outcome: 'ACKNOWLEDGED', foreground: true, evidence,
-        ...(alerts && { alerts }), ...(fallback && { fallbackUsed }), ...(cold && { coldStart: cold }) };
+        ...(alerts && { alerts }), ...(fallback && { fallbackUsed }), ...(cold && { coldStart: cold }),
+        ...(ownBuild && { ownBuild }), ...(capture && { capture }) };
     },
     async terminate({ bundle, diagnostic }) {
       timeFor(100_000);
@@ -526,16 +626,11 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
       }
       return { bundle, screenshot };
     },
-    async logs({ bundle, out, seconds = '10' }) {
+    async logs({ bundle, out, seconds }) {
       taskOutput(root, context, out, '.log', taskDir);
-      need(/^\d{1,3}$/.test(seconds) && Number(seconds) > 0 && Number(seconds) <= 300, 'logs require 1..300 seconds');
-      timeFor(Number(seconds) * 1000 + 60_000);
-      const app = await own(bundle);
-      need(await observe(timeout => bdc.processExists(bundle, timeout)), 'test app is not running');
-      const text = await observe(timeout => bdc.logs(app, Number(seconds), timeout), false, Number(seconds) * 1000 + 10_000);
-      need(await observe(timeout => bdc.processExists(bundle, timeout)), 'test app stopped during logs');
-      writeNew(out, text);
-      return { bundle, out, source: 'BDC syslog filtered by the verified IPA executable name', seconds: Number(seconds) };
+      const duration = logDuration(seconds);
+      timeFor(duration * 1000 + 60_000);
+      return collectLogs(await ownedApp(bundle), out, duration);
     },
     async alert({ bundle, button, 'alert-proof': proof, 'observe-only': observeOnly, 'dismiss-apple-verification': dismissApple }) {
       const app = await own(bundle);
@@ -762,7 +857,8 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
     const parent = fs.lstatSync(dir, { throwIfNoEntry: false }), entry = parent && fs.lstatSync(endpoint, { throwIfNoEntry: false });
     need(parent?.isDirectory() && parent.uid === process.getuid() && !(parent.mode & 0o077)
       && entry?.isSocket() && entry.uid === process.getuid() && !(entry.mode & 0o077), 'no live private Dora iOS session');
-    const send = Object.entries(opts).filter(([name]) => name !== 'session').flatMap(([name, value]) => ['--' + name, value]);
+    const send = Object.entries(opts).filter(([name]) => name !== 'session')
+      .flatMap(([name, value]) => [value].flat().flatMap(item => ['--' + name, item]));
     return await new Promise((resolve, reject) => {
       const socket = net.createConnection(endpoint);
       let output = '';
@@ -794,28 +890,32 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
   const autoRenew = totalSeconds === null ? null : { seconds, deadline: Date.now() + totalSeconds * 1000 };
   let releaseClient;
   return withLeaseOwner('Dora iOS lease owner exited or interrupted', async running => {
-    checkClient(profile);
-    const recovery = verb === 'dora-cleanup' ? openIosQuarantine(root, context, opts.prior) : null;
-    if (recovery) {
-      const relative = path.relative(dir, opts.prior);
-      need(path.isAbsolute(opts.prior) && path.normalize(opts.prior) === opts.prior
-        && relative && relative !== '..' && !relative.startsWith('../') && !path.isAbsolute(relative)
-        && fs.realpathSync(path.dirname(opts.prior)) === path.dirname(opts.prior),
-      'Dora cleanup receipt must belong to this task');
+    let recovery;
+    if (verb === 'dora-cleanup') {
+      taskMember(root, context, opts.prior, '.json', dir);
+      need(fs.realpathSync(path.dirname(opts.prior)) === path.dirname(opts.prior), 'Dora cleanup receipt must belong to this task');
+      recovery = openIosQuarantine(root, context, opts.prior);
       need(serialPattern.test(recovery.state.serial ?? '') && validModel(recovery.state.model) && versionPattern.test(recovery.state.osVersion ?? ''), 'Dora cleanup target is unverified');
-    }
+    } else checkClient(profile);
     const target = recovery ? recovery.state : await selectPhone(profile, opts, root, call);
     return await lock(doraDeviceLock('ios', target.serial), running, async () => {
+      let resume;
+      if (recovery?.state.providerGeneration) {
+        recovery.check();
+        const current = detail(await call('get', '--serial', target.serial), target.serial);
+        const occupied = await findOccupied(call, target.serial);
+        const { usage, session_id: generation, occupier } = current.session;
+        if (matchGeneration(current, occupied, recovery.state.providerGeneration)) resume = recovery.state.providerGeneration;
+        else if (usage === 2 && typeof generation === 'string' && /^[A-Za-z0-9._:-]{1,120}$/.test(generation)
+          && generation !== recovery.state.providerGeneration && typeof occupier === 'string' && occupier.length > 0
+          && (!occupied || matchGeneration(current, occupied, generation))) {
+          running();
+          return recovery.reconcileReleased({ id: generation, observedAt: new Date().toISOString() }, receiptFile, context);
+        } else need(usage === 1 && !occupied, 'cleanup phone is in use by another occupation');
+      }
       checkClient(profile);
       if (!recovery) requireNoIosQuarantine(root, target.serial);
       const stop = recovery ?? beginIosQuarantine(root, target, receiptFile, context);
-      let resume;
-      if (recovery?.state.providerGeneration) {
-        const current = detail(await call('get', '--serial', target.serial), target.serial);
-        const occupied = await findOccupied(call, target.serial);
-        if (matchGeneration(current, occupied, recovery.state.providerGeneration)) resume = recovery.state.providerGeneration;
-        else need(current.session.usage === 1 && !occupied, 'cleanup phone is in use by another occupation');
-      }
       const assertRunning = () => { running(); stop.check(); };
       const operate = async io => {
         if (recovery) {
