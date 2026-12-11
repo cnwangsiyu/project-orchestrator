@@ -57,7 +57,9 @@ case "$1" in
       printf '%s\\n' '{"held":0,"pending":0,"queued":0,"reason":"open","link":"UP"}'
     fi ;;
   place) printf '%s\\n' '{"candidates":[{"machine":"devbox:fixture","eligible":true,"reason":"open","spareCores":48}]}' ;;
-  pool-capacity) printf '{"fixture":{"claims":48,"gate":"%s"}}\\n' "\${FAKE_RES_GATE:-headroom}" ;;
+  pool-capacity)
+    if [ "$2" = devbox-cn ]; then claims=48; else claims=0; fi
+    printf '{"fixture":{"claims":%s,"gate":"%s"}}\\n' "$claims" "\${FAKE_RES_GATE:-headroom}" ;;
   wait-lane)
     if [ "\${FAKE_RES_BUSY:-0}" = 1 ]; then
       printf 'res local: local admission busy: load (idle_cores=1 requested_cores=1 margin_cores=1 holders=[])\\n' >&2; exit 2

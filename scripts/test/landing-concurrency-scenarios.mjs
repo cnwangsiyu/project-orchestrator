@@ -390,8 +390,10 @@ await followLandingChain(${JSON.stringify(partialChain)},${JSON.stringify(partia
     const run = retry => spawnSync(process.execPath, ['--input-type=module','-e',retryProgram,...(retry?['--','--retry']:[])], {encoding:'utf8',timeout:30_000});
     write(partial.dir, 'infra', String(infraExit));
     const failed = run(false);
-    assert.equal(failed.status, 75, failed.stdout + failed.stderr);
-    assert.equal(JSON.parse(fs.readFileSync(partialChain)).status, 'failed');
+    assert.equal(failed.status, 1, failed.stdout + failed.stderr);
+    const failedState = JSON.parse(fs.readFileSync(partialChain));
+    assert.equal(failedState.status, 'failed');
+    assert.equal(failedState.exitCode, 75);
     assert.equal(fs.readdirSync(path.join(partial.shared,'kit-landings/receipts')).length, 2, 'infra-only failure saves both passing Linux receipts');
     if (upstream) git(upstream.tree, 'push', 'origin', 'HEAD:main');
     fs.unlinkSync(path.join(partial.dir, 'infra'));
