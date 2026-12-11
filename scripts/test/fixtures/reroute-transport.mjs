@@ -80,8 +80,9 @@ const readFixtureTurn=thread=>{try{return JSON.parse(fs.readFileSync(fixtureTurn
 // Source, successor, and readback clients share this synthetic hub store.
 // Publish whole snapshots and serialize updates so a late source interrupt
 // cannot erase a successor's completed turn or expose a truncated JSON file.
-const saveFixtureTurn=(thread,turn)=>withLock(fixtureTurnFile,()=>{
+const saveFixtureTurn=(thread,turn,restart=false)=>withLock(fixtureTurnFile,()=>{
   let turns;try{turns=JSON.parse(fs.readFileSync(fixtureTurnFile));}catch{turns={};}
+  if(!restart&&['completed','failed','interrupted','cancelled'].includes(turns[thread]?.status))return;
   turns[thread]=turn;writeJson(fixtureTurnFile,turns);
 });
 
@@ -229,7 +230,7 @@ if(claim){claim.release();process.exitCode=0;}else{console.error('task dispatch 
         turn.status='completed';turn.items.push({type:'agentMessage',text:fixtureCompletion('DONE original completed during queue choice')});
       }
       if (config.sameTurnRequeue && this.midWorked && m.method === 'thread/read') delete turn.items;
-      if(m.method==='turn/start'){this.ownedThread=m.params.threadId??threadId;saveFixtureTurn(this.ownedThread,turn);}
+      if(m.method==='turn/start'){this.ownedThread=m.params.threadId??threadId;saveFixtureTurn(this.ownedThread,turn,true);}
       if(m.method==='turn/interrupt'){
         const stored=readFixtureTurn(m.params.threadId);
         // A readback client must not turn an already completed successor into
