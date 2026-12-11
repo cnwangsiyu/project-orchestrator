@@ -21,11 +21,16 @@ export function reviewArgs(args, directory) {
   // CLI ranking fixtures need a real brief; admission fixtures call the CLI
   // directly so omitted paths remain observable errors.
   if (directory) {
-    const at = args.indexOf('--task-dir'), taskDir = at < 0 ? directory : args[at + 1];
+    const at = args.indexOf('--task-dir'), taskDir = at < 0 ? path.join(directory, 'review-task') : args[at + 1];
+    const cwd = path.join(directory, 'review-worktree');
     fs.mkdirSync(taskDir, { recursive: true });
+    if (!args.includes('--cwd')) fs.mkdirSync(cwd, { recursive: true });
     const brief = path.join(taskDir, 'brief.md');
-    if (!fs.existsSync(brief)) fs.writeFileSync(brief, fixtureReviewBrief);
-    args = [...args, ...(!args.includes('--cwd') ? ['--cwd', directory] : []),
+    const value = (flag, fallback) => args.includes(flag) ? args[args.indexOf(flag) + 1] : fallback;
+    if (!fs.existsSync(brief)) fs.writeFileSync(brief, fixtureReviewBrief
+      .replace(fixtureScope, value('--review-scope', fixtureScope))
+      .replace(fixtureArtifact, value('--artifact-ref', fixtureArtifact)));
+    args = [...args, ...(!args.includes('--cwd') ? ['--cwd', cwd] : []),
       ...(at < 0 ? ['--task-dir', taskDir] : [])];
   }
   return [...args,
