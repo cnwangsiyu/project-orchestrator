@@ -30,6 +30,7 @@ module.exports = ({ port, bundle, s }) => {
     const state = JSON.parse(fs.readFileSync(fixtureState, 'utf8'));
     const scene = state.wdaSystemAlerts?.[0];
     const message = scene?.message ?? 'Fixture purpose';
+    const alertTag = scene?.sheet ? 'XCUIElementTypeSheet' : 'XCUIElementTypeAlert';
     const appPid = s.wdaForegroundPid ?? (s.wdaDvt ? state.legacyPID : s.iosPID);
     const defaultApp = s.wdaDefault ?? (state.wdaConfigured ? 'auto' : bundle);
     const springboard = { bundleId: 'com.apple.springboard', pid: 150 };
@@ -91,7 +92,7 @@ module.exports = ({ port, bundle, s }) => {
     else if (route === '/wda/activeAppInfo' && s.wdaDvt) value = s.wdaSelectedApp ?? { bundleId: bundle, pid: appPid };
     else if (route === '/wda/locked') value = s.wdaLocked ?? false;
     else if (route === '/alert/text') {
-      if (scene) value = [scene.title, message].filter(Boolean).join('\n');
+      if (scene && !scene.sourceOnly) value = [scene.title, message].filter(Boolean).join('\n');
       else if (s.wdaAlert && guard >= (s.wdaAlertAt ?? 1)) value = s.wdaAlert;
       else {
         response.statusCode = 404;
@@ -109,19 +110,20 @@ module.exports = ({ port, bundle, s }) => {
       const sourceMessage = scene.sourceMessage ?? message;
       const sourceApp = scene.sourceApp ?? (scene.appOwned || (s.wdaDvt && scene.appAlsoForeground && defaultApp !== 'auto') ? 'Device Fixture' : 'SpringBoard');
       value = '<AppiumAUT><XCUIElementTypeApplication name="' + escape(sourceApp) +
-        '"><XCUIElementTypeAlert visible="true"><XCUIElementTypeStaticText visible="true" label="' +
+        '"><' + alertTag + ' visible="true"><XCUIElementTypeStaticText visible="true" label="' +
         escape(scene.title) + '"/>' + (sourceMessage ? '<XCUIElementTypeStaticText visible="true" label="' +
         escape(sourceMessage) + '"/>' : '') + scene.buttons.map(label =>
         '<XCUIElementTypeButton visible="true" enabled="true" label="' + escape(label) + '"/>').join('') +
         (scene.precise !== undefined ? `<XCUIElementTypeSwitch visible="true" enabled="true" label="Precise Location" value="${scene.precise ? 1 : 0}"/>` : '') +
         (scene.secure ? '<XCUIElementTypeSecureTextField visible="true"/>' : '') +
-        '</XCUIElementTypeAlert></XCUIElementTypeApplication></AppiumAUT>';
-    } else if (route === '/screenshot' && scene) value = 'iVBORw0KGgo=';
+        '</' + alertTag + '></XCUIElementTypeApplication></AppiumAUT>';
+    } else if (route === '/source') value = '<AppiumAUT><XCUIElementTypeApplication name="Device Fixture"/></AppiumAUT>';
+    else if (route === '/screenshot' && scene) value = 'iVBORw0KGgo=';
     else if (route === '/screenshot' && (s.wdaObservation || state.interactionXml)) value = s.wdaBadImage ? 'not png' :
       Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001080200000000000000' + (s.wdaBlack ? '00' : 'ff'), 'hex').toString('base64');
     else if (route === '/screenshot') value = 'iVBORw0KGgo=';
     else if (route === '/elements' && request.method === 'POST' && body.using === 'xpath' && scene) {
-      require('node:assert/strict').ok(body.value.startsWith(`//XCUIElementTypeApplication[@name='${scene.sourceApp ?? 'SpringBoard'}']//XCUIElementTypeAlert`));
+      require('node:assert/strict').ok(body.value.startsWith(`//XCUIElementTypeApplication[@name='${scene.sourceApp ?? 'SpringBoard'}']//${alertTag}`));
       preciseSwitch = body.value.includes('//XCUIElementTypeSwitch');
       value = [element('system-alert-' + (state.wdaSystemAlertIndex ?? 0))];
     } else if (route.startsWith('/element/system-alert-') && scene) {

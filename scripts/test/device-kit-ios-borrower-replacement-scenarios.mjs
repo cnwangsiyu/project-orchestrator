@@ -108,6 +108,35 @@ withDeviceFixture(({ res, env, dir, by, project, task, lease, register, update, 
   update({ wdaSystemAlerts: [{ ...localNetwork, title: localNetwork.title.replace(installedLabel, 'Different App') }] });
   blocked('ALERT_PRESENT', ...launch, ...wda);
   assert.equal(clicks(), before + 2);
+  // T505 v4: Recorder.VC.presented precedes the mismatch. Model the
+  // suspected two permissions; the live run did not retain its WDA source.
+  const camera = { title: `“${installedLabel}” Would Like to Access the Camera`, message: 'Record video',
+    buttons: ['Don’t Allow', 'Allow'], sourceApp: installedLabel, sourceOnly: true, sheet: true };
+  const microphone = { ...camera, title: `“${installedLabel}” Would Like to Access the Microphone`, message: 'Record audio' };
+  update({ wdaSystemAlerts: [camera, microphone] });
+  const recorder = pass(...launch, ...wda);
+  assert.deepEqual(recorder.alerts.map(({ kind, button, permissionScope, title }) => [kind, button, permissionScope, title]),
+    [['camera', 'Allow', 'borrowed-test-build', camera.title], ['microphone', 'Allow', 'borrowed-test-build', microphone.title]]);
+
+  const alert = ['alert', 'iphone11', '--bundle', bundle, ...wda];
+  const cardFlags = ['--approved-card', card];
+  const afterNavigation = calls().length;
+  update({ wdaSystemAlerts: [microphone] });
+  blocked('PROTECTED_APP', ...alert, '--accept');
+  blocked('PROTECTED_APP', ...alert, ...cardFlags, '--dismiss');
+  blocked('PROTECTED_APP', ...alert, '--approved-card', 'C-other', '--accept');
+  update({ coreAppURL: freshURL });
+  blocked('IDENTITY_UNVERIFIED', ...alert, ...cardFlags, '--accept');
+  update({ coreAppURL: finalURL, wdaSystemAlerts: [{ ...microphone, reportedButtons: [] }] });
+  blocked('ALERT_PRESENT', ...alert, ...cardFlags, '--accept');
+  update({ wdaSystemAlerts: [{ ...microphone, appOwned: true }], wdaActiveAppInfo: { bundleId: bundle, pid: 200 } });
+  blocked('ALERT_PRESENT', ...alert, ...cardFlags, '--accept');
+  assert.equal(clicks(), before + 4);
+  update({ wdaActiveAppInfo: springboard, wdaSystemAlerts: [microphone] });
+  assert.equal(pass(...alert, ...cardFlags, '--accept').alerts[0].kind, 'microphone');
+  blocked('ALERT_NOT_FOUND', ...alert, ...cardFlags, '--accept');
+  assert.ok(!calls().slice(afterNavigation).some(({ args }) => args.includes('launch')), 'post-navigation alert handling does not relaunch');
+  assert.equal(clicks(), before + 5);
   update({ wdaSystemAlerts: [], wdaTap: false });
 
   // A failed post-install readback, then metadata-only settlement, reproduces

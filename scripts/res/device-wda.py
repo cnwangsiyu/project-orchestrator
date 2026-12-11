@@ -394,6 +394,23 @@ def alert_summary(lines, app):
                 alertText='[MASKED]' if private else '\n'.join(lines)[:1200])
 
 
+def source_alerts(root, sheets=False):
+    apps = list(root.iter('XCUIElementTypeApplication'))
+    tags = ('XCUIElementTypeAlert', 'XCUIElementTypeSheet') if sheets else ('XCUIElementTypeAlert',)
+    alerts = []
+    for app in apps:
+        for node in app.iter():
+            if node.tag not in tags or node.get('visible') != 'true':
+                continue
+            visible = [child for child in node.iter() if child.get('visible') == 'true']
+            buttons = [child for child in visible if child.tag == 'XCUIElementTypeButton']
+            button_children = {child for button in buttons for child in button.iter()}
+            lines = [line for child in visible if child.tag == 'XCUIElementTypeStaticText' and child not in button_children
+                     for line in (child.get('label') or child.get('value') or '').splitlines()]
+            alerts.append((app, node, visible, lines, [button.get('label') for button in buttons]))
+    return apps, alerts
+
+
 class TestTap(BoundWda):
     strict_session = True
 
@@ -428,6 +445,43 @@ class TestTap(BoundWda):
         elapsed = max(0, time.time_ns() // 1_000_000 - launched_at_ms) if type(launched_at_ms) is int else 'UNVERIFIED'
         return dict(foregroundReadback=readback, elapsedSinceLaunchMs=elapsed)
 
+    def read_source_alerts(self, *, sheets=False):
+        source = self.call('/source')
+        if not isinstance(source, str):
+            raise ReadbackError('invalid WDA source', 'WDA_INVALID_RESPONSE')
+        return source_alerts(ET.fromstring(source), sheets=sheets)
+
+    def mismatch_evidence(self, bundle, apps, locked, launched_at_ms=None):
+        result = self.foreground_evidence(bundle, apps, locked, dict(present='UNVERIFIED'), launched_at_ms)
+        readback = result['foregroundReadback']
+        try:
+            active = self.call('/wda/activeAppInfo')
+            observed = self.foreground_evidence(bundle, [active], locked, {}, None)['foregroundReadback']['frontmost']
+            if observed:
+                readback['activeAppInfo'] = dict(bundleId=observed['bundle'], pid=observed['pid'])
+                if observed in readback['activeApps'] and observed['pid']:
+                    readback.update(frontmost=observed, source='wda-active-app-info')
+        except wda_errors:
+            pass
+        try:
+            roots, alerts = self.read_source_alerts(sheets=True)
+            readback['sourceRoots'] = [(root.get('name') or '')[:120] for root in roots[:8]]
+            if len(alerts) == 1:
+                _, node, _, lines, labels = alerts[0]
+                summary = alert_summary(lines, '')
+                private = blocked_kind(' '.join([*lines, *(label or '' for label in labels)])) or any(child.tag in (
+                    'XCUIElementTypeTextField', 'XCUIElementTypeSecureTextField',
+                    'XCUIElementTypeTextView', 'XCUIElementTypeSearchField') for child in node.iter())
+                readback['alert'] = dict(present=True, source='wda-source', kind=summary['alertKind'],
+                                         title='[MASKED]' if private else summary['alertTitle'],
+                                         text='[MASKED]' if private else summary['alertText'],
+                                         buttons=['[MASKED]'] if private else [(label or '')[:100] for label in labels[:8]])
+            else:
+                readback['alert'] = dict(present=bool(alerts), source='wda-source', count=len(alerts))
+        except wda_errors + (ET.ParseError,):
+            pass
+        return result
+
     def guard(self, bundle, pid, name, managed_dvt=False):
         self.binding(bundle, managed_dvt)
         on_screen = self.call('/wda/apps/list')
@@ -441,14 +495,14 @@ class TestTap(BoundWda):
                 bundle, on_screen, locked, dict(present=True, kind=summary['alertKind'], buttons=labels), None))
         if (not isinstance(front, dict) or front.get('bundleId') != bundle
                 or type(front.get('pid')) is not int or front['pid'] != pid or locked is not False):
-            raise TapRefused('FOREGROUND_MISMATCH', **self.foreground_evidence(
-                bundle, on_screen, locked, dict(present=False), None))
+            raise TapRefused('FOREGROUND_MISMATCH', **self.mismatch_evidence(
+                bundle, on_screen, locked))
         if managed_dvt:
             selected = self.call('/wda/activeAppInfo')
             if (not isinstance(selected, dict) or selected.get('bundleId') != bundle
                     or type(selected.get('pid')) is not int or selected['pid'] != pid):
-                raise TapRefused('FOREGROUND_MISMATCH', **self.foreground_evidence(
-                    bundle, on_screen, locked, dict(present=False), None))
+                raise TapRefused('FOREGROUND_MISMATCH', **self.mismatch_evidence(
+                    bundle, on_screen, locked))
 
     def sample(self, kind, value, *, name_fallback=False):
         apps = self.call('/elements', {'using': 'class name', 'value': 'XCUIElementTypeApplication'})
@@ -637,7 +691,7 @@ class SystemAlert(TestTap):
                 if allow_overlay and len(candidates) == 2 and any(app['kind'] == 'springboard' and app['pid'] for app in candidates):
                     return evidence
         if not alert_clear:
-            # Diagnostic only: do not read the UI tree or resolve an alert button on a mismatch.
+            # Check whether a classic runner reports a system overlay at the alert endpoint.
             try:
                 text = self.call('/alert/text', no_alert_ok=True)
                 readback['alert'] = dict(present=text is not no_alert)
@@ -653,30 +707,37 @@ class SystemAlert(TestTap):
                         return evidence
             except wda_errors:
                 pass
-        raise TapRefused('FOREGROUND_MISMATCH', **evidence)
+        raise TapRefused('FOREGROUND_MISMATCH', **self.mismatch_evidence(bundle, apps, locked, req.get('launchedAtMs')))
 
     def sample_alert(self, req):
         active_application = self.binding('auto' if req.get('transferPermission') or req.get('borrowedPermission')
                                           else req['bundle'], bool(req.get('runnerMarker')))
         alert = self.call('/alert/text', no_alert_ok=True)
+        tree = None
         if alert is no_alert:
-            evidence = self.check_foreground(req, allow_overlay=False, active_application=active_application,
-                                             alert_clear=True) if req.get('verifyForeground') else {}
-            return dict(status='CLEAR', **evidence)
+            if req.get('mixedPermissionTree'):
+                tree = self.read_source_alerts(sheets=True)
+            if not tree or not tree[1]:
+                evidence = self.check_foreground(req, allow_overlay=False, active_application=active_application,
+                                                 alert_clear=True) if req.get('verifyForeground') else {}
+                return dict(status='CLEAR', **evidence)
         if req.get('checkOnly'):
             raise TapRefused('ALERT_PRESENT', alertKind='not-inspected')
         lines = alert.splitlines() if isinstance(alert, str) else []
         try:
-            return self.verified_alert(req, lines)
+            return self.verified_alert(req, lines, tree)
         except TapRefused:
             raise
         except wda_errors + (ET.ParseError,):
             raise TapRefused('ALERT_PRESENT', **alert_summary(lines, req['name'])) from None
 
-    def verified_alert(self, req, lines):
+    def verified_alert(self, req, lines, tree=None):
         bundle, pid, name = req['bundle'], req.get('pid'), req['name']
         transferred, borrowed = req.get('transferPermission'), req.get('borrowedPermission')
         scoped = transferred or borrowed
+        source_only = tree is not None
+        if source_only and len(tree[1]) == 1:
+            lines = tree[1][0][3]
         summary = alert_summary(lines, name)
         reported_buttons = labels = self.buttons()
         def refuse(kind='unverified-owner', **details):
@@ -716,28 +777,19 @@ class SystemAlert(TestTap):
                 source_refused('WDA automatic display selection does not identify SpringBoard')
         # Use the session's actual source, not an app-local dialog or a title
         # inferred from the global alert endpoint alone.
-        root = ET.fromstring(self.call('/source'))
-        root_apps = [node for node in root.iter('XCUIElementTypeApplication')]
-        springboard_tree = len(root_apps) == 1 and root_apps[0].get('name') in ('SpringBoard', springboard)
-        mixed = not springboard_tree
+        root_apps, alerts = tree if source_only else self.read_source_alerts(sheets=scoped)
+        mixed = len(root_apps) != 1 or root_apps[0].get('name') not in ('SpringBoard', springboard)
         if mixed and not (scoped and req.get('mixedPermissionTree')):
             source_refused('WDA source is not the SpringBoard application tree')
-        # On modern iOS WDA can select the corroborated SpringBoard PID but
-        # project that system alert into a foreground app or process's XML tree.
-        # An app-owned alert on its own never provides that independent proof.
-        alerts = [(app, node) for app in root_apps for node in app.iter('XCUIElementTypeAlert')
-                  if node.get('visible') == 'true']
+        # The WDA selector must independently identify the system PID even if
+        # the permission is projected into an app tree or absent at /alert/text.
         if len(alerts) != 1 or not alerts[0][0].get('name'):
             source_refused('WDA source does not identify one visible system alert')
-        source_app, alert = alerts[0]
-        visible = [node for node in alert.iter() if node.get('visible') == 'true']
-        labels = [node.get('label') for node in visible if node.tag == 'XCUIElementTypeButton']
-        if mixed and (not all(isinstance(label, str) for label in labels)
-                      or sorted(labels) != sorted(reported_buttons)):
+        source_app, alert, visible, text, labels = alerts[0]
+        if not all(isinstance(label, str) for label in labels):
+            source_refused('alert labels are unverified')
+        if (mixed or source_only and reported_buttons) and sorted(labels) != sorted(reported_buttons):
             source_refused('alert buttons in app tree disagree with WDA system alert readback')
-        button_children = {child for node in visible if node.tag == 'XCUIElementTypeButton' for child in node.iter()}
-        text = [line for node in visible if node.tag == 'XCUIElementTypeStaticText' and node not in button_children
-                for line in (node.get('label') or node.get('value') or '').splitlines()]
         # XML attributes may fold newlines between body paragraphs. On the
         # mixed surface still require the exact standalone title and body words.
         agree = text == lines or (mixed and text[:1] == lines[:1] and ' '.join(text[1:]) == ' '.join(lines[1:]))
@@ -747,7 +799,7 @@ class SystemAlert(TestTap):
         precise = [n for n in visible if n.tag == 'XCUIElementTypeSwitch' and n.get('value') == '0'
                    and n.get('label') in ('Precise Location', 'Precise', '精确位置')]
         if scoped:
-            kind, button = classify_scoped_permission(title, labels, name, body, req.get('button'), borrowed=borrowed, pair_only=mixed or transferred)
+            kind, button = classify_scoped_permission(title, labels, name, body, req.get('button'), borrowed=borrowed, pair_only=mixed or transferred or source_only)
         else:
             kind, button = classify_alert(title, labels, name, req['dismiss'], body, req.get('button'))
         if req.get('pinnedDvt') and not scoped:
@@ -760,6 +812,8 @@ class SystemAlert(TestTap):
                     or (kind in ('open-in', 'paste') and any(line.strip() for line in body))
                     or (kind == 'photos' and button in ('Allow Full Access', 'Allow Access to All Photos', '允许完全访问', '允许访问所有照片') and 'photos-full-access' not in granted)):
                 refuse(kind, reason='outside the pinned iOS 16 alert scope')
+        if source_only and kind not in ('camera', 'microphone'):
+            source_refused('WDA alert endpoint did not corroborate this permission type')
         control = 'XCUIElementTypeButton'
         if kind == 'location' and precise and not mixed and (button or not scoped) and not req.get('button') and not req['dismiss']:
             if len(precise) != 1:
@@ -772,7 +826,7 @@ class SystemAlert(TestTap):
             refuse(kind, reason='open-in destination not verified by installed-app inventory')
         app_name = literal(source_app.get('name'))
         expr = (f'//XCUIElementTypeApplication[@name={app_name}]'
-                f'//XCUIElementTypeAlert[@visible="true" and .//XCUIElementTypeStaticText[@label={literal(title)} and @visible="true"]]'
+                f'//{alert.tag}[@visible="true" and .//XCUIElementTypeStaticText[@label={literal(title)} and @visible="true"]]'
                 f'//{control}[@label={literal(button)} and @visible="true" and @enabled="true"]')
         matches = self.call('/elements', {'using': 'xpath', 'value': expr})
         if not isinstance(matches, list) or len(matches) != 1:
@@ -780,7 +834,7 @@ class SystemAlert(TestTap):
         handle = element_id(matches[0])
         if self.call('/element/' + handle + '/attribute/hittable') is not True:
             refuse(kind)
-        proof = hashlib.sha256(json.dumps([apps, source_app.get('name'), handle, kind, button, lines, labels], ensure_ascii=True).encode('ascii')).hexdigest()
+        proof = hashlib.sha256(json.dumps([apps, source_app.get('name'), alert.tag, source_only, handle, kind, button, lines, labels], ensure_ascii=True).encode('ascii')).hexdigest()
         return dict(proof=proof, handle=handle, kind=kind, button=button, buttons=labels, alertText=summary['alertText'], alertTitle=title[:256])
 
 
@@ -843,11 +897,12 @@ def observe_bound(target, session, request, width, height):
             def focus(expected):
                 apps = client.call('/wda/apps/list')
                 front = apps[0] if isinstance(apps, list) and len(apps) == 1 else None
+                locked = client.call('/wda/locked')
                 if (not isinstance(front, dict) or front.get('bundleId') != bundle
                         or type(front.get('pid')) is not int or front['pid'] <= 0
                         or (expected is not None and front['pid'] != expected)
-                        or client.call('/wda/locked') is not False):
-                    raise TapRefused('FOREGROUND_MISMATCH')
+                        or locked is not False):
+                    raise TapRefused('FOREGROUND_MISMATCH', **client.mismatch_evidence(bundle, apps, locked))
                 return front['pid']
 
             issue = 'UI_DUMP_UNAVAILABLE' if op == 'tree' else 'UNVERIFIED_CAPTURE'
@@ -856,7 +911,8 @@ def observe_bound(target, session, request, width, height):
             if op == 'tree':
                 result = owned_tree(ET.fromstring(client.call('/source')), bundle, ios=True)
                 if not result['ownedRoot']:
-                    raise TapRefused('FOREGROUND_MISMATCH')
+                    raise TapRefused('FOREGROUND_MISMATCH', **client.mismatch_evidence(
+                        bundle, client.call('/wda/apps/list'), client.call('/wda/locked')))
                 windows = [n for n in result['hierarchy'] if n['type'] == 'XCUIElementTypeWindow' and n['visible']]
                 result['window'] = (windows[0]['id'] or 'window@' + windows[0]['path']) if len(windows) == 1 else None
             else:

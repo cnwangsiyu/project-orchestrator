@@ -802,7 +802,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (JSON.stringify(registryRow(app.bundle)) !== JSON.stringify(app.borrowedSlot)) {
       fail('TRANSFER_REQUIRED', 'borrowed test app registration changed before alert input');
     }
-    const installed = await device.installed(app.bundle);
+    const installed = await device.installed(app.bundle, { fresh: true });
     if (!installed || !matchesInstallProof(app.borrowedAlertProof, installedProofIdentity(installed, await device.signingIdentity(installed)))) {
       fail('IDENTITY_UNVERIFIED', 'installed borrowed test build changed before alert input');
     }
@@ -1001,9 +1001,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       && action !== 'install') {
       fail('INSTALL_UNVERIFIED', 'borrowed build install is incomplete; reprove before app actions');
     }
+    const borrowedAlert = action === 'alert' && id === 'iphone11' && !alertClaim
+      && launchOnlyRow?.replacement?.phase === 'active' && !launchOnlyRow.reclaim
+      && launchOnlyRow.project === context.project && launchOnlyRow.task === context.task;
+    if (borrowedAlert && (!opts['approved-card'] || !opts.accept)) {
+      fail('PROTECTED_APP', 'borrowed test build permissions require --approved-card CARD and --accept');
+    }
     if (launchOnly) {
-      if (!['launch', 'open-url', 'logs', 'screenshot', 'terminate'].includes(action) || replacement) {
-        fail('TRANSFER_REQUIRED', 'launch-only loan permits launch, approved navigation, observation and stop only');
+      if ((!borrowedAlert && !['launch', 'open-url', 'logs', 'screenshot', 'terminate'].includes(action)) || replacement) {
+        fail('TRANSFER_REQUIRED', 'launch-only loan permits launch, scoped system permissions, approved navigation, observation and stop only');
       }
       if (opts['approved-card'] !== launchOnly.approvedCard || opts['unattended-proof']) {
         fail('PROTECTED_APP', 'use the card recorded on the launch-only loan');
@@ -1035,7 +1041,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return !profile.ownBuildLaunch?.environment?.[variable]?.includes(value.join('='));
     })) fail('PROTECTED_APP', 'own test build launch environment is not allowlisted');
     const iosTap = device.ios && ['tap', 'alert'].includes(action);
-    if ((iosTap || device.ios && action === 'text') && (protectedApp && !leaseUi || /^com\.apple\./i.test(bundle) || /^(?:com\.apple\.)?springboard$/i.test(name))) {
+    if ((iosTap || device.ios && action === 'text') && (protectedApp && !leaseUi && !borrowedAlert || /^com\.apple\./i.test(bundle) || /^(?:com\.apple\.)?springboard$/i.test(name))) {
       fail('PROTECTED_APP', 'iOS tap permits only a project-owned test app and runner');
     }
     const packageOperation = ['install', 'prepare-replacement'].includes(action);
@@ -1058,7 +1064,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       } };
     }
     const approvedAndroidPreflight = !device.ios && action === 'preflight' && !!opts['approved-card'];
-    if (launchOnly) {
+    if (launchOnly || borrowedAlert) {
       approval = await accountApproval(opts, action, false, undefined, ownLaunch);
     } else if (pinnedDvt && iosTap && !alertClaim) {
       approval = await accountApproval(opts, action, false);
@@ -1132,7 +1138,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if ((ownUi || leaseUi) && (line !== 'OWNED-BY-YOU' || row?.reclaim || row?.replacement?.phase === 'pending')) {
       fail('OWNER_UNVERIFIED', 'UI input requires an owned test app registration, not a pending or card-scoped transfer');
     }
-    const app = await device.installed(bundle, { fresh: !!alertClaim || !!launchOnly || packageOperation || !!stopTest || action === 'screenrecord', allowMissingVersion,
+    const app = await device.installed(bundle, { fresh: !!alertClaim || !!launchOnly || borrowedAlert || packageOperation || !!stopTest || action === 'screenrecord', allowMissingVersion,
       includeSystemApp: settingsLifecycle, knownApks: registeredApks(bundle, replacement?.row ?? row), requireSigners: packageOperation });
     const removedBorrower = replacement?.reclaim?.removedBorrower && !app;
     const retryReclaim = replacement?.reclaimFor && reclaimArtifactObserved(app, bundle, replacement.reclaim);
@@ -1205,7 +1211,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('IDENTITY_UNVERIFIED', 'installed app no longer matches the launch-only loan');
       }
       await approval.check({ installedSha256: proof.sha256, installedAppSha256: proof.appSha256, requireTestPin: true });
-    } else if (approval?.requiresInstalledSha && !packageOperation) {
+    } else if (approval?.requiresInstalledSha && !packageOperation && !borrowedAlert) {
       const identity = device.ios && iosInstallIdentity(app);
       const installed = ownLaunchProof ?? (identity && (cache.get(bundle, identity)
         ?? (['terminate', 'screenshot'].includes(action) ? await persistedIOSProof(opts, app, row) : undefined)));
@@ -1220,7 +1226,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       logAccountAction(action, bundle, cardId);
     }
     let verifiedApp = ownLaunchProof ? { ...app, ownLaunchProof, ownLaunchClaim: row } : app;
-    if (action === 'launch' && id === 'iphone11' && launchOnlyRow?.replacement?.phase === 'active' && !launchOnlyRow.reclaim) {
+    if ((action === 'launch' || borrowedAlert) && id === 'iphone11' && launchOnlyRow?.replacement?.phase === 'active' && !launchOnlyRow.reclaim) {
       const proof = launchOnly?.installedProof ?? launchOnlyRow.installProof;
       verifiedApp = { ...verifiedApp, borrowedSlot: launchOnlyRow };
       if (!opts['no-auto-alerts'] && !opts['check-alerts-only'] && cardId && proof?.cardId === cardId
@@ -1230,6 +1236,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           await approval.check({ installedSha256: proof.sha256, installedAppSha256: proof.appSha256, requireTestPin: true });
         }
         verifiedApp.borrowedAlertProof = proof;
+      } else if (borrowedAlert) {
+        fail('IDENTITY_UNVERIFIED', 'alert requires this task’s live installed test build proof and matching card');
       }
     }
     if (launchOnly) return { ...verifiedApp, launchOnlyClaim: launchOnlyRow };
@@ -1487,7 +1495,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   async function observeWda(backend, op, bundle, pid) {
     const view = await backend('observe', { op, bundle, pid });
-    if (view.status !== 'PASS') fail(view.status, `iOS WDA ${op}: ${view.status}`);
+    if (view.status !== 'PASS') fail(view.status, `iOS WDA ${op}: ${view.status}`, iosForegroundEvidence(view));
     return view;
   }
 
@@ -1500,8 +1508,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   function iosForegroundEvidence(view) {
     const readback = view.foregroundReadback;
     if (!readback) return {};
-    const { alert, ...foreground } = readback;
-    return { foregroundReadback: { ...foreground, alert: { ...alert, ...(alert.buttons && { buttons: alert.buttons.map(masked) }) } },
+    const { alert, sourceRoots, ...foreground } = readback;
+    const cleanAlert = ({ title, text, buttons, ...fields }) => ({ ...fields,
+      ...(title !== undefined && { title: masked(title) }), ...(text !== undefined && { text: masked(text) }),
+      ...(buttons && { buttons: buttons.map(masked) }) });
+    return { foregroundReadback: { ...foreground, ...(sourceRoots && { sourceRoots: sourceRoots.map(masked) }),
+      ...(alert && { alert: cleanAlert(alert) }) },
       elapsedSinceLaunchMs: view.elapsedSinceLaunchMs };
   }
 
@@ -3412,12 +3424,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           nextCommand: `res device-app list --device ${id}`,
         });
       }
-      const wda = await iosWda(opts, app.bundle, runners, transfer);
-      const pids = transfer ? [] : await wdaPids(app);
-      if (!transfer && pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
+      const scoped = transfer || !!app.borrowedAlertProof;
+      const wda = await iosWda(opts, app.bundle, runners, scoped);
+      const pids = scoped ? [] : await wdaPids(app);
+      if (!scoped && pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
       const alerts = iosAlerts(opts, app, pids[0], wda);
       await alerts.drain(true);
-      if (transfer && !alerts.handled.length) fail('ALERT_NOT_FOUND', 'no matching system permission alert was handled');
+      if (scoped && !alerts.handled.length) fail('ALERT_NOT_FOUND', 'no matching system permission alert was handled');
       return { bundle: app.bundle, alerts: alerts.handled, approvedCard: opts['approved-card'] };
     },
     text: async opts => {
