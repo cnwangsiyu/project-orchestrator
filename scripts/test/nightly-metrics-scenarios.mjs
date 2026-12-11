@@ -31,6 +31,11 @@ const computed = computeNightly(base);
 assert.equal(computed.needsModel, false, JSON.stringify(computed.findings));
 assert.ok(metricTable(computed).split('\n').length <= 40);
 console.log('PASS observational review share, 30min inbox, 80% outcomes/resources, zero over-gate');
+const missingCatalog = computeNightly({ ...base, review: { ...review, catalog: { status: 'UNKNOWN', codexAdded: [], codexRemoved: [] } } });
+assert.equal(missingCatalog.metrics.find(m => m.id === 'catalog-changes').status, 'UNKNOWN');
+assert.equal(missingCatalog.findings.some(f => f.id === 'catalog-changes'), false);
+console.log('PASS missing catalog observation remains UNKNOWN without a false removal finding');
+
 
 for (const [id, mutate] of [
   ['unrouted', r => r.globalRules.unrouted = Array.from({length: 4}, () => ({project: 'video-agent', name: 'task'}))],
