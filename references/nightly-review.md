@@ -193,7 +193,8 @@ model catalog before `review-data --save-catalog`; failed or malformed observati
 retain the baseline and emit UNKNOWN. A validated refresh acknowledges those deltas
 for subsequent reviews. Check company provider metadata separately: a main Codex
 removal does not remove the same identifier from TTADK or TRAE, nor change historical
-attempt floors. Personal defaults use the validated current Sol/Astra releases.
+attempt floors or defaults for missing metadata. Personal release selection uses
+the validated current Sol/Astra catalog.
 
 Resource readiness and queues use current task boards from the canonical state root,
 with legacy data roots as a fallback. They remain independent of process attribution
