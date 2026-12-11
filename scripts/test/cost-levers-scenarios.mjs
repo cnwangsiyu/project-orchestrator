@@ -85,6 +85,12 @@ try {
     const options = { rows: [row], profiles: { fixture: { kind: 'trae', home: tmp } },
       size: async () => ({ tokens: 120000, bytes: 100 }) };
     for (const running of [true, null]) assert.equal((await taskWorkerState(scope, { ...options, probe: async () => ({ running }) })).live.length, 1);
+    assert.deepEqual(await taskWorkerState({ ...scope, replace: true }, { ...options,
+      probe: async () => { throw Error('replacement must not probe before its own gates'); } }), { live: [], prior: null });
+    assert.deepEqual(await taskWorkerState({}, { rows: [], loadProfiles: () => { throw Error('unnamed task must not read profiles'); } }), { live: [], prior: null });
+    const corrupt = await taskWorkerState(scope, { ...options, profiles: undefined,
+      loadProfiles: () => { throw Error('malformed fixture registry'); }, probe: async () => ({ running: false }) });
+    assert.equal(corrupt.prior, null); assert.equal(corrupt.live.length, 0);
     const state = await taskWorkerState(scope, { ...options, probe: async () => ({ running: false }) });
     assert.equal(state.live.length, 0); assert.match(state.prior.suggestion, /turn --thread prior/);
     const main = await taskWorkerState(scope, { ...options, rows: [{ ...row, account: 'main' }], profiles: {}, probe: async () => ({ running: false }) });

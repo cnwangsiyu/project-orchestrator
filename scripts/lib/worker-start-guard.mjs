@@ -27,8 +27,10 @@ const claudeWorkers = async () => {
 
 // Use public lifecycle records and bounded hub status only; never read turn bodies.
 export async function taskWorkerState(scope, { rows = readEvents(), probe = runningWorker,
-  size = threadSize, profiles = readProfiles() } = {}) {
-  if (!scope.name) return { live: [], prior: null };
+  size = threadSize, profiles, loadProfiles = readProfiles } = {}) {
+  // Managed replacements have already checked their source. Do not add source
+  // RPCs before the existing handoff/denial/dispatch gates.
+  if (!scope.name || scope.replace) return { live: [], prior: null };
   const candidates = trackedWorkers(rows).filter(row => matches(row, scope));
   const live = [], idle = [];
   for (const row of candidates) {
@@ -39,6 +41,12 @@ export async function taskWorkerState(scope, { rows = readEvents(), probe = runn
   }
   // A prior thread is a suggestion only; turn itself still verifies idle state.
   let prior = null;
+  if (idle.some(row => row.thread) && profiles === undefined) {
+    // Routing owns malformed/unavailable account handling. An optional reuse
+    // hint must not change that behavior or read profiles for an unnamed task.
+    try { profiles = loadProfiles(); } catch { profiles = {}; }
+  }
+  profiles ??= {};
   for (const row of idle.sort((a, b) => (b.t ?? 0) - (a.t ?? 0))) {
     const profile = profiles[row.account] ?? (row.account === 'main' ? { ...MAIN_PROFILE, kind: 'chatgpt' } : null);
     if (!row.thread || !profile || !['trae', 'ttadk', 'chatgpt'].includes(profile.kind)) continue;
