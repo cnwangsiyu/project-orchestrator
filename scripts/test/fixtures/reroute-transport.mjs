@@ -7,6 +7,7 @@ import { queueDecisionFile, notifyQueueOwner } from '../../lib/queue-decision.mj
 import { readQueueCutover } from '../../lib/queue-cutover.mjs';
 import { saveQueue, readQueue, queueHome } from '../../lib/worker-queue.mjs';
 import { savedLaunch, markOwnerInterrupt, recordTurnInterruptRequest } from '../../lib/worker-launch.mjs';
+import { withLock, writeJson } from '../../lib/shared-file.mjs';
 const config = JSON.parse(process.env.REROUTE_FIXTURE);
 const fixtureQueueSuccessor=!!process.env.WORKER_QUEUE_SUCCESSOR;
 let cutoverAcknowledged=false,emitAfterCutover;
@@ -76,8 +77,14 @@ if(!source&&config.lateInterruptRecovery) {
 const fail = source || config.everyHop || config.queueAccounts?.includes(account);
 const fixtureTurnFile=config.rpc+'.turns.json';
 const readFixtureTurn=thread=>{try{return JSON.parse(fs.readFileSync(fixtureTurnFile))[thread];}catch{return null;}};
-const saveFixtureTurn=(thread,turn)=>{let turns;try{turns=JSON.parse(fs.readFileSync(fixtureTurnFile));}catch{turns={};}
-  turns[thread]=turn;fs.writeFileSync(fixtureTurnFile,JSON.stringify(turns));};
+// Source, successor, and readback clients share this synthetic hub store.
+// Publish whole snapshots and serialize updates so a late source interrupt
+// cannot erase a successor's completed turn or expose a truncated JSON file.
+const saveFixtureTurn=(thread,turn,restart=false)=>withLock(fixtureTurnFile,()=>{
+  let turns;try{turns=JSON.parse(fs.readFileSync(fixtureTurnFile));}catch{turns={};}
+  if(!restart&&['completed','failed','interrupted','cancelled'].includes(turns[thread]?.status))return;
+  turns[thread]=turn;writeJson(fixtureTurnFile,turns);
+});
 
 globalThis.WebSocket = class {
   constructor() { this.choiceReads=0;setImmediate(() => this.onopen()); }
@@ -223,10 +230,13 @@ if(claim){claim.release();process.exitCode=0;}else{console.error('task dispatch 
         turn.status='completed';turn.items.push({type:'agentMessage',text:fixtureCompletion('DONE original completed during queue choice')});
       }
       if (config.sameTurnRequeue && this.midWorked && m.method === 'thread/read') delete turn.items;
-      if(m.method==='turn/start'){this.ownedThread=m.params.threadId??threadId;saveFixtureTurn(this.ownedThread,turn);}
+      if(m.method==='turn/start'){this.ownedThread=m.params.threadId??threadId;saveFixtureTurn(this.ownedThread,turn,true);}
       if(m.method==='turn/interrupt'){
         const stored=readFixtureTurn(m.params.threadId);
-        if(stored)saveFixtureTurn(m.params.threadId,{...stored,status:config.rollbackUnconfirmed&&(!source||m.params.threadId!==threadId)?'inProgress':turn.status});
+        // A readback client must not turn an already completed successor into
+        // an interrupted turn merely because it received a rollback request.
+        if(stored&&!['completed','failed','interrupted','cancelled'].includes(stored.status))
+          saveFixtureTurn(m.params.threadId,{...stored,status:config.rollbackUnconfirmed&&(!source||m.params.threadId!==threadId)?'inProgress':turn.status});
       }
       const externalTurn=m.method==='thread/read' && !this.ownedThread ? readFixtureTurn(m.params.threadId) : null;
       const result = m.method === 'account/rateLimits/read' ? config.usage ?? {}
@@ -266,7 +276,7 @@ if(claim){claim.release();process.exitCode=0;}else{console.error('task dispatch 
             saveFixtureTurn(threadId,{id:'turn',status:'inProgress',items:[item]});
             notify('item/started',{item});
           }
-          if((config.failOnlyAfterCutover||config.overlap||config.lateInterruptRecovery)&&fixtureQueueSuccessor&&!config.completedFirstSuccessor) {
+          if((config.failOnlyAfterCutover||config.overlap||config.lateInterruptRecovery||config.rollbackUnconfirmed)&&fixtureQueueSuccessor&&!config.completedFirstSuccessor) {
             emitAfterCutover=emit;if(cutoverAcknowledged)setImmediate(emit);
           } else emit();
           return;
@@ -458,13 +468,17 @@ if(claim){claim.release();process.exitCode=0;}else{console.error('task dispatch 
           },25);retry.unref();
         }
         if (config.quiet) setTimeout(() => {}, config.quietKeepAliveMs ?? 3000);
-        if(config.complete && (config.overlap || config.acceptedReplacementFailure || config.rejectReplacementStart || config.rejectReplacementThread)) {
+        if(config.complete && (config.rollbackUnconfirmed || config.overlap || config.acceptedReplacementFailure || config.rejectReplacementStart || config.rejectReplacementThread)) {
           // Keep the source alive through the intended rollback. Natural
           // completion is not supposed to win the cutover race in these cases.
           const decision=queueDecisionFile({account,thread:threadId,turn:'turn'});
           const timer=setInterval(()=>{
             let state;try{state=JSON.parse(fs.readFileSync(decision));}catch{}
-            if(config.overlap) {
+            if(config.rollbackUnconfirmed) {
+              // The synthetic successor stays live through rollback. Finish
+              // the original only after the unconfirmed stop is recorded.
+              if(state?.status!=='blocked')return;
+            } else if(config.overlap) {
               const cutover=readQueueCutover(flag('owner'),state?.choiceCutoverId);
               if(cutover?.status!=='rolled-back-following')return;
             } else if(!Object.values(state?.choiceResults??{}).some(receipt=>!receipt.applied&&!receipt.pending))return;

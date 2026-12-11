@@ -32,6 +32,9 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // This serial device-tool fixture takes 287–290s even in focused runs.
       // Leave headroom for shared Mini2 without extending its individual checks.
       ...(f === 'device-kit-ios-scenarios.mjs' ? { timeout: 420_000 } : {}),
+      // Replacement is a chain of dependent installs, reads and registry checks.
+      // The loaded devbox gate hit the 300s watchdog; each device call remains bounded.
+      ...(f === 'device-kit-android-replacement-scenarios.mjs' ? { timeout: 600_000 } : {}),
       // The tier matrix makes hundreds of serial CLI probes (263 seconds on
       // the fast sweep host). Keep every oracle and allow host CPU variation;
       // its individual fixture CLI calls retain a 10-second deadline.
@@ -47,6 +50,8 @@ export function suiteRegistry(root, resTimeouts = {}) {
     overrides: { DEVBOX_TEST_CASE: 'concurrency' } });
   const queue = suites.find(suite => suite.name === 'queue-decision-scenarios.mjs');
   if (queue) suites.push({ ...queue, name: `${queue.name}:contracts`, args: [...queue.args, '--contracts-only'], targeted: true });
+  if (queue) suites.push({ ...queue, name: `${queue.name}:cancel-unverified-rollback`,
+    args: [...queue.args, '--handoff-only', '--case', 'cancel-unverified-rollback'], targeted: true });
   for (let batch = 1; queue && batch <= 4; batch++) suites.push({ ...queue,
     name: `${queue.name}:part-${batch}`, args: [...queue.args, '--fixture-batch', `${batch}/4`], targeted: true });
   suites.push(python('cleanup-python', 'scripts/resource-cleanup', 'scripts/resource-cleanup', 'test*.py'));
