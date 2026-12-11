@@ -31,7 +31,9 @@ const firstOverdueAt = offset => new Date(now - halfHour - offset).toISOString()
 const healthy = { title: 'VAK 主对话', project, overdue: 0 };
 for (const [fields, level, reason] of [
   [{}, 'ok'],
-  [{ hooksDead: true, hooksDeadSince: firstOverdueAt(0) }, 'bad', /收件箱 Hook 超过 30 分钟未成功运行（自 .+）/],
+  [{ hooksDead: true, hooksDeadSince: firstOverdueAt(0) }, 'bad', /收件箱 Hook 超过 30 分钟未运行（自 .+）/],
+  [{ hookIdentityReason: 'identity-timeout' }, 'warn', /收件箱 Hook 运行了但身份校验超时/],
+  [{ hookIdentityReason: 'history-unavailable' }, 'warn', /收件箱 Hook 运行了但无法校验身份/],
   [{ needsAttention: true, unresolvedSince: firstOverdueAt(1) }, 'bad', /超过 30 分钟未解决/],
   [{ needsAttention: true, unresolvedSince: firstOverdueAt(0), recoveryPending: true }, 'warn', /等待重启/],
   [{ overdueResults: 2, oldestOverdueResultAt: firstOverdueAt(1) }, 'bad', /2 个结果逾期.*超过 30 分钟/],
@@ -81,7 +83,7 @@ for (const [input, level, reasons] of [
   [{ machines: [{ name: '测试机', faults: ['res-failed'] }], cards: [{}] }, 'bad',
     ['资源状态读取失败（测试机）', '1 件事等你确认']],
   [{ sessionHealth: [{ ...healthy, recoveryPending: true }, { title: '测试主对话', hooksDead: true }] }, 'bad',
-    ['测试主对话（对话仍有活动，收件箱 Hook 超过 30 分钟未成功运行）', 'VAK 主对话（等待重启后的对话轮次完成）']],
+    ['测试主对话（对话仍有活动，收件箱 Hook 超过 30 分钟未运行）', 'VAK 主对话（等待重启后的对话轮次完成）']],
 ]) assert.deepEqual(classifyBoardHealth(input, now).health, { level, reasons });
 
 const reset = now + 2 * 3600_000;
@@ -261,13 +263,25 @@ try {
     cores: 10, load5: 1.1, availableGiB: 12, freeGiB: 100 }));
   await fs.writeFile(path.join(boardRoot, 'board.json'), JSON.stringify({ project, schemaVersion: 1, tasks: [
     { id: 'W746', title: '编辑后画面检查', state: 'running', next: '检查第 3 组', auto: { workers: [{ state: 'running' }] } },
-    { id: 'ready', state: 'queued', next: 'dispatch' },
-    { id: 'decision', state: 'waiting-user' },
+    { id: 'ready', title: `检查导出画面 ${fakeHost}`, state: 'queued', readySince: new Date(now - 3 * 3600_000).toISOString(), next: 'dispatch' },
+    { id: 'decision', title: '选择导出方案'.repeat(10), state: 'waiting-user' },
+    { id: 'not-linked', title: '尚未接手', state: 'running', next: 'verify/attach' },
     { id: 'open-card', state: 'waiting-user' },
     { id: 'legacy-answer', state: 'waiting-user' },
     { id: 'legacy-withdrawal', state: 'waiting-user' },
     { id: 'review', state: 'review', auto: { workers: [{ state: 'finished', finishedAt: new Date(now - 500).toISOString() }] } },
   ] }));
+  for (const [slug, tasks] of Object.entries({
+    orchestrator: [{ id: 'rule-work', title: 'Real task', state: 'queued', next: 'dispatch', stateSource: 'orchestrator' }],
+    'project-orchestrator': [{ id: 'old-probe', state: 'queued', auto: { workers: [{ state: 'unknown', eventAt: now - 8 * 86400000 }] } }],
+    routing: [1, 2].map(i => ({ id: `routing-nightly-review-2026-12-08-attempt-${i}`, state: 'queued', next: 'dispatch', auto: { workers: [] } })),
+    secretary: [{ id: 'ignored', state: 'queued', next: 'must not show' }],
+    'lynx-view': [], 'vesdk-mainline': [], 'empty-stray': [],
+  })) {
+    const dir = path.join(root, '.claude/orchestrator', slug);
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, 'board.json'), JSON.stringify({ project: slug, schemaVersion: 1, tasks }));
+  }
   await fs.writeFile(path.join(briefRoot, 'brief.md'), '# 旧任务标题\n\n正文不可见\n');
   await fs.writeFile(path.join(vakRoot, 'ppe-state.json'), JSON.stringify({
     mainPpe: { version: '1.0.0.201', scm: 176799342, deployedAt: new Date(now - 30 * 60_000).toISOString() },
@@ -353,6 +367,10 @@ try {
   process.env.RULES_SHARED = shared;
   recordWorkerItem({ owner: itemOwner, event: 'finished', account: 'fixture', runId: 'newer', name: 'newer', project, t: now - 1000 });
   recordWorkerItem({ owner: itemOwner, event: 'finished', account: 'fixture', runId: 'oldest', name: 'oldest', project, t: aged });
+  recordWorkerItem({ owner: itemOwner, event: 'needs-user', account: 'fixture', runId: 'decision', task: 'decision',
+    project: 'vak', t: now - 60_000 });
+  recordWorkerItem({ owner: itemOwner, event: 'failed', account: 'fixture', runId: 'rule-work', task: 'rule-work',
+    project: 'project-orchestrator', t: now - 40 * 60_000 });
   const first = await collect(options);
   assert.deepEqual(first.blocks.sessionHealth.data, healthRows);
   assert.equal(first.sessionHealth[0].health.level, 'bad');
@@ -404,13 +422,21 @@ try {
     ['legacy', '已经确认', asked.at],
     ['orphan', '', null],
   ]);
-  const { actions, ...counts } = first.continuation.find(row => row.project === project);
-  assert.ok(actions.some(row => /start it now/.test(row.action)));
+  const { items: followUpItems, ...counts } = first.continuation.find(row => row.project === project);
   assert.deepEqual(counts, {
-    project, readyNotStarted: 1, readyIdleWithCapacity: 0, readyTasks: [{ task: 'ready', readySince: null, readyIdleMs: null, capacityFree: false }], resultsUnprocessed: 2, waitingUserUncarded: 2, nudgedWithoutProgress: 0, nudged: [],
-    workerItems: [{ at: aged, label: `oldest — finished (>2h) (account=fixture, thread=-); owner ${itemOwner}` },
-      { at: now - 1000, label: `newer — finished (account=fixture, thread=-); owner ${itemOwner}` }],
+    project, readyNotStarted: 1, readyIdleWithCapacity: 0,
+    readyTasks: [{ task: 'ready', readySince: new Date(aged).toISOString(), readyIdleMs: now - aged, capacityFree: false }],
+    resultsUnprocessed: 3, waitingUserUncarded: 2, nudgedWithoutProgress: 0, nudged: [],
   });
+  assert.deepEqual(followUpItems.filter(row => row.result).map(({ task, kind, at }) => [task, kind, at]), [
+    ['oldest', 'finished', aged], ['decision', 'needs-user', now - 60_000], ['newer', 'finished', now - 1000],
+  ]);
+  assert.ok(!first.continuation.some(row => ['project-orchestrator', 'routing', 'secretary', 'vak'].includes(row.project)));
+  const rulesFollowUp = first.continuation.find(row => row.project === 'orchestrator');
+  assert.deepEqual(rulesFollowUp.readyTasks.map(row => row.task), ['rule-work', 'nightly-review-2026-12-08']);
+  assert.deepEqual(rulesFollowUp.items.find(row => row.result),
+    { task: 'rule-work', title: 'Real task', kind: 'failed', at: now - 40 * 60_000, result: true });
+  assert.doesNotMatch(JSON.stringify(first.continuation), /board-owner-fixture|account=|start it now|verify\/attach|typed blocker/);
   assert.equal(first.cardMalformed, 1);
   const cardsCli = fileURLToPath(new URL('../board/cards.mjs', import.meta.url));
   const listed = JSON.parse(execFileSync(process.execPath, [cardsCli, '--data', data], { encoding: 'utf8' }));
@@ -714,8 +740,40 @@ try {
   assert.match(page.body, /持有者未知/);
   assert.match(page.body, /需要登录（Kerberos 票据过期）/);
   const [, script] = /<script>([\s\S]*?)<\/script>/.exec(page.body);
-  const context = vm.createContext({ checkedAt: fallback.quota.checkedAt });
+  const document = { createElement: tag => ({ tag, dataset: {}, children: [], append(...children) { this.children.push(...children); },
+    get textContent() { return this.children.map(child => child.textContent ?? child).join(''); } }) };
+  const context = vm.createContext({ checkedAt: fallback.quota.checkedAt, document, now, followUpRows: first.continuation });
   vm.runInContext(script.split("$('tabs').addEventListener")[0], context);
+  const [vakFollowUp, globalFollowUp, quiet] = vm.runInContext('renderContinuation(followUpRows, now)', context);
+  assert.equal(quiet.textContent, 'Webview、Lynx：一切正常');
+  assert.match(globalFollowUp.children[0].textContent, /^全局规则：2 件就绪未开工 · 1 个结果待处理（等了 40 分钟）/);
+  assert.match(globalFollowUp.textContent, /worker 失败，等主对话处理/);
+  const [vakHeader, vakList, more] = vakFollowUp.children;
+  assert.match(vakHeader.textContent, /^VAK：1 件需要你决定 · 1 件就绪未开工（最久 3 小时）/);
+  assert.equal(vakList.children.length, 5);
+  assert.equal(more.tag, 'details');
+  assert.equal(more.open, false);
+  assert.match(more.children[0].textContent, /^还有 \d+ 项$/);
+  const [urgent, ...rest] = vakList.children;
+  assert.equal(urgent.className, 'needs-user');
+  assert.equal(urgent.children.find(child => child.tag === 'strong').textContent, '需要你决定');
+  assert.match(urgent.textContent, /^decision 选择导出.*… · 需要你决定 · 1 分钟$/);
+  assert.match(rest[0].textContent, /3 小时$/);
+  assert.match(rest[1].textContent, /3 小时$/);
+  assert.match(vakFollowUp.textContent, /结果已出，等主对话处理.*标着进行中但没有 worker 在跑.*卡住原因没写清/);
+  assert.ok(!vakFollowUp.textContent.includes(fakeHost));
+  assert.match(vakFollowUp.textContent, /检查导出画面 \[已隐藏\]/);
+  assert.doesNotMatch([vakFollowUp, globalFollowUp, quiet].map(node => node.textContent).join(' '),
+    /codex-worker|account=|thread=|board-owner-fixture|start it now|typed blocker|verify\/attach|secretary|empty-stray|待发卡 0/);
+  const legacyFollowUp = { project: 'orchestrator', resultsUnprocessed: 1, nudgedWithoutProgress: 2,
+    actions: [{ action: 'record a typed blocker' }], workerItems: [{ label: 'account=fixture; owner [已隐藏]' }] };
+  context.legacyFollowUp = legacyFollowUp;
+  const oldFollowUp = vm.runInContext('renderContinuation([legacyFollowUp], now)[0].textContent', context);
+  assert.match(oldFollowUp, /全局规则：1 个结果待处理.*历史快照/);
+  assert.doesNotMatch(oldFollowUp, /account=|typed blocker|已提醒/);
+  legacyFollowUp.nudgedWithoutProgress = 3;
+  assert.match(vm.runInContext('renderContinuation([legacyFollowUp], now)[0].textContent', context), /已提醒 3 次仍未处理/);
+  assert.equal(vm.runInContext(`selected = 'lynx-view'; renderContinuation(followUpRows, now)[0].textContent`, context), 'Lynx：一切正常');
   context.fixtureTasks = first.tasks;
   assert.equal(vm.runInContext('queueStallCount(fixtureTasks)', context), 3, 'header counts only rows labeled as queue stalls');
   const label = task => {

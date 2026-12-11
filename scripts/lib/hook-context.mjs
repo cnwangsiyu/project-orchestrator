@@ -28,16 +28,23 @@ export const openTranscript = async (file) => {
   } catch { return null; }
 };
 
+export const readTranscriptHint = async (fd, stat) => {
+  if (!stat.isFile() || !stat.size) return false;
+  const marker = /project-orchestrator\/SKILL\.md|# project-orchestrator/;
+  const n = Math.min(stat.size, 16384), buf = Buffer.alloc(n);
+  const tail = await fd.read(buf, 0, n, stat.size - n);
+  if (marker.test(buf.subarray(0, tail.bytesRead).toString())) return true;
+  if (stat.size <= n) return false;
+  // Preserve recognition from the initial skill load, even after a long conversation.
+  const head = await fd.read(buf, 0, n, 0);
+  return marker.test(buf.subarray(0, head.bytesRead).toString());
+};
+
 const transcriptHint = async (file) => {
   const fd = await openTranscript(file);
   if (!fd) return false;
-  try {
-    const stat = await fd.stat();
-    if (!stat.isFile()) return false;
-    const n = Math.min(stat.size, 16384), head = Buffer.alloc(n), tail = Buffer.alloc(n);
-    const reads = await Promise.all([fd.read(head, 0, n, 0), fd.read(tail, 0, n, Math.max(0, stat.size - n))]);
-    return [head, tail].some((part, i) => /project-orchestrator\/SKILL\.md|# project-orchestrator/.test(part.subarray(0, reads[i].bytesRead).toString()));
-  } catch { return false; } finally { if (fd) await fd.close().catch(() => {}); }
+  try { return await readTranscriptHint(fd, await fd.stat()); }
+  catch { return false; } finally { await fd.close().catch(() => {}); }
 };
 
 export const registeredWorker = async (sessionId, shared = rulesShared()) => {
@@ -66,15 +73,20 @@ export const orchestratorRoster = async (shared = rulesShared()) =>
 export const orchestratorTitle = (title, roster) =>
   typeof title === 'string' && !retiredOrchestratorTitle(title) && (/主对话$/.test(title.trim()) || roster?.has(title.trim()));
 
+const inputTitle = input => input.session_title ?? input.session_name ?? input.title ?? input.name;
+export const excludesOrchestrator = input => Boolean(input.agent_id || process.env.CODEX_WORKER_THREAD === input.session_id
+  || retiredOrchestratorTitle(inputTitle(input)));
+
+export const orchestratorMetadata = async (input) => {
+  const title = inputTitle(input);
+  return orchestratorTitle(title) || (typeof input.cwd === 'string' && path.resolve(input.cwd) === SKILL_ROOT)
+    || (typeof title === 'string' && orchestratorTitle(title, await orchestratorRoster()));
+};
+
 export const orchestrator = async (input, seen, { cheap = false } = {}) => {
-  const title = input.session_title ?? input.session_name ?? input.title ?? input.name;
-  if (retiredOrchestratorTitle(title) || retiredOrchestratorTitle(seen[input.session_id]?.title)) return false;
   // Explicit worker metadata wins over a shared skill cwd, transcript marker or cached recognition.
-  if (input.agent_id || process.env.CODEX_WORKER_THREAD === input.session_id || await registeredWorker(input.session_id)) return false;
-  if (seen[input.session_id]?.orchestrator) return true;
-  if (orchestratorTitle(title)) return true;
-  if (typeof input.cwd === 'string' && path.resolve(input.cwd) === SKILL_ROOT) return true;
-  if (orchestratorTitle(title, await orchestratorRoster())) return true;
+  if (excludesOrchestrator(input) || retiredOrchestratorTitle(seen[input.session_id]?.title) || await registeredWorker(input.session_id)) return false;
+  if (seen[input.session_id]?.orchestrator || await orchestratorMetadata(input)) return true;
   // Heartbeats must not wait for the shared rules history or transcript probes.
   return cheap ? null : await transcriptHint(input.transcript_path);
 };

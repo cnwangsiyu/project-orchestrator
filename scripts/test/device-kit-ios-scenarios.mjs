@@ -15,7 +15,11 @@ withDeviceFixture(({
   const controlUrl = 'fixture://control/props?count=3&label=first%20frame';
   const ownedUrlArgs = [...app, '--url', controlUrl];
   const receipt = result => JSON.parse(result.stdout).details;
-  const resFixture = (...args) => spawnSync(res, args, { cwd: dir, env, encoding: 'utf8' });
+  const resFixture = (...args) => {
+    const result = spawnSync(res, args, { cwd: dir, env, encoding: 'utf8', timeout: 90_000 });
+    if (result.error) throw result.error;
+    return result;
+  };
   const take = id => resFixture('take', id, ...context, '--for', 'Fixture lease', '--offline', '--pid', String(process.pid));
   const radioJournal = file => fs.readFileSync(file, 'utf8').trim().split('\n').flatMap(line => {
     try {
@@ -265,8 +269,8 @@ withDeviceFixture(({
   const declaredLaunch = calls().slice(beforeOwnedIos).filter(isCoreLaunch);
   assert.equal(declaredLaunch.length, 1);
   assert.deepEqual(declaredLaunch[0].args.slice(-4), ['--activate', '--payload-url', controlUrl, bundle]);
-  const schemeClaim = spawnSync(res, ['device-app', 'claim', '--device', 'iphone11', ...context, ...app,
-    '--version', '1.0/1', '--url-scheme', 'Fixture-Alt'], { env, encoding: 'utf8' });
+  const schemeClaim = resFixture('device-app', 'claim', '--device', 'iphone11', ...context, ...app,
+    '--version', '1.0/1', '--url-scheme', 'Fixture-Alt');
   assert.equal(schemeClaim.status, 0, schemeClaim.stderr);
   const beforeRegisteredIos = calls().length;
   const registeredUrl = 'fixture-alt:background';

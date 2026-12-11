@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readProjectAliases } from '../lib/project-aliases.mjs';
+import { nightlyReviewTask, readBoardAliases } from '../lib/board-projects.mjs';
 import { isMain } from '../lib/is-main.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -207,7 +207,10 @@ export function classifyBoardHealth({ sessionHealth = [], continuation = [], mac
     const project = row.project ?? projectForTitle(row.title, projectIds);
     if (row.hooksDead) {
       const since = Date.parse(row.hooksDeadSince);
-      issues.push({ level: 'bad', reason: `对话仍有活动，收件箱 Hook 超过 30 分钟未成功运行${Number.isFinite(since) ? `（自 ${healthDate.format(since)}）` : ''}` });
+      issues.push({ level: 'bad', reason: `对话仍有活动，收件箱 Hook 超过 30 分钟未运行${Number.isFinite(since) ? `（自 ${healthDate.format(since)}）` : ''}` });
+    } else if (row.hookIdentityReason) {
+      issues.push({ level: 'warn', reason: row.hookIdentityReason === 'identity-timeout'
+        ? '收件箱 Hook 运行了但身份校验超时' : '收件箱 Hook 运行了但无法校验身份' });
     }
     const unresolved = Date.parse(row.unresolvedSince);
     if (row.manualRespawnReason) {
@@ -301,7 +304,7 @@ function derive(blocks, now) {
     const latestNote = notes.latest[taskRef];
     const title = details?.title;
     const ownerNotice = notes.notices[queueEpisodeRef] ?? null;
-    const task = { id, ...worker, title: title || worker.name, summary: details?.summary || (title ? title : latestNote) || worker.task,
+    const task = { id, ...worker, title: title || (nightlyReviewTask(worker.project, worker.task) ?? worker.name), summary: details?.summary || (title ? title : latestNote) || worker.task,
       latestNote, lastNotes: notes.notes[taskRef] ?? [], ownerNotice, ownerNoticeOpen: ownerNotice?.open === true,
       queueWaitMinutes: worker.queueSince ? Math.max(0, (now - Date.parse(worker.queueSince)) / 60_000) : null,
       reroutedAt: notes.rerouted?.[taskRef] ?? null, routeWhy: get('routes')[routeRef], resources: assigned.get(id) ?? [] };
@@ -333,7 +336,7 @@ export async function collect({ data = defaultBoardData, now = Date.now(), timeo
   const active = (await pending.workers).data;
   pending.notes = fetch('notes', active);
   const routeWorkers = [...active, ...(await pending.notes).data.failed];
-  const { resolve } = readProjectAliases(shared);
+  const { resolve } = readBoardAliases(shared);
   const projectTabs = Object.fromEntries(Object.keys(projects).map(project => [project, resolve(project)]));
   for (const id of ['routes', ...new Set(Object.values(projectTabs).map(p => `tasks:${p}`))]) pending[id] = fetch(id, routeWorkers);
   const blocks = Object.fromEntries(await Promise.all(Object.entries(pending).map(async ([id, value]) => [id, await value])));
