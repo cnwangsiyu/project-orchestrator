@@ -76,6 +76,7 @@ function fixture(name, behavior = '', location = 'task.txt', content, extraFiles
   write(live, 'task.txt', initial);
   write(live, 'scripts/landing-cli.json', JSON.stringify(Object.fromEntries(['scripts/good.mjs','scripts/crash.mjs','scripts/exit.mjs','scripts/res/res'].map(file => [file, ['--help']]))));
   write(live, 'scripts/lib/kit-releases.mjs', '// fixture deployment protocol\n');
+  write(live, 'scripts/codex-worker.mjs', '// fixture provider dispatcher\n');
   write(live, 'references/global-rules.md', '# Legacy digest\n' + 'legacy '.repeat(70) + '\n');
   write(live, 'scripts/rules-lint.mjs', `import fs from 'node:fs';
 import { checkRulesDigestChange, formatRulesFinding } from ${JSON.stringify(new URL('../rules-lint.mjs', import.meta.url).href)};
@@ -261,7 +262,7 @@ console.log('usage: good');
   assert.equal(disposition.find(row => row.id === otherItem).disposition, undefined);
   assert.match(done.lines, /SMOKE OK scripts\/good\.mjs --help/);
   assert.match(done.lines, /SMOKE OK scripts\/res\/res place-devboxes/);
-  assert.match(done.lines, /HUBS SKIP not reloaded/);
+  assert.match(done.lines, /HUBS OK dispatch reconciled; app-servers retained/);
   assert.equal(log(normal.dir, 'lint-log'), '', 'unchanged legacy findings do not dispatch lint');
   assert.equal(landingRulesMode(normal.shared), 'advisory');
 

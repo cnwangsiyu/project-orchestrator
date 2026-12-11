@@ -25,6 +25,10 @@ import { probeBrowserRuntime } from './lib/browser-runtime.mjs';
 import { reportCompanyLoginToolProblems } from './lib/company-login-monitor.mjs';
 
 const args = process.argv.slice(2);
+if (args.includes('--help') || args.includes('-h')) {
+  console.log('Usage: quota [--fresh] [--json] [--running]');
+  process.exit(0);
+}
 let profiles = {}; try { profiles = readProfiles(); } catch {}
 const running = await runningWorkers({ profiles });
 running.truncated = readEventHistory().filter(row => row.event === 'truncated').map(({ account, thread, turn, name, status, reason, leases, continuation, t }) =>
@@ -115,7 +119,7 @@ const cw = weekly(data.claude);
 for (const w of data.claude ?? []) row('claude', '', w, w === cw ? st.claude.week : winState(w, null));
 if (!data.claude) console.log(`  claude unavailable: ${data.errors.claude ?? 'unknown error'}`);
 for (const hub of hubs) {
-  console.log(`  hub    ${hub.account}: ${hub.state}; supervisor=${hub.supervisor?.mode ?? 'UNKNOWN'}; ${running.byAccount[hub.account]?.length ?? 0} turns running; loaded=${hub.code.loadedRevision ?? 'UNKNOWN'} live=${hub.code.liveRevision ?? 'UNKNOWN'}`);
+  console.log(`  hub    ${hub.account}: ${hub.state}; supervisor=${hub.supervisor?.mode ?? 'UNKNOWN'}; ${running.byAccount[hub.account]?.length ?? 0} turns running; loaded=${hub.code.loadedRevision ?? 'UNKNOWN'} dispatch=${hub.code.dispatchRevision ?? 'UNKNOWN'} live=${hub.code.liveRevision ?? 'UNKNOWN'}`);
   const warning = hubCodeWarning(hub.account, hub.code);
   if (warning) console.log(`    WARNING: ${warning}`);
 }

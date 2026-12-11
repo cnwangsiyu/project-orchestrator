@@ -45,7 +45,6 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, upd
     update({ logStartFile: start, logEndFile: end, logHoldMs: hold, logReleaseFile: release });
     return { start, end, release };
   };
-  const isLog = row => row.tool === 'adb' && row.args.some(arg => /logcat/.test(arg));
   const isMutation = row => row.tool === 'adb' && row.args.some(arg => /'am' 'force-stop'|'input'|'wm'/.test(arg));
   try {
     const first = configure('passive-first');
@@ -141,18 +140,26 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, upd
     assert.ok(!fs.existsSync(path.join(dir, 'changed.log')));
     pass(await nextShot);
 
-    // iOS keeps DVT/CoreDevice exclusion across its process-filtered logs.
+    // DVT can capture during a live syslog relay, but another relay must wait.
     env.FIXTURE_BUNDLE = bundle; env.FIXTURE_NAME = label;
     lease('iphone8'); register('iphone8');
     update({ legacyPID: 330, legacyBlack: false });
-    const ios = configure('ios', 3000);
-    const iosLogs = command('logs', 'iphone8', ...app, '--seconds', '30', '--out', path.join(dir, 'ios.log'));
+    const ios = configure('ios');
+    const iosLogs = command('logs', 'iphone8', ...app, '--seconds', '60', '--out', path.join(dir, 'ios.log'));
     await waitFile(ios.start, iosLogs);
-    const iosShot = command('screenshot', 'iphone8', '--out', path.join(dir, 'ios.png'));
-    pass(await iosLogs); pass(await iosShot);
-    const iosCapture = calls().findLast(row => row.tool === 'pymobiledevice3' && row.args.includes('screenshot'));
-    assert.ok(iosCapture.at >= Number(fs.readFileSync(ios.end)));
-    assert.ok(calls().some(isLog));
+    const foreignShot = await command('screenshot', 'iphone8', '--task', 'other-task', '--out', path.join(dir, 'ios-foreign.png'));
+    assert.equal(JSON.parse(foreignShot.stdout).status, 'LEASE_REQUIRED');
+    const next = configure('ios-next');
+    const nextLogs = command('logs', 'iphone8', ...app, '--seconds', '60', '--out', path.join(dir, 'ios-next.log'));
+    assert.equal(pass(await command('screenshot', 'iphone8', '--out', path.join(dir, 'ios.png'))).source, 'dvt');
+    assert.ok(!fs.existsSync(ios.end), 'DVT screenshot completed during syslog');
+    assert.ok(!fs.existsSync(next.start), 'second relay did not start during the first');
+    fs.writeFileSync(ios.release, '');
+    pass(await iosLogs);
+    await waitFile(next.start, nextLogs);
+    assert.ok(Number(fs.readFileSync(next.start)) >= Number(fs.readFileSync(ios.end)));
+    fs.writeFileSync(next.release, '');
+    pass(await nextLogs);
   } finally {
     for (const child of live) child.kill('SIGTERM');
     await Promise.allSettled([...live].map(child => child.finished));
