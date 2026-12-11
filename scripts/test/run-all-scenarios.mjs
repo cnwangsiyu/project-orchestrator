@@ -146,7 +146,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 const args = process.argv.slice(2), flag = name => args[args.indexOf(name) + 1];
-if (args[0] === 'reconcile') process.exit(process.env.FAKE_MINI2_DOWN || process.env.FAKE_MINI2_LINK_ONCE ? 0 : 1);
+if (args[0] === 'reconcile') process.exit(process.env.FAKE_MINI2_DOWN || process.env.FAKE_MINI2_LINK_ONCE || process.env.FAKE_MINI2_LINK_REASON ? 0 : 1);
 const repo = flag('--repo'), ref = flag('--ref'), out = flag('--out');
 const allowed = JSON.parse(fs.readFileSync(flag('--allowlist'), 'utf8'));
 assert.ok(!allowed.includes('scripts/test/devbox-run-scenarios.mjs'));
@@ -169,6 +169,13 @@ fs.mkdirSync(out);
 if (process.env.FAKE_MINI2_DOWN || once(process.env.FAKE_MINI2_LINK_ONCE)) {
   fs.writeFileSync(path.join(out, 'summary.json'), JSON.stringify({clean:false,recoveryReason:'host-unreachable'}));
   console.error('mini2-run: mini2 link unavailable');
+  process.exit(1);
+}
+if (process.env.FAKE_MINI2_LINK_REASON) {
+  const linkReason = process.env.FAKE_MINI2_LINK_REASON;
+  fs.writeFileSync(path.join(out, 'summary.json'), JSON.stringify({clean:false,
+    recoveryReason:linkReason === 'identity-check-failed' ? linkReason : 'host-unreachable',linkReason}));
+  console.error('mini2-run: mini2 link unavailable (' + linkReason + ')');
   process.exit(1);
 }
 const wanted = args.at(-1).match(/--files' '([^']+)'/)[1].split(',');
@@ -633,6 +640,19 @@ assert.match(result.stdout,/INFRA RETRYABLE \[mini2\].*reason=host-unreachable/)
 assert.match(result.stdout,/attempted=0; infra-retryable=1/);
 assert.doesNotMatch(result.stdout,/^FAIL \[mini2\]/m);
 assert.equal(JSON.parse(fs.readFileSync(downReport)).results[0].error,'REMOTE_UNAVAILABLE');
+for (const reason of ['identity-check-failed', 'resolution-timeout']) {
+  const before = fs.readFileSync(mini2Calls, 'utf8').trim().split('\n').length;
+  const report = path.join(tmp, `link-${reason}.json`);
+  result = run(['--on','devbox','--files','mini2-scenarios.mjs','--no-local-retry','--report',report], {
+    FAKE_MINI2_LINK_REASON:reason, SUITE_MINI2_ADMISSION_TIMEOUT_MS:'10000',
+  });
+  assert.equal(result.status,75,result.stderr);
+  const expected = reason === 'identity-check-failed' ? reason : `link-${reason}`;
+  assert.equal(JSON.parse(fs.readFileSync(report)).results[0].reason,expected);
+  assert.equal(fs.readFileSync(mini2Calls, 'utf8').trim().split('\n').length - before,
+    reason === 'identity-check-failed' ? 1 : 3, 'identity failures never retry; transient probes stay bounded');
+  assert.doesNotMatch(result.stdout,/^FAIL \[mini2\]/m);
+}
 const failFast = path.join(tmp, 'fail-fast.mjs'), firstFile = 'pipeline-invariants.mjs', laterFile = 'resource-scenarios.mjs';
 fs.writeFileSync(failFast, `import cp from 'node:child_process'; import {syncBuiltinESMExports} from 'node:module';
 const original=cp.spawn; cp.spawn=(exe,args,opts)=>{

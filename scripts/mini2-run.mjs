@@ -64,13 +64,18 @@ function recoveryError(reason, message) {
   return Object.assign(Error(message),{recoveryReason:reason});
 }
 
-export async function remote(operation, data, options = {}) {
-  const link = await execute('python3', ['-B', path.join(here, 'res/mini2_link.py'), '--probe'], { timeout: 25000 });
+export async function remote(operation, data, options = {}, run = execute) {
+  const link = await run('python3', ['-B', path.join(here, 'res/mini2_link.py'), '--probe'], { timeout: 25000 });
   let observation;
   try { observation=JSON.parse(link.stdout); } catch { /* failed probe may carry no observation */ }
-  if (link.code || observation?.link !== 'UP') throw recoveryError('host-unreachable','mini2 link unavailable');
+  if (link.code || observation?.link !== 'UP') {
+    const linkReason = /^[a-z0-9-]+$/.test(observation?.reason ?? '') ? observation.reason
+      : link.code === 124 ? 'probe-timeout' : 'probe-invalid';
+    throw Object.assign(recoveryError(linkReason === 'identity-check-failed' ? linkReason : 'host-unreachable',
+      `mini2 link unavailable (${linkReason})`), { linkReason });
+  }
   const command = '. "$HOME/.mini2-env.sh" && exec /usr/bin/python3 -c ' + quote(remoteSource()) + ' ' + quote(operation) + ' ' + quote(JSON.stringify(data));
-  const result = await execute('/usr/bin/ssh', sshArgs(observation.address, command, observation.interface), { timeout: 120000, ...options });
+  const result = await run('/usr/bin/ssh', sshArgs(observation.address, command, observation.interface), { timeout: 120000, ...options });
   if (options.errorFile && result.stderr) {
     assertMaskTarget(options.errorFile, { scope: options.maskScope });
     fs.appendFileSync(options.errorFile, result.stderr, { mode: 0o600, flag: fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW });
@@ -78,7 +83,8 @@ export async function remote(operation, data, options = {}) {
   }
   if (result.code) {
     const artifact=result.stderr.match(/^RuntimeError: (artifact-rejected:(?:directory|unsafe-path|missing|nonregular)):/m)?.[1];
-    const reason=artifact || (result.code===255?'host-unreachable':result.code===124?'recovery-timeout':'remote-operation-failed');
+    const identity = /host key verification failed|remote host identification has changed/i.test(result.stderr);
+    const reason=artifact || (identity ? 'identity-check-failed' : result.code===255?'host-unreachable':result.code===124?'recovery-timeout':'remote-operation-failed');
     throw Object.assign(recoveryError(reason,`mini2 ${operation} failed (${reason}, exit ${result.code}); inspect named masked operation log`),{exitCode:result.code});
   }
   return options.outputFile ? result : result.stdout;
@@ -423,6 +429,7 @@ export async function main(argv) {
   } catch (error) {
     evidence.error = error.message;
     evidence.recoveryReason = error.recoveryReason;
+    evidence.linkReason = error.linkReason;
     console.error('mini2-run: ' + error.message);
     if (!lease && !state.cancel && /mini2 admission closed:/.test(error.message)) {
       console.error('mini2-run: NOT RUN reason=resource-busy');
