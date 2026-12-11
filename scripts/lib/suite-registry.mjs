@@ -22,11 +22,10 @@ export function suiteRegistry(root, resTimeouts = {}) {
   const resDir = 'scripts/res/test';
   const suites = sorted(path.join(root, 'scripts/test'), f => f.endsWith('-scenarios.mjs') || f === 'pipeline-invariants.mjs')
     .map(f => node(f, `scripts/test/${f}`, { ...suitePlacements[f],
-      // The 300-second Linux sweep reached the final policy matrix before
-      // timing out. This fixture performs hundreds of serial CLI/approval probes.
-      // Complete isolated run: 305.920 seconds; six minutes leaves 54 seconds
-      // of measured overhead margin without changing any route assertion.
-      ...(f === 'route-scenarios.mjs' ? { timeout: 360_000 } : {}),
+      // Hundreds of serial CLI/approval probes finish in 272-273 seconds
+      // alone but hit the 360-second deadline in a loaded landing shard.
+      // Keep every probe and use the same workload budget as the tier matrix.
+      ...(f === 'route-scenarios.mjs' ? { timeout: 600_000 } : {}),
       // The tier matrix makes hundreds of serial CLI probes (263 seconds on
       // the fast sweep host). Keep every oracle and allow host CPU variation;
       // its individual fixture CLI calls retain a 10-second deadline.
