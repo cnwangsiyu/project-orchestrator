@@ -18,8 +18,8 @@ const stamp = async () => {
   try { const stat = await fs.lstat(seenFile()); return stat.isFile() ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}` : null; }
   catch (error) { if (error.code === 'ENOENT') return 'absent'; throw error; }
 };
-const readIndex = async (file) => {
-  try { return JSON.parse(await readSmall(file, 4096)); } catch { return null; }
+const readJsonBounded = async (file, limit = 4096) => {
+  try { return JSON.parse(await readSmall(file, limit)); } catch { return null; }
 };
 const fresh = (checkedAt, ttl) => Number.isFinite(checkedAt) && Date.now() >= checkedAt && Date.now() - checkedAt < ttl;
 
@@ -38,7 +38,7 @@ async function indexedHistory(owner, beforeHistory) {
   const generation = await stamp();
   if (!generation) return null;
   const file = sessionIndexFile(owner);
-  const cached = await readIndex(file);
+  const cached = await readJsonBounded(file);
   if (cached?.owner === owner && cached.generation === generation && fresh(cached.checkedAt, SESSION_INDEX_TTL_MS)) {
     return cached.row ? { [owner]: cached.row } : {};
   }
@@ -71,7 +71,7 @@ async function transcriptIdentity(input, refresh, expired) {
     if (!stat.isFile() || expired()) return null;
     const transcript = path.resolve(input.transcript_path);
     const generation = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`, revision = `${stat.mtimeMs}:${stat.ctimeMs}`;
-    const cached = refresh ? null : await readIndex(file);
+    const cached = refresh ? null : await readJsonBounded(file);
     if (cached?.owner === owner && cached.transcript === transcript && cached.generation === generation
       && fresh(cached.checkedAt, HOOK_IDENTITY_TTL_MS)
       && (stat.size > cached.size || (stat.size === cached.size && cached.revision === revision))) return 'transcript-cache';
@@ -86,7 +86,7 @@ async function knownJob(owner) {
   // session ID and an orchestrator title; neither a prefix match nor a heartbeat grants delivery.
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(owner)) return false;
   const claude = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
-  const state = await readIndex(path.join(claude, 'jobs', owner.slice(0, 8), 'state.json'));
+  const state = await readJsonBounded(path.join(claude, 'jobs', owner.slice(0, 8), 'state.json'), 64 * 1024);
   if (state?.sessionId !== owner || ['stopped', 'failed', 'retired'].includes(state.state)) return false;
   const title = state.title || state.name;
   return orchestratorTitle(title) || orchestratorTitle(title, await orchestratorRoster());

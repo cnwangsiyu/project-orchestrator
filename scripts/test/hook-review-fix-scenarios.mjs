@@ -167,7 +167,8 @@ fsp.open = (file, ...args) => {
   const job = path.join(dir, '.claude', 'jobs', owner.slice(0, 8), 'state.json');
   env.CLAUDE_CONFIG_DIR = path.join(dir, '.claude');
   fs.mkdirSync(path.dirname(job), { recursive: true });
-  fs.writeFileSync(job, JSON.stringify({ sessionId: owner, name: 'Fixture 主对话', state: 'working', respawnFlags: [] }));
+  // Active job metadata can outgrow the 4 KiB derived-index limit.
+  fs.writeFileSync(job, JSON.stringify({ sessionId: owner, name: 'Fixture 主对话', state: 'working', respawnFlags: [], detail: 'x'.repeat(5000) }));
   fs.writeFileSync(heartbeatFile(owner), oldHeartbeat);
   assert.match(hook({ imports: [stalledHistory] }).reason, /worker-1/);
   const degraded = () => JSON.parse(fs.readFileSync(heartbeatFile(owner)));
