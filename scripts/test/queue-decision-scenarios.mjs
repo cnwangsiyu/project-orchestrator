@@ -865,6 +865,9 @@ try {
       try {state=JSON.parse(fs.readFileSync(queueDecisionFile(f.row)));} catch {}
       try {dispatch=JSON.parse(fs.readFileSync(rerouteFile));} catch {}
       if(dispatch?.t<episodeNow)dispatch=undefined;
+      const {readQueueCutover}=await import('../lib/queue-cutover.mjs');
+      const cutover=dispatch?.queueCutoverId&&readQueueCutover(owner,dispatch.queueCutoverId);
+      console.error(`${label} state notice=${state?.status} dispatch=${dispatch?.status} cutover=${cutover?.status}`);
       console.error(`${label} watchdog: ${JSON.stringify({notice:state?.status, auto:state?.autoOption?.id,
         options:state?.options?.map(option=>option.id), dispatch:dispatch?.status, error:dispatch?.error?.message})}`);
     }
