@@ -32,6 +32,33 @@ withDeviceFixture(({ setupAndroid, androidDumps: dumps, bundle, label, update, p
   assert.equal(optedOut.permissions, undefined);
   assert.ok(!calls().findLast(row => row.tool === 'adb' && row.args[2] === 'install').args.includes('-g'));
 
+  register(id, 'another-project', optedOut.version);
+  const registryBefore = fs.readFileSync(registryPath, 'utf8');
+  const approval = ['--transfer-approved-by', 'another-project', '--reason', 'Allow this one system permission'];
+  const cameraTitle = `Allow ${label} to take pictures and record video?`;
+  const camera = permission(label, ['While using the app', "Don't allow"]);
+  camera.permissionXml = camera.permissionXml.replace(`Allow ${label} to use location?`, cameraTitle)
+    .replace('text="While using the app"', `resource-id="${controller}:id/permission_allow_foreground_only_button" text="While using the app"`)
+    .replace(`text="Don't allow"`, `resource-id="${controller}:id/permission_deny_button" text="Don't allow"`);
+  const transfer = (...args) => ['alert', id, '--bundle', bundle, ...approval, ...args];
+  update({ ...camera, permissionPoint: '60,20' });
+  const beforeTransfer = calls().filter(isInput).length;
+  blocked('WRONG_OWNER', 'alert', id, '--bundle', bundle, '--accept');
+  update({ permissionXml: camera.permissionXml.replace(cameraTitle, `Allow ${label} to use location?`) });
+  blocked('ALERT_PRESENT', ...transfer('--button', 'While using the app'));
+  update({ permissionXml: camera.permissionXml.replace(cameraTitle, 'Sign in to your account') });
+  blocked('ALERT_PRESENT', ...transfer('--button', 'While using the app'));
+  update({ permissionXml: camera.permissionXml.replace(':id/permission_allow_foreground_only_button', ':id/other_button') });
+  blocked('ALERT_PRESENT', ...transfer('--accept'));
+  assert.equal(calls().filter(isInput).length, beforeTransfer);
+  update({ permissionXml: camera.permissionXml });
+  const [handled] = pass(...transfer('--accept')).alerts;
+  assert.deepEqual(handled, { kind: 'runtime-permission', owner: approval[1], approvedBy: approval[1],
+    reason: approval[3], title: cameraTitle, button: 'While using the app' });
+  assert.ok(fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8').includes(' alert=' + JSON.stringify(handled) + ' result=HANDLED'));
+  assert.equal(calls().filter(isInput).length, beforeTransfer + 1);
+  assert.equal(fs.readFileSync(registryPath, 'utf8'), registryBefore);
+
   const account = 'com.zhiliaoapp.musically';
   env.FIXTURE_BUNDLE = account; env.FIXTURE_NAME = 'TikTok';
   register(id, project, '2.0/2', 'previous-task');

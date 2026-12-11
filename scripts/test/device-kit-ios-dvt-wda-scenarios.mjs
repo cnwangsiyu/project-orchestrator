@@ -201,6 +201,18 @@ withDeviceFixture(({ env, dir, bundle, label, project, task, app, lease, update,
   assert.equal(dvtCalls().length, beforeLaunch + 1);
   assert.equal(alertClicks(), 4);
   assertStopped();
+
+  const registryAfterLaunch = JSON.parse(fs.readFileSync(registryPath));
+  registryAfterLaunch.devices[id][bundle].project = 'another-project';
+  fs.writeFileSync(registryPath, JSON.stringify(registryAfterLaunch));
+  update({ wdaSystemAlerts: [{ ...camera, appAlsoForeground: false }], legacyPID: 0,
+    wdaActiveAppInfo: { bundleId: 'com.apple.springboard', pid: 150 } });
+  const approved = pass('alert', id, ...app, ...runnerArgs, '--transfer-approved-by', 'another-project',
+    '--reason', 'Allow one camera permission', '--accept');
+  assert.equal(approved.alerts[0].owner, 'another-project');
+  assert.equal(approved.alerts[0].button, 'Allow');
+  assert.equal(alertClicks(), 5);
+  assertStopped();
   assert.ok(!calls().some(row => row.tool === 'wda' && row.args[0] === 'POST'
     && /\/alert\/(?:accept|dismiss)|\/wda\/tap/.test(row.args[1])));
   console.log('device-kit ios DVT WDA scenarios passed');

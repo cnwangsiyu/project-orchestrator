@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagnose, fields, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
+import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagnose, fields, iosAlertDisplayName, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { waitForReboot } from './res/device-reboot.mjs';
 import { networkRoutes, netrouteSnapshot, routeBaseline, routeLine, routeRemedy, routeVerdict } from './res/device-netroute.mjs';
 import { androidRuntimeGrants } from './res/device-runtime-grants.mjs';
@@ -69,7 +69,7 @@ const options = {
   keyevent: ['bundle', 'name', 'key', 'approved-card', 'out'],
   'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir', ...wdaOptions],
   tap: ['bundle', 'name', 'approved-card', 'target', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', ...alertOptions, 'x', 'y', 'out'],
-  alert: ['bundle', 'name', 'approved-card', 'accept', 'dismiss', 'button', 'out', ...wdaOptions],
+  alert: ['bundle', 'name', 'approved-card', 'accept', 'dismiss', 'button', 'out', 'transfer-approved-by', 'reason', ...wdaOptions],
   text: ['bundle', 'name', 'approved-card', 'selector', 'value', 'submit', 'task-dir', 'out', ...wdaOptions],
   terminate: ['bundle', 'name', 'approved-card', 'unattended-proof', 'replace-approved-by', 'reclaim-for'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
@@ -976,7 +976,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   async function owned(opts, action, replacement, onApproval, stale) {
     const { bundle, name } = opts;
     if (!bundlePattern.test(bundle ?? '') || !textLine(name)) fail('USAGE', 'exact --bundle and --name are required');
-    const launchOnlyRow = device.ios ? registryRow(bundle) : null;
+    const approver = action === 'alert' && opts['transfer-approved-by'];
+    const alertClaim = approver && registryRow(bundle);
+    if (approver && (!alertClaim || !projectView().same(approver, alertClaim.project) || alertClaim.project === context.project)) {
+      fail('WRONG_OWNER', 'alert approval must name the current registered owner of a different project');
+    }
+    if (alertClaim && (alertClaim.replacement || alertClaim.reclaim)) {
+      fail('TRANSFER_REQUIRED', 'alert approval does not apply during a package loan or reclaim');
+    }
+    const launchOnlyRow = device.ios ? alertClaim || registryRow(bundle) : null;
     const launchOnly = launchOnlyRow?.replacement?.launchOnly && launchOnlyRow.replacement;
     if (['fresh-container-reinstall', 'reapplied-pinned-artifact'].includes(launchOnlyRow?.iosInstallPending?.source)
       && action !== 'install') {
@@ -1041,7 +1049,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const approvedAndroidPreflight = !device.ios && action === 'preflight' && !!opts['approved-card'];
     if (launchOnly) {
       approval = await accountApproval(opts, action, false, undefined, ownLaunch);
-    } else if (pinnedDvt && iosTap) {
+    } else if (pinnedDvt && iosTap && !alertClaim) {
       approval = await accountApproval(opts, action, false);
     } else if (unattended && (!protectedApp || accountHost && profile.inPlaceOnlyApps?.includes(bundle))) {
       // The proof changes package/stop admission only, never the launch guard.
@@ -1071,18 +1079,20 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     const cardId = approval?.cardId;
     const ownedOpenUrl = action === 'open-url' && !cardId;
-    const guardProject = replacement?.row.project ?? context.project;
+    const guardProject = alertClaim?.project ?? replacement?.row.project ?? context.project;
     const aliases = profile.appRegistryNameAliases?.[bundle];
     const allowMissingVersion = device.ios && ['terminate', 'launch'].includes(action)
       && !protectedApp && !profile.accountBundleNames?.includes(bundle);
-    const row = leaseUi || cardId || unattended || aliases || allowMissingVersion || ownedOpenUrl || ownUi ? registryRow(bundle) : null;
+    const row = alertClaim || (leaseUi || cardId || unattended || aliases || allowMissingVersion || ownedOpenUrl || ownUi ? registryRow(bundle) : null);
     const pendingRestore = replacement?.restoreFor && pendingSelf(replacement.row);
     const pendingStop = action === 'terminate' && pendingSelf(row);
     const stopTest = pendingStop && pendingStop.name === name ? pendingStop : null;
     if (stopTest && stopTest.approvedCard !== cardId) {
       fail('PROTECTED_APP', 'pending test APK termination requires its recorded --approved-card');
     }
-    const usesRegisteredName = stopTest || aliases?.[row?.name] === name;
+    const alertName = alertClaim && device.ios && iosAlertDisplayName(alertClaim.name, alertClaim.version);
+    const usesRegisteredName = stopTest || aliases?.[row?.name] === name
+      || alertName && iosAlertDisplayName(name, alertClaim.version) === alertName;
     const prior = opts['fresh-container'] && action === 'install' ? registryRow(bundle) : null;
     const guardName = replacement?.row.name ?? stale?.name ?? prior?.name ?? (usesRegisteredName ? row.name : name);
     checkLease();
@@ -1111,7 +1121,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if ((ownUi || leaseUi) && (line !== 'OWNED-BY-YOU' || row?.reclaim || row?.replacement?.phase === 'pending')) {
       fail('OWNER_UNVERIFIED', 'UI input requires an owned test app registration, not a pending or card-scoped transfer');
     }
-    const app = await device.installed(bundle, { fresh: !!launchOnly || packageOperation || !!stopTest || action === 'screenrecord', allowMissingVersion,
+    const app = await device.installed(bundle, { fresh: !!alertClaim || !!launchOnly || packageOperation || !!stopTest || action === 'screenrecord', allowMissingVersion,
       includeSystemApp: settingsLifecycle, knownApks: registeredApks(bundle, replacement?.row ?? row), requireSigners: packageOperation });
     const removedBorrower = replacement?.reclaim?.removedBorrower && !app;
     const retryReclaim = replacement?.reclaimFor && reclaimArtifactObserved(app, bundle, replacement.reclaim);
@@ -1151,7 +1161,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     if (stale && (action !== 'install' || app || stale.project !== context.project || stale.replacement || stale.reclaim
       || JSON.stringify(registryRow(bundle)) !== JSON.stringify(stale))) fail('APP_GUARD_REFUSED', 'stale slot changed before install');
-    const actualName = !verifiedPendingTest && aliases?.[guardName] === app?.name ? guardName : app?.name;
+    const matchesAlertName = alertName && alertClaim.name === guardName && app?.version === alertClaim.version
+      && iosAlertDisplayName(app.name, app.version) === alertName;
+    const actualName = matchesAlertName || !verifiedPendingTest && aliases?.[guardName] === app?.name ? guardName : app?.name;
     checkLease();
     try {
       if (!removedBorrower) runLocal('bash', [path.join(here, 'device-app-guard.sh'), '--device', id, '--bundle', bundle,
@@ -1198,7 +1210,17 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     const verifiedApp = ownLaunchProof ? { ...app, ownLaunchProof, ownLaunchClaim: row } : app;
     if (launchOnly) return { ...verifiedApp, launchOnlyClaim: launchOnlyRow };
+    if (alertClaim) return { ...verifiedApp, alertClaim, ...(alertName && { alertName }), alertTransfer: {
+      owner: alertClaim.project, approvedBy: approver, reason: masked(opts.reason),
+    } };
     return ownedOpenUrl ? { ...verifiedApp, urlClaim: row } : verifiedApp;
+  }
+
+  function verifyAlertClaim(app) {
+    checkLease();
+    if (JSON.stringify(registryRow(app.bundle)) !== JSON.stringify(app.alertClaim)) {
+      fail('OWNER_UNVERIFIED', 'alert app registration changed before input');
+    }
   }
 
   function checkUrlClaim(app) {
@@ -1298,7 +1320,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
   }
 
-  async function iosWda(opts, targetBundle, registered) {
+  async function iosWda(opts, targetBundle, registered, automatic = false) {
     if (!profile.wda) fail('IOS_TAP_UNAVAILABLE', 'no WDA backend for this device');
     if (runnerBackend) return runnerBackend;
     const selected = await selectIosRunner(opts, targetBundle, registered);
@@ -1389,7 +1411,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
       }
       if (!failure) {
-        const check = await invokeWda('tap', { checkBinding: true, bundle: targetBundle ?? 'auto' });
+        const check = await invokeWda('tap', { checkBinding: true, bundle: automatic ? 'auto' : targetBundle ?? 'auto' });
         try { failure = JSON.parse(check.stdout); } catch {}
         if (check.code === 0 && !check.timedOut && failure?.status === 'PASS') {
           bindingReadiness = failure.readiness;
@@ -1467,12 +1489,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const out = opts.out && path.resolve(opts.out);
     const paths = out && Array.from({ length: alertLimit }, (_, index) => out + '.alert-' + (index + 1) + '.png');
     if (paths) paths.forEach(taskOutputAvailable);
-    const base = { bundle: app.bundle, name: app.name, pid, button: opts.button, dismiss, verifyForeground: !!launchReadback,
+    const base = { bundle: app.bundle, name: app.alertName ?? app.name, pid, button: opts.button, dismiss, verifyForeground: !!launchReadback,
       ...(launchReadback && { launchedAtMs: launchReadback.launchedAtMs }),
-      ...(pinnedDvt && { grant: app.dvtAlertGrant ?? false }),
+      ...(app.alertTransfer && { transferPermission: true }),
+      ...(pinnedDvt && !app.alertTransfer && { grant: app.dvtAlertGrant ?? false }),
       ...(opts['check-alerts-only'] && { checkOnly: true }) };
-    const verifyOpenIn = async () => {
-      try { return await device.hasUniqueIOSDisplayName(app.bundle, app.name); }
+    const verifyUniqueName = async () => {
+      try { return await device.hasUniqueIOSDisplayName(app.bundle, app.name, app.alertTransfer ? app.version : undefined); }
       catch (error) {
         if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
         return false;
@@ -1526,7 +1549,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           if (probe.status !== 'READY' || !provenancePattern.test(probe.proof) || !textLine(probe.button) || !textLine(probe.kind)) {
             refuseReadback(probe, 'alert');
           }
-          if (probe.kind === 'open-in' && !await verifyOpenIn()) refuse({ ...probe, reason: 'open-in destination not verified by installed-app inventory' });
+          if ((probe.kind === 'open-in' || app.alertTransfer) && !await verifyUniqueName()) {
+            refuse({ ...probe, reason: 'alert app display name not verified as unique by installed-app inventory' });
+          }
+          if (app.alertTransfer) verifyAlertClaim(app);
           const screenshot = paths?.[handled.length];
           if (screenshot) {
             const png = typeof probe.png === 'string' && Buffer.from(probe.png, 'base64');
@@ -1537,13 +1563,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             writeNew(screenshot, png);
           }
           const entry = { kind: probe.kind, button: masked(probe.button), appName: masked(app.name), at: new Date().toISOString(),
+            ...(app.alertTransfer && { ...app.alertTransfer, title: masked(probe.alertTitle) }),
             ...(screenshot && { screenshot }) };
           const detail = ' alert=' + JSON.stringify(entry);
           logAccountAction('alert', app.bundle, cardId, detail + ' result=PENDING');
           let status = UNKNOWN;
           try {
             const click = await wda('alert', { ...base, proof: probe.proof,
-              openInTargetVerified: probe.kind === 'open-in' && await verifyOpenIn() });
+              openInTargetVerified: probe.kind === 'open-in' && await verifyUniqueName() });
             if (click.status === 'ALERT_PRESENT') {
               status = 'REFUSED';
               refuse(click);
@@ -1916,7 +1943,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   async function drainAndroid(opts, app, handled, observation, once = false) {
     const sample = async () => device.launchForeground(app.bundle, { wait: false });
     observation ??= await sample();
-    const selection = { name: app.name, button: opts.button, dismiss: opts.dismiss };
+    const selection = { name: app.name, button: opts.button, dismiss: opts.dismiss,
+      ...(app.alertTransfer && { transferPermission: true }) };
     let previous;
     for (;;) {
       const { mCurrentFocus: owner, topFocusedDisplayId } = observation.focus;
@@ -1935,9 +1963,22 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const currentSample = await sample(), current = currentSample.focus.mCurrentFocus;
       if (!targetVisible(currentSample) || current?.window?.id !== owner.window.id || current?.packageName !== owner.packageName || current?.user !== 0
         || JSON.stringify(await read()) !== identity) fail('ALERT_PRESENT', 'permission prompt changed before input', details);
-      await approvedUiInput(['tap', ...view.point], 'permission');
-      handled.push({ kind: 'runtime-permission', button: view.button });
-      logAccountAction('alert', app.bundle, undefined, ` button=${JSON.stringify(masked(view.button))}`);
+      const entry = { kind: 'runtime-permission', button: view.button,
+        ...(app.alertTransfer && { ...app.alertTransfer, title: masked(view.text) }) };
+      const detail = ' alert=' + JSON.stringify(entry);
+      if (app.alertTransfer) {
+        verifyAlertClaim(app);
+        logAccountAction('alert', app.bundle, undefined, detail + ' result=PENDING');
+      }
+      let status = UNKNOWN;
+      try {
+        await approvedUiInput(['tap', ...view.point], 'permission');
+        handled.push(entry);
+        status = 'HANDLED';
+      } finally {
+        if (app.alertTransfer) logAccountAction('alert', app.bundle, undefined, detail + ' result=' + status, false);
+      }
+      if (!app.alertTransfer) logAccountAction('alert', app.bundle, undefined, ` button=${JSON.stringify(masked(view.button))}`);
       previous = identity;
       await delay(250);
       observation = await sample();
@@ -2587,11 +2628,19 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('PROTECTED_APP', 'requires this task and card\'s recorded borrowed own test build');
       }
       const approval = await accountApproval(opts, 'install', true);
-      await approval.check({ installedSha256: priorProof.sha256, installedAppSha256: priorProof.appSha256, requireTestPin: true });
       const installPath = stagedApp ?? opts.artifact;
       if (!stagedApp && await device.hash(opts.artifact) !== opts.sha256) fail('ARTIFACT_MISMATCH', 'artifact digest differs from its pin');
       const appSha256 = await device.hash(installPath);
-      if (appSha256 !== (priorProof.appSha256 ?? priorProof.sha256)) fail('ARTIFACT_MISMATCH', 'reinstall must use the same recorded test artifact');
+      // Staging verifies the IPA bytes against opts.sha256 before extracting the app.
+      // Legacy proofs may pin only those IPA bytes; derive their app pin only from
+      // that exact archive, or from the card's approved IPA-to-app equivalence.
+      const exactLegacyIPA = !priorProof.appSha256 && stagedApp && opts.sha256 === priorProof.sha256;
+      const installedAppSha256 = priorProof.appSha256 ?? (exactLegacyIPA ? appSha256 : undefined);
+      const { artifactEquivalence } = await approval.check({ installedSha256: priorProof.sha256,
+        installedAppSha256, requireTestPin: true });
+      const recordedAppSha256 = installedAppSha256 ?? artifactEquivalence?.find(match =>
+        match.field === 'installedSha256' && match.ipaSha256 === priorProof.sha256)?.appSha256 ?? priorProof.sha256;
+      if (appSha256 !== recordedAppSha256) fail('ARTIFACT_MISMATCH', 'reinstall must use the same recorded test artifact');
       const candidate = await device.artifact(installPath, true);
       const { app, identity } = await verifiedSlotIdentity(opts.bundle, row);
       if (candidate.bundle !== opts.bundle || candidate.name !== app.name || candidate.version !== app.version
@@ -2651,7 +2700,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (fresh) {
         absence = await removeVerified({ bundle: opts.bundle, ...expected }, app, { preserveLoan: true, card: opts['approved-card'] });
       }
-      await approval.check({ installedSha256: priorProof.sha256, installedAppSha256: priorProof.appSha256, requireTestPin: true });
+      await approval.check({ installedSha256: priorProof.sha256, installedAppSha256, requireTestPin: true });
       if (await device.hash(installPath) !== appSha256) fail('ARTIFACT_MISMATCH', 'artifact changed before native install');
       checkLease();
       if (JSON.stringify(registryRow(opts.bundle)) !== JSON.stringify({ bundle: opts.bundle, ...expected })) fail('TRANSFER_REQUIRED', 'borrowed registry changed before install');
@@ -3281,7 +3330,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     },
     alert: async opts => {
       if ([opts.accept, opts.dismiss, opts.button].filter(Boolean).length !== 1) fail('USAGE', 'choose --accept, --dismiss or --button LABEL');
-      if (pinnedDvt && (!opts['approved-card'] || protectedIdentity(opts.bundle, opts.name, context.project))) {
+      const transfer = opts['transfer-approved-by'] !== undefined;
+      if (transfer ? !namePattern.test(opts['transfer-approved-by']) || !opts.reason || opts.dismiss || opts['approved-card'] || opts.out
+        : opts.reason !== undefined) {
+        fail('USAGE', 'alert transfer requires --transfer-approved-by OWNER and --reason TEXT with --accept or --button, without --approved-card or --out');
+      }
+      if (pinnedDvt && !transfer && (!opts['approved-card'] || protectedIdentity(opts.bundle, opts.name, context.project))) {
         fail('PROTECTED_APP', 'iPhone 8 alert handling requires a card-pinned owned test app');
       }
       let grant;
@@ -3290,6 +3344,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (!device.ios) {
         const alerts = [];
         const seen = await drainAndroid(opts, app, alerts, undefined, true);
+        if (transfer && !alerts.length) fail('ALERT_NOT_FOUND', 'no matching system permission alert was handled');
         if (!alerts.length && seen.foreground !== true) fail('FOREGROUND_MISMATCH', 'expected owned app or its permission prompt');
         return { bundle: app.bundle, alerts };
       }
@@ -3301,11 +3356,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           nextCommand: `res device-app list --device ${id}`,
         });
       }
-      const wda = await iosWda(opts, app.bundle, runners);
-      const pids = await wdaPids(app);
-      if (pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
+      const wda = await iosWda(opts, app.bundle, runners, transfer);
+      const pids = transfer ? [] : await wdaPids(app);
+      if (!transfer && pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
       const alerts = iosAlerts(opts, app, pids[0], wda);
       await alerts.drain(true);
+      if (transfer && !alerts.handled.length) fail('ALERT_NOT_FOUND', 'no matching system permission alert was handled');
       return { bundle: app.bundle, alerts: alerts.handled, approvedCard: opts['approved-card'] };
     },
     text: async opts => {

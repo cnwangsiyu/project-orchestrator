@@ -652,7 +652,7 @@ class SystemAlert(TestTap):
         raise TapRefused('FOREGROUND_MISMATCH', **evidence)
 
     def sample_alert(self, req):
-        active_application = self.binding(req['bundle'], bool(req.get('runnerMarker')))
+        active_application = self.binding('auto' if req.get('transferPermission') else req['bundle'], bool(req.get('runnerMarker')))
         alert = self.call('/alert/text', no_alert_ok=True)
         if alert is no_alert:
             evidence = self.check_foreground(req, allow_overlay=False, active_application=active_application,
@@ -669,7 +669,8 @@ class SystemAlert(TestTap):
             raise TapRefused('ALERT_PRESENT', **alert_summary(lines, req['name'])) from None
 
     def verified_alert(self, req, lines):
-        bundle, pid, name = req['bundle'], req['pid'], req['name']
+        bundle, pid, name = req['bundle'], req.get('pid'), req['name']
+        transferred = req.get('transferPermission')
         summary = alert_summary(lines, name)
         labels = self.buttons()
         def refuse(kind='unverified-owner', **details):
@@ -677,27 +678,45 @@ class SystemAlert(TestTap):
 
         apps = self.call('/wda/apps/list')
         springboard = 'com.apple.springboard'
+        def source_refused(reason):
+            refuse(**({'reason': reason} if transferred else {}))
+
         if not isinstance(apps, list) or any(not isinstance(app, dict) for app in apps):
-            refuse()
-        front = any(app.get('bundleId') == bundle and type(app.get('pid')) is int and app['pid'] == pid for app in apps)
-        # Classic WDA can report SpringBoard alone. Any non-system entry still
-        # has to be the exact leased app and PID, as on the modern route.
-        if not front and not (req.get('pinnedDvt') and len(apps) == 1):
-            refuse(summary['alertKind'], reason='approved app not frontmost', **self.foreground_evidence(
-                bundle, apps, None, dict(present=True, kind=summary['alertKind'], buttons=labels), req.get('launchedAtMs')))
-        if (len(apps) != (2 if front else 1)
-                or sum(app.get('bundleId') == springboard and type(app.get('pid')) is int and app['pid'] > 0 for app in apps) != 1
-                or self.call('/wda/locked') is not False):
-            refuse()
+            source_refused('WDA active application list unverified')
+        if transferred:
+            # The permission can be above the lease project's own app rather than
+            # its requester. Attribute it by exact title and unique installed name.
+            if any(not isinstance(app.get('bundleId'), str) or not app['bundleId']
+                   or type(app.get('pid')) is not int or app['pid'] <= 0 for app in apps):
+                source_refused('WDA active application identity unverified')
+        else:
+            front = any(app.get('bundleId') == bundle and type(app.get('pid')) is int and app['pid'] == pid for app in apps)
+            # Classic WDA can report SpringBoard alone. Any non-system entry still
+            # has to be the exact leased app and PID, as on the modern route.
+            if not front and not (req.get('pinnedDvt') and len(apps) == 1):
+                refuse(summary['alertKind'], reason='approved app not frontmost', **self.foreground_evidence(
+                    bundle, apps, None, dict(present=True, kind=summary['alertKind'], buttons=labels), req.get('launchedAtMs')))
+            if len(apps) != (2 if front else 1):
+                refuse()
+        if sum(app.get('bundleId') == springboard and type(app.get('pid')) is int and app['pid'] > 0 for app in apps) != 1:
+            source_refused('WDA active application list does not identify a unique SpringBoard')
+        if self.call('/wda/locked') is not False:
+            source_refused('iOS lock state is not verified as unlocked')
+        if transferred:
+            active = self.call('/wda/activeAppInfo')
+            system_pid = next(app['pid'] for app in apps if app['bundleId'] == springboard)
+            if (not isinstance(active, dict) or active.get('bundleId') != springboard
+                    or type(active.get('pid')) is not int or active['pid'] != system_pid):
+                source_refused('WDA automatic display selection does not identify SpringBoard')
         # Use the session's actual source, not an app-local dialog or a title
         # inferred from the global alert endpoint alone.
         root = ET.fromstring(self.call('/source'))
         root_apps = [node for node in root.iter('XCUIElementTypeApplication')]
         if len(root_apps) != 1 or root_apps[0].get('name') not in ('SpringBoard', springboard):
-            refuse()
+            source_refused('WDA source is not the SpringBoard application tree')
         alerts = [node for node in root_apps[0].iter('XCUIElementTypeAlert') if node.get('visible') == 'true']
         if len(alerts) != 1:
-            refuse()
+            source_refused('WDA source does not identify one visible system alert')
         visible = [node for node in alerts[0].iter() if node.get('visible') == 'true']
         labels = [node.get('label') for node in visible if node.tag == 'XCUIElementTypeButton']
         button_children = {child for node in visible if node.tag == 'XCUIElementTypeButton' for child in node.iter()}
@@ -708,8 +727,11 @@ class SystemAlert(TestTap):
         title, *body = lines
         precise = [n for n in visible if n.tag == 'XCUIElementTypeSwitch' and n.get('value') == '0'
                    and n.get('label') in ('Precise Location', 'Precise', '精确位置')]
-        kind, button = classify_alert(title, labels, name, req['dismiss'], body, req.get('button'))
-        if req.get('pinnedDvt'):
+        if transferred:
+            kind, button = classify_transfer_permission(title, labels, name, body, req.get('button'))
+        else:
+            kind, button = classify_alert(title, labels, name, req['dismiss'], body, req.get('button'))
+        if req.get('pinnedDvt') and not transferred:
             declared = req.get('grant')
             default_kinds = ('microphone', 'camera', 'photos', 'photos-full-access', 'local-network',
                              'notifications', 'tracking', 'contacts', 'location', 'open-in', 'paste')
