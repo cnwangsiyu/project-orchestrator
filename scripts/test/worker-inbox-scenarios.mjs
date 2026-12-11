@@ -406,10 +406,16 @@ fs.open = (file, ...args) => String(file).endsWith('worker-events.jsonl') ? new 
     '--sandbox', 'read-only', '--effort', 'high', '--model', 'fixture', 'Follow the fixture brief.'], { WORKER_EVENTS_FIXTURE: JSON.stringify({ hold: true, ignoreInterrupt: true, rpc, thread: 'term-thread', turn: 'term-turn' }) });
   await until(() => sig.output().includes('thread=term-thread turn=term-turn'), 'follower attached'); sig.child.kill('SIGTERM');
   assert.equal((await sig.done).code, 143);
+  assert.doesNotMatch(fs.readFileSync(rpc, 'utf8'), /turn\/interrupt/, 'stopping a follower must retain the provider turn');
   const ended = readEvents().filter((row) => row.name === 'term').at(-1);
   assert.equal(ended.event, 'follower-ended'); assert.equal(ended.mayRun, true);
   const mine = spawnSync(process.execPath, ['--import', fixture, worker, 'mine', '--owner', '47ba610f-34a8-5362-a84d-d009bffc3f5f'], { env, encoding: 'utf8', timeout: 10000 });
   assert.equal(mine.status, 0, mine.stderr); assert.match(mine.stdout, /term\trunning \(hub\)/);
+  const controlRpc = path.join(tmp, 'explicit-interrupt-rpc.jsonl');
+  const control = spawnSync(process.execPath, ['--import', fixture, worker, 'interrupt', '--thread', 'term-thread', '--turn', 'term-turn'],
+    { env: { ...env, WORKER_EVENTS_FIXTURE: JSON.stringify({ status: 'interrupted', thread: 'term-thread', turn: 'term-turn', rpc: controlRpc }) }, encoding: 'utf8', timeout: 10000 });
+  assert.equal(control.status, 0, control.stderr);
+  assert.match(fs.readFileSync(controlRpc, 'utf8'), /thread\/read/, 'explicit interruption confirms the terminal turn before pin and lease cleanup');
   const settledRows = [{ owner: '1e4cc373-42f2-56c1-9c01-6a1a5fc5d8b5', runId: 'old', id: 'old', event: 'follower-ended', account: 'main', thread: 'same', turn: 'turn', mayRun: true },
     { owner: '1e4cc373-42f2-56c1-9c01-6a1a5fc5d8b5', runId: 'new', id: 'new', event: 'finished', account: 'main', thread: 'same', turn: 'turn', mayRun: false }];
   assert.equal(inbox(settledRows, '1e4cc373-42f2-56c1-9c01-6a1a5fc5d8b5').running.length, 0);

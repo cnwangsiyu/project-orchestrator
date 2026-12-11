@@ -2069,7 +2069,7 @@ show_build_waiters() {
 }
 
 parse() {
-  BY= PROJECT= PURPOSE= TASK= UNTIL= NOTE= FORCE= OFFLINE= DEVICE= POLICY= PID="$PPID" PID_EXPLICIT= DISK_GIB= DISK_GIB_FILE= PLACEMENT_FILE= MAINTENANCE= EXTRA_DISK_GIB= CLAIM_CORES= CLAIM_MEM= DEVICE_PRIORITY=
+  BY= PROJECT= PURPOSE= TASK= UNTIL= NOTE= FORCE= OFFLINE= DEVICE= POLICY= PID="$PPID" PID_EXPLICIT= EXPECT_HOLD= DISK_GIB= DISK_GIB_FILE= PLACEMENT_FILE= MAINTENANCE= EXTRA_DISK_GIB= CLAIM_CORES= CLAIM_MEM= DEVICE_PRIORITY=
   while [ $# -gt 0 ]; do
     case "$1" in
       --by) BY="$2"; shift 2 ;;
@@ -2078,6 +2078,7 @@ parse() {
       --task) TASK="$2"; shift 2 ;;
       --until) UNTIL="$2"; shift 2 ;;
       --note) NOTE="$2"; shift 2 ;;
+      --expect-hold) [ $# -ge 2 ] && [[ "$2" =~ ^[a-f0-9]{64}$ ]] || die "invalid --expect-hold"; EXPECT_HOLD="$2"; shift 2 ;;
       --force) FORCE=1; shift ;;
       --offline) OFFLINE=1; shift ;;
       --device) DEVICE="$2"; shift 2 ;;
@@ -2865,14 +2866,14 @@ cmd_wait_pool_legacy() {
 pool_controller() {
   local runner=
   if [ "${POOL_EXEC_CHILD:-0}" = 1 ]; then runner=exec; fi
-  ${runner:+$runner} python3 -B - "$RES_DIR" "$@" "$BY" "$PROJECT" "$TASK" "$PURPOSE" "$PID" "$UNTIL" "${FORCE:-}" "${POOL_NEED:-}" "${prefer_host:-}" "${prefer_slot:-}" "${excluded_slots:-}" "${excluded_hosts:-}" "${WAITER_STALE_SECONDS}" "$$" "${POOL_EPISODE:-none}" "${exclude_reason:-}" "${hard_slots:-}" "${hard_hosts:-}" "${DISK_GIB:-}" "${DISK_GIB_FILE:-}" "${PLACEMENT_FILE:-}" "${MAINTENANCE:-}" "${EXTRA_DISK_GIB:-0}" "${WAIT_CONFIG_FILE:+$WAIT_CONFIG_FILE.devbox}" "${warm_family:-}" "${CLAIM_CORES:-}" "${CLAIM_MEM:-}" "${expected_seconds:-}" "${batch_file:-}" "${pool_priority:-0}" <<'PY'
+  ${runner:+$runner} python3 -B - "$RES_DIR" "$@" "$BY" "$PROJECT" "$TASK" "$PURPOSE" "$PID" "$UNTIL" "${FORCE:-}" "${POOL_NEED:-}" "${prefer_host:-}" "${prefer_slot:-}" "${excluded_slots:-}" "${excluded_hosts:-}" "${WAITER_STALE_SECONDS}" "$$" "${POOL_EPISODE:-none}" "${exclude_reason:-}" "${hard_slots:-}" "${hard_hosts:-}" "${DISK_GIB:-}" "${DISK_GIB_FILE:-}" "${PLACEMENT_FILE:-}" "${MAINTENANCE:-}" "${EXTRA_DISK_GIB:-0}" "${WAIT_CONFIG_FILE:+$WAIT_CONFIG_FILE.devbox}" "${warm_family:-}" "${CLAIM_CORES:-}" "${CLAIM_MEM:-}" "${expected_seconds:-}" "${batch_file:-}" "${pool_priority:-0}" "${EXPECT_HOLD:-}" <<'PY'
 import datetime, fcntl, hashlib, json, math, os, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
 from contextlib import contextmanager
 sys.path.insert(0, os.path.dirname(os.path.realpath(os.environ['RES_SELF_COMMAND'])))
 from host_records import decision as record_decision, evidence, completion
 from host_samples import shared, basis
 from dynamic_capacity import headroom, json_safe, numeric_metric, cached_timestamp
-root, action, request, timeout, delay, by, project, task, purpose, pid, until, force, need, prefer, preferred_slot, excluded_slots, excluded_hosts, stale, controller, generation, exclude_reason, hard_slots, hard_hosts, disk_gib, disk_gib_file, placement_file, maintenance, extra_disk_gib, legacy_config_path, warm_family, claim_cores, claim_mem, expected_seconds, batch_file, priority = sys.argv[1:]
+root, action, request, timeout, delay, by, project, task, purpose, pid, until, force, need, prefer, preferred_slot, excluded_slots, excluded_hosts, stale, controller, generation, exclude_reason, hard_slots, hard_hosts, disk_gib, disk_gib_file, placement_file, maintenance, extra_disk_gib, legacy_config_path, warm_family, claim_cores, claim_mem, expected_seconds, batch_file, priority, expect_hold = sys.argv[1:]
 aliases = dict(line.split('\t', 1) for line in os.environ.get('PROJECT_ALIASES', '').splitlines())
 def project_names(project):
     canonical = aliases.get(project, project)
@@ -3877,6 +3878,8 @@ try:
         with admission():
             directory = os.path.join(locks, request + '.d'); hold = info(directory)
             if not os.path.isdir(directory): print(request + ' was not held'); committed = True; sys.exit(0)
+            if expect_hold and hashlib.sha256(regular_text(os.path.join(directory, 'info')).encode()).hexdigest() != expect_hold:
+                raise ValueError('lease instance changed; retaining resource')
             if hold.get('by') != by:
                 if not force or not purpose: raise ValueError("'%s' is held by %s; only --force --note may reclaim it" % (request, hold.get('by', '?')))
                 log('reclaim', request, by, 'from ' + hold.get('by', '?') + ': ' + purpose)
@@ -5127,6 +5130,15 @@ checked_device_return() {
 }
 
 finish_return() {
+  if [ -n "${EXPECT_HOLD:-}" ]; then
+    python3 -B - "$LOCKS/$id.d/info" "$EXPECT_HOLD" <<'PY'
+import hashlib, os, stat, sys
+with open(sys.argv[1], 'rb') as stream:
+    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode): sys.exit(1)
+    sys.exit(hashlib.sha256(stream.read()).hexdigest() != sys.argv[2])
+PY
+    [ "$?" = 0 ] || { printf 'res: lease instance changed; retaining resource\n' >&2; return 2; }
+  fi
   if [ "$holder" != "$BY" ]; then
     [ -n "$FORCE" ] && [ -n "$NOTE" ] || die "'$id' is held by $holder; only --force --note \"<why>\" may reclaim it"
     log reclaim "$id" "$BY" "from $holder: $NOTE"

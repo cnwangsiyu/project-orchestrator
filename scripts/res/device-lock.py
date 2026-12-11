@@ -6,6 +6,9 @@ import json
 import os
 import sys
 
+if sys.argv[1:2] in (['--help'], ['-h']):
+    print('Usage: device-lock.py OPERATION GENERATION IDENTITY PID LABEL MODE GUARD_PATH  (internal helper for res device locks)')
+    sys.exit(0)
 operation, generation, identity, pid, label, mode, guard_path = sys.argv[1:]
 pid = int(pid)
 guard = os.open(guard_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -95,9 +98,9 @@ else:
             sys.exit(0)
 
 # The endpoint flock enforces generation isolation. The active flock
-# excludes mutations from each other and from shared diagnostic reads.
-# Passive logcat holds only the endpoint flock; strict exclusivity still
-# conflicts with every holder, including passive logs.
+# excludes active operations from each other and from shared diagnostic reads.
+# Passive capture holds only the endpoint flock here; strict exclusivity
+# still conflicts with every holder, including passive logs.
 if mode in ('shared', 'mutation'):
     try:
         fcntl.flock(4, (fcntl.LOCK_SH if mode == 'shared' else fcntl.LOCK_EX) | fcntl.LOCK_NB)

@@ -22,7 +22,10 @@ globalThis.WebSocket = class {
       return;
     }
     const turn = () => ({ id: 'redaction-turn', status: this.status, items: [] });
-    if (request.method === 'turn/interrupt') this.status = 'interrupted';
+    if (request.method === 'turn/interrupt') {
+      if (config.interruptLog) fs.appendFileSync(config.interruptLog, 'interrupt\n');
+      this.status = 'interrupted';
+    }
     const result = request.method === 'thread/start' ? { thread: { id: config.thread } }
       : request.method === 'turn/start' ? { turn: turn() }
         : request.method === 'thread/read' ? { thread: { turns: [turn(), ...(config.otherRunning ? [{ id: 'other', status: 'inProgress' }] : [])] } } : {};
@@ -33,7 +36,11 @@ globalThis.WebSocket = class {
         params: { threadId: config.thread, turnId: 'redaction-turn', delta: config.output ?? 'password=fake-secret-123' } }) });
       if (config.signal) {
         this.keepAlive = setInterval(() => {}, 1000);
-        setTimeout(() => process.kill(process.pid, 'SIGTERM'), 20);
+        setTimeout(() => {
+          // The hub can settle independently while the follower is detaching.
+          this.status = config.signalStatus ?? this.status;
+          process.kill(process.pid, 'SIGTERM');
+        }, 20);
         return;
       }
       setTimeout(() => {
