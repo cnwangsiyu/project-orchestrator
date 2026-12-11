@@ -34,6 +34,11 @@ module.exports = ({ port, bundle, s }) => {
     if (state.wdaUnhealthy) return response.writeHead(503).end('{}');
     if (route === '/status') {
       if (state.wdaResetStatus) return response.destroy();
+      if (state.wdaStatusHang) return;
+      if (state.wdaStatusDelayMs) {
+        await new Promise(resolve => setTimeout(resolve, state.wdaStatusDelayMs));
+        if (response.destroyed) return;
+      }
       if ((state.wdaXCTestUnavailable || state.wdaRequireUserspace || state.wdaStartDiagnostic) && !state.wdaRunnerPid) return response.writeHead(503).end('{}');
       value = { build: s.wdaStatusBuild === undefined ? { productBundleIdentifier: s.wdaBundle } : s.wdaStatusBuild };
       return response.end(JSON.stringify({ value, sessionId: state.wdaCreated || state.wdaStaleSession ? sessionId : null }));
