@@ -1002,7 +1002,7 @@ WebSocket.prototype.send=function(raw){
     if(label==='ready-notice-wait'){const retained=calls.find(c=>c.method==='fixture/retained-notice');assert.ok(retained);assert.equal(retained.before,retained.after,'ready metadata preserves the choosable notice');}
     const sourceInterrupts=interrupts.filter(c=>c.params.threadId==='fixture');
     if(overlap||label==='cancel-unconfirmed')assert.ok(sourceInterrupts.length>=2,label);
-    else assert.equal(sourceInterrupts.length,expectInterrupt?(label==='rpc-interrupt-retry'?2:1):0,label);
+    else assert.equal(sourceInterrupts.length,expectInterrupt?(['rpc-interrupt-retry','cancel-silent'].includes(label)?2:1):0,label);
     if (sourceInterrupts.length && (firstAuto || selection?.account) && !cancelCase) {
       const replacement = calls.findIndex(c=>c.method==='turn/start' && c.pid!==sourceInterrupts[0].pid);
       assert.ok(replacement>=0 && (mid?replacement>calls.indexOf(sourceInterrupts[0]):replacement<calls.indexOf(sourceInterrupts[0])),
