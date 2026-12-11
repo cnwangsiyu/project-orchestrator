@@ -203,4 +203,7 @@ try {
     assert.deepEqual(snapshot.runUsage, [{ t, accountId: 'ttadk', category: 'analysis', cumulativeInput: 200 }]);
   });
   console.log(`\n${count} scenarios passed`);
-} finally { fs.rmSync(tmp, { recursive: true, force: true, maxRetries:20, retryDelay:100 }); }
+} finally {
+  // Async rm rescans the tree on ENOTEMPTY; rmSync retries only the rmdir.
+  await fs.promises.rm(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}

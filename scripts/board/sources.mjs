@@ -20,8 +20,9 @@ import { readQuotaSnapshots } from './quota-history.mjs';
 import { companyLoginBanner } from '../lib/company-login.mjs';
 import { iso, ndjson } from './read-data.mjs';
 import { pendingNightItems } from '../lib/night-queue.mjs';
-import { readContinuation, continuationCounts, continuationActions } from '../lib/continuation.mjs';
-import { readWorkerItems, workerItemLine } from '../lib/worker-disposition.mjs';
+import { readContinuation, continuationCounts } from '../lib/continuation.mjs';
+import { timeOf } from '../lib/task-storage.mjs';
+import { readWorkerItems } from '../lib/worker-disposition.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
 
 export { defaultBoardData, iso };
@@ -437,6 +438,30 @@ async function activityState(shared, rulesFile, signal, now, readRoutes) {
   return events;
 }
 
+function followUpItems(project, issues, tasks, results, nudges, aliases, now) {
+  const byTask = new Map(tasks.map(task => [task.id, task]));
+  const since = (...values) => values.map(timeOf).find(at => at > 0 && at <= now) ?? null;
+  const taskItems = issues.map(issue => {
+    const { task } = issue;
+    const row = byTask.get(task);
+    const kind = issue.items.length ? 'needs-card'
+      : issue.invalidBlocker || issue.parkedReasonMissing ? 'unclear-blocker'
+        : issue.reconcileRunning ? 'running-without-worker' : issue.review ? 'review'
+          : issue.ready ? 'ready-not-started' : 'unclear-next';
+    const nudge = nudges[task];
+    const at = since(issue.readySince, kind === 'needs-card' ? row?.queueWait?.since ?? row?.userWaitSince : null,
+      row?.stateUpdatedAt, nudge?.revision === issue.revision ? nudge?.firstAt : null, row?.orchestratorUpdatedAt, row?.updatedAt);
+    return { task, title: row?.title, kind, at };
+  });
+  const resultItems = results.map(row => {
+    const task = boardTaskId(project, row.task, aliases);
+    const kind = ['needs-user', 'failed', 'finished', 'question', 'incomplete-report', 'truncated'].includes(row.event)
+      ? row.event : 'result-pending';
+    return { task, title: byTask.get(task)?.title, kind, at: since(row.at), result: true };
+  });
+  return [...taskItems, ...resultItems];
+}
+
 export function makeSources({ data, shared = sharedDirectory(), home = os.homedir(), command = run, labels, now,
   sampleFile = path.join(shared, 'host-samples/latest.json'), sourcePaths = {}, quotaSource = makeQuotaSource({ shared, command }), routeFeed = makeRouteFeed() }) {
   const aliases = readBoardAliases(shared);
@@ -473,24 +498,25 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       const workerItems = (await readWorkerItems({ shared, signal })).filter(activeProjectRow);
       for (const item of workerItems) if (item.project) ids.add(aliases.resolve(item.project));
       let cardLog;
-      const summarize = items => items.map(item => ({ at: item.at, label: `${workerItemLine({ ...item, resultFile: null }, now, { showId: false })}; owner ${item.owner}` }));
+      const resultRow = (project, results) => ({ project,
+        items: followUpItems(project, [], [], results, {}, aliases, now) });
       const rows = await Promise.all([...ids].filter(project => !aliases.isRetired(project)).map(async project => {
-        const items = workerItems.filter(item => aliases.same(item.project, project));
-        const results = items.length ? { workerItems: summarize(items) } : {};
+        const results = workerItems.filter(item => aliases.same(item.project, project));
         try {
           const snapshot = await readBoardSnapshotAsync(project, { shared, root, withArchive: true, signal });
-          if (!items.length && !snapshot.exists) return idsForTabs.includes(project) ? { project, unavailable: true } : null;
+          if (!results.length && !snapshot.exists) return idsForTabs.includes(project) ? { project, unavailable: true } : null;
           cardLog ??= readCardLog(data, now, signal);
-          const continuation = await readContinuation(project, { shared, now, signal, cardLog, workerItems: items, snapshot });
-          const actions = continuationActions(continuation.issues);
-          return { project, ...continuationCounts(continuation), ...(actions.length && { actions }), ...results };
+          const continuation = await readContinuation(project, { shared, now, signal, cardLog, workerItems: results, snapshot });
+          const { issues, nudges } = continuation;
+          return { project, ...continuationCounts(continuation),
+            items: followUpItems(project, issues, snapshot.board.tasks, results, nudges, aliases, now) };
         } catch (error) {
-          return error.code === 'ENOENT' && !idsForTabs.includes(project) && !items.length ? null
-            : { project, unavailable: true, ...results };
+          return error.code === 'ENOENT' && !idsForTabs.includes(project) && !results.length ? null
+            : { ...resultRow(project, results), unavailable: true };
         }
       }));
       const unassigned = workerItems.filter(item => !item.project);
-      if (unassigned.length) rows.push({ project: null, workerItems: summarize(unassigned) });
+      if (unassigned.length) rows.push(resultRow(null, unassigned));
       return rows.filter(Boolean);
     },
     sessionHealth: async (signal) => {

@@ -71,8 +71,9 @@ export async function readCardApproval(data, { cardId, project, device, bundle, 
   if (!askScope || !answerScope) return { error: 'approval card contains invalid device test scope' };
   const base = mergeScope(askScope, answerScope);
   const trusted = [base], ignored = [];
+  const scopeSource = asked.title ?? asked.question ?? cardId;
   for (const row of card.scopes ?? []) {
-    if (!same(row.project, project) || !textLine(asked.title) || row.scopeSource !== asked.title) continue;
+    if (!same(row.project, project) || !textLine(scopeSource) || row.scopeSource !== scopeSource) continue;
     const change = scopeFields(row);
     if (!change) continue;
     (row.by === rulesOwner ? trusted : ignored).push(mergeScope(base, change));

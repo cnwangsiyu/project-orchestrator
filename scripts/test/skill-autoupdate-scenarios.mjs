@@ -28,6 +28,7 @@ fs.mkdirSync(seed); git(seed, 'init', '-b', 'main');
 fs.mkdirSync(path.join(seed, 'scripts'));
 for (const name of ['skill-autoupdate.mjs', 'rules-digest-hook.mjs', 'resource-policy.json']) fs.copyFileSync(path.join(scripts, name), path.join(seed, 'scripts', name));
 fs.cpSync(path.join(scripts, 'lib'), path.join(seed, 'scripts/lib'), { recursive: true });
+// Board helpers loaded by the hook need their tracked project configuration.
 fs.mkdirSync(path.join(seed, 'scripts/board'), { recursive: true });
 fs.copyFileSync(path.join(scripts, 'board/projects.json'), path.join(seed, 'scripts/board/projects.json'));
 fs.mkdirSync(path.join(seed, 'references')); fs.copyFileSync(path.join(scripts, '../references/global-rules.md'), path.join(seed, 'references/global-rules.md'));
