@@ -178,7 +178,10 @@ peer-work findings. Send blockers to the owning orchestrator; [talkback](referen
 escalations and scope-changing amendments use `scripts/route.mjs`; launch its executable command,
 not a hand-selected model or a `--dry` preview. A task spanning categories is split by dependency
 or uses its hardest category. Assign one strong worker to tightly coupled root-cause, design or
-scientific reasoning; routine collection/summaries belong to cheap workers.
+scientific reasoning; routine collection/summaries belong to cheap workers. For a new pure
+watcher of a command already running, use `--watcher` and a separate brief/output directory;
+reattach a live worker with `wait` instead of starting a model turn. See
+[watcher routing and polling](references/worker-operations.md#identity-launch-and-follow).
 
 Choose the facts the script cannot infer:
 
