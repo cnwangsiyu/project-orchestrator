@@ -112,6 +112,7 @@ advisory waiting demand; it does not automatically stop preparation or preempt a
 | `--env K=V` | Repeatable explicit command environment; credential-related and SSH/Git configuration variables are refused |
 | `--affinity KEY` | Defaults to repository identity + branch/ref |
 | `--prefer-host IP`, `--prefer-slot ID` | Preferred box or slot, subject to availability, capabilities and FIFO |
+| `--priority high --for REASON` | Queued release/nightly admission, only for a [registered caller tuple](res-contract.md); does not preempt a lease |
 | `--need CAP[,CAP]` | Required registry capabilities |
 | `--exclude-slot ID[,ID]`, `--exclude-host IP[,IP]` | Initially skip these slots or hosts. Both options are repeatable. |
 | `--exclude-reason TEXT` | State a reason and keep caller exclusions for the entire wait. Include the reason in the worker report when adding exclusions or a slot preference. |
@@ -1627,6 +1628,23 @@ still applies to its allowed IDs. A fitting older head
 always runs first; after the bypass budget, the host drains for it. The committed
 bypass count survives waiter heartbeat/retry publication in `pool-bypasses/`. Other hosts
 and disjoint capability requirements remain available.
+
+**VAK rollout (in `video-agent-kit`).** Both scheduled drivers under
+`_shared/nightly/vak-ppe-release` and `_shared/nightly/vak-web` delegate lease
+acquisition to the pinned VAK gate tooling. In `scripts/gates/web-regression.mjs`,
+where `regression()` builds the devbox argv (also used by `web-release.mjs`),
+replace `--task W515-web-regression` and insert the priority flags before the
+runner's `--` for scheduled invocations only:
+
+- PPE release: `--project video-agent --task vak-ppe-release --priority high --for release:video-agent`
+- Nightly regression: `--project video-agent --task vak-web-nightly --priority high --for nightly:video-agent`
+
+Pass the flags to every attempt, including the light fallback. An explicit
+opt-in on the VAK gate CLI (e.g. `--devbox-priority`, enabled by the two
+scheduled `gate-command` templates once the pinned gate tooling parses it)
+keeps manual and implementation-worker gates normal. Roll out the updated kit
+runner and controller before enabling the opt-in. No live templates are changed
+by the kit patch.
 
 Owner migration (never performed automatically by the runner):
 
