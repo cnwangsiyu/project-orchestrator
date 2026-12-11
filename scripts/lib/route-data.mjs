@@ -67,7 +67,7 @@ const recentAstraQueue = (model, queues, models, lanes, health, now) => {
   }
   return {value:{blocked:times.length>0,sources:[...new Set(sources)]},sampledAt:times.length?Math.max(...times):now};
 };
-const DEFAULT_MODELS = ['gpt-6-luna', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.1-terra'];
+const DEFAULT_MODELS = ['gpt-6-luna', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra'];
 function personalCatalog(name, home, shared, declared = DEFAULT_MODELS) {
   const cache = home ? read(path.join(home, 'models_cache.json')) : null;
   let entries = cache?.models ?? cache;

@@ -186,3 +186,18 @@ the real shared directory or contact real hubs while developing this stage. Focu
 `nightly-metrics-scenarios.mjs`, `nightly-review-scenarios.mjs` and `review-data-scenarios.mjs`; then run every
 `scripts/test/*-scenarios.mjs` once. The resource suites can time out under machine load; the reroute suite permits
 one load-related rerun. No local heavy-build lock belongs on remote/CI entry scripts.
+
+
+Catalog comparisons describe the main Codex account only. Validate a fresh, nonempty
+model catalog before `review-data --save-catalog`; failed or malformed observations
+retain the baseline and emit UNKNOWN. A validated refresh acknowledges those deltas
+for subsequent reviews. Check company provider metadata separately: a main Codex
+removal does not remove the same identifier from TTADK or TRAE, nor change historical
+attempt floors. Personal defaults use the validated current Sol/Astra releases.
+
+Resource readiness and queues use current task boards from the canonical state root,
+with legacy data roots as a fallback. They remain independent of process attribution
+from historical ledgers and route logs. Samples record gate and task observation times;
+the gate probe has a separate ten-second budget and accepts the controller's documented
+CPU diagnostic suffix. Missing observations retain UNKNOWN. This changes telemetry
+collection only; it does not change controller thresholds or admission.

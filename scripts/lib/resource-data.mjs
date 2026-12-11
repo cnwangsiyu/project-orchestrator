@@ -1,3 +1,5 @@
+import { readBoard } from './task-board.mjs';
+import { boardReadiness } from './task-readiness.mjs';
 import { readProjectAliases } from './project-aliases.mjs';
 // Shared telemetry contract. Read only ledgers, explicit task metadata and route outcomes.
 import fs from 'node:fs';
@@ -157,6 +159,39 @@ export async function readJsonl(files, since = -Infinity, end = Infinity) {
     } catch (e) { errors.push(`${path.basename(file)}: ${e.code ?? 'unreadable'}`); }
   }
   return { rows, errors };
+}
+// Readiness comes from the task boards; large historical ledgers and routing logs
+// may reduce process attribution without invalidating current queue observations.
+export function readBoardTasks({ roots = [path.join(os.homedir(), '.claude/orchestrator'), path.join(os.homedir(), 'code/.claude-data/orchestrator')], now = Date.now() } = {}) {
+  const aliases = readProjectAliases(), tasks = [], errors = [], seen = new Set(), projects = new Set(), expected = new Set();
+  for (const root of roots) {
+    if (!fs.existsSync(root)) continue;
+    for (const slug of fs.readdirSync(root).filter(p => p !== '_shared' && safeId(p))) {
+      const project = aliases.resolve(slug), dir = aliases.directory(project, name => path.join(root, name));
+      const file = path.join(dir, 'board.json');
+      if (fs.existsSync(file) || fs.existsSync(path.join(dir, 'ledger.md'))) expected.add(project);
+      // The canonical state root precedes legacy data roots, as in boardFile().
+      if (projects.has(project) || !fs.existsSync(file)) continue;
+      const real = fs.realpathSync(file); if (seen.has(real)) continue; seen.add(real);
+      try {
+        smallText(file, 16 * 2 ** 20);
+        const board = readBoard(project, file);
+        const archiveFile = path.join(dir, 'board-archive.jsonl');
+        const archive = fs.existsSync(archiveFile) ? smallText(archiveFile, 16 * 2 ** 20).split('\n').filter(s => s.trim()).map(s => JSON.parse(s)) : [];
+        const readiness = boardReadiness(board, archive, now);
+        for (const row of board.tasks.filter(t => !t.aliasOf)) {
+          if (!safeId(row.id) || !['queued','running','blocked','waiting-user','review','done','parked','cancelled'].includes(row.state)) throw Error('invalid task board row');
+          const state = readiness.get(row.id);
+          tasks.push({ project, task: row.id, status: row.state === 'waiting-user' ? 'blocked' : row.state === 'parked' ? 'paused' : row.state === 'review' ? 'running' : state.ready ? 'queued' : row.state,
+            ready: state.ready, dispatched: state.active || row.state === 'running',
+            waitReason: state.waiting ? 'user' : state.missingDeps.length ? 'dependency' : state.blocker?.type === 'resource' ? 'resource' : state.blocker ? 'dependency' : null });
+        }
+        projects.add(project);
+      } catch (e) { errors.push(`${project}: ${e.code ?? e.message}`); }
+    }
+  }
+  for (const project of expected) if (!projects.has(project)) errors.push(`${project}: task board missing or invalid`);
+  return { tasks, errors, complete: projects.size > 0 && errors.length === 0, observedAt: now };
 }
 export async function readRegistry({ roots = [path.join(os.homedir(), '.claude/orchestrator'), path.join(os.homedir(), 'code/.claude-data/orchestrator')], routeFile = path.join(SHARED, 'route-log.jsonl') } = {}) {
   const aliases = readProjectAliases();
