@@ -59,6 +59,8 @@ root, source, hard_slots = sys.argv[1:]
 locks = os.path.join(root, 'locks')
 request, preferred_slot, excluded_slots = 'devbox-cn-light', '', ''
 with open(source) as stream: code = stream.read()
+helpers = code.split("DEVBOX_TOOLCHAIN_PY' || true", 1)[1].split('\\nDEVBOX_TOOLCHAIN_PY', 1)[0]
+exec(helpers.strip())
 definition = code[code.index('    def read_registry('):code.index('    rows, remote = read_registry(')]
 exec(textwrap.dedent(definition))
 rows, remote = read_registry()

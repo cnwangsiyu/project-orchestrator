@@ -164,6 +164,47 @@ if __name__ == '__main__':
 BUILD_PROCESS_PY
 export RES_BUILD_PROCESS_SOURCE
 
+IFS= read -r -d '' RES_DEVBOX_TOOLCHAIN_SOURCE <<'DEVBOX_TOOLCHAIN_PY' || true
+"""Capabilities observed by the runner, not asserted by the slot registry."""
+import json
+import os
+import re
+import time
+
+
+def read_toolchains(root):
+    try:
+        with open(os.path.join(root, 'devbox-toolchains.json')) as stream:
+            facts = json.load(stream)
+        return facts if isinstance(facts, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def toolchain_facts(facts, target):
+    if not target or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.-]*', target):
+        return {}
+    host = target.split('@', 1)[1].rstrip('.')
+    fact = facts.get(host)
+    if not isinstance(fact, dict) or fact.get('target') != target:
+        return {}
+    return fact if isinstance(fact.get('tools'), dict) else {}
+
+
+def observed_caps(caps, fact):
+    # cxx specifically promises the unversioned clang++ on the runner's PATH.
+    caps = set(caps) - {'cxx'}
+    at = fact.get('probedAt')
+    clang = fact.get('tools', {}).get('clang++')
+    now = time.time()
+    if (type(at) in (int, float) and now - 3600 < at <= now
+            and isinstance(clang, dict) and isinstance(clang.get('path'), str)
+            and os.path.isabs(clang['path']) and isinstance(clang.get('version'), str) and clang['version']):
+        caps.add('cxx')
+    return caps
+DEVBOX_TOOLCHAIN_PY
+export RES_DEVBOX_TOOLCHAIN_SOURCE
+
 # Shared by shell admission and Python observers/controllers; copied res stays standalone.
 IFS= read -r -d '' RES_MACHINE_SOURCE <<'MACHINE_PY' || true
 import datetime
@@ -1839,6 +1880,7 @@ lane_waiter_blocks() {
 box_health() {
   "$RES_PYTHON" -B - "$RES_DIR" "$@" <<'PY'
 import fcntl, json, math, os, re, sys, tempfile, time
+exec(os.environ['RES_DEVBOX_TOOLCHAIN_SOURCE'])
 root, action, *args = sys.argv[1:]
 state_path = os.path.join(root, 'box-health.json')
 now = time.time()
@@ -1873,10 +1915,14 @@ try:
         rows = [line.rstrip('\n').split('\t') for line in stream if line.strip() and not line.startswith('#')]
     remote = {r[0]: (r[2], host_of('\t'.join(r[4:]))) for r in rows if len(r) >= 5 and r[1] == 'remote'}
     caps, preferences = {}, {}
+    toolchains = read_toolchains(root)
     for row in rows:
         if row[0] not in remote: continue
         match = re.search(r'(?:^|\s)caps=([A-Za-z0-9_,.-]+)(?=\s|$)', '\t'.join(row[4:]))
         caps[row[0]] = set(match.group(1).split(',')) if match else set()
+        if row[0].startswith('devbox-cn-'):
+            targets = set(re.findall(r'[A-Za-z_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.-]*', row[4]))
+            caps[row[0]] = observed_caps(caps[row[0]], toolchain_facts(toolchains, next(iter(targets)) if len(targets) == 1 else None))
         prefer_tag = re.search(r'(?:^|\s)prefer=([^\s]+)', '\t'.join(row[4:]))
         preferences[row[0]] = set(prefer_tag.group(1).split(',')) if prefer_tag else set()
     def eligible(id, need, excluded_slots, excluded_hosts):
@@ -2876,6 +2922,7 @@ from contextlib import contextmanager
 sys.path.insert(0, os.path.dirname(os.path.realpath(os.environ['RES_SELF_COMMAND'])))
 from host_records import decision as record_decision, evidence, completion
 from host_samples import shared, basis, small_file
+exec(os.environ['RES_DEVBOX_TOOLCHAIN_SOURCE'])
 from pathlib import Path
 from dynamic_capacity import headroom, json_safe, numeric_metric, cached_timestamp
 root, action, request, timeout, delay, by, project, task, purpose, pid, until, force, need, prefer, preferred_slot, excluded_slots, excluded_hosts, stale, controller, generation, exclude_reason, hard_slots, hard_hosts, disk_gib, disk_gib_file, placement_file, maintenance, extra_disk_gib, legacy_config_path, warm_family, claim_cores, claim_mem, expected_seconds, batch_file, priority, expect_hold = sys.argv[1:]
@@ -3111,14 +3158,20 @@ try:
                 rows[id] = row
                 dynamic_ids[id] = box
         remote = {}
+        toolchains = read_toolchains(root)
         for id, (kind, policy, device, description) in rows.items():
             match = re.search(r'[A-Za-z0-9_.-]+@([A-Za-z0-9][A-Za-z0-9.-]*)', description)
             if kind != 'remote' or not match: continue
             caps = re.search(r'(?:^|\s)caps=([^\s]+)', description)
             prefs = re.search(r'(?:^|\s)prefer=([^\s]+)', description)
-            remote[id] = (policy, match.group(1).rstrip('.'), set(caps.group(1).split(',')) if caps else set(), set(prefs.group(1).split(',')) if prefs else set())
+            capabilities = set(caps.group(1).split(',')) if caps else set()
+            if id.startswith(('devbox-cn-', 'devbox-host-')):
+                targets = set(re.findall(r'[A-Za-z_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.-]*', description))
+                capabilities = observed_caps(capabilities, toolchain_facts(toolchains, next(iter(targets)) if len(targets) == 1 else None))
+            remote[id] = (policy, match.group(1).rstrip('.'), capabilities, set(prefs.group(1).split(',')) if prefs else set())
         return rows, remote
     rows, remote = read_registry(len(batch['critical']) if batch else 1)
+    toolchains = read_toolchains(root) if action in ('slot-host', 'devbox-registry') else {}
     def lease_json(id):
         if id not in remote or id.startswith('devbox-host-'): raise ValueError('unknown devbox lease ' + id)
         description = rows[id][3]
@@ -3132,10 +3185,12 @@ try:
                 fact=candidate; cached_root=fact.get('root')
         except FileNotFoundError: pass
         hold = info(os.path.join(locks, id + '.d'))
+        toolchain = toolchain_facts(toolchains, target.group(0))
         return dict(slot=id, kind=rows[id][0], policy=rows[id][1], host=remote[id][1], user=target.group(1),
                     target=target.group(0), root=runner_root.group(1) if runner_root else cached_root,
                     registeredRoot=runner_root.group(1) if runner_root else None,
                     cores=numeric_metric(fact.get('cores'),True), memGiB=numeric_metric(fact.get('memGiB'),True), factsAt=cached_timestamp(fact.get('probedAt')),
+                    tools=toolchain.get('tools', {}), toolchainsAt=toolchain.get('probedAt'),
                     caps=sorted(remote[id][2]), dynamic=id in dynamic_ids, resolverOnly='leases-only' in description.split(),
                     category=hold.get('claim_kind') or ('LIGHT' if id.startswith('devbox-cn-light') else 'HEAVY'))
     if action in ('slot-host', 'devbox-registry'):

@@ -80,7 +80,7 @@ const flag=(args,name)=>args[args.indexOf(name)+1];
 const fakeRes = shimHeader + String.raw`
 (async()=>{
 const a=process.argv.slice(2), op=a[0], by=flag(a,'--by');
-if(c.dynamic) {
+if(c.dynamic||c.realPlacement) {
  if(c.retirementRace&&op==='wait-pool'&&a.includes('retire-artifacts')) {
   const rival=cp.spawnSync(c.realRes,['take','devbox-cn-first-1','--by','fixture-retirement-rival','--project','fixture','--for','race','--pid',String(process.ppid),'--disk-gib','0','--cores','1','--mem-gib','1'],{env:process.env,encoding:'utf8'});
   if(rival.status)throw Error(rival.stderr);event('retirement-race',{slot:'devbox-cn-first-1'});
@@ -197,6 +197,10 @@ if(c.muxMessage&&op===(c.muxOperation||'checkout')){
 if(c.authFailures){
  const file=path.join(c.dir,'auth-count');const count=fs.existsSync(file)?Number(fs.readFileSync(file)):0;
  if(count<c.authFailures){fs.writeFileSync(file,String(count+1));console.error(c.authMessage||'Permission denied (gssapi-with-mic)');process.exit(255);}
+}
+if(op==='toolchains'&&c.toolchains){
+ const tools={'clang++':c.toolchains[host]||null,clang:null,'c++':{path:'/usr/bin/c++',version:'GCC'}};
+ console.log(JSON.stringify({tools}));return;
 }
 if(op==='dead-slot'){console.log(JSON.stringify({clean:!c.remoteRunning,count:c.remoteRunning?1:0,worktrees:1}));return;}
 if(op==='input-exists'&&c.inputExistenceFailure){console.error('fixture input existence check unavailable');process.exit(70);}
@@ -2624,8 +2628,47 @@ async function parentSlotScenario() {
   returned(f);
 }
 
+async function toolchainScenarios() {
+  const clang = { path: '/opt/llvm/bin/clang++', version: 'clang version 14.0.6' };
+  const f = fixture({ realPlacement: true, toolchains: { '192.0.2.2': clang } });
+  const tsv = path.join(f.shared, 'resources.tsv');
+  fs.writeFileSync(tsv, fs.readFileSync(tsv, 'utf8').replace('first alice@192.0.2.1 caps=node', 'first alice@192.0.2.1 caps=node,cxx'));
+  ok(await run(f, ['--need', 'cxx', '--prefer-host', '192.0.2.1']));
+  assert.deepEqual(f.events().filter(event => event.op === 'run').map(event => event.host), ['192.0.2.2'], 'incapable preferred host is skipped');
+  const fact = slot => JSON.parse(execFileSync(f.config.realRes, ['slot-host', slot], { env: f.env }));
+  assert.ok(!fact('devbox-cn-1').caps.includes('cxx'), 'registry text cannot fake probe-derived cxx');
+  assert.deepEqual(fact('devbox-cn-2').tools['clang++'], clang);
+  assert.ok(fact('devbox-cn-2').caps.includes('cxx'));
+  ok(await run(f, ['--pool', 'devbox-cn-light', '--need', 'cxx']));
+  assert.equal(f.events().filter(event => event.op === 'toolchains').length, 2, 'fresh host facts reused by light pool');
+  const cache = path.join(f.shared, 'devbox-toolchains.json');
+  const facts = JSON.parse(fs.readFileSync(cache, 'utf8'));
+  facts['192.0.2.2'].probedAt -= 3601;
+  fs.writeFileSync(cache, JSON.stringify(facts));
+  assert.ok(!fact('devbox-cn-2').caps.includes('cxx'), 'expired observation cannot place cxx work');
+  returned(f);
+
+  const failing = fixture();
+  const compiler = `printf '%s\\n' 'not ok 1 - native test setup' "  error: 'spawnSync clang++ ENOENT'" 'ok 2 - pure JS' '1..2' '# fail 1'`;
+  const infra = await run(failing, [], compiler + '; exit 1');
+  assert.equal(infra.code, 1, infra.stdout + infra.stderr);
+  const typed = { code: 'ENOENT', tools: ['clang++'] };
+  for (const result of [infra.summary, infra.summary.shards[0], infra.summary.shards[0].attempts[0]]) {
+    assert.equal(result.outcome, 'infra');
+    assert.equal(result.reason, 'missing-toolchain');
+    assert.deepEqual(result.toolchain, typed);
+  }
+  const mixed = await run(failing, [], compiler + "; printf '%s\\n' 'not ok 3 - assertion failed'; exit 1");
+  assert.equal(mixed.summary.outcome, 'command-failed');
+  const success = await run(failing, [], compiler);
+  assert.equal(success.summary.outcome, 'success');
+  returned(failing);
+  console.log('PASS observed compiler placement and typed missing-toolchain results');
+}
+
 async function scenarios() {
   const only = process.env.DEVBOX_TEST_CASE;
+  if (!only || only === 'toolchains') { await toolchainScenarios(); if (only) return; }
   if (!only || only === 'parent-slot') { await parentSlotScenario(); if (only) return; }
   if (!only || only === 'cli-entry') { await cliEntryScenarios(); if (only) return; }
   if (!only || only === 'workers') { await workerScenarios(); if (only) return; }
