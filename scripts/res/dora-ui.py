@@ -47,7 +47,7 @@ def main():
             return {'blocked': kind}
         if not re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', title):
             return {'blocked': 'unverified-app-prompt'}
-        normalized_title = title.replace('“', '"').replace('”', '"')
+        normalized_title = policy['normalize_title'](title)
         wireless_choice = {
             f'允许"{name}"使用无线数据？': '无线局域网与蜂窝网络',
             f'Allow "{name}" to Use Wireless Data?': 'WLAN & Cellular',
@@ -60,17 +60,20 @@ def main():
             return {'button': wireless_choice}
         kind, _ = policy['classify_alert'](title, buttons, name, body=body)
         permission_kinds = {'notifications', 'location', 'local-network', 'tracking', 'camera', 'microphone', 'photos'}
-        local_network_zh = normalized_title == f'允许"{name}"查找本地网络中的设备？'
-        if kind == 'unrecognized' and local_network_zh:
-            kind = 'local-network'
         name_pattern = r'(?<!\w)' + re.escape(name) + r'(?!\w)'
         action = r'(?:would like|wants? to|is requesting)'
         normal_prompt = re.match(r'^"?' + name_pattern + r'"?\s+' + action + r'\b', normalized_title, re.I)
         ask_prompt = re.match(r'^Allow\s+"?' + name_pattern + r'"?\s+to\b', normalized_title, re.I)
-        exact_title = any(normalized_title == template.format(app=name).replace('“', '"').replace('”', '"')
-                          for _, template in policy['titles'].get(kind, ()))
-        if kind not in permission_kinds or not (exact_title or local_network_zh or normal_prompt or ask_prompt):
+        exact_title = policy['exact_permission_kind'](title, name, permission_kinds) == kind
+        if kind not in permission_kinds or not (exact_title or normal_prompt or ask_prompt):
             return {'blocked': 'unrecognized-prompt'}
+        if exact_title and kind in ('camera', 'microphone', 'local-network') and len(buttons) != 1:
+            # BDC supplied a system alert. For binary consent, insist on the
+            # intended app's exact title and a recognized grant/deny pair.
+            _, selected = policy['classify_scoped_permission'](title, buttons, name, body, None, pair_only=True)
+            if not selected or observation.get('button') not in (None, selected):
+                return {'blocked': 'unverified-button'}
+            return {'button': selected}
         grant_choices = tuple(choice for choice in choices if choice not in
                               ('Allow Paste', 'Allow Paste…', '允许粘贴', 'Open', '打开', 'Got It', '知道了',
                                'Allow Access to All Contacts', 'Allow Full Calendar Access', 'Allow Add Events Only'))

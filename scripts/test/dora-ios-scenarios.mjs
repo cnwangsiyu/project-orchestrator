@@ -409,7 +409,11 @@ if(verb==='get-sys-log'){
     if(mode==='live'||mode==='drop'){
       setTimeout(()=>fs.appendFileSync(file,first+'\\n'),150);
       if(mode==='live')setTimeout(()=>fs.appendFileSync(file,'Dec 12 00:42:30 fixture Fixture[7] <Notice>: startup record\\n'),400);
-      if(mode==='drop')setTimeout(()=>process.exit(1),550);
+      if(mode==='drop')setTimeout(()=>{
+        fs.appendFileSync(file,'Dec 12 00:42:30 fixture Fixture[7] <Notice>: https://user:fixture-value@example.test/path\\n'+
+          'Dec 12 00:42:31 fixture Fixture[7] <Notice>: incomplete tail');
+        process.exit(1);
+      },550);
     }
     setInterval(()=>{},1000);
   }
@@ -534,10 +538,21 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
       assert(Number.isFinite(Date.parse(await capture.ready)), mode);
       assert.equal(capture.startWindow(), true, mode);
       if (mode === 'live') assert.match(await capture.finish(), /first relay record\n[^\n]+startup record\n/);
-      else await assert.rejects(capture.finish(), /did not complete the capture window/);
+      else {
+        await assert.rejects(capture.finish(), /did not complete the capture window/);
+        const partial = await capture.readPartial();
+        assert.match(partial, /first relay record\n/);
+        assert.match(partial, /example\.test\/path\n/);
+        assert(!partial.includes('fixture-value') && !partial.includes('incomplete tail'));
+      }
       assert.equal(capture.startWindow(), false);
     } finally { await capture.close(); }
   }
+  fs.writeFileSync(syslogMode, 'drop');
+  let partial;
+  await assert.rejects(client.logs(logApp, 2, 4500, { onPartial: text => { partial = text; } }), /did not complete the capture window/);
+  assert.match(partial, /first relay record\n/);
+  assert(!partial.includes('fixture-value') && !partial.includes('incomplete tail'));
   fs.unlinkSync(syslogMode);
   for (const {args} of JSON.parse(fs.readFileSync(trace)).filter(row => row.verb === 'get-sys-log')) {
     assert(!fs.existsSync(args[args.indexOf('--logfile') + 1]), 'private relay file must be removed after close');

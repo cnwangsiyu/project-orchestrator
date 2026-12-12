@@ -25,6 +25,24 @@ titles = {
     'paste': (('en', '"{app}" Would Like to Paste'), ('zh', '\u201c{app}\u201d\u60f3\u8981\u7c98\u8d34')),
 }
 
+# iOS 18.5 simplifies some Chinese titles from 想要访问… to 想访问你的….
+# Keep an exact display-name slot; neither body text nor button count proves ownership.
+for kind, resource in (('camera', '相机'), ('microphone', '麦克风'), ('local-network', '本地网络')):
+    titles[kind] += tuple(('zh', '“{app}”' + verb + owner + resource)
+                          for verb in ('想访问', '想要访问') for owner in ('', '你的', '您的'))
+titles['local-network'] += (('zh', '允许“{app}”查找本地网络中的设备？'),)
+
+
+def normalize_title(title):
+    return title.translate(str.maketrans('“”「」', '""""'))
+
+
+def exact_permission_kind(title, app, eligible=None):
+    normalized = normalize_title(title)
+    return next((kind for kind, variants in titles.items() if eligible is None or kind in eligible
+                 for _, template in variants if normalized == normalize_title(template.format(app=app))), None)
+
+
 never = (
     ('trust-computer', r'trust this computer|信任此电脑'),
     ('passcode', r'passcode|password|密码|口令'),
@@ -40,7 +58,7 @@ allow = ('Precise: Off', '精确位置：关', 'Turn On All', '全部打开', 'C
          'Always Allow', 'Allow Always', '始终允许', 'Allow Full Access', 'Allow Access to All Photos', 'Allow Access to All Contacts', 'Allow Full Calendar Access', '允许完全访问', '允许访问所有照片',
          'Allow While Using App', 'Allow While Using the App', '使用App时允许', '使用 App 时允许',
          'Allow Paste', '允许粘贴', 'Allow', '允许', 'Open', '打开', 'OK', '好', '确定', 'Got It', '知道了', 'Allow Once', '允许一次', 'Allow Add Events Only', 'Select Photos', 'Select Photos…', '选择照片')
-deny = ("Don't Allow", 'Don’t Allow', "Don't Allow Paste", 'Don’t Allow Paste', 'Ask App Not to Track', 'Cancel', '不允许', '取消')
+deny = ("Don't Allow", 'Don’t Allow', "Don't Allow Paste", 'Don’t Allow Paste', 'Ask App Not to Track', 'Cancel', '不允许', '拒绝', '取消')
 extra = {
     'location': r'location|位置', 'notifications': r'(?:critical|time.sensitive) alerts?|notifications|通知|警报',
     'homekit': r'home data|homekit|家庭数据', 'health': r'health|健康', 'face-id': r'face id|面容',
@@ -62,12 +80,11 @@ borrowed_kinds = transfer_kinds + ('bluetooth', 'motion', 'speech-recognition', 
 
 
 def classify_scoped_permission(title, labels, app, body, button, *, borrowed=False, pair_only=False):
-    normalized = title.replace('“', '"').replace('”', '"')
+    normalized = normalize_title(title)
     # Both scopes require the OS title naming the installed app. They never
     # use the ordinary path's keyword fallback or arbitrary named buttons.
     eligible = borrowed_kinds if borrowed else transfer_kinds
-    kind = next((kind for kind in eligible for _, template in titles[kind]
-                 if normalized == template.format(app=app).replace('“', '"').replace('”', '"')), None)
+    kind = exact_permission_kind(title, app, eligible)
     if not kind and any(normalized == template.format(app=app) for template in transfer_network_titles):
         kind = 'local-network'
     if borrowed and normalized in (f'Allow "{app}" to use your location?', f'Change location access for "{app}"?'):
@@ -76,7 +93,9 @@ def classify_scoped_permission(title, labels, app, body, button, *, borrowed=Fal
     if not kind or blocked_kind('\n'.join((title, *body, *labels))):
         return result
     grants = ('Allow', '允许')
-    denials = ("Don't Allow", 'Don’t Allow', '不允许')
+    denials = ("Don't Allow", 'Don’t Allow', '不允许', '拒绝')
+    if kind in ('camera', 'microphone', 'local-network'):
+        grants += ('OK', '好', '确定')
     if kind == 'photos':
         grants = ('Allow Full Access', 'Allow Access to All Photos', '允许完全访问', '允许访问所有照片') + grants
     if kind == 'tracking':
@@ -107,9 +126,8 @@ def classify_alert(title, labels, app, dismiss=False, body=(), button=None):
     blocked = blocked_kind('\n'.join((title, *body, *labels)))
     if blocked:
         return blocked, None
-    normalized = title.replace('“', '"').replace('”', '"')
-    kind = next((kind for kind, variants in titles.items() for _, template in variants
-                 if normalized == template.format(app=app).replace('“', '"').replace('”', '"')), None)
+    normalized = normalize_title(title)
+    kind = exact_permission_kind(title, app)
     names = re.findall(r'"([^"\n]+)"', normalized)
     if names and names[0] != app:
         return 'unverified-owner', None
