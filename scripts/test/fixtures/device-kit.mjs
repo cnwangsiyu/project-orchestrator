@@ -339,6 +339,7 @@ else if (tool === 'xcrun') {
       if (legacy) { s.legacyBlack = false; s.legacyPID = 120; }
       else s.iosPID = args.includes('--payload-url') && s.dropUrlPid ? 0 : 200;
       if (s.wdaResetAfterLaunch) s.wdaResetStatus = true;
+      if (s.wdaCalibrationHangAfterLaunch) s.wdaCalibrationHang = true;
       save();
       if (args.includes('--console')) console.error('fixture stderr receipt');
     } else error('unexpected xcrun call');
@@ -361,7 +362,7 @@ else if (tool === 'xcrun') {
     if (s.wdaRequireUserspace && (args.includes('--tunnel') || !args.includes('--userspace'))) error('Unable to connect to tunneld');
     if (s.wdaStartDiagnostic) error(s.wdaStartDiagnostic);
     s.wdaRunnerPid = 201; s.wdaUnhealthy = s.wdaRecoveryFails ?? false; s.wdaStaleSession = false; s.wdaCreated = false;
-    s.wdaResetStatus = false; save();
+    s.wdaResetStatus = !!(s.wdaCalibrationHangAfterLaunch && s.wdaCalibrationHang); save();
     const stop = () => {
       if (!s.wdaCleanupUnverified) fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f)),
         wdaBootMarker: null, wdaRunnerPid: s.wdaStuck ? 201 : s.wdaReplacementPid ?? 0 }));

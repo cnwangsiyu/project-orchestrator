@@ -76,7 +76,39 @@ withWdaFixture(({ lease, register, update, pass, blocked, blockedAfterForeground
   assert.ok(!launchTrace.some(({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch/.test(args[1])));
   assert.equal(read().wdaRunnerPid, 0);
 
-  update({ wdaResetAfterLaunch: false, wdaAlert: 'Unrecognized alert', wdaAlertAt: 0 });
+  // T505 v8: /status still answers after native launch, but /window/size
+  // hangs under app load. A replacement runner would then lose /status too.
+  update({ wdaResetAfterLaunch: false, wdaCalibrationHangAfterLaunch: true });
+  const loadStart = calls().length;
+  const underLoad = pass('launch', id, '--bundle', bundle, '--check-alerts-only');
+  assert.equal(underLoad.foreground, true);
+  assert.equal(underLoad.alertReadback, 'CLEAR');
+  assert.ok(Number.isFinite(underLoad.wdaPrelaunchReadiness.calibrationMs));
+  assert.equal(underLoad.alertRecovery, undefined);
+  const loadTrace = calls().slice(loadStart);
+  const launchAt = loadTrace.findIndex(({ tool, args }) => tool === 'xcrun' && args[3] === 'launch');
+  assert.ok(launchAt > 0);
+  assert.equal(loadTrace.filter(({ tool, args }) => tool === 'xcrun' && args[3] === 'launch').length, 1);
+  assert.equal(loadTrace.filter(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'xcuitest').length, 1);
+  assert.ok(loadTrace.slice(0, launchAt).some(({ tool, args }) => tool === 'wda' && args[1] === '/window/size'));
+  const postLaunchReads = loadTrace.slice(launchAt + 1).filter(({ tool }) => tool === 'wda').map(({ args }) => args[1]);
+  assert.deepEqual(postLaunchReads, ['/status', '/appium/settings', '/wda/apps/list', '/wda/locked',
+    '/status', '/appium/settings', '/alert/text', '/wda/apps/list', '/wda/locked']);
+  assert.equal(read().wdaCalibrationHang, true);
+  assert.equal(read().wdaRunnerPid, 0, 'the original managed runner is stopped only during cleanup');
+
+  const timeoutStart = calls().length;
+  update({ wdaRunnerPid: 201, wdaCalibrationHangAfterLaunch: false });
+  const calibrationTimeout = JSON.parse(blocked('WDA_UNAVAILABLE', 'wda-status', id, '--wda-session', 'FWDA').stdout);
+  assert.equal(calibrationTimeout.details.reasonCode, 'WDA_CALIBRATION_TIMEOUT');
+  assert.equal(calibrationTimeout.details.lastReadback.stage, 'display-calibration');
+  assert.equal(calibrationTimeout.details.lastReadback.reasonCode, 'ENDPOINT_TIMEOUT');
+  assert.equal(calibrationTimeout.details.recovery, undefined);
+  assert.equal(read().wdaRunnerPid, 201, 'a warm runner stays live after a calibration timeout');
+  assert.ok(!calls().slice(timeoutStart).some(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'xcuitest'
+    || tool === 'xcrun' && args[3] === 'terminate'));
+
+  update({ wdaRunnerPid: 0, wdaCalibrationHang: false, wdaAlert: 'Unrecognized alert', wdaAlertAt: 0 });
   const blockedStart = calls().length;
   blocked('ALERT_PRESENT', 'launch', id, '--bundle', bundle, '--check-alerts-only');
   assert.ok(!calls().slice(blockedStart).some(({ tool, args }) => tool === 'wda' && /tap|click/.test(args[1])));

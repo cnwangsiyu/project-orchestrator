@@ -305,31 +305,30 @@ def usb_wda(client_type, target, session, width, height, *, calibrate=True, runn
             time.sleep(0.2)
         else:
             raise ReadbackError('WDA USB endpoint unavailable')
-        if not bootstrap:
-            if runner is not None:
-                wait_runner_status(client, runner, runner_marker)
+        if not bootstrap and runner is not None:
+            wait_runner_status(client, runner, runner_marker)
+        if not bootstrap and calibrate:
             # Neither listener startup nor runner status consumes the
             # existing calibration readback budget.
-            phase = 'display-calibration' if calibrate else 'session-settings'
             start = time.monotonic()
-            deadline = start + (12 if calibrate else 2.4)
+            deadline = start + 12
             while True:
                 if proxy.poll() is not None:
                     raise ReadbackError('owned USB WDA forward failed')
                 try:
-                    match = client.call('/window/size' if calibrate else '/appium/settings')
+                    match = client.call('/window/size')
                     client.readiness['calibrationMs'] = round((time.monotonic() - start) * 1000)
                     break
                 except (OSError, http.client.HTTPException) as error:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        reason, code = ('WDA display calibration timed out', 'WDA_CALIBRATION_TIMEOUT') if calibrate else (
-                            'WDA session settings readback timed out', 'WDA_SESSION_SETTINGS_TIMEOUT')
-                        last = dict(readback_failure(error, phase), **client.readiness)
-                        raise ReadbackError(reason, code, last_readback=last) from None
+                        last = dict(readback_failure(error, 'display-calibration'), **client.readiness)
+                        raise ReadbackError('WDA display calibration timed out', 'WDA_CALIBRATION_TIMEOUT', last_readback=last) from None
                     time.sleep(min(0.2, remaining))
-        if (calibrate and not bootstrap and (match.get('width'), match.get('height')) != (width, height)) or proxy.poll() is not None:
-            raise ReadbackError('WDA display differs from calibrated profile')
+            if (match.get('width'), match.get('height')) != (width, height):
+                raise ReadbackError('WDA display differs from calibrated profile')
+        if proxy.poll() is not None:
+            raise ReadbackError('owned USB WDA forward exited')
         yield client
     finally:
         proxy.terminate()
@@ -853,7 +852,11 @@ def run_alert(target, session, request, width, height):
     status = 'IOS_TAP_UNAVAILABLE'
     try:
         marker = request.get('runnerMarker')
-        with usb_wda(SystemAlert, target, session, width, height, runner=request['runnerBundle'],
+        # Modern launch checks already calibrated this bound session before the
+        # app started. Foreground and alert checks use no display coordinates;
+        # they still verify the runner, session settings and current app/alert.
+        calibrate = not request.get('verifyForeground') or request.get('pinnedDvt')
+        with usb_wda(SystemAlert, target, session, width, height, calibrate=calibrate, runner=request['runnerBundle'],
                      runner_marker=marker, tool_lookup=request.get('toolLookup')) as client:
             if request.get('foregroundOnly'):
                 active_application = client.binding(request['bundle'], bool(marker))

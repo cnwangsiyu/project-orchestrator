@@ -67,8 +67,10 @@ module.exports = ({ port, bundle, s }) => {
     else if (route === '/element/field/attribute/type') value = s.wdaFieldType ?? 'XCUIElementTypeTextField';
     else if (route === '/element/field/attribute/name' || route === '/element/field/attribute/label') value = s.wdaFieldLabel ?? 'Fixture input';
     else if (route === '/wda/alert/buttons') { if (s.wdaNoButtonsEndpoint) response.statusCode = 404; else value = scene?.reportedButtons ?? scene?.buttons ?? [];
-    } else if (route === '/window/size') value = { width: s.wdaWidth ?? (s.wdaDvt ? 375 : 414), height: s.wdaHeight ?? (s.wdaDvt ? 667 : 896) };
-    else if (route === '/appium/settings' && state.wdaStaleSession) {
+    } else if (route === '/window/size') {
+      if (state.wdaCalibrationHang) return;
+      value = { width: s.wdaWidth ?? (s.wdaDvt ? 375 : 414), height: s.wdaHeight ?? (s.wdaDvt ? 667 : 896) };
+    } else if (route === '/appium/settings' && state.wdaStaleSession) {
       response.statusCode = 404; value = { error: 'invalid session id' };
     } else if (route === '/appium/settings') {
       if (request.method === 'POST') update({ wdaConfigured: true });
