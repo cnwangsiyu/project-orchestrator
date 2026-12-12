@@ -173,7 +173,7 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
       console.log(`observation ${id} fixture milliseconds: DVT=${cold.ms} (1200ms injected native delay) bound-screenshot=${warm.ms} bound-ui-dump=${dump.ms}`);
     }
 
-    update({ legacyPID: 200, legacyLaunchReadback: 200 });
+    update({ legacyPID: 200, legacyLaunchReadback: 200, legacyBlack: true, wakeOnLaunch: true });
     const legacyStart = calls().length;
     const legacyWake = pass('screenshot', 'iphone8', ...app, '--wake', '--dvt', '--out', path.join(dir, 'legacy-wake.png'));
     assert.deepEqual(legacyWake.wake, { bundle, pid: 200, method: 'reactivate' });
@@ -198,12 +198,12 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
     assert.equal(directWake.source, 'dvt');
     assert.equal(directWake.image, 'visible');
     assert.equal(directWake.noInput, false);
-    const [reactivate, dvtCapture] = wakeTrace(directStart);
-    assert.equal(wakeTrace(directStart).length, 2);
-    assert.deepEqual(reactivate.args.slice(1), ['device', 'process', 'launch', '--device', 'FAKEIOS11', bundle]);
-    assert.equal(dvtCapture.args[2], 'screenshot');
+    const directTrace = wakeTrace(directStart);
+    assert.deepEqual(directTrace.map(({ tool }) => tool), ['pymobiledevice3', 'xcrun', 'pymobiledevice3']);
+    assert.deepEqual(directTrace[1].args.slice(1), ['device', 'process', 'launch', '--device', 'FAKEIOS11', '--activate', bundle]);
+    assert.ok([directTrace[0], directTrace[2]].every(({ args }) => args[2] === 'screenshot'));
     const wakeProcessChecks = calls().slice(directStart).filter(({ tool, args }) => tool === 'xcrun' && args[3] === 'processes');
-    assert.equal(wakeProcessChecks.length, 3, 'wake must check the PID before launch, after launch, and after capture');
+    assert.equal(wakeProcessChecks.length, 4, 'wake must check the PID before the first frame, immediately before and after launch, and after capture');
     assert.ok(wakeProcessChecks.every(({ args }) => args.at(-2) === '--timeout' && args.at(-1) === '20'));
 
     update({ wdaBlack: true, ...home });
@@ -215,11 +215,16 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
     assert.deepEqual(wakeTrace(wdaStart).map(({ tool }) => tool), ['xcrun', 'wda']);
     assert.ok(calls().slice(wdaStart).filter(({ tool }) => tool === 'wda').every(({ args }) => args[0] === 'GET'));
 
+    const wdaRepeat = calls().length;
+    const repeated = pass(...wakeArgs, ...wda, '--out', path.join(dir, 'wake-wda-repeat.png'));
+    assert.deepEqual(repeated.wake, { bundle, pid: 200, method: 'already-visible' });
+    assert.deepEqual(wakeTrace(wdaRepeat).map(({ tool }) => tool), ['wda']);
+
     update({ wakeOnLaunch: false, iosPID: 0 });
     const stoppedStart = calls().length;
     blocked('APP_NOT_RUNNING', ...wakeArgs, '--dvt', '--out', bad);
     assert.deepEqual(wakeTrace(stoppedStart), []);
-    update({ iosPID: 200, coreLaunchReadback: 201 });
+    update({ iosPID: 200, coreLaunchReadback: 201, ...home });
     const changedStart = calls().length;
     const changed = JSON.parse(blocked('WAKE_UNVERIFIED', ...wakeArgs, ...wda, '--out', bad).stdout);
     assert.equal(changed.details.expectedPid, 200);
@@ -230,7 +235,9 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
     blocked('APP_NOT_RUNNING', ...wakeArgs, '--dvt', '--out', bad);
     assert.ok(!fs.existsSync(bad), 'post-capture PID mismatch must not publish a PNG');
     update({ iosPID: 200, dvtPidAfterCapture: undefined, dvtBlack: true });
+    const blackStart = calls().length;
     const stillBlack = JSON.parse(blocked('CAPTURE_BLACK', ...wakeArgs, '--dvt', '--out', bad).stdout);
+    assert.equal(wakeTrace(blackStart).filter(({ args }) => args[3] === 'launch').length, 1);
     assert.equal(stillBlack.details.hint, undefined, 'do not suggest wake after it was already tried');
     assert.ok(!fs.existsSync(bad));
     update({ dvtBlack: false });
@@ -339,9 +346,11 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
       tool === 'wda' && (args[0] !== 'GET' || args[1] === '/screenshot') || tool === 'pymobiledevice3' && args.includes('screenshot')));
     assert.ok(!fs.existsSync(bad));
     update({ wdaSystemAlerts: [], wdaActiveAppInfo: undefined });
-    update({ ...home, wdaForeground: undefined, wdaSwitchAt: 2, wdaBadImage: false });
+    update({ ...home, wdaForeground: undefined, wdaForegroundPid: 200, wdaSwitchAt: 2, wdaBadImage: false });
     const switchStart = calls().length;
-    blocked('FOREGROUND_MISMATCH', 'screenshot', id, ...app, ...wda, '--out', bad);
+    const switched = JSON.parse(blocked('FOREGROUND_MISMATCH', ...wakeArgs, ...wda, '--out', bad).stdout);
+    assert.equal(switched.details.captureStage, 'after');
+    assert.ok(!calls().slice(switchStart).some(({ args }) => args[3] === 'launch'));
     assert.ok(calls().slice(switchStart).some(({ tool, args }) => tool === 'wda' && args[1] === '/screenshot'));
     assert.ok(!fs.existsSync(bad), 'post-shot foreground loss must not publish the PNG');
 

@@ -292,8 +292,7 @@ withDeviceFixture(({ res, dir, env, context, project, task, lease, register, upd
   const sample = path.join(dir, 'black.png');
   blocked('CAPTURE_BLACK', 'screenshot', device, ...slot, ...approval(goodCard), '--out', sample);
   assert.equal(fs.existsSync(sample), false, 'black PNG must not be published');
-  update({ dvtBlack: false });
-  update({ coreAppsError: true });
+  update({ coreAppsError: true, wakeOnLaunch: true, requireLaunchActivate: true, rejectVisibleLaunch: true });
   const wake = ['screenshot', device, ...slot, '--dvt', '--wake', '--out', sample];
   const wakeStart = calls().length;
   blocked('PROTECTED_APP', ...wake);
@@ -304,7 +303,14 @@ withDeviceFixture(({ res, dir, env, context, project, task, lease, register, upd
   assert.equal(observed.image, 'visible');
   assert.equal(observed.source, 'dvt');
   assert.deepEqual(observed.pids, [200]);
-  update({ coreAppsError: false });
+  const repeated = pass('screenshot', device, ...slot, '--dvt', '--wake', '--out', path.join(dir, 'repeat.png'), ...approval(goodCard));
+  assert.deepEqual(repeated.wake, { bundle, pid: 200, method: 'already-visible' });
+  assert.deepEqual(repeated.pids, [200]);
+  assert.equal(repeated.noInput, true);
+  const launches = calls().slice(wakeStart).filter(({ tool, args }) => tool === 'xcrun' && args[3] === 'launch');
+  assert.equal(launches.length, 1, 'repeated wake of the launch-only loan must not dispatch another launch');
+  assert.deepEqual(launches[0].args.slice(3), ['launch', '--device', 'FAKEIOS11', '--activate', bundle]);
+  update({ coreAppsError: false, requireLaunchActivate: false, rejectVisibleLaunch: false });
   const beforeStop = calls().length;
   assert.equal(pass('terminate', device, ...slot, ...approval(goodCard)).stopped, true);
   const kills = calls().slice(beforeStop).filter(call => call.args[3] === 'terminate');
