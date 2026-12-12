@@ -42,6 +42,9 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // The additional recorder permission probes hit the 300s Mini2 watchdog.
       // Keep the serial proof and refusal checks and their individual deadlines.
       ...(f === 'device-kit-ios-borrower-replacement-scenarios.mjs' ? { timeout: 420_000 } : {}),
+      // The WDA fixture includes real status and calibration timeout probes
+      // and took 287s on a shared devbox. Keep its per-command budgets intact.
+      ...(f === 'device-kit-wda-start-scenarios.mjs' ? { timeout: 360_000 } : {}),
       // Replacement is a chain of dependent installs, reads and registry checks.
       // The loaded devbox gate hit the 300s watchdog; each device call remains bounded.
       ...(f === 'device-kit-android-replacement-scenarios.mjs' ? { timeout: 600_000 } : {}),

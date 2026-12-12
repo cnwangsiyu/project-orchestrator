@@ -1455,7 +1455,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       // Identity and configuration mismatches remain explicit refusals.
       const recoverable = (['WDA_UNAVAILABLE', 'WDA_SESSION_UNAVAILABLE'].includes(failure.status)
         || !cold && failure.status === 'WDA_START_FAILED' && failure.stage === 'runner-status')
-        && !['RUNNER_IDENTITY_MISMATCH', 'HOST_TOOL_MISSING'].includes(failure.reasonCode)
+        // A calibration timeout follows a successful runner identity read;
+        // a slow display query is not evidence that the runner needs replacing.
+        && !['RUNNER_IDENTITY_MISMATCH', 'HOST_TOOL_MISSING', 'WDA_CALIBRATION_TIMEOUT'].includes(failure.reasonCode)
         && !/listener.*(?:ownership|owned iproxy)/.test(failure.reason ?? '');
       if (pinnedDvt && cold && failure.status !== 'IOS_TAP_UNAVAILABLE') {
         fail('IOS_WDA_DVT_START_FAILED', 'could not verify the pinned iOS 16 runner and its session', { ...failure, nextCommand });
@@ -2276,7 +2278,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (!readOnly) return launch(opts, app);
     }
     if (opts['no-auto-alerts'] || pinnedDvt && !pinnedAlertLaunch) return launch(opts, app);
-    let wda;
+    let wda, wdaPrelaunchReadiness;
     let alertsUnavailable = 'no registered WDA runner';
     try {
       const runners = profile.wda ? registeredRunners() : [];
@@ -2284,6 +2286,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         const backend = await iosWda(opts, app.bundle, runners, !!app.borrowedAlertProof);
         const preflight = await backend('tap', { bundle: app.borrowedAlertProof ? 'auto' : app.bundle, checkBinding: true });
         if (preflight.status !== 'PASS') fail('IOS_TAP_UNAVAILABLE', 'invalid WDA session settings');
+        wdaPrelaunchReadiness = preflight.readiness;
         wda = backend;
       }
     } catch (error) {
@@ -2307,9 +2310,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     try {
       foregroundEvidence = await alerts.drain();
     } catch (error) {
-      error.details = { ...error.details, pids: launched.pids };
+      error.details = { ...error.details, pids: launched.pids, wdaPrelaunchReadiness };
       const readback = error.details?.lastReadback;
       if (error.kind !== 'IOS_TAP_UNAVAILABLE' || alerts.handled.length || readback?.stage !== 'alert-readback'
+        || readback.reasonCode === 'WDA_CALIBRATION_TIMEOUT'
         || !['ENDPOINT_TIMEOUT', 'ENDPOINT_UNREACHABLE', 'SESSION_STALE'].includes(readback.lastReadback?.reasonCode ?? readback.reasonCode)) throw error;
       // Rebind only the readback; the guarded app launch has already happened.
       alertRecovery = { lastReadback: readback };
@@ -2318,11 +2322,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         alerts = iosAlerts(alertOpts, app, launched.pids[0], wda, launchReadback);
         foregroundEvidence = await alerts.drain();
       } catch (retryError) {
-        retryError.details = { ...retryError.details, pids: launched.pids, alertRecovery };
+        retryError.details = { ...retryError.details, pids: launched.pids, alertRecovery, wdaPrelaunchReadiness };
         throw retryError;
       }
     }
-    return { ...launched, foreground: true, ...foregroundEvidence, alerts: alerts.handled,
+    return { ...launched, foreground: true, ...foregroundEvidence, alerts: alerts.handled, wdaPrelaunchReadiness,
       ...(readOnly && { alertReadback: 'CLEAR' }), ...(alertRecovery && { alertRecovery }) };
   }
 
