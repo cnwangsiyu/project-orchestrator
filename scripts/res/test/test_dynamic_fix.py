@@ -372,9 +372,16 @@ class DynamicFixTests(unittest.TestCase):
              patch.object(local,"cpu_window",return_value=dict(cpuIdleFraction=1,cpuWindowAt=self.sample["at"],
                                                               cpuWindowStart=self.sample["at"]-3)), \
              patch.object(local,"measured",return_value=self.sample), \
+             patch.object(local,"refresh_metrics") as refresh, \
+             patch.object(local,"time",wraps=time) as clock, \
              patch.object(local,"reap"),contextlib.redirect_stdout(io.StringIO()):
+            # Keep the in-memory sample and CPU window fresh across the barrier
+            # and serialized guard checks; scheduling delays are not evidence.
+            # Monotonic deadlines and ticket ordering still use the real clock.
+            clock.time.return_value=self.sample["at"]+1
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
                 list(pool.map(claim,range(3)))
+            refresh.assert_not_called()
         self.assertEqual(len(local.claims(self.root)),3)
         self.assertEqual(local.reservation_totals([lease for _,lease in local.claims(self.root)]),(3,6,6))
         self.assertFalse(list((self.root/"local-waiters").glob("*.json")))
