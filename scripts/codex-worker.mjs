@@ -133,8 +133,8 @@ import { pollWorkerQuota } from './lib/worker-quota-refresh.mjs';
 import { activePersonalProviderDenial, isUsageLimitExceeded, recordPersonalProviderDenial } from './lib/main-provider-denial.mjs';
 import { readQuotaCache } from './lib/routing-observations.mjs';
 import { completionEvidence, classifyCompletion, completionLeases, continuationCommand, TRUNCATED_EXIT, isCompletedFinalItem } from './lib/worker-completion.mjs';
-import { appendWorkerAlert } from './lib/worker-events.mjs';
-import { disposeWorkerItem, disposeWorkerTask, readWorkerItems, workerItemLine } from './lib/worker-disposition.mjs';
+import { appendWorkerAlert, readEventHistory } from './lib/worker-events.mjs';
+import { closeWorkerQuestion, disposeWorkerItem, disposeWorkerTask, readWorkerItems, workerItemLine } from './lib/worker-disposition.mjs';
 import { reportInstruction } from './lib/worker-report.mjs';
 setEventObserver(requestBoardRefresh);
 // What a TRAE pause covers: one model family (route.mjs moves to the next family) or the whole account.
@@ -154,10 +154,10 @@ const writeAccounts = (reg) => {
 };
 const argv = process.argv.slice(2);
 const commands = new Set(['hub', 'hub-reload', 'hub-reconcile', 'start', 'turn', 'wait', 'steer', 'note', 'ask', 'reply', 'interrupt', 'status',
-  'mine', 'watch', 'ack', 'dispose', 'retire', 'rules-push', 'list', 'quota', 'usage', 'reset-credits', 'reset-credit-use', 'accounts',
+  'mine', 'watch', 'ack', 'dispose', 'close-question', 'retire', 'rules-push', 'list', 'quota', 'usage', 'reset-credits', 'reset-credit-use', 'accounts',
   'account-add', 'browser-setup', 'computer-use-setup', 'ttadk-setup', 'trae-setup', 'probe', 'note-failure',
   'proxy', 'search-proxy', 'browser-health','queue-choice']);
-const usage = `usage: codex-worker [--account NAME] <command> ...\ncommands: ${[...commands].join(' | ')}\nretire --thread ID | retire --run RUN_ID [--owner SESSION_ID] [--reason TEXT]; mine [--all]\ndispose <item-id> | --task NAME --project SLUG; use --owner <session-id> --as landed --sha <sha> | --as sent-back|cancelled|parked [--reason TEXT (required for parked)]\nBrowser start/turn: --browser-origins <comma list>; desktop: --computer-use-apps <bundle IDs>.\nClaude-in-Chrome: run node scripts/browser-identity.mjs serve --once on the target machine, give its URL/expected token in the brief, and prove the browser's machine in a new tab before task actions.\n`;
+const usage = `usage: codex-worker [--account NAME] <command> ...\ncommands: ${[...commands].join(' | ')}\nretire --thread ID | retire --run RUN_ID [--owner SESSION_ID] [--reason TEXT]; mine [--all]\ndispose <item-id> | --task NAME --project SLUG; use --owner <session-id> --as landed --sha <sha> | --as sent-back|cancelled|parked [--reason TEXT (required for parked)]\nclose-question --question ID --reason TEXT [--owner SESSION_ID]\nBrowser start/turn: --browser-origins <comma list>; desktop: --computer-use-apps <bundle IDs>.\nClaude-in-Chrome: run node scripts/browser-identity.mjs serve --once on the target machine, give its URL/expected token in the brief, and prove the browser's machine in a new tab before task actions.\n`;
 // Help/usage errors must exit before tracker registration, account lookup, or hub access.
 if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') {
   process.stdout.write(usage + 'Oversized turns: --no-auto-handoff keeps the manual handoff; --force-large bypasses the size guard.\n');
@@ -419,7 +419,7 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) if (tracker) process.once(
   if (!process.listenerCount(signal)) process.exit(signalExit(signal));
 });
 let foregroundAccountMissing = false;
-if (account && account !== 'cursor' && !['note', 'ask'].includes(argv[0])) {
+if (account && account !== 'cursor' && !['note', 'ask', 'close-question'].includes(argv[0])) {
   const prof = readAccounts()[account] ?? (account === 'main' ? { home: path.join(os.homedir(), '.codex'), hub: 'ws://127.0.0.1:47321' } : null);
   if (!prof) {
     if (argv.includes('hub') && argv.includes('--foreground')) foregroundAccountMissing = true;
@@ -587,6 +587,21 @@ if (cmd === 'ack') {
   if (!validWorkerIdentifier(opts.note) || text.trim()) die('ack needs --note <note-id> and --owner <session-id> (or ORCHESTRATOR_OWNER)');
   try { acknowledgeNote(resolveOwner(opts.owner),opts.note); console.log(`acknowledged note ${opts.note}`); process.exit(0); }
   catch (error) { die(error.message,error.exitCode??2); }
+}
+if (cmd === 'close-question') {
+  try {
+    const owner = resolveOwner(opts.owner);
+    if (!validOwner(owner) || pos.length || !validWorkerIdentifier(opts.question)
+      || typeof opts.reason !== 'string' || !opts.reason.trim())
+      die('close-question needs --question <id> --reason <text> and --owner <session-id> (or ORCHESTRATOR_OWNER)');
+    const matches = readEventHistory().filter(row => row.event === 'question' && row.owner === owner
+      && row.questionId === opts.question && (!account || row.account === account));
+    if (!matches.length) die('no such question for this launching owner');
+    if (matches.length !== 1) die('question ID is ambiguous for this owner; specify --account or check the ID');
+    const item = closeWorkerQuestion(matches[0], opts.reason);
+    console.log(`closed question ${opts.question} (item ${item})`);
+    process.exit(0);
+  } catch (e) { die(e.message, e.exitCode ?? 2); }
 }
 if (cmd === 'reply') {
   if (!opts.thread || !text.trim()) die('reply needs --thread and text');

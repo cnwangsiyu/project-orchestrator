@@ -630,6 +630,13 @@ starting it and refuses a confirmed running turn or a live follower whose turn c
 tracked start/turn/wait revives the thread automatically. Retirement does not interrupt a turn or delete
 its result, context, or pending completion. Help and unknown commands do not create tracker records.
 
+To close an expired ask by its nightly review ID, run
+`codex-worker close-question --question <id> --reason "<why>" [--owner <launching-session-id>]`.
+Use `--account` if the ID matches more than one account. This works for retained history even if the
+thread is no longer tracked or the question has no disposition item. It records a cancelled item
+without sending a reply, waking the worker, or replacing an existing disposition. Use `reply` for an
+unexpired ask, or `dispose <item-id> --as cancelled` if you already have the item ID.
+
 ## Differences from Claude workers
 
 - **Messaging is one-way, from you to the worker.** Codex has no SendMessage or ListAgents, so it can't message you or peers, and

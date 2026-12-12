@@ -7,6 +7,7 @@ import { readProjectAliases } from './project-aliases.mjs';
 import { atomicJson, oneLine, publicId, readJson, sharedDir, withLock } from './task-storage.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
+export const workerQuestionItemId = ({ account, thread, questionId }) => digest(JSON.stringify(['question', account, thread, questionId]));
 const root = shared => path.join(shared, 'worker-dispositions');
 const ownerFile = (owner, shared) => path.join(root(shared), `${digest(owner)}.json`);
 const resultEvents = new Set(['finished', 'failed', 'needs-user', 'truncated', 'incomplete-report']);
@@ -52,13 +53,16 @@ const pending = rows => rows.filter(row => !row.disposition)
 // This is written before publishing the delivery event. Reattachment to the
 // same turn and replay after a crash reuse the key, including after disposition.
 export function recordWorkerItem(row, { shared = sharedDir() } = {}) {
+  return recordItem(row, shared);
+}
+
+function recordItem(row, shared, closure) {
   const { owner, account, thread, turn, runId, event, questionId } = row;
   if (!owner || !account || !(resultEvents.has(event) || ['question', 'answered'].includes(event) || event === 'observed' && row.status === 'uncertain')) return null;
   const question = event === 'question' || event === 'answered';
-  const identity = question ? ['question', account, thread, questionId]
-    : thread && turn ? ['turn', account, thread, turn] : runId ? ['run', account, runId] : null;
-  if (!identity || question && (!thread || !questionId)) return null;
-  const id = digest(JSON.stringify(identity));
+  if (question ? !thread || !questionId : !(thread && turn) && !runId) return null;
+  const id = question ? workerQuestionItemId(row) : digest(JSON.stringify(thread && turn
+    ? ['turn', account, thread, turn] : ['run', account, runId]));
   const file = ownerFile(owner, shared);
   return withLock(file, () => {
     const rows = readJson(file, {});
@@ -70,8 +74,9 @@ export function recordWorkerItem(row, { shared = sharedDir() } = {}) {
         ...((event === 'incomplete-report' || row.reportProblem) && { problem: row.reportProblem ?? row.reason }) };
       changed = true;
     }
-    if (event === 'answered' && rows[id] && !rows[id].disposition) {
-      rows[id].disposition = { as: 'answered', at: row.t };
+    const decision = closure ?? (event === 'answered' ? { as: 'answered', at: row.t } : null);
+    if (decision && rows[id] && !rows[id].disposition) {
+      rows[id].disposition = decision;
       changed = true;
     }
     if (changed) {
@@ -80,6 +85,17 @@ export function recordWorkerItem(row, { shared = sharedDir() } = {}) {
     }
     return event === 'answered' ? null : id;
   }, { ownerPid: true });
+}
+
+// Archive-only questions may predate disposition items. Create the receipt and
+// close it in one write, without replacing a prior explicit decision or reply.
+export function closeWorkerQuestion(row, reason, { shared = sharedDir(), now = Date.now() } = {}) {
+  if (row.event !== 'question' || !Number.isFinite(row.expiresAt) || row.expiresAt > now)
+    throw Error('close-question is only for expired questions; use reply for an open question');
+  if (typeof reason !== 'string' || !reason.trim()) throw Error('close-question requires --reason');
+  const id = recordItem(row, shared, { ...disposition({ as: 'cancelled', reason }), at: now });
+  if (!id) throw Error('question is missing its public identity');
+  return id;
 }
 
 const read = async (file, signal) => {
