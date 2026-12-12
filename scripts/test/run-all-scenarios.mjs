@@ -36,14 +36,14 @@ assert.deepEqual(candidate.selected, ['new-native-scenarios.mjs']);
 fs.writeFileSync(candidatePlacement, "export const place = 'devbox';\n");
 candidate = candidateSuites(candidateRoot);
 assert.equal(candidate.suiteTarget('new-native-scenarios.mjs'), 'devbox', 'advancing checkout reloads registry dependencies');
-assert.equal(suiteMemoryGiB(memoryDir, 'devbox', ['unknown']), '0.000000001');
+assert.equal(suiteMemoryGiB(memoryDir, 'devbox', ['unknown']), '2.000000000');
 assert.equal(suiteMemoryGiB(memoryDir, 'mini2', ['unknown']), '0.250000000');
 saveSuiteUsage(memoryDir, 'mini2', [{ file: 'native', peakRssBytes: 2**28 }]);
 assert.equal(suiteMemoryGiB(memoryDir, 'mini2', ['native']), '0.500000000');
 assert.equal(suiteMemoryGiB(memoryDir, 'mini2', ['native'], 6), '0.500000000', 'native sizing follows observed RSS rather than a per-core floor');
 saveSuiteUsage(memoryDir, 'devbox', [{ file: 'first', peakRssBytes: 2**28 }, { file: 'second', peakRssBytes: 2**29 }]);
-assert.equal(suiteMemoryGiB(memoryDir, 'devbox', ['first', 'second'], 1), '1.000000000');
-assert.equal(suiteMemoryGiB(memoryDir, 'devbox', ['first', 'second'], 2), '1.500000000');
+assert.equal(suiteMemoryGiB(memoryDir, 'devbox', ['first', 'second'], 1), '0.500000000');
+assert.equal(suiteMemoryGiB(memoryDir, 'devbox', ['first', 'second'], 2), '0.750000000');
 saveSuiteUsage(memoryDir, 'devbox', [{ file: 'second', peakRssBytes: 1 }]);
 assert.equal(suiteMemory(memoryDir, 'devbox', 'second'), 2**29);
 saveSuiteUsage(memoryDir, 'devbox', [
@@ -54,11 +54,18 @@ saveSuiteUsage(memoryDir, 'devbox', [
 ]);
 const cpuProfile = suiteCpuProfile(memoryDir, 'devbox', ['first', 'second', 'unknown']);
 assert.equal(cpuProfile.measured, 2);
-assert.equal(cpuProfile.cores(1), 1.25);
-assert.equal(cpuProfile.cores(2), 2.25);
-assert.equal(cpuProfile.cores(3), 2.75);
+assert.equal(cpuProfile.cores(1), 1.13);
+assert.equal(cpuProfile.cores(2), 2.13);
+assert.equal(cpuProfile.cores(3), 2.61);
 assert.equal(suiteCpuProfile(memoryDir, 'mini2', ['first']).measured, 0);
 assert.equal(suiteMemory(memoryDir, 'devbox', 'first'), 2**28);
+const at = Date.now();
+fs.writeFileSync(path.join(memoryDir, 'devbox', 'outlier.json'), JSON.stringify({ suite: 'outlier', samples: [
+  { at: at - 15 * 86400_000, cores: 100, memory: 100 * 2**30 },
+  ...[50.75, 2, 3, 4].map(cores => ({ at, cores, memory: cores * 2**30 })),
+] }));
+assert.equal(suiteCpuProfile(memoryDir, 'devbox', ['outlier']).cores(1), 4, 'p75 drops the stale sample and the current outlier');
+assert.equal(suiteMemoryGiB(memoryDir, 'devbox', ['outlier']), '4.000000000');
 const fake = path.join(tmp, 'res');
 const fakeDevbox = path.join(tmp, 'devbox-run.mjs');
 const fakeMini2 = path.join(tmp, 'mini2-run.mjs');
@@ -288,7 +295,7 @@ console.log(JSON.stringify({ candidates: [{ machine: 'devbox:fixture', eligible:
 const plannerState = path.join(tmp, 'planner-memory-state');
 saveSuiteUsage(path.join(plannerState, 'suite-memory'), 'devbox',
   parallelFiles.split(',').map(file => ({ file, peakRssBytes: 2**28 })));
-for (const [memory, width, stale] of [[72, 2, ''], [0.5, 1, ''], [72, 1, '1']]) {
+for (const [memory, width, stale] of [[72, 2, ''], [0.25, 1, ''], [72, 1, '1']]) {
   result = run(['--on', 'devbox', '--files', parallelFiles], {
     RULES_SHARED: plannerState, SUITE_RES_BIN: liveRes, SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SUITE_MEMORY: String(memory),
     FAKE_SUITE_STALE: stale, FAKE_SHARD_PASSES: parallelFiles,
@@ -298,7 +305,7 @@ for (const [memory, width, stale] of [[72, 2, ''], [0.5, 1, ''], [72, 1, '1']]) 
     (stale ? 'no live admitted width' : 'live res CPU/memory/disk admission')));
   const launch = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1));
   assert.equal(launch[launch.indexOf('--cores') + 1], String(width));
-  assert.equal(Number(launch[launch.indexOf('--mem-gib') + 1]), 0.5 * width);
+  assert.equal(Number(launch[launch.indexOf('--mem-gib') + 1]), 0.25 * width);
 }
 result = run(['--on', 'devbox', '--files', parallelFiles], {
   SUITE_RES_BIN: liveRes, SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SUITE_MEMORY: '72', FAKE_SHARD_PASSES: parallelFiles,
@@ -306,7 +313,7 @@ result = run(['--on', 'devbox', '--files', parallelFiles], {
 assert.equal(result.status, 0, result.stderr);
 assert.match(result.stdout, /width=2;.*live res CPU\/memory\/disk admission/);
 const coldLaunch = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1));
-assert.equal(coldLaunch[coldLaunch.indexOf('--mem-gib') + 1], '0.000000001');
+assert.equal(coldLaunch[coldLaunch.indexOf('--mem-gib') + 1], '4.000000000');
 const measuredPlannerEnv = { RULES_SHARED: plannerState, SUITE_RES_BIN: liveRes,
   SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SUITE_CORES: '1.5', FAKE_SUITE_MEMORY: '72', FAKE_SHARD_PASSES: parallelFiles };
 result = run(['--on', 'devbox', '--files', parallelFiles, '--shards', '1', '--parallel', '2'],
@@ -314,17 +321,17 @@ result = run(['--on', 'devbox', '--files', parallelFiles, '--shards', '1', '--pa
 assert.equal(result.status, 0, result.stderr);
 assert.match(result.stdout, /width=1; reserve=1 core\(s\) per slot;.*CPU history unavailable/);
 // Repeat the explicit request: the first one-worker wave measured each suite,
-// so the same live headroom now admits both workers at 1.5 cores in total.
+// so the same live headroom now admits both workers at 1.4 cores in total.
 result = run(['--on', 'devbox', '--files', parallelFiles, '--shards', '1', '--parallel', '2'],
   { ...measuredPlannerEnv, FAKE_CPU_CORES: '0.7' });
 assert.equal(result.status, 0, result.stderr);
-assert.match(result.stdout, /width=2; reserve=1.5 core\(s\) per slot;.*measured suite CPU/);
+assert.match(result.stdout, /width=2; reserve=1.4 core\(s\) per slot;.*measured suite CPU/);
 result = run(['--on', 'devbox', '--files', parallelFiles], measuredPlannerEnv);
 assert.equal(result.status, 0, result.stderr);
-assert.match(result.stdout, /1 slot\(s\), up to 2 worker\(s\) per slot; width=2; reserve=1.5 core\(s\) per slot;.*measured suite CPU \(2\/2\)/);
+assert.match(result.stdout, /1 slot\(s\), up to 2 worker\(s\) per slot; width=2; reserve=1.4 core\(s\) per slot;.*measured suite CPU \(2\/2\)/);
 const cpuLaunch = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1));
-assert.equal(cpuLaunch[cpuLaunch.indexOf('--cores') + 1], '1.5');
-assert.equal(cpuLaunch[cpuLaunch.indexOf('--mem-gib') + 1], '1.000000000');
+assert.equal(cpuLaunch[cpuLaunch.indexOf('--cores') + 1], '1.4');
+assert.equal(cpuLaunch[cpuLaunch.indexOf('--mem-gib') + 1], '0.500000000');
 for (const [options, cores] of [[['--parallel', '2'], 2], [['--shards', '2'], 1]]) {
   const report = path.join(tmp, `parallel-${cores}.json`);
   result = run(['--on', 'devbox', '--files', parallelFiles, '--report', report, ...options],
@@ -340,7 +347,7 @@ for (const [options, cores] of [[['--parallel', '2'], 2], [['--shards', '2'], 1]
   if (cores > 1) assert.equal(new Set(rows.map(row => path.dirname(row.log))).size, 2);
   const launch = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1));
   assert.equal(launch[launch.indexOf('--cores') + 1], String(cores));
-  assert.equal(launch[launch.indexOf('--mem-gib') + 1], '0.000000001');
+  assert.equal(launch[launch.indexOf('--mem-gib') + 1], (2 * cores).toFixed(9));
 }
 
 const measuredState = path.join(tmp, 'measured-runner-state');
@@ -350,7 +357,7 @@ result = run(['--on', 'devbox', '--files', 'resource-scenarios.mjs'], {
 });
 assert.equal(result.status, 0, result.stderr);
 const measuredLaunch = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1));
-assert.equal(measuredLaunch[measuredLaunch.indexOf('--mem-gib') + 1], '0.500000000');
+assert.equal(measuredLaunch[measuredLaunch.indexOf('--mem-gib') + 1], '0.250000000');
 
 const schedulerPreload = path.join(tmp, 'scheduler-preload.mjs');
 const durations = JSON.parse(fs.readFileSync(path.join(root, 'scripts/test/suite-durations.json'), 'utf8'));

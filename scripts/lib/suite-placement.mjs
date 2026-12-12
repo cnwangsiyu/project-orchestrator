@@ -40,15 +40,15 @@ export function devboxSuitePlan(count, openHosts, cpu, limits = {}) {
 }
 
 export function openSuiteHosts(res, cores, memGiB = '0.000000001') {
-  // The cross-pool placement CLI accepts at least 0.25 GiB. The devbox
+  // The cross-pool placement CLI accepts at least 0.25 cores/GiB. The devbox
   // capacity check and lease still use the actual (possibly smaller) weight.
   const r = spawnSync(res, ['place', '--pin', 'devbox', '--need', 'node', '--profile', 'medium',
-    '--cores', String(cores), '--mem-gib', String(Math.max(0.25, Number(memGiB))), '--disk-gib', '2',
+    '--cores', String(Math.max(0.25, cores)), '--mem-gib', String(Math.max(0.25, Number(memGiB))), '--disk-gib', '2',
     '--project', 'project-orchestrator', '--json'], { encoding: 'utf8', timeout: 15000 });
   if (r.status !== 0) return null;
   try {
     const candidates = JSON.parse(r.stdout).candidates;
-    const capacity = spawnSync(res, ['pool-capacity', 'devbox-cn', '--cores', String(cores),
+    const capacity = spawnSync(res, ['pool-capacity', 'devbox-cn', '--cores', Math.max(0.000001, cores).toFixed(6),
       '--mem-gib', String(memGiB), '--disk-gib', '2'], { encoding: 'utf8', timeout: 15000 });
     let slots = {};
     if (capacity.status === 0) {

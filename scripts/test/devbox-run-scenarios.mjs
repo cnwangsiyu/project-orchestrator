@@ -1221,6 +1221,16 @@ async function sshDropScenarios() {
   assert.deepEqual(finished.summary.shards[0].attempts[0].runtimeResources, runtimeResources);
   returned(normal);
 
+  const measured = fixture({ runtimeResources: { observedCores: 2.5, observedRssBytes: 2**29 } });
+  const large = ['--cores', '50.75', '--mem-gib', '8'];
+  for (const expected of [['50.75', '8'], ['2.500000', '0.500000']]) {
+    const result = await run(measured, large, 'true');
+    assert.equal(result.code, 0, result.stderr);
+    const args = measured.events().filter(e => e.op === 'acquire-call').at(-1).args;
+    assert.deepEqual(['--cores', '--mem-gib'].map(flag => args[args.indexOf(flag) + 1]), expected);
+    returned(measured);
+  }
+
   const gone = fixture({ postStartFailure: true, reconnectRetries: true, recordedUnit: unit, runtimeResources });
   fs.mkdirSync(path.dirname(path.join(gone.repo, unit)), { recursive: true });
   fs.writeFileSync(path.join(gone.repo, unit), '{"fixture":true}\n');

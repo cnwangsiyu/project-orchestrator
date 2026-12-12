@@ -314,11 +314,12 @@ async function runRemoteGroups(place, groups, parallel, out, reason, mini2Mode) 
     if (place === 'devbox') {
       const bin = process.env.SUITE_DEVBOX_RUN_BIN || path.join(coordinator, 'scripts/devbox-run.mjs');
       const workers = Math.min(parallel, Math.max(...groups.map(group => group.length)));
-      const cores = suiteCpuProfile(memoryHistory, place, names).cores(workers);
+      const cores = Math.max(...groups.map(group => suiteCpuProfile(memoryHistory, place, group).cores(workers)));
+      const memory = Math.max(...groups.map(group => Number(suiteMemoryGiB(memoryHistory, place, group, workers))));
       console.log(`Devbox fixture plan: ${shards} slot(s), up to ${workers} worker(s) per slot; width=${Math.min(names.length, shards * workers)}; reserve=${cores} core(s) per slot; ${reason}`);
       transportArgs = [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--repo', root, '--ref', remoteHead,
-        '--pool', 'devbox-cn', '--need', 'node', '--shards', String(shards), '--cores', String(cores),
-        '--mem-gib', suiteMemoryGiB(memoryHistory, place, names, workers), '--disk-gib', '2', '--out', out,
+        '--pool', 'devbox-cn', '--need', 'node', '--shards', String(shards), '--cores', String(Number(cores.toFixed(6))),
+        '--mem-gib', memory.toFixed(9), '--disk-gib', '2', '--out', out,
         '--timeout', '120', '--queue-timeout', process.env.SUITE_DEVBOX_QUEUE_TIMEOUT_MIN ?? '30', ...(priority ? ['--priority', 'high', '--for', 'release:project-orchestrator'] : []), '--watch-pid', String(process.pid), '--', command];
       console.log(`${place} fixture evidence: ${out}`);
       run = await broker.run(process.execPath, transportArgs,

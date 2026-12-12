@@ -12,6 +12,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { privateKeyBlockStream } from './lib/private-key-blocks.mjs';
 import { projectCommandUnits } from './lib/project-command-units.mjs';
 import { runState } from './lib/devbox-run-state.mjs';
+import { recentUsage, usageP75 } from './lib/recent-usage.mjs';
 import { attemptTiming, timingLine } from './lib/devbox-phase-timing.mjs';
 import { redactLogFile } from './lib/log-redaction.mjs';
 import { prepareRunOutput, worktreeFor, assertMaskTarget } from './lib/masking-scope.mjs';
@@ -1243,7 +1244,7 @@ sys.exit(subprocess.run(['git','apply','--index','--binary','--whitespace=nowarn
 `,
   // The SSH-owned supervisor is a Linux subreaper OUTSIDE the command group.
   // It continuously reaps adopted children and owns cancellation/start arbitration.
-  run: unitWorkerCode + retentionPython + runDataCleanupPython + runTmpdirPython + vakInstallPython + `import ctypes, subprocess, shlex, shutil
+  run: unitWorkerCode + retentionPython + runDataCleanupPython + runTmpdirPython + vakInstallPython + `import ctypes, resource, subprocess, shlex, shutil
 if d.get('root'):
     disk=os.statvfs(d['root'])
     if disk.f_bavail*disk.f_frsize<53*1073741824:
@@ -1259,7 +1260,14 @@ if d.get('stream'):
         os.close(fd)
         try:
             with open(output,'rb') as log:
+                last_usage=None
                 while True:
+                    try:
+                        usage=(ctl/'usage.json').read_text()
+                        if usage!=last_usage:
+                            print('DEVBOX_LIVE_USAGE='+usage,file=sys.stderr,flush=True)
+                            last_usage=usage
+                    except FileNotFoundError: pass
                     chunk=log.read(65536)
                     if chunk: os.write(1,chunk); continue
                     done=ctl/'done.json'
@@ -1292,7 +1300,7 @@ if d.get('stream') and not cancelled and not (ctl/'cancel').exists():
     try: save('data-cleanup.json',data_cleanup)
     except Exception: print('devbox-run: data cleanup receipt warning',file=sys.stderr,flush=True)
 proc=None; leader_start=None; result=1; command_start=None
-memory_over_since=None; peak_rss=0; scope_receipt=ctl/'scope.json'; scoped=False
+memory_over_since=None; peak_rss=0; peak_cpu=0; scope_receipt=ctl/'scope.json'; scoped=False
 def adopted():
     ids=pathlib.Path('/proc/'+str(os.getpid())+'/task/'+str(os.getpid())+'/children').read_text().split()
     return [int(pid) for pid in ids if not proc or int(pid)!=proc.pid]
@@ -1334,8 +1342,10 @@ try:
             if probe(scope_command(scope+'-probe.scope',weight_cores,d['memoryBytes'])+['/bin/true']):
                 argv=scope_command(scope,weight_cores,d['memoryBytes'],scope_receipt)+argv
                 scoped=True
+        before_usage=resource.getrusage(resource.RUSAGE_CHILDREN)
         proc=subprocess.Popen(argv, start_new_session=True, cwd=d['workspace'], env={**os.environ,**d['env']}, stdin=subprocess.DEVNULL)
         command_start=time.monotonic(); deadline=command_start+d['seconds']
+        usage_at=command_start; usage_cpu=0
         leader_start=stat(proc.pid)[19]
         save('group.json',{'pid':proc.pid,'start':leader_start,'workspace':d['workspace'],'slot':d['slot']})
         if d.get('commandMarker'): print(d['commandMarker'],flush=True)
@@ -1345,10 +1355,18 @@ try:
                 result=status.si_status if status.si_code==os.CLD_EXITED else 128+status.si_status
                 break
             if cancelled or (ctl/'cancel').exists(): result=143; break
-            if d.get('memoryBytes'):
-                rss, _ = process_tree_usage(proc.pid)
+            now=time.monotonic()
+            if d.get('memoryBytes') or now-usage_at>=5:
+                rss, cpu_seconds = process_tree_usage(proc.pid)
                 peak_rss=max(peak_rss,rss)
-                now=time.monotonic()
+                if now-usage_at>=5:
+                    cores=max(0,(cpu_seconds-usage_cpu)/(now-usage_at))
+                    peak_cpu=max(peak_cpu,cores)
+                    if rss>0 and d.get('measureClaim'):
+                        try: save('usage.json',{'cores':cores,'rssBytes':rss})
+                        except OSError: pass
+                    usage_at=now; usage_cpu=cpu_seconds
+            if d.get('memoryBytes'):
                 if rss<=d['memoryBytes']: memory_over_since=None
                 elif memory_over_since is None: memory_over_since=now
                 elif now-memory_over_since>=RSS_GRACE_SECONDS:
@@ -1367,6 +1385,10 @@ finally:
     reap()
     gone=(not proc or exited() is not None) and not adopted()
     if gone and proc: proc.wait()
+    if command_start is not None:
+        usage=resource.getrusage(resource.RUSAGE_CHILDREN)
+        peak_cpu=max(peak_cpu,(usage.ru_utime-before_usage.ru_utime+usage.ru_stime-before_usage.ru_stime)/max(.001,time.monotonic()-command_start))
+        peak_rss=max(peak_rss,usage.ru_maxrss*1024)
     if gone:
         try: cleanup_run_tmpdir(ctl)
         except Exception as error:
@@ -1375,6 +1397,7 @@ finally:
     try:
         if scoped and scope_receipt.exists(): runtime_resources=json.loads(scope_receipt.read_text())
     except (OSError, ValueError): pass
+    runtime_resources.update(observedCores=peak_cpu,observedRssBytes=peak_rss)
     save('done.json',{'gone':gone,'exit':result if gone else 70,'peakRssBytes':peak_rss,'commandDurationSec':time.monotonic()-command_start if command_start is not None else 0,'runtimeResources':runtime_resources})
 sys.exit(result if gone else 70)
 `,
@@ -1618,7 +1641,7 @@ async function sshCall(row, operation, data, opts = {}) {
     const marker = `DEVBOX_STARTED_${randomUUID()}`;
     const command = base.replace('\n', `\nprintf '%s\\n' ${quote(marker)} >&2\n`);
     const result = await execute('ssh', ['-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', '-o', 'ConnectTimeout=15', '-o', 'ForwardAgent=no', '-o', 'GSSAPIDelegateCredentials=no', ...controlOptions(operation, opts.state), ...(['upload-probe', 'seed', 'artifacts', 'fetch-artifact', 'artifact-range'].includes(operation) ? ['-o', 'Compression=no', '-o', 'Ciphers=^aes128-gcm@openssh.com'] : []), row.target, command], {
-      ...opts, timeout, interceptStderr: line => { if (line === marker) { started = true; return true; } return false; },
+      ...opts, timeout, interceptStderr: line => { if (line === marker) { started = true; return true; } return opts.interceptStderr?.(line); },
     });
     opts.state?.currentAttemptTiming?.addBytes(result.stdinBytes || 0, result.stdoutBytes || 0);
     if (opts.state?.sshControlDir) (opts.state.sshTargets ||= new Map()).set(row.target, row);
@@ -2841,7 +2864,7 @@ function readTimings(repoId) {
   catch (error) { if (error.code !== 'ENOENT') throw error; return { version: 1, units: {}, commands: {} }; }
 }
 
-async function recordTimings(repoId, commandKey, shards) {
+async function recordTimings(repoId, commandKey, shards, costClass) {
   const file = timingFile(repoId);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   await withStateLock(file, () => {
@@ -2875,6 +2898,11 @@ async function recordTimings(repoId, commandKey, shards) {
         const observations=thermal.inputs[seed.key] ||= []; observations.push(seed.durationSec); if(observations.length>21) observations.shift();
       }
       if (attempt.exit || !attempt.returned || !attempt.commandDurationSec) continue;
+      if (costClass && attempt.commandStarted && !attempt.retainedRun) {
+        const { observedCores: cores, observedRssBytes: rss } = attempt.runtimeResources || {};
+        const costs = command.costs ||= {};
+        costs[costClass] = recentUsage([...(costs[costClass] ?? []), { at: Date.now(), cores, memory: rss / GiB }]);
+      }
       update(history.slots,attempt.slot,attempt.commandDurationSec);
       if (attempt.leaseDurationSec > attempt.commandDurationSec) {
         const overhead = command.overhead ||= [];
@@ -3570,9 +3598,28 @@ async function shard(opts) {
         const caches = { GRADLE_USER_HOME: `${root}/shared/gradle`, npm_config_cache: `${root}/shared/npm`, PNPM_STORE_DIR: `${root}/shared/pnpm`, CCACHE_DIR: `${root}/shared/ccache`, CCACHE_MAXSIZE: '20G', PIP_CACHE_DIR: `${root}/shared/pip`, DEVBOX_TOOLCHAINS: `${root}/shared/toolchains` };
         const commandStart = Date.now();
         liveState.update({ status: 'launching' });
-        const commandMarker = `DEVBOX_COMMAND_STARTED_${path.posix.basename(data.control)}`;
-        const result = await ssh(row, 'run', { ...data, memoryBytes, cpuWeightCores, stream: true, command: job, commandMarker, cpus: attempt.cpus, validateVakInstall: opts.validateVakInstall, env: { ...caches, ...opts.env, ...cpuEnvironment(attempt.cpus), DEVBOX_MEMORY_BYTES: String(memoryBytes), DEVBOX_RUN_RECEIPT: `${workspace}/.devbox-run.json`, ...(inputMap?{DEVBOX_INPUTS_FILE:inputMap,DEVBOX_INPUTS_DIR:`${root}/inputs`}:{}) }, seconds: opts.timeout * 60 }, {
-          state, timeout: remaining(), onOutput: emit, deferOutputEnd: true,
+        const controlId = path.posix.basename(data.control);
+        const commandMarker = `DEVBOX_COMMAND_STARTED_${controlId}`;
+        const measureClaim = ownsClaim && !opts.parentSlot;
+        let firstObservedAt;
+        const observeUsage = line => {
+          if (!line.startsWith('DEVBOX_LIVE_USAGE=')) return false;
+          try {
+            const { run, cores, rssBytes } = JSON.parse(line.slice('DEVBOX_LIVE_USAGE='.length));
+            if (measureClaim && run === controlId && Number.isFinite(cores) && cores >= 0
+                && Number.isSafeInteger(rssBytes) && rssBytes > 0) {
+              const at = Date.now() / 1000;
+              firstObservedAt ??= at;
+              const { by, pid, host, start } = hold.fields;
+              writeJSON(path.join(sharedDir(), 'devbox-live-usage', row.slot + '.json'), {
+                at, firstObservedAt, cores, rssBytes, owner: { slot: row.slot, by, pid, host, start },
+              });
+            }
+          } catch { /* Lost evidence leaves the admission estimate intact. */ }
+          return true;
+        };
+        const result = await ssh(row, 'run', { ...data, memoryBytes, cpuWeightCores, stream: true, command: job, commandMarker, measureClaim, cpus: attempt.cpus, validateVakInstall: opts.validateVakInstall, env: { ...caches, ...opts.env, ...cpuEnvironment(attempt.cpus), DEVBOX_MEMORY_BYTES: String(memoryBytes), DEVBOX_RUN_RECEIPT: `${workspace}/.devbox-run.json`, ...(inputMap?{DEVBOX_INPUTS_FILE:inputMap,DEVBOX_INPUTS_DIR:`${root}/inputs`}:{}) }, seconds: opts.timeout * 60 }, {
+          state, timeout: remaining(), onOutput: emit, deferOutputEnd: true, interceptStderr: observeUsage,
           onStdoutLine: line => {
             if (line !== commandMarker || attempt.commandStarted) return;
             if (!budgets.command()) return;
@@ -4542,6 +4589,17 @@ async function main(args) {
     opts.validateVakInstall = sameProject(opts.project, 'video-agent') && opts.snapshot.files.includes('scripts/verify-devbox-remote.mjs');
     delete opts.snapshot.files;
     const commandKey = createHash('sha256').update(JSON.stringify([opts.command, opts.units || null, Boolean(opts.prewarm)])).digest('hex');
+    // Width-controlled unit batches reserve per-worker weights independently.
+    // Do not mix a shard's cost with whole-command measurements.
+    const costClass = !opts.units && !opts.prewarm && !opts.parentSlot && opts.shards === 1
+      ? createHash('sha256').update(JSON.stringify([opts.project, opts.pool, opts.cores, opts.memGib])).digest('hex') : null;
+    if (costClass) {
+      const measured = usageP75(readTimings(opts.snapshot.storeKey).commands?.[commandKey]?.costs?.[costClass]);
+      for (const [name, estimate] of [['cores', measured.cores], ['memGib', measured.memory]]) {
+        if (estimate !== undefined) opts[name] = Math.max(0.000001,
+          Math.min(Number(opts[name] ?? Infinity), estimate)).toFixed(6);
+      }
+    }
     if (opts.units && !opts.workers && !opts.unitSerialReason)
       opts.unitUsage = readTimings(opts.snapshot.storeKey).commands?.[commandKey]?.unitUsage;
     opts.commandKey=commandKey;
@@ -4655,7 +4713,7 @@ async function main(args) {
       ...(opts.projectCommands ? { projectCommands: opts.projectCommands } : {}),
       time: new Date().toISOString(), exit, outcome: warming?.outcome || (exit === 0 ? 'success' : shards.find(item => item.exit === exit)?.outcome || commandOutcome(exit).outcome), commandTimeoutMin: opts.timeout, queueTimeoutMin: opts.queueTimeout, ...(opts.preparationBudget ? { preparationBudget: opts.preparationBudget } : {}), mode: opts.prewarm ? 'prewarm' : 'run', requestedShards, shardPlan: plan, shards,
       ...(warming ? { prewarm:warming.receipt, message:warming.message } : {}) };
-    try { await recordTimings(opts.snapshot.storeKey, commandKey, shards); }
+    try { await recordTimings(opts.snapshot.storeKey, commandKey, shards, costClass); }
     catch (error) { summary.timingError = error.message; summary.exit = exit ||= 74; console.error(`timing history: ${error.message}`); }
     if (summary.timingError) summary.outcome = 'runner-failed';
     const expiredBudget = shards.find(item => item.exit === exit)?.expiredBudget;
