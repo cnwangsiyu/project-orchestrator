@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { mock } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { scanSessionHealth } from '../session-health.mjs';
 import { heartbeatFile } from '../lib/hook-heartbeat.mjs';
@@ -16,7 +17,8 @@ import { wakeRequestFile } from '../lib/session-health-paths.mjs';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'session-health-'));
 const shared = path.join(root, 'shared'), claudeDir = path.join(root, 'claude');
 process.env.RULES_SHARED = shared;
-const M = 60_000, now = Date.now() + 30 * M;
+const fixtureTime = Date.UTC(2026, 0, 15, 12);
+const M = 60_000, now = fixtureTime + 30 * M;
 const at = t => new Date(t).toISOString();
 const write = (file, data) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -58,43 +60,64 @@ function watchTranscript(row) {
   }) + '\n');
 }
 const script = name => fileURLToPath(new URL(`../${name}.mjs`, import.meta.url));
-const invokeHook = (name, input, extra = []) => spawnSync(process.execPath, [...extra, script(name)], {
-  input: JSON.stringify(input), encoding: 'utf8', timeout: 2000,
-});
+const hookClock = path.join(root, 'hook-clock.mjs');
+const invokeHook = (name, input, extra = []) => {
+  const result = spawnSync(process.execPath, ['--import', hookClock, ...extra, script(name)], {
+    input: JSON.stringify(input), encoding: 'utf8', timeout: 10_000,
+    // Hook identity tests must not discover the scanner's separate fake jobs.
+    env: { PATH: process.env.PATH, HOME: root, RULES_SHARED: shared },
+  });
+  assert.ifError(result.error);
+  return result;
+};
+const invokeInbox = (input, extra) => invokeHook('worker-inbox-hook', input, extra);
 
 try {
-  // Give the real hook functional fixture time even on a contended suite shard.
-  const functionalClock = path.join(root, 'clock.mjs');
-  fs.writeFileSync(functionalClock, `const timer = globalThis.setTimeout;
-process.env.HOOK_DEADLINE_MS = '1000'; globalThis.setTimeout = (f, ms, ...args) => timer(f, ms === 20 ? 1000 : ms, ...args);`);
+  mock.timers.enable({ apis: ['Date'], now: fixtureTime });
+  // This fixture checks hook outcomes, not I/O deadlines. A busy shard must not
+  // let a real timer win the 20 ms heartbeat race or expire the inbox scan.
+  fs.writeFileSync(hookClock, `import { mock } from 'node:test';
+mock.timers.enable({ apis: ['Date', 'setTimeout'], now: ${fixtureTime} });
+Object.defineProperty(performance, 'now', { value: () => 0 });`);
   const heartbeatSession = '000000ff-aaab-4ccc-8ddd-000000000000';
   for (const event of ['SessionStart', 'Stop']) {
-    const result = invokeHook('worker-inbox-hook', { session_id: heartbeatSession, hook_event_name: event,
+    const result = invokeInbox({ session_id: heartbeatSession, hook_event_name: event,
       ...(event === 'SessionStart' ? { source: 'resume' } : { stop_hook_active: true }),
-      session_title: 'Heartbeat 主对话', cwd: root }, ['--import', functionalClock]);
+      session_title: 'Heartbeat 主对话', cwd: root });
     assert.equal(result.status, 0, result.stderr);
-    const { at: stamp, ...value } = JSON.parse(fs.readFileSync(heartbeatFile(heartbeatSession), 'utf8'));
-    assert.ok(Number.isFinite(Date.parse(stamp)));
-    assert.deepEqual(value, { sessionId: heartbeatSession, event });
+    assert.deepEqual(JSON.parse(fs.readFileSync(heartbeatFile(heartbeatSession), 'utf8')),
+      { sessionId: heartbeatSession, event, at: at(fixtureTime) });
   }
   assert.deepEqual(fs.readdirSync(path.dirname(heartbeatFile(heartbeatSession))), [`${heartbeatSession}.json`]);
-  invokeHook('worker-inbox-hook', { session_id: 'worker-fixture', hook_event_name: 'Stop', session_title: 'Worker', cwd: root });
-  assert.equal(JSON.parse(fs.readFileSync(heartbeatFile('worker-fixture'))).event, 'Input');
-  assert.equal(JSON.parse(fs.readFileSync(heartbeatFile('worker-fixture'))).identityVerified, false,
+  const workerInput = invokeInbox({ session_id: 'worker-fixture', hook_event_name: 'Stop', session_title: 'Worker', cwd: root });
+  assert.equal(workerInput.status, 0, workerInput.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(heartbeatFile('worker-fixture'), 'utf8')),
+    { sessionId: 'worker-fixture', event: 'Input', at: at(fixtureTime), identityVerified: false },
     'input activity carries no worker/orchestrator identity conclusion');
 
   const stalledFs = path.join(root, 'stalled-heartbeat-io.mjs');
-  fs.writeFileSync(stalledFs, `import fs from 'node:fs/promises';
-const mkdir = fs.mkdir, timer = globalThis.setTimeout;
-process.env.HOOK_DEADLINE_MS = '750';
-fs.mkdir = (dir, ...args) => dir.endsWith('/hook-heartbeat')
-  ? new Promise(() => { setInterval(() => {}, 10000); }) : mkdir(dir, ...args);`);
+  const stalledMarker = path.join(root, 'heartbeat-write-started');
+  fs.writeFileSync(stalledFs, `import { writeFileSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { mock } from 'node:test';
+const mkdir = fs.mkdir;
+fs.mkdir = (dir, ...args) => {
+  if (path.basename(dir) !== 'hook-heartbeat') return mkdir(dir, ...args);
+  writeFileSync(${JSON.stringify(stalledMarker)}, '');
+  // Advance the heartbeat's 20 ms deadline after the hook has armed it.
+  queueMicrotask(() => mock.timers.tick(20));
+  return new Promise(() => {});
+};`);
   const pendingWorker = 'inbox survives heartbeat stall';
   appendEvent({ owner: heartbeatSession, account: 'fixture', name: pendingWorker,
     event: 'finished', runId: pendingWorker });
-  const unblocked = invokeHook('worker-inbox-hook', { session_id: heartbeatSession, hook_event_name: 'Stop',
+  // The write never completes, but the virtual deadline lets the hook deliver
+  // the inbox notice and exit without waiting for the filesystem.
+  const unblocked = invokeInbox({ session_id: heartbeatSession, hook_event_name: 'Stop',
     session_title: 'Heartbeat 主对话', cwd: root }, ['--import', stalledFs]);
-  assert.equal(unblocked.status, 0, unblocked.error?.message);
+  assert.equal(unblocked.status, 0, unblocked.stderr);
+  assert.ok(fs.existsSync(stalledMarker), 'heartbeat write reached the stalled filesystem call');
   assert.ok(unblocked.stdout.includes(pendingWorker));
 
   const dead = agent(1, '全局规则主对话');
@@ -334,8 +357,10 @@ fs.rename = async (src, dest) => {
   const stop = row => ({ session_id: row.sessionId, hook_event_name: 'Stop', cwd: root });
   writeHeartbeat(refused, now - 41 * M);
   writeHeartbeat(crashed, now - 41 * M);
-  assert.equal(invokeHook('worker-inbox-hook', stop(refused), ['--import', functionalClock]).stdout, '');
-  assert.equal(invokeHook('worker-inbox-hook', { ...stop(crashed), session_title: crashed.name }, ['--import', crashModule]).status, 77);
+  const refusedStop = invokeInbox(stop(refused));
+  assert.equal(refusedStop.status, 0, refusedStop.stderr);
+  assert.equal(refusedStop.stdout, '');
+  assert.equal(invokeInbox({ ...stop(crashed), session_title: crashed.name }, ['--import', crashModule]).status, 77);
   for (const row of [refused, crashed]) {
     const heartbeat = JSON.parse(fs.readFileSync(heartbeatFile(row.sessionId), 'utf8'));
     assert.equal(heartbeat.event, 'Input');
