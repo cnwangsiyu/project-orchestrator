@@ -339,6 +339,7 @@ else if (tool === 'xcrun') {
       if (legacy) { s.legacyBlack = false; s.legacyPID = 120; }
       else s.iosPID = args.includes('--payload-url') && s.dropUrlPid ? 0 : 200;
       if (s.wdaResetAfterLaunch) s.wdaResetStatus = true;
+      if (s.wdaStatusTimeoutAfterLaunch) s.wdaStatusHangs = 2;
       if (s.wdaCalibrationHangAfterLaunch) s.wdaCalibrationHang = true;
       save();
       if (args.includes('--console')) console.error('fixture stderr receipt');

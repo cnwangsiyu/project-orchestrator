@@ -1399,6 +1399,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const alerts = fs.readFileSync(path.join(here, 'res/device-wda-alerts.py'), 'utf8');
     const nextCommand = `res device wda-status ${id} --wda-bundle ${wda.bundle} --by ${context.by} --project ${context.project} --task ${context.task}`;
     let recovery, bindingReadiness;
+    let boundRunnerPid = pids.length === 1 ? pids[0] : undefined;
     const invokeWda = (mode, request, timeout = 55_000) => invoke('python3', ['-B', '-c', alerts + '\n' + source,
       lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, pinnedDvt, runnerMarker, toolLookup,
         ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode], { timeout });
@@ -1462,6 +1463,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           if (managed) {
             const pids = await device.pids(wda.bundle, wda);
             if (pids.length === 1) [managedPid] = pids;
+            boundRunnerPid = managedPid;
           }
         }
       }
@@ -1499,12 +1501,17 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       await releaseIosWda();
       await stop({ bundle: wda.bundle }, await verifyRegistration());
       cold = true;
+      boundRunnerPid = undefined;
       session = undefined;
     }
     if (!cold) reusableSession = { session, bundle: wda.bundle };
     runnerBackend = wdaHelper(selected, session, { recovery, nextCommand }, runnerMarker);
     runnerBackend.recovery = recovery;
     runnerBackend.bindingReadiness = bindingReadiness;
+    runnerBackend.readRunnerProcess = async () => {
+      const currentPids = await wdaPids(await verifyRegistration());
+      return { bundle: wda.bundle, boundPid: boundRunnerPid, pids: currentPids, observedAt: new Date().toISOString() };
+    };
     runnerBackend.rebind = async (options, bundle) => {
       await verifyRegistration();
       await releaseIosWda();
@@ -2339,10 +2346,21 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (error.kind !== 'IOS_TAP_UNAVAILABLE' || alerts.handled.length || readback?.stage !== 'alert-readback'
         || readback.reasonCode === 'WDA_CALIBRATION_TIMEOUT'
         || !['ENDPOINT_TIMEOUT', 'ENDPOINT_UNREACHABLE', 'SESSION_STALE'].includes(readback.lastReadback?.reasonCode ?? readback.reasonCode)) throw error;
-      // Rebind only the readback; the guarded app launch has already happened.
+      // Recover only the readback; the guarded app launch has already happened.
       alertRecovery = { lastReadback: readback };
       try {
-        wda = await wda.rebind(opts, app.bundle);
+        if (!pinnedDvt && readback.reasonCode === 'WDA_RUNNER_STATUS_TIMEOUT') {
+          // A busy runner may still own the bound session. Read its process
+          // before closing the managed XCTest job, which itself stops the runner.
+          alertRecovery.runnerProcess = await wda.readRunnerProcess();
+          if (performance.now() >= launchReadback.deadline) throw error;
+          const { pids, boundPid } = alertRecovery.runnerProcess;
+          if (pids.length > 1 || pids.length === 1 && boundPid && pids[0] !== boundPid) throw error;
+          alertRecovery.strategy = pids.length ? 'reuse-bound-session' : 'rebind-absent-runner';
+        }
+        if (alertRecovery.strategy !== 'reuse-bound-session') wda = await wda.rebind(opts, app.bundle);
+        // A same-session retry creates a fresh USB forward but does not write
+        // settings, renew the deadline, or replace the XCTest runner.
         alerts = iosAlerts(alertOpts, app, launched.pids[0], wda, launchReadback);
         foregroundEvidence = await alerts.drain();
       } catch (retryError) {

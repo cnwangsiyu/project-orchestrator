@@ -41,6 +41,11 @@ module.exports = ({ port, bundle, s }) => {
     if (route === '/status') {
       if (state.wdaResetStatus) return response.destroy();
       if (state.wdaStatusHang) return;
+      if (state.wdaStatusHangs > 0) {
+        update({ wdaStatusHangs: state.wdaStatusHangs - 1,
+          ...(state.wdaStatusHangs === 1 && state.wdaLoseRunnerOnTimeout && { wdaRunnerPid: 0 }) });
+        return;
+      }
       if (state.wdaStatusDelayMs) {
         await new Promise(resolve => setTimeout(resolve, state.wdaStatusDelayMs));
         if (response.destroyed) return;

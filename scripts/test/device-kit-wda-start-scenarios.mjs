@@ -76,9 +76,33 @@ withWdaFixture(({ lease, register, update, pass, blocked, blockedAfterForeground
   assert.ok(!launchTrace.some(({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch/.test(args[1])));
   assert.equal(read().wdaRunnerPid, 0);
 
+  // T505 Dec 12: prelaunch binding succeeds, then the post-launch /status
+  // budget expires. Verify both possible native PID observations.
+  update({ wdaResetAfterLaunch: false, wdaStatusTimeoutAfterLaunch: true });
+  for (const loseRunner of [false, true]) {
+    update({ wdaLoseRunnerOnTimeout: loseRunner });
+    const from = calls().length;
+    const recovered = pass('launch', id, '--bundle', bundle, '--check-alerts-only');
+    assert.equal(recovered.foreground, true);
+    assert.equal(recovered.alertReadback, 'CLEAR');
+    assert.equal(recovered.alertRecovery.lastReadback.reasonCode, 'WDA_RUNNER_STATUS_TIMEOUT');
+    assert.equal(recovered.alertRecovery.strategy, loseRunner ? 'rebind-absent-runner' : 'reuse-bound-session');
+    const process = recovered.alertRecovery.runnerProcess;
+    assert.equal(process.bundle, runner);
+    assert.equal(process.boundPid, 201);
+    assert.deepEqual(process.pids, loseRunner ? [] : [201]);
+    const trace = calls().slice(from);
+    const dispatch = trace.findIndex(({ tool, args }) => tool === 'xcrun' && args[3] === 'launch');
+    assert.ok(dispatch > 0);
+    assert.equal(trace.filter(({ tool, args }) => tool === 'xcrun' && args[3] === 'launch').length, 1);
+    assert.equal(trace.filter(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'xcuitest').length, loseRunner ? 2 : 1);
+    assert.ok(!trace.some(({ tool, args }) => tool === 'xcrun' && args[3] === 'terminate'));
+    if (!loseRunner) assert.ok(!trace.slice(dispatch + 1).some(({ tool, args }) => tool === 'wda' && args[0] === 'POST'));
+    assert.equal(read().wdaRunnerPid, 0);
+  }
   // T505 v8: /status still answers after native launch, but /window/size
   // hangs under app load. A replacement runner would then lose /status too.
-  update({ wdaResetAfterLaunch: false, wdaCalibrationHangAfterLaunch: true });
+  update({ wdaStatusTimeoutAfterLaunch: false, wdaLoseRunnerOnTimeout: false, wdaCalibrationHangAfterLaunch: true });
   const loadStart = calls().length;
   const underLoad = pass('launch', id, '--bundle', bundle, '--check-alerts-only');
   assert.equal(underLoad.foreground, true);
