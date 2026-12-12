@@ -1374,7 +1374,7 @@ try:
     else:
         if d.get('validateVakInstall'): validate_vak_install(d['workspace'])
         d['env']={**d['env'],'TMPDIR':create_run_tmpdir(ctl)}
-        bootstrap=${JSON.stringify(devboxBootstrap)}
+        bootstrap='${devboxBootstrap}'
         exports='; '.join('export '+key+'='+shlex.quote(value) for key,value in d['env'].items())
         parallel=('export GRADLE_OPTS="'+'\u0024{GRADLE_OPTS:+\u0024GRADLE_OPTS }-Dorg.gradle.workers.max='+str(d['cpus'])+'"') if d.get('cpus') else ''
         shell=bootstrap+'\\n'+exports+'\\n'+parallel+'\\n'+d['command']

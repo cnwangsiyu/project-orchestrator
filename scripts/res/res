@@ -164,6 +164,47 @@ if __name__ == '__main__':
 BUILD_PROCESS_PY
 export RES_BUILD_PROCESS_SOURCE
 
+IFS= read -r -d '' RES_DEVBOX_TOOLCHAIN_SOURCE <<'DEVBOX_TOOLCHAIN_PY' || true
+"""Capabilities observed by the runner, not asserted by the slot registry."""
+import json
+import os
+import re
+import time
+
+
+def read_toolchains(root):
+    try:
+        with open(os.path.join(root, 'devbox-toolchains.json')) as stream:
+            facts = json.load(stream)
+        return facts if isinstance(facts, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def toolchain_facts(facts, target):
+    if not target or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.-]*', target):
+        return {}
+    host = target.split('@', 1)[1].rstrip('.')
+    fact = facts.get(host)
+    if not isinstance(fact, dict) or fact.get('target') != target:
+        return {}
+    return fact if isinstance(fact.get('tools'), dict) else {}
+
+
+def observed_caps(caps, fact):
+    # cxx specifically promises the unversioned clang++ on the runner's PATH.
+    caps = set(caps) - {'cxx'}
+    at = fact.get('probedAt')
+    clang = fact.get('tools', {}).get('clang++')
+    now = time.time()
+    if (type(at) in (int, float) and now - 3600 < at <= now
+            and isinstance(clang, dict) and isinstance(clang.get('path'), str)
+            and os.path.isabs(clang['path']) and isinstance(clang.get('version'), str) and clang['version']):
+        caps.add('cxx')
+    return caps
+DEVBOX_TOOLCHAIN_PY
+export RES_DEVBOX_TOOLCHAIN_SOURCE
+
 # Shared by shell admission and Python observers/controllers; copied res stays standalone.
 IFS= read -r -d '' RES_MACHINE_SOURCE <<'MACHINE_PY' || true
 import datetime
@@ -1839,8 +1880,7 @@ lane_waiter_blocks() {
 box_health() {
   "$RES_PYTHON" -B - "$RES_DIR" "$@" <<'PY'
 import fcntl, json, math, os, re, sys, tempfile, time
-sys.path.insert(0, os.path.dirname(os.path.realpath(os.environ['RES_SELF_COMMAND'])))
-from devbox_toolchains import read_toolchains, toolchain_facts, observed_caps
+exec(os.environ['RES_DEVBOX_TOOLCHAIN_SOURCE'])
 root, action, *args = sys.argv[1:]
 state_path = os.path.join(root, 'box-health.json')
 now = time.time()
@@ -2882,7 +2922,7 @@ from contextlib import contextmanager
 sys.path.insert(0, os.path.dirname(os.path.realpath(os.environ['RES_SELF_COMMAND'])))
 from host_records import decision as record_decision, evidence, completion
 from host_samples import shared, basis, small_file
-from devbox_toolchains import read_toolchains, toolchain_facts, observed_caps
+exec(os.environ['RES_DEVBOX_TOOLCHAIN_SOURCE'])
 from pathlib import Path
 from dynamic_capacity import headroom, json_safe, numeric_metric, cached_timestamp
 root, action, request, timeout, delay, by, project, task, purpose, pid, until, force, need, prefer, preferred_slot, excluded_slots, excluded_hosts, stale, controller, generation, exclude_reason, hard_slots, hard_hosts, disk_gib, disk_gib_file, placement_file, maintenance, extra_disk_gib, legacy_config_path, warm_family, claim_cores, claim_mem, expected_seconds, batch_file, priority, expect_hold = sys.argv[1:]
