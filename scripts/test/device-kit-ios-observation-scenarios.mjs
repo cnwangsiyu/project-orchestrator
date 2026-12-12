@@ -69,6 +69,7 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
         update({ dvtScreenshotDelayMs: 0, dvtPixels: { width: 828, height: 1792, lit: 2948, bright: 255, x: 266, y: 1766, span: 296 } });
         const rejected = JSON.parse(blocked('CAPTURE_BLACK', 'screenshot', id, '--out', nearBlack).stdout);
         assert.equal(rejected.details.source, 'dvt');
+        assert.equal(rejected.details.hint, 'display likely asleep; use --wake');
         assert.equal(rejected.details.darkPixelsPercent.toFixed(5), '99.80132');
         assert.ok(!fs.existsSync(nearBlack));
         const retainedBlack = path.join(dir, 'no-input-black.png');
@@ -167,7 +168,65 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
       console.log(`observation ${id} fixture milliseconds: DVT=${cold.ms} (1200ms injected native delay) bound-screenshot=${warm.ms} bound-ui-dump=${dump.ms}`);
     }
 
+    update({ legacyPID: 200, legacyLaunchReadback: 200 });
+    const legacyStart = calls().length;
+    const legacyWake = pass('screenshot', 'iphone8', ...app, '--wake', '--dvt', '--out', path.join(dir, 'legacy-wake.png'));
+    assert.deepEqual(legacyWake.wake, { bundle, pid: 200, method: 'reactivate' });
+    const legacyLaunch = calls().slice(legacyStart).find(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'launch');
+    assert.ok(legacyLaunch.args.includes('--no-kill-existing'));
+    update({ legacyLaunchReadback: undefined });
+
     const id = 'iphone11', bad = path.join(dir, 'must-not-exist.png');
+    const wakeArgs = ['screenshot', id, ...app, '--wake'];
+    const wakeTrace = offset => calls().slice(offset).filter(({ args }) =>
+      args.includes('launch') || args.includes('terminate') || args.includes('screenshot') || args.includes('/screenshot'));
+    const refuseStart = calls().length;
+    blocked('USAGE', 'screenshot', id, '--wake', '--out', bad);
+    blocked('USAGE', ...wakeArgs, '--no-input', '--out', bad);
+    lease('s21');
+    blocked('USAGE', 'screenshot', 's21', ...app, '--wake', '--out', bad);
+    assert.equal(calls().length, refuseStart);
+    update({ dvtBlack: true, wdaBlack: true, wakeOnLaunch: true, ...home });
+    const directStart = calls().length;
+    const directWake = pass(...wakeArgs, '--dvt', '--out', path.join(dir, 'wake-dvt.png'));
+    assert.deepEqual(directWake.wake, { bundle, pid: 200, method: 'reactivate' });
+    assert.equal(directWake.source, 'dvt');
+    assert.equal(directWake.image, 'visible');
+    assert.equal(directWake.noInput, false);
+    const [reactivate, dvtCapture] = wakeTrace(directStart);
+    assert.equal(wakeTrace(directStart).length, 2);
+    assert.deepEqual(reactivate.args.slice(1), ['device', 'process', 'launch', '--device', 'FAKEIOS11', bundle]);
+    assert.equal(dvtCapture.args[2], 'screenshot');
+
+    update({ wdaBlack: true, ...home });
+    const wdaStart = calls().length;
+    const wdaWake = pass(...wakeArgs, ...wda, '--out', path.join(dir, 'wake-wda.png'));
+    assert.deepEqual(wdaWake.wake, directWake.wake);
+    assert.equal(wdaWake.source, 'bound-wda');
+    assert.equal(wdaWake.image, 'visible');
+    assert.deepEqual(wakeTrace(wdaStart).map(({ tool }) => tool), ['xcrun', 'wda']);
+    assert.ok(calls().slice(wdaStart).filter(({ tool }) => tool === 'wda').every(({ args }) => args[0] === 'GET'));
+
+    update({ wakeOnLaunch: false, iosPID: 0 });
+    const stoppedStart = calls().length;
+    blocked('APP_NOT_RUNNING', ...wakeArgs, '--dvt', '--out', bad);
+    assert.deepEqual(wakeTrace(stoppedStart), []);
+    update({ iosPID: 200, coreLaunchReadback: 201 });
+    const changedStart = calls().length;
+    const changed = JSON.parse(blocked('WAKE_UNVERIFIED', ...wakeArgs, ...wda, '--out', bad).stdout);
+    assert.equal(changed.details.expectedPid, 200);
+    assert.deepEqual(changed.details.pids, [201]);
+    assert.deepEqual(wakeTrace(changedStart).map(({ args }) => args[3]), ['launch']);
+    assert.ok(!fs.existsSync(bad));
+    update({ iosPID: 200, coreLaunchReadback: undefined, dvtPidAfterCapture: 201 });
+    blocked('APP_NOT_RUNNING', ...wakeArgs, '--dvt', '--out', bad);
+    assert.ok(!fs.existsSync(bad), 'post-capture PID mismatch must not publish a PNG');
+    update({ iosPID: 200, dvtPidAfterCapture: undefined, dvtBlack: true });
+    const stillBlack = JSON.parse(blocked('CAPTURE_BLACK', ...wakeArgs, '--dvt', '--out', bad).stdout);
+    assert.equal(stillBlack.details.hint, undefined, 'do not suggest wake after it was already tried');
+    assert.ok(!fs.existsSync(bad));
+    update({ dvtBlack: false });
+
     const receipt = pass('wda-status', id);
     assert.deepEqual(receipt.reusableSession, { session: 'FWDA', bundle: runner });
     update({ wdaCreated: false, wdaRunnerPid: 0, wdaRequireUserspace: true, iosPID: 199 });
@@ -193,6 +252,7 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
     update({ wdaRunnerPid: 201, wdaBlack: true, dvtScreenshotDelayMs: 0 });
     const strict = JSON.parse(blocked('CAPTURE_BLACK', 'screenshot', id, '--wda', '--out', bad).stdout);
     assert.equal(strict.details.source, 'wda');
+    assert.equal(strict.details.hint, 'display likely asleep; use --wake');
     assert.ok(!fs.existsSync(bad), 'explicit managed WDA must not fall back to usable DVT');
     const fallbackStart = calls().length;
     const fallback = pass('screenshot', id, '--out', path.join(dir, 'fallback.png'));

@@ -338,7 +338,12 @@ else if (tool === 'xcrun') {
       if (s.iOSMode === 'generic') error('CoreDeviceError 10002 (Invalid argument)');
       if (s.iOSMode === 'contention') { s.iOSMode = 'success'; save(); error('CoreDeviceError 10002: concurrent launch'); }
       if (legacy) { s.legacyBlack = false; s.legacyPID = 120; }
-      else s.iosPID = args.includes('--payload-url') && s.dropUrlPid ? 0 : 200;
+      else s.iosPID = args.includes('--payload-url') && s.dropUrlPid ? 0 : (s.coreLaunchReadback ?? 200);
+      if (s.wakeOnLaunch) {
+        s.dvtBlack = s.wdaBlack = false;
+        s.wdaForeground = bundle;
+        s.wdaForegroundPid = s.iosPID;
+      }
       if (s.wdaResetAfterLaunch) s.wdaResetStatus = true;
       if (s.wdaStatusTimeoutAfterLaunch) s.wdaStatusHangs = 2;
       if (s.wdaCalibrationHangAfterLaunch) s.wdaCalibrationHang = true;
@@ -434,6 +439,7 @@ else if (tool === 'xcrun') {
   else if (args[2] === 'kill') { if (args[3] === String(s.wdaRunnerPid)) s.wdaRunnerPid = 0; else s.legacyPID = 0; save(); }
   else if (args[2] === 'screenshot') {
     s.captureBlack = s.dvtBlack || after('--udid') === 'FAKEIOS8' && s.legacyBlack;
+    if (s.dvtPidAfterCapture !== undefined) s.iosPID = s.dvtPidAfterCapture;
     save();
     const shot = () => {
       const frame = Buffer.from(png);

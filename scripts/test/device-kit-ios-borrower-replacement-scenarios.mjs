@@ -294,7 +294,13 @@ withDeviceFixture(({ res, dir, env, context, project, task, lease, register, upd
   assert.equal(fs.existsSync(sample), false, 'black PNG must not be published');
   update({ dvtBlack: false });
   update({ coreAppsError: true });
-  const observed = pass('screenshot', device, ...slot, ...approval(goodCard), '--dvt', '--out', sample);
+  const wake = ['screenshot', device, ...slot, '--dvt', '--wake', '--out', sample];
+  const wakeStart = calls().length;
+  blocked('PROTECTED_APP', ...wake);
+  blocked('PROTECTED_APP', ...wake, ...approval('C-wrong-pin'));
+  assert.equal(calls().length, wakeStart, 'launch-only reactivation requires its recorded card');
+  const observed = pass(...wake, ...approval(goodCard));
+  assert.deepEqual(observed.wake, { bundle, pid: 200, method: 'reactivate' });
   assert.equal(observed.image, 'visible');
   assert.equal(observed.source, 'dvt');
   assert.deepEqual(observed.pids, [200]);
