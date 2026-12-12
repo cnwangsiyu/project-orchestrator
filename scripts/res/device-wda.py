@@ -910,7 +910,7 @@ def observe_bound(target, session, request, width, height):
             if op == 'status':
                 return dict(status='PASS', session=session)
 
-            def focus(expected):
+            def focus(expected, capture_stage):
                 apps = client.call('/wda/apps/list')
                 front = apps[0] if isinstance(apps, list) and len(apps) == 1 else None
                 locked = client.call('/wda/locked')
@@ -918,12 +918,15 @@ def observe_bound(target, session, request, width, height):
                         or type(front.get('pid')) is not int or front['pid'] <= 0
                         or (expected is not None and front['pid'] != expected)
                         or locked is not False):
-                    raise TapRefused('FOREGROUND_MISMATCH', **client.mismatch_evidence(bundle, apps, locked))
+                    evidence = client.mismatch_evidence(bundle, apps, locked)
+                    if op == 'screenshot':
+                        evidence['captureStage'] = capture_stage
+                    raise TapRefused('FOREGROUND_MISMATCH', **evidence)
                 return front['pid']
 
             issue = 'UI_DUMP_UNAVAILABLE' if op == 'tree' else 'UNVERIFIED_CAPTURE'
             stage = 'bound-' + op
-            pid = focus(request.get('pid'))
+            pid = focus(request.get('pid'), 'before')
             if op == 'tree':
                 result = owned_tree(ET.fromstring(client.call('/source')), bundle, ios=True)
                 if not result['ownedRoot']:
@@ -936,7 +939,7 @@ def observe_bound(target, session, request, width, height):
                 if not isinstance(png, str) or not base64.b64decode(png, validate=True).startswith(b'\x89PNG\r\n\x1a\n'):
                     raise ReadbackError('WDA did not return a PNG')
                 result = dict(png=png)
-            focus(pid)
+            focus(pid, 'after')
             return dict(status='PASS', pid=pid, **result)
     except TapRefused as exc:
         return exc.result

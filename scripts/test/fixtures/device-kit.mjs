@@ -336,6 +336,8 @@ else if (tool === 'xcrun') {
       if (s.iOSMode === 'verify') error('CoreDeviceError 10002: Unable to Verify App');
       if (s.iOSMode === 'locked') error('CoreDeviceError 10002: Device is locked');
       if (s.iOSMode === 'generic') error('CoreDeviceError 10002 (Invalid argument)');
+      if (s.requireLaunchActivate && !args.includes('--activate')) error('fixture requires explicit --activate');
+      if (s.rejectVisibleLaunch && !s.dvtBlack) error('fixture refuses launch while the display is already visible');
       if (s.iOSMode === 'contention') { s.iOSMode = 'success'; save(); error('CoreDeviceError 10002: concurrent launch'); }
       if (legacy) { s.legacyBlack = false; s.legacyPID = 120; }
       else s.iosPID = args.includes('--payload-url') && s.dropUrlPid ? 0 : (s.coreLaunchReadback ?? 200);
@@ -429,6 +431,7 @@ else if (tool === 'xcrun') {
     }
   } else if (args[2] === 'launch') {
     if (s.legacyLaunchError) error(s.legacyLaunchError);
+    if (s.wakeOnLaunch) s.legacyBlack = false;
     s.legacyPID = s.legacyLaunchReadback ?? 120; save();
     out(s.legacyLaunchOutput ?? 'Process launched with pid 120');
     console.error('legacy stderr receipt');

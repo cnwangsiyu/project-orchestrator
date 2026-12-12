@@ -1546,7 +1546,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   async function observeWda(backend, op, bundle, pid) {
     const view = await backend('observe', { op, bundle, pid });
-    if (view.status !== 'PASS') fail(view.status, `iOS WDA ${op}: ${view.status}`, iosForegroundEvidence(view));
+    if (view.status !== 'PASS') fail(view.status, `iOS WDA ${op}: ${view.status}`, {
+      ...iosForegroundEvidence(view), ...(view.captureStage && { captureStage: view.captureStage }),
+    });
     return view;
   }
 
@@ -1863,8 +1865,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     checkLease();
   }
 
-  async function iosDvtScreenshot(opts, app, pid) {
-    if (opts.dvt) {
+  async function iosDvtFrame(opts, app, pid, wake) {
+    if (opts.dvt || wake) {
       if (app && !pid) fail('APP_NOT_RUNNING', 'DVT capture requires one owned app process');
       const screen = await device.screen();
       if (screen.locked !== false || screen.unlockedSinceBoot !== true) {
@@ -1874,16 +1876,25 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (app) checkLaunchOnlyClaim(app);
     const result = await device.screenshot(!opts.dvt, opts.dvt ? { directDvt: true, retry: false } : undefined);
     requireResult(result, opts.dvt ? 'DVT screenshot' : 'screenshot');
-    const evidence = screenCapture(result.stdout, ios);
+    return { png: result.stdout, evidence: screenCapture(result.stdout, ios) };
+  }
+
+  async function iosDvtScreenshot(opts, app, pid, wake) {
+    let { png, evidence } = await iosDvtFrame(opts, app, pid, wake);
+    // DVT can prove visibility and a stable app PID, not foreground ownership.
+    if (evidence.image === 'black' && wake?.method === 'already-visible') {
+      await wakeForScreenshot(opts, wake);
+      ({ png, evidence } = await iosDvtFrame(opts, app, pid, wake));
+    }
     requireVisibleIOSCapture(evidence, 'dvt', opts.wake);
-    if (opts.dvt || opts.wake) await verifyCapturePid(app, pid, 'DVT');
+    if (opts.dvt || wake) await verifyCapturePid(app, pid, 'DVT');
     (opts.dvt ? taskOutputAvailable : outputAvailable)(opts.out);
-    writeNew(opts.out, result.stdout);
-    return { ...evidence, source: 'dvt', ...(opts.dvt && { noInput: !opts.wake, foreground: UNKNOWN,
+    writeNew(opts.out, png);
+    return { ...evidence, source: 'dvt', ...(opts.dvt && { noInput: wake?.method !== 'reactivate', foreground: UNKNOWN,
       ...(app && { pids: [pid] }) }), out: path.resolve(opts.out) };
   }
 
-  async function iosScreenshot(opts, app, pid) {
+  async function iosScreenshot(opts, app, pid, wake) {
     const explicit = opts['wda-session'] !== undefined;
     const requireWda = explicit || opts.wda || opts['wda-bundle'] !== undefined || opts['wda-name'] !== undefined;
     const runners = !explicit && profile.wda ? registeredRunners().filter(row => row.bundle !== app?.bundle) : [];
@@ -1894,10 +1905,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       try {
         const backend = explicit ? await boundWda(opts, app?.bundle)
           : await iosWda(opts, app?.bundle, runners, false, { screenshotOnly: true });
-        if (app) checkLaunchOnlyClaim(app);
-        png = await wdaShot(backend, app?.bundle ?? 'com.apple.springboard', pid);
-        evidence = screenCapture(png, ios);
-        requireVisibleIOSCapture(evidence, source, opts.wake);
+        const capture = async () => {
+          if (app) checkLaunchOnlyClaim(app);
+          png = await wdaShot(backend, app?.bundle ?? 'com.apple.springboard', pid);
+          evidence = screenCapture(png, ios);
+          requireVisibleIOSCapture(evidence, source, opts.wake);
+        };
+        try { await capture(); }
+        catch (error) {
+          if (!wake || !wdaWakeNeeded(error, app.bundle, pid)) throw error;
+          await wakeForScreenshot(opts, wake);
+          await capture();
+        }
       } catch (error) {
         // DVT is not foreground-bound. Do not use it to bypass a negative
         // foreground or identity readback, or an explicitly bound session.
@@ -1910,18 +1929,28 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (!wdaFallback) {
         checkLease();
         if (app) checkLaunchOnlyClaim(app);
-        if (opts.wake) await verifyCapturePid(app, pid, 'WDA');
+        if (wake) await verifyCapturePid(app, pid, 'WDA');
         writeNew(opts.out, png);
         return { ...evidence, out: path.resolve(opts.out), source };
       }
       await releaseIosWda();
     }
     try {
-      return { ...await iosDvtScreenshot(opts, app, pid), ...(wdaFallback && { wdaFallback }) };
+      return { ...await iosDvtScreenshot(opts, app, pid, wake), ...(wdaFallback && { wdaFallback }) };
     } catch (error) {
       if (wdaFallback) error.details = { ...error.details, wdaFallback };
       throw error;
     }
+  }
+
+  function wdaWakeNeeded(error, bundle, pid) {
+    if (error.kind === 'CAPTURE_BLACK') return true;
+    if (error.kind !== 'FOREGROUND_MISMATCH' || error.details?.captureStage !== 'before') return false;
+    const view = error.details.foregroundReadback;
+    // Do not reactivate when WDA saw a different process for this bundle, or
+    // when focus was lost after capture. A pre-capture background target can be activated.
+    if (!view || view.activeApps?.some(app => app.bundle === bundle && app.pid !== pid)) return false;
+    return view.locked === true || view.locked === false && view.frontmost && view.frontmost.bundle !== bundle;
   }
 
   async function androidPackageQuery(argv, label) {
@@ -2271,15 +2300,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const privateValues = [...Object.values(env), ...args, ...(opts.url ? [opts.url] : [])];
     const dvtUrl = opts['dvt-url-argument'];
     const captureStarted = performance.now();
+    const expectedPid = opts.expectedCapturePid;
     let result;
     if (core) {
       result = await device.devicectl(['process', 'launch', '--device', lease.target,
         ...(opts.out && !wake ? ['--console'] : []),
         // devicectl cannot decode an empty dictionary; omit the option when no variables are set.
         ...(Object.keys(env).length ? ['--environment-variables', JSON.stringify(env)] : []),
-        ...(app.urlClaim ? ['--activate'] : []), ...(opts.url ? ['--payload-url', opts.url] : []),
+        ...(wake || app.urlClaim ? ['--activate'] : []), ...(opts.url ? ['--payload-url', opts.url] : []),
         opts.bundle, ...(args.length ? ['--', ...args] : [])],
-       { timeout: consoleTimeout, stagger: true, contention: true, operation: true, privateValues });
+       { timeout: consoleTimeout, stagger: true, contention: expectedPid === undefined, operation: true, privateValues });
     } else {
       result = await device.dvt(['launch', '--no-kill-existing', ...(opts.out && !wake ? ['--stream'] : []),
         ...Object.entries(env).flatMap(([key, value]) => ['--env', `${key}=${value}`]),
@@ -2294,7 +2324,6 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       explainLaunch(result, id, opts.manual);
     }
     if (boundedConsole && ['VERIFY_APP', 'LOCKED', 'SIGNATURE_OR_VERSION', 'COREDEVICE_10002'].includes(diagnose(result))) explainLaunch(result, id, opts.manual);
-    const expectedPid = opts.expectedCapturePid;
     const pids = expectedPid === undefined ? await device.pids(opts.bundle, app) : await screenshotPids(app);
     if (expectedPid !== undefined && (pids.length !== 1 || pids[0] !== expectedPid)) {
       fail('WAKE_UNVERIFIED', 'reactivation did not preserve the owned app PID; capture cancelled', { expectedPid, pids });
@@ -2313,20 +2342,21 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           consoleCapture: { elapsedSeconds: (performance.now() - captureStarted) / 1000, timedOut: result.timedOut === true } }) }) };
   }
 
-  async function wakeForScreenshot({ bundle, name, 'approved-card': card, dvt }) {
+  async function wakeForScreenshot({ bundle, name, 'approved-card': card, dvt }, wake) {
     // Require launch admission as well as capture admission. Call only the
     // no-terminate dispatch, never launchTest's alert or cold-retry paths.
     const opts = { bundle, name, 'approved-card': card, dvt, 'no-auto-alerts': true };
     const app = await owned(opts, 'launch');
     await trustPreflight(app, 'launch', opts);
     const pids = await screenshotPids(app);
-    if (pids.length !== 1) fail('APP_NOT_RUNNING', '--wake requires one running process for the owned app', { pids });
-    const [pid] = pids;
-    if (!await launch({ ...opts, expectedCapturePid: pid }, app, !device.legacy, true)) {
+    if (pids.length !== 1 || pids[0] !== wake.pid) {
+      fail('APP_NOT_RUNNING', 'owned app process changed before reactivation', { expectedPid: wake.pid, pids });
+    }
+    if (!await launch({ ...opts, expectedCapturePid: wake.pid }, app, !device.legacy, true)) {
       fail('WAKE_UNVERIFIED', 'reactivation unavailable; capture cancelled');
     }
     await delay(1250); // Let the display settle, as in the standalone iOS wake path.
-    return { bundle, pid, method: 'reactivate' };
+    wake.method = 'reactivate';
   }
 
   async function launchTest(opts, action) {
@@ -3173,17 +3203,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       (opts.dvt || approvedAndroid ? taskOutputAvailable : outputAvailable)(opts.out);
       const scoped = opts.bundle || opts.name || opts['approved-card'];
       const app = scoped ? await owned(opts, 'screenshot') : undefined;
-      const wake = opts.wake ? await wakeForScreenshot(opts) : undefined;
-      let pid = wake?.pid;
-      if (app && !wake) {
-        if (!device.ios || opts['wda-session'] === undefined) {
+      let pid;
+      if (app) {
+        if (!device.ios || opts.wake || opts['wda-session'] === undefined) {
           const pids = device.ios ? await screenshotPids(app) : await device.pids(opts.bundle, app);
           if (!pids.length) fail('APP_NOT_RUNNING', 'launch the exact owned app before capture');
           if (pids.length === 1) [pid] = pids;
         }
         checkLaunchOnlyClaim(app);
       }
-      if (opts.dvt) return { ...await iosDvtScreenshot(opts, app, pid), ...(wake && { wake }) };
+      if (opts.wake && !pid) fail('APP_NOT_RUNNING', '--wake requires one running process for the owned app');
+      const wake = opts.wake ? { bundle: app.bundle, pid, method: 'already-visible' } : undefined;
+      if (opts.dvt) return { ...await iosDvtScreenshot(opts, app, pid, wake), ...(wake && { wake }) };
       if (opts['no-input']) {
         if (!pid) fail('APP_NOT_RUNNING', 'zero-input capture requires one owned app process');
         const screen = await device.screen();
@@ -3198,7 +3229,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         return { ...capture, source: 'dvt', noInput: true, pids, foreground: UNKNOWN,
           foregroundSource: device.legacy ? 'dvt-process' : 'coredevice-process', screen };
       }
-      if (device.ios) return { ...await iosScreenshot(opts, app, pid), ...(wake && { wake }) };
+      if (device.ios) return { ...await iosScreenshot(opts, app, pid, wake), ...(wake && { wake }) };
       const screenReadiness = await androidScreenReady(sharedRead);
       let screenBeforeScreenshot = screenReadiness.after;
       if (approvedAndroid) {
