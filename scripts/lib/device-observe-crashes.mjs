@@ -10,21 +10,34 @@ const sensitive = /password|passwd|secret|token|api_?key|access_?key|credential|
 const mask = text => maskLogText(text).text.split(/\r?\n/).map(line => sensitive.test(line) ? '[MASKED LINE]' : line).join('\n');
 const preview = text => text && !sensitive.test(text) ? mask(text).slice(0, 300) : null;
 
-function sinceTime(since, leaseStart) {
+function diagnosticTime(since, leaseStart, flag = 'since') {
   if (since === undefined) return leaseStart;
   if (/^\d{10}(?:\.\d{1,3})?$/.test(since)) return Number(since) * 1000;
   if (/^\d{4}-\d{2}-\d{2}T\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/.test(since) && Number.isFinite(Date.parse(since))) {
     return Date.parse(since);
   }
-  fail('USAGE', '--since must be an ISO 8601 timestamp with timezone or Unix seconds');
+  fail('USAGE', `--${flag} must be an ISO 8601 timestamp with timezone or Unix seconds`);
 }
 
-export function parseAppleCrash(text) {
+export function systemCrashWindow(opts) {
+  if (!opts.since || !opts.until) fail('USAGE', '--include-system requires both --since and --until');
+  const since = diagnosticTime(opts.since), until = diagnosticTime(opts.until, undefined, 'until');
+  if (!(until > since && until - since <= 2 * 3600_000)) fail('USAGE', 'system crash window must be positive and at most two hours');
+  if (opts.pid !== undefined && !/^[1-9]\d{0,9}$/.test(opts.pid)) fail('USAGE', '--pid must be a positive process ID');
+  return { since, until, pid: opts.pid && Number(opts.pid) };
+}
+
+function appleParts(text) {
   const parse = input => { try { return JSON.parse(input); } catch { return null; } };
   const newline = text.indexOf('\n');
   const whole = parse(text);
   const header = whole ?? parse(text.slice(0, newline));
   const body = whole ?? parse(text.slice(newline + 1));
+  return { header, body };
+}
+
+export function parseAppleCrash(text) {
+  const { header, body } = appleParts(text);
   const thread = Number.isInteger(body?.faultingThread) ? body.threads?.[body.faultingThread] : body?.threads?.find(row => row.triggered);
   const frame = thread?.frames?.[0];
   const image = frame && body?.usedImages?.[frame.imageIndex]?.name;
@@ -34,33 +47,103 @@ export function parseAppleCrash(text) {
     at: timestamp(body?.captureTime ?? header?.timestamp ?? text.match(/^Date\/Time:\s*([^\r\n]+)/m)?.[1]?.trim()), topFrame };
 }
 
-async function appleCrashes(bundle, since, dir, pmd) {
+const systemReport = name => {
+  if (/^JetsamEvent[-.]/i.test(name)) return 'jetsam';
+  if (/^(?:ExcResource|EXC_RESOURCE|ResourceException)[-.]/i.test(name)) return 'resource';
+  if (/^(?:stacks|watchdog(?:-termination)?|SystemTermination|AppTermination|runningboardd|FrontBoard|SpringBoard)[-.]/i.test(name)) return 'system-termination';
+};
+const knownReason = value => typeof value === 'string' && /^(?:per-process-limit|highwater|vm-pageshortage|vm-thrashing|vnode-limit|cpu|memory|wakeups|watchdog|idle-exit|fc-thrashing|jettisoned|disk-io|thermal|jetsam|EXC_RESOURCE)$/i.test(value) ? value : undefined;
+const int = n => Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+
+function systemEvidence(text, type, bundle, executable, pid) {
+  const { header, body } = appleParts(text);
+  const parsed = parseAppleCrash(text);
+  const at = timestamp(body?.captureTime ?? header?.timestamp ?? body?.date) || parsed.at;
+  const rows = [];
+  const add = (row, fallbackBundle, fallbackName, root = false) => {
+    if (!row || typeof row !== 'object') return;
+    const identity = row.bundleInfo?.CFBundleIdentifier ?? row.bundleID ?? row.bundleIdentifier ?? row.bundleId ?? fallbackBundle;
+    const name = row.procName ?? row.name ?? fallbackName;
+    const processId = int(row.pid ?? row.processID ?? row.processIdentifier);
+    if (identity && identity !== bundle || pid && processId && pid !== processId) return;
+    const match = identity === bundle ? 'bundle'
+      : executable && name === executable ? (pid ? processId === pid && 'executable+pid' : 'executable') : null;
+    if (!match || rows.length >= 32) return;
+    const termination = row.termination;
+    const namespace = termination?.namespace;
+    const reason = knownReason(row.reason) ?? (root && knownReason(row.exception?.type)) ?? undefined;
+    rows.push({ match, ...(processId && { pid: processId }), ...(reason && { reason }),
+      ...(int(row.rpages) !== undefined && { residentPages: row.rpages }),
+      ...(int(row.lifetimeMax) !== undefined && { peakPages: row.lifetimeMax }),
+      ...(typeof namespace === 'string' && /^(?:FRONTBOARD|RUNNINGBOARD|SPRINGBOARD|WATCHDOG|JETSAM|RESOURCE|SIGNAL)$/i.test(namespace)
+        && { termination: { namespace, code: int(termination.code) } }) });
+  };
+  add(body, parsed.bundle, header?.app_name ?? header?.name, true);
+  if (!body && parsed.bundle === bundle) {
+    const processId = Number(text.match(/^Process:[^\n]*\[(\d+)\]\s*$/m)?.[1]);
+    add({ pid: processId, reason: /\bEXC_RESOURCE\b/.test(text) ? 'EXC_RESOURCE' : undefined }, bundle);
+  }
+  for (const field of ['processes', 'terminatedProcesses']) {
+    if (Array.isArray(body?.[field])) for (const row of body[field]) add(row);
+  }
+  if (!rows.length) return;
+  // Retain app-specific numeric/classification fields only, never the raw
+  // process table, private paths, device identifiers, or other apps' data.
+  return { at, source: 'ios-system-crash-reports', type, text: JSON.stringify({
+    bundle, type, timestamp: Number.isFinite(at) ? new Date(at).toISOString() : null, processes: rows,
+  }, null, 2) + '\n', topFrame: null };
+}
+
+async function appleCrashes(bundle, since, dir, pmd, window, checkLease, checkScope) {
+  checkScope?.();
   const app = await iosApps(pmd, bundle);
   const prefix = new Set([bundle, app?.CFBundleExecutable].filter(Boolean));
+  checkScope?.();
   const list = commandOutput(await pmd(['crash', 'ls', '/', '--depth', '2']), 'iOS crash listing');
-  const candidates = [...new Set(list.split(/\r?\n/).filter(remote => {
-    if (!/^\/(?:[\w .-]+\/)?[\w .-]+\.(?:ips|crash)$/.test(remote) || remote.split('/').includes('..')) return false;
+  const candidates = [...new Set(list.split(/\r?\n/))].flatMap(remote => {
+    if (!/^\/(?:[\w .-]+\/)?[\w .-]+\.(?:ips|crash)$/.test(remote) || remote.split('/').includes('..')) return [];
     const name = path.posix.basename(remote);
-    if (![...prefix].some(value => name.startsWith(value + '-') || name.startsWith(value + '.'))) return false;
+    const appReport = [...prefix].some(value => name.startsWith(value + '-') || name.startsWith(value + '.'));
+    const type = window && systemReport(name);
+    if (!appReport && !type) return [];
     const date = name.match(/-(\d{4}-\d\d-\d\d)-(\d\d)(\d\d)(\d\d)\./);
-    // The filename uses device-local time. Only skip files clearly too old;
-    // use the timestamp with offset inside the report for the exact cutoff.
-    return !date || Date.parse(`${date[1]}T${date[2]}:${date[3]}:${date[4]}Z`) + 26 * 3600_000 >= since;
-  }))];
-  const reports = [];
-  for (const remote of candidates) {
+    // The filename is device-local and has no UTC offset. Only the internal
+    // timestamp establishes an exact match for a historical window.
+    const approximate = date && Date.parse(`${date[1]}T${date[2]}:${date[3]}:${date[4]}Z`);
+    if (approximate && (approximate + 26 * 3600_000 < since || window && approximate - 26 * 3600_000 > window.until)) return [];
+    const distance = approximate && window ? Math.abs(approximate - (since + window.until) / 2) : Infinity;
+    return [{ remote, type, distance }];
+  });
+  const reports = [], scan = { candidates: candidates.length, examined: 0, unreadable: 0, limited: false };
+  // Do not silently present a bounded scan as a complete zero-result query.
+  const deadline = window ? Math.min(Date.now() + 60_000, checkLease().deadline) : Infinity;
+  if (window) candidates.sort((a, b) => a.distance - b.distance);
+  for (const { remote, type } of candidates) {
+    if (window && (scan.examined >= 64 || deadline - Date.now() < 1000)) { scan.limited = true; break; }
+    checkScope?.();
     const staging = fs.mkdtempSync(path.join(dir, '.pull-'));
+    scan.examined++;
     try {
-      commandOutput(await pmd(['crash', 'pull', staging, remote], { timeout: 30_000 }), 'named iOS crash report pull');
+      commandOutput(await pmd(['crash', 'pull', staging, remote], { timeout: Math.min(30_000, deadline - Date.now()) }), 'named iOS crash report pull');
       const file = path.join(staging, path.posix.basename(remote));
       const stat = fs.lstatSync(file, { throwIfNoEntry: false });
       if (!stat?.isFile() || stat.size === 0 || stat.size > 16 * 1024 * 1024) fail('BACKEND_FAILED', 'named iOS crash report was missing or oversized');
       const text = fs.readFileSync(file, 'utf8');
       const parsed = parseAppleCrash(text);
-      if (parsed.bundle === bundle && parsed.at >= since) reports.push({ ...parsed, text, source: 'ios-crash-reports' });
+      const { header, body } = window ? appleParts(text) : {};
+      const category = type || (window && (body?.exception?.type === 'EXC_RESOURCE' || /\bEXC_RESOURCE\b/.test(text.slice(0, 4096))) && 'resource');
+      if (window) {
+        const selected = systemEvidence(text, category || 'app-crash', bundle, app?.CFBundleExecutable, window.pid);
+        if (selected && selected.at >= since && selected.at < window.until) reports.push(selected);
+        else if (selected && !Number.isFinite(selected.at) || type && !header && !body) scan.unreadable++;
+      } else if (parsed.bundle === bundle && parsed.at >= since) reports.push({ ...parsed, text, source: 'ios-crash-reports' });
+    } catch (error) {
+      if (!window || !['BACKEND_FAILED', 'TIMEOUT'].includes(error.kind)) throw error;
+      checkLease();
+      scan.unreadable++;
     } finally { fs.rmSync(staging, { recursive: true }); }
   }
-  return reports;
+  return { reports, scan };
 }
 
 function processIn(text) {
@@ -133,28 +216,34 @@ async function androidCrashes(bundle, since, adb) {
 }
 
 export async function crashes(opts, context) {
-  const { id, profile, lease, adb, pmd, checkLease } = context;
+  const { id, profile, lease, adb, pmd, checkLease, checkScope } = context;
   if (!['iphone8', 'iphone11', 's21'].includes(id)) fail('UNSUPPORTED', `crash retrieval is unsupported on ${id}`);
   const bundle = requireBundle(opts.bundle);
-  const since = sinceTime(opts.since, lease.startedAtMs ?? lease.start * 1000);
+  const window = opts['include-system'] ? systemCrashWindow(opts) : undefined;
+  const since = window?.since ?? diagnosticTime(opts.since, lease.startedAtMs ?? lease.start * 1000);
   const out = outputPath(opts.out, ['.json']);
   const directory = out + '.files';
   const start = Date.now();
   fs.mkdirSync(directory, { mode: 0o700 });
   try {
-    const reports = profile.platform === 'ios' ? await appleCrashes(bundle, since, directory, pmd) : await androidCrashes(bundle, since, adb);
+    const { reports, scan } = profile.platform === 'ios' ? await appleCrashes(bundle, since, directory, pmd, window, checkLease, checkScope)
+      : { reports: await androidCrashes(bundle, since, adb) };
     const files = [];
     reports.sort((a, b) => b.at - a.at);
     checkLease();
     for (const [index, report] of reports.entries()) {
-      const file = path.join(directory, `crash-${index + 1}.${report.source === 'ios-crash-reports' ? 'ips' : 'txt'}`);
+      checkScope?.();
+      const file = path.join(directory, `crash-${index + 1}.${window ? 'json' : report.source === 'ios-crash-reports' ? 'ips' : 'txt'}`);
       fs.writeFileSync(file, mask(report.text), { flag: 'wx', mode: 0o600 });
       files.push({ ...await artifact(file), timestamp: new Date(report.at).toISOString(), source: report.source,
-        topFrame: preview(report.topFrame) });
+        topFrame: preview(report.topFrame), ...(report.type && { type: report.type }) });
     }
     const newest = files[0]?.timestamp ?? null;
     const topFrame = files[0]?.topFrame ?? null;
-    const summary = { action: 'crashes', device: id, bundle, since: new Date(since).toISOString(), count: files.length, newest, topFrame, files };
+    const summary = { action: 'crashes', device: id, bundle, since: new Date(since).toISOString(), count: files.length, newest, topFrame, files,
+      ...(window && { until: new Date(window.until).toISOString(), ...(window.pid && { pid: window.pid }), scan,
+        coverage: scan.limited || scan.unreadable ? 'PARTIAL' : 'AVAILABLE_REPORTS_ONLY' }) };
+    checkScope?.();
     writeJson(out, summary);
     return { status: 'PASS', ...summary, ...await artifact(out), elapsedSeconds: (Date.now() - start) / 1000 };
   } catch (error) {

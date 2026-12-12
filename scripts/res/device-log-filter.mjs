@@ -82,3 +82,46 @@ export function logLineFilter(needles, format, append, overflow) {
     end() { if (bytes) endLine(); },
   };
 }
+
+export const iosLifecycleProcesses = Object.freeze(['runningboardd', 'SpringBoard', 'FrontBoard', 'frontboardd', 'watchdogd', 'ReportCrash', 'launchd']);
+export const iosSystemLogLimit = 32 * 1024 * 1024;
+
+export function iosSystemLogFilter(processes, bundle, needles, mask, append, overflow) {
+  const selected = new Set(processes);
+  // Match the exact bundle, not a sibling with the same prefix. Backend
+  // records are parsed before filtering; free-form text cannot forge a sender.
+  const escaped = bundle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const scoped = new RegExp(`(^|[^\\w.-])${escaped}(?=$|[^\\w.-])`);
+  const limit = 128 * 1024;
+  let bytes = 0, pieces = [];
+  function finish() {
+    if (bytes > limit) overflow();
+    else if (bytes) {
+      let row;
+      try { row = JSON.parse(Buffer.concat(pieces, bytes).toString('utf8')); } catch { /* Discard non-records. */ }
+      const process = typeof row?.filename === 'string' && row.filename.split('/').at(-1);
+      if (selected.has(process) && typeof row.message === 'string' && scoped.test(row.message)
+        && (!needles || needles.some(text => row.message.includes(text)))) {
+        const at = typeof row.timestamp === 'string' && /^\d{4}-\d\d-\d\dT[\d:.+-]+Z?$/.test(row.timestamp) ? row.timestamp : null;
+        append(Buffer.from(JSON.stringify({ at, process, pid: Number.isSafeInteger(row.pid) ? row.pid : null, message: mask(row.message) }) + '\n'));
+      }
+    }
+    bytes = 0; pieces = [];
+  }
+  return {
+    write(chunk) {
+      let start = 0;
+      while (start < chunk.length) {
+        const newline = chunk.indexOf(10, start);
+        const end = newline === -1 ? chunk.length : newline;
+        bytes += end - start;
+        if (bytes <= limit) pieces.push(chunk.subarray(start, end));
+        else pieces = [];
+        if (newline === -1) break;
+        finish(); start = newline + 1;
+      }
+    },
+    // A final unterminated record may have been cut by cancellation; never retain it.
+    end() { if (bytes) overflow(); },
+  };
+}

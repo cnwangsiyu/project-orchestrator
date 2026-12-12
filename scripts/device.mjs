@@ -18,13 +18,14 @@ import { maskLogText } from './lib/nightly-audit.mjs';
 import { canonicalPath } from './lib/launch-paths.mjs';
 import { profiles, leaseProfiles, cableProbe, cableCommand } from './res/device-host.mjs';
 import { deviceInvocation } from './res/device-tools.mjs';
-import { androidLogCoversSince, logLineFilter, nativeOutputLimit, maxLogGreps, maxLogGrepBytes } from './res/device-log-filter.mjs';
+import { androidLogCoversSince, logLineFilter, nativeOutputLimit, maxLogGreps, maxLogGrepBytes, iosLifecycleProcesses, iosSystemLogLimit, iosSystemLogFilter } from './res/device-log-filter.mjs';
 import { doraUsage, doraProjectUsage, doraRunTestUsage } from './res/dora-usage.mjs';
 import { doraIosUsage } from './res/dora-ios-usage.mjs';
 import { doraLeaseCli, leaseUsage, routesDoraIos } from './res/dora-ios-lease.mjs';
 import { parseUiSelector, readCardApproval } from './board/card-approval.mjs';
 import { recordAndroidScreen } from './res/device-screenrecord.mjs';
 import { observabilityActions, observabilityOptions } from './lib/device-observe.mjs';
+import { systemCrashWindow } from './lib/device-observe-crashes.mjs';
 import { installedProofIdentity, matchesInstallProof, verifiableInstallIdentity, versionAtLeast } from './res/device-install-proof.mjs';
 import { lastDeviceAppVersion, logDeviceAppVersion } from './res/device-app-history.mjs';
 import { appProjectView, deviceAppState, loanWindowInstant, outstandingLoanMessage } from './res/device-app-state.mjs';
@@ -72,7 +73,7 @@ const options = {
   alert: ['bundle', 'name', 'approved-card', 'accept', 'dismiss', 'button', 'out', 'transfer-approved-by', 'reason', ...wdaOptions],
   text: ['bundle', 'name', 'approved-card', 'selector', 'value', 'submit', 'task-dir', 'out', ...wdaOptions],
   terminate: ['bundle', 'name', 'approved-card', 'unattended-proof', 'replace-approved-by', 'reclaim-for'],
-  logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
+  logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep', 'process', 'task-dir'],
   screenshot: ['bundle', 'name', 'out', 'approved-card', 'no-input', 'wake', 'dvt', 'wda', ...wdaOptions],
   screenrecord: ['bundle', 'name', 'out', 'approved-card', 'seconds'],
   ...observabilityOptions,
@@ -88,7 +89,7 @@ const approvedUiActions = new Set(['ui-dump', 'tap', 'text']);
 const androidCardActions = new Set([...androidScopedActions, 'open-url', 'logs', 'launch', 'screenshot', 'screenrecord', 'terminate']);
 const androidKeys = new Set(['HOME', 'POWER', 'BACK']);
 const androidClockPattern = /^\d{10}\.\d{3,9}$/;
-const accountActions = new Set(['wake', 'launch', 'open-url', 'logs', 'screenshot', 'terminate']);
+const accountActions = new Set(['wake', 'launch', 'open-url', 'logs', 'screenshot', 'terminate', 'crashes']);
 const alertLimit = 10;
 
 class DeviceError extends Error {
@@ -113,7 +114,7 @@ function parse(verb, args, global = false, warn = console.error) {
       const flag = /^--[a-z][a-z0-9-]*$/.test(args[i]) ? ' ' + args[i] : '';
       fail('USAGE', `unknown option${flag} for ${verb}`);
     }
-    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'terminate-existing', 'audio', 'perfetto', 'clear', 'reuse-only', 'dvt-url-argument', 'no-input', 'dvt', 'wda'].includes(name)) {
+    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'terminate-existing', 'audio', 'perfetto', 'clear', 'reuse-only', 'dvt-url-argument', 'no-input', 'dvt', 'wda', 'include-system'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -123,7 +124,10 @@ function parse(verb, args, global = false, warn = console.error) {
     if (['reason', 'waiver-reason', 'offline-ok'].includes(name) && (!value.trim() || value.length > 500)) {
       fail('USAGE', `--${name} requires a reason of 1–500 characters`);
     }
-    if (name === 'arg' || name === 'env' || name === 'grep') {
+    if (['arg', 'env', 'grep', 'process'].includes(name)) {
+      if (name === 'process' && (!iosLifecycleProcesses.includes(value) || parsed.process?.includes(value))) {
+        fail('USAGE', `--process requires a unique allowlisted iOS lifecycle process: ${iosLifecycleProcesses.join(', ')}`);
+      }
       if (name === 'grep' && ((parsed.grep?.length ?? 0) >= maxLogGreps || Buffer.byteLength(value) > maxLogGrepBytes)) {
         fail('USAGE', `--grep accepts at most ${maxLogGreps} strings of 1–${maxLogGrepBytes} UTF-8 bytes`);
       }
@@ -220,7 +224,7 @@ async function lock(name, checkLease, action, { label = 'transport', mode = 'exc
   }
 }
 
-function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, transportFds = [], onStdout, onInput, onCancel, outputFd,
+function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, systemLog, transportFds = [], onStdout, onInput, onCancel, outputFd,
   outputLimit = nativeOutputLimit, truncateLogs = false, progress, env }) {
   return new Promise((resolve, reject) => {
     const executedAt = new Date().toISOString();
@@ -270,12 +274,14 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
       }
       else { error ??= new DeviceError('OUTPUT_LIMIT', 'native output exceeded limit'); kill(); }
     };
-    const filtered = logGrep && logLineFilter(logGrep, logFormat, finish(stdout), () => {
+    const filtered = systemLog ? iosSystemLogFilter(systemLog.processes, systemLog.bundle, logGrep, maskLifecycleLog, finish(stdout),
+      () => { truncated = true; }) : logGrep && logLineFilter(logGrep, logFormat, finish(stdout), () => {
       if (truncateLogs) { truncated = true; return; }
       error ??= new DeviceError('OUTPUT_LIMIT', 'matching log line exceeded limit'); kill();
     });
     child.stdout.on('data', filtered ? chunk => filtered.write(chunk) : finish(stdout));
-    child.stderr.on('data', finish(stderr));
+    // Raw system relay diagnostics can contain unrelated device or account data.
+    child.stderr.on('data', systemLog ? () => {} : finish(stderr));
     child.on('error', caught => {
       error = new DeviceError('TOOL_MISSING', `${path.basename(exe)} failed to start (${caught.code || caught.name})`);
     });
@@ -446,6 +452,9 @@ function installedCache(id, lease, checkLease, ios) {
 const masked = text => maskLogText(text).text.split(/\r?\n/).map(line =>
   /password|passwd|secret|token|api[_-]?key|access[_-]?key|credential|auth|cookie|private.?key|密码|密钥|令牌/i.test(line)
     ? '[MASKED LINE: sensitive field]' : line).join('\n');
+const maskLifecycleLog = text => masked(text).split(/\r?\n/).map(line =>
+  /\b(?:account|email|phone(?:Number)?|handle|username|user[_ -]?id|cookie|session[_ -]?id|dsid|appleid)\b|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/i.test(line)
+    ? '[MASKED LINE: account data]' : line).join('\n');
 const consoleEvidence = result => '[stdout]\n' + masked(result.stdout.toString()) + '\n[stderr]\n' + masked(result.stderr.toString());
 
 function commandSummary(exe, argv) {
@@ -813,6 +822,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
   }
 
+  function checkLifecycleClaim(app) {
+    checkLease();
+    if (JSON.stringify(registryRow(app.bundle)) !== JSON.stringify(app.lifecycleClaim)) {
+      fail('TRANSFER_REQUIRED', 'app registration changed during lifecycle diagnostics');
+    }
+  }
+
   async function checkBorrowedAlertClaim(app) {
     checkLease();
     if (JSON.stringify(registryRow(app.bundle)) !== JSON.stringify(app.borrowedSlot)) {
@@ -1002,6 +1018,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   async function owned(opts, action, replacement, onApproval, stale) {
     const { bundle, name } = opts;
+    const lifecycle = device.ios && (action === 'crashes' || action === 'logs' && opts.process);
     if (!bundlePattern.test(bundle ?? '') || !textLine(name)) fail('USAGE', 'exact --bundle and --name are required');
     const approver = action === 'alert' && opts['transfer-approved-by'];
     const alertClaim = approver && registryRow(bundle);
@@ -1024,7 +1041,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       fail('PROTECTED_APP', 'borrowed test build permissions require --approved-card CARD and --accept');
     }
     if (launchOnly) {
-      if ((!borrowedAlert && !['launch', 'open-url', 'logs', 'screenshot', 'terminate'].includes(action)) || replacement) {
+      if ((!borrowedAlert && !['launch', 'open-url', 'logs', 'screenshot', 'terminate', 'crashes'].includes(action)) || replacement) {
         fail('TRANSFER_REQUIRED', 'launch-only loan permits launch, scoped system permissions, approved navigation, observation and stop only');
       }
       if (opts['approved-card'] !== launchOnly.approvedCard || opts['unattended-proof']) {
@@ -1070,7 +1087,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const cardLoanInstall = crossProjectTestLoan && action === 'install' && opts['approved-card']
       && !opts['fresh-container'] && replacement && !replacement.reclaimFor && !replacement.swap && !loan.swapShas;
     const cardLoanAction = crossProjectTestLoan && loan.phase === 'active' && loan.approvedCard
-      && (['launch', 'open-url', 'terminate'].includes(action) || action === 'screenshot' && opts.dvt);
+      && (lifecycle || ['launch', 'open-url', 'terminate'].includes(action) || action === 'screenshot' && opts.dvt);
     const inPlace = (packageOperation || action === 'preflight') && profile.inPlaceOnlyApps?.includes(bundle);
     const androidAccountAction = !device.ios && androidCardActions.has(action);
     let approval;
@@ -1134,7 +1151,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const aliases = profile.appRegistryNameAliases?.[bundle];
     const allowMissingVersion = device.ios && ['terminate', 'launch'].includes(action)
       && !protectedApp && !profile.accountBundleNames?.includes(bundle);
-    const row = alertClaim || (leaseUi || cardId || unattended || aliases || allowMissingVersion || ownedOpenUrl || ownUi ? registryRow(bundle) : null);
+    const row = alertClaim || (lifecycle || leaseUi || cardId || unattended || aliases || allowMissingVersion || ownedOpenUrl || ownUi ? registryRow(bundle) : null);
     const pendingRestore = replacement?.restoreFor && pendingSelf(replacement.row);
     const pendingStop = action === 'terminate' && pendingSelf(row);
     const stopTest = pendingStop && pendingStop.name === name ? pendingStop : null;
@@ -1159,6 +1176,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (!(registry.status === 0 && line === 'OWNED-BY-YOU') && !(registry.status === 5 && line === 'UNREGISTERED')) {
       fail('OWNER_UNVERIFIED', 'app registry response could not be verified');
     }
+    if (lifecycle && (line !== 'OWNED-BY-YOU' || row?.name !== guardName || row.project !== context.project || row.task !== context.task
+      || row.replacement?.phase === 'pending' || row.reclaim)) {
+      fail('OWNER_UNVERIFIED', 'iOS lifecycle diagnostics require an app registered to this lease project and task');
+    }
     if (ownedOpenUrl && (line !== 'OWNED-BY-YOU' || row?.project !== context.project || row.name !== guardName
       || row.replacement?.phase === 'pending' || row.reclaim)) {
       fail('OWNER_UNVERIFIED', 'open-url requires an owned test app registered to the lease project');
@@ -1174,7 +1195,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     const app = await device.installed(bundle, { fresh: !!alertClaim || !!launchOnly || borrowedAlert || packageOperation || !!stopTest || action === 'screenrecord', allowMissingVersion,
       includeSystemApp: settingsLifecycle, knownApks: registeredApks(bundle, replacement?.row ?? row),
-      requireSigners: packageOperation, targetedIOS: opts.dvt && ['screenshot', 'launch'].includes(action) });
+      requireSigners: packageOperation, targetedIOS: lifecycle || opts.dvt && ['screenshot', 'launch'].includes(action) });
     const removedBorrower = replacement?.reclaim?.removedBorrower && !app;
     const retryReclaim = replacement?.reclaimFor && reclaimArtifactObserved(app, bundle, replacement.reclaim);
     const pendingTest = pendingRestore || stopTest;
@@ -1255,7 +1276,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     } else if (approval?.requiresInstalledSha && !packageOperation && !borrowedAlert) {
       const identity = device.ios && iosInstallIdentity(app);
       const installed = ownLaunchProof ?? (identity && (cache.get(bundle, identity)
-        ?? (['terminate', 'screenshot'].includes(action) ? await persistedIOSProof(opts, app, row) : undefined)));
+        ?? (lifecycle || ['terminate', 'screenshot'].includes(action) ? await persistedIOSProof(opts, app, row) : undefined)));
       const installedSha256 = device.ios ? installed?.sha256 : !app.split && app.sha256;
       const allowInstalledRestore = action === 'terminate' || !device.ios && ['launch', 'dumpsys', 'screenshot', 'screenrecord'].includes(action);
       approval.decision = await approval.check({ installedSha256, allowInstalledRestore, installedAppSha256: installed?.appSha256 });
@@ -1281,6 +1302,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('IDENTITY_UNVERIFIED', 'alert requires this task’s live installed test build proof and matching card');
       }
     }
+    if (lifecycle) verifiedApp = { ...verifiedApp, lifecycleClaim: row };
     if (launchOnly) return { ...verifiedApp, launchOnlyClaim: launchOnlyRow };
     if (alertClaim) return { ...verifiedApp, alertClaim, ...(alertName && { alertName }), alertTransfer: {
       owner: alertClaim.project, approvedBy: approver, reason: masked(opts.reason),
@@ -3026,6 +3048,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       screenCapture(png); writeNew(out, png);
       return path.resolve(out);
     } });
+  const observations = observabilityActions({ id, profile, lease, checkLease, native, fds });
   const actions = {
     'reprove-own-build': opts => reinstallOwnBuild(opts, false),
     'fresh-container-reinstall': opts => reinstallOwnBuild(opts, true),
@@ -3048,7 +3071,19 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return { status: 'PASS', sessionBound: true, readiness: view.readiness, bindingReadiness: backend.bindingReadiness,
         ...(reusableSession && { reusableSession }), ...(backend.recovery && { recovery: backend.recovery }) };
     },
-    ...observabilityActions({ id, profile, lease, checkLease, native, fds }),
+    ...observations,
+    crashes: async opts => {
+      if (!opts['include-system']) {
+        if (opts.until || opts.pid || opts['approved-card'] || opts['task-dir']) fail('USAGE', 'system-crash options require --include-system');
+        return observations.crashes(opts);
+      }
+      if (!device.ios) fail('USAGE', '--include-system is iOS-only');
+      systemCrashWindow(opts);
+      const out = uiOutput(opts.out, uiTaskDirectory(opts, context.task));
+      const app = await owned(opts, 'crashes');
+      checkLifecycleClaim(app);
+      return observations.crashes({ ...opts, out }, () => checkLifecycleClaim(app));
+    },
     reboot: async () => {
       if (!['iphone11', 'iphone8', 's21'].includes(id) || profile.forbiddenActions?.includes('reboot')) fail('DEVICE_FORBIDDEN', 'reboot unavailable on this device');
       const receipt = { device: id, ...await waitForReboot({ ios, read: device.bootObservation, checkLease, fail,
@@ -4267,6 +4302,22 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return receipt;
     }),
     logs: async opts => {
+      if (opts.process) {
+        if (!device.ios || opts.tag || opts['since-receipt']) fail('USAGE', '--process requires live iOS lifecycle logs');
+        const out = uiOutput(opts.out, uiTaskDirectory(opts, context.task));
+        const timeout = seconds(opts.seconds, 7200);
+        const app = await withLogPreparation(() => owned(opts, 'logs'));
+        checkLifecycleClaim(app);
+        if (Date.now() + timeout >= checkLease().deadline) fail('USAGE', 'log duration must fit within the current device lease');
+        const result = await device.iosSystemLog({ timeout, operation: true, truncateLogs: true, outputLimit: iosSystemLogLimit,
+          systemLog: { bundle: opts.bundle, processes: opts.process }, logGrep: opts.grep });
+        if (!result.timedOut && result.code !== 0) fail(diagnose(result), 'iOS system log capture failed', { exitCode: result.code });
+        checkLifecycleClaim(app);
+        writeNew(out, result.stdout.toString() + (result.truncated ? '[TRUNCATED: iOS syslog output omitted by retention limits]\n' : ''));
+        return { source: 'bundle-filtered iOS system syslog (live)', bundle: opts.bundle, processes: opts.process, out,
+          ...(result.truncated && { truncated: true, outputLimitBytes: result.outputLimitBytes }) };
+      }
+      if (opts['task-dir']) fail('USAGE', '--task-dir on logs requires --process');
       const approvedAndroid = !device.ios && !!opts['approved-card'];
       if (approvedAndroid) taskOutputAvailable(opts.out);
       else outputAvailable(opts.out);

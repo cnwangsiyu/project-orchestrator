@@ -8,6 +8,11 @@ const state = name => path.join(root, name);
 const bundle = process.env.FIXTURE_BUNDLE;
 const exe = '/Applications/Fixture.app/Fixture';
 const crash = '/Retired/Fixture-2026-12-08-011000.ips';
+const jetsam = '/JetsamEvent-2026-12-08-011030.ips';
+const unrelatedJetsam = '/JetsamEvent-2026-12-08-011031.ips';
+const resource = '/ExcResource-2026-12-08-011100.ips';
+const boundary = '/SystemTermination-2026-12-08-011200.ips';
+const termination = '/SystemTermination-2026-12-08-011020.ips';
 const otherCrash = '/Fixture-2026-12-08-012000.ips';
 const epoch = Date.parse('2026-12-08T01:10:00Z') / 1000;
 const value = key => args[args.indexOf(key) + 1];
@@ -65,12 +70,31 @@ async function run() {
   } else if (tool === 'pymobiledevice3') {
     const selector = value('--udid');
     assert.ok(['FAKEIOS8', 'FAKEIOS11'].includes(selector));
-    if (args[0] === 'apps') { assert.deepEqual(args.slice(0, 3), ['apps', 'query', bundle]); return json({ [bundle]: { CFBundleExecutable: 'Fixture', Path: '/Applications/Fixture.app' } }); }
+    if (args[0] === 'apps') {
+      assert.deepEqual(args.slice(0, 3), ['apps', 'query', bundle]);
+      return json({ [bundle]: { CFBundleIdentifier: bundle, CFBundleExecutable: 'Fixture', CFBundleDisplayName: process.env.FIXTURE_NAME,
+        CFBundleShortVersionString: '1.0', CFBundleVersion: '1', Path: '/Applications/Fixture.app' } });
+    }
     if (args[0] === 'crash') {
-      if (args[1] === 'ls') return console.log([crash, otherCrash, '/Other-2026-12-08-011000.ips', '/Fixture-2026-11-08-011000.ips'].join('\n'));
+      if (args[1] === 'ls') return console.log([crash, otherCrash, '/Other-2026-12-08-011000.ips', '/Fixture-2026-11-08-011000.ips',
+        jetsam, unrelatedJetsam, resource, boundary, termination].join('\n'));
       assert.equal(args[1], 'pull');
-      assert.ok([crash, otherCrash].includes(args[3]));
       assert.ok(!args.includes('--erase'));
+      const system = {
+        [jetsam]: { date: '2026-12-08 09:10:30.000 +0800', processes: [
+          { name: 'Fixture', pid: 88, reason: 'per-process-limit', rpages: 4096, account: 'private-fixture@example.invalid' },
+          { name: 'ForeignFixture', pid: 88, reason: 'highwater' },
+          { name: 'Fixture', pid: 99, bundleID: bundle + '.other', reason: 'highwater' },
+        ] },
+        [unrelatedJetsam]: { date: '2026-12-08T01:10:31Z', processes: [{ bundleID: bundle + '.other', pid: 88 }] },
+        [resource]: { captureTime: '2026-12-08T01:11:00Z', bundleID: bundle, pid: 89, exception: { type: 'EXC_RESOURCE' } },
+        [boundary]: { captureTime: '2026-12-08T01:12:00Z', bundleID: bundle, pid: 88 },
+        [termination]: { captureTime: '2026-12-08T01:10:20Z', terminatedProcesses: [
+          { bundleID: bundle, pid: 88, termination: { namespace: 'FRONTBOARD', code: 123 } },
+        ] },
+      }[args[3]];
+      if (system) return fs.writeFileSync(path.join(args[2], path.basename(args[3])), JSON.stringify(system));
+      assert.ok([crash, otherCrash].includes(args[3]));
       fs.writeFileSync(path.join(args[2], path.basename(args[3])), JSON.stringify({ timestamp: '2026-12-08 09:10:00.000 +0800' }) + '\n'
         + JSON.stringify({ bundleInfo: { CFBundleIdentifier: args[3] === crash ? bundle : `${bundle}.other` }, faultingThread: 0, threads: [{ frames: [{ symbol: 'fixture_crash_entry' }] }] }));
       return;

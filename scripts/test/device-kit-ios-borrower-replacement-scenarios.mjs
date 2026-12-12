@@ -316,6 +316,20 @@ withDeviceFixture(({ res, dir, env, context, project, task, lease, register, upd
   const kills = calls().slice(beforeStop).filter(call => call.args[3] === 'terminate');
   assert.deepEqual(kills.map(({ args }) => args[args.indexOf('--pid') + 1]), ['200', '202']);
   assert.ok(kills.every(({ args }) => args.includes('--kill')));
+  const taskDir = path.join(dir, '.claude', 'orchestrator', 'tasks', task);
+  fs.mkdirSync(taskDir, { recursive: true });
+  update({ emptyCrashListing: true });
+  const diagnostic = ['crashes', device, ...slot, '--include-system', '--task-dir', taskDir,
+    '--since', '2026-12-12T06:15:00-08:00', '--until', '2026-12-12T06:26:00-08:00', '--out', path.join(taskDir, 'lifecycle.json')];
+  const beforeCrash = calls().length;
+  blocked('PROTECTED_APP', ...diagnostic);
+  blocked('PROTECTED_APP', ...diagnostic, ...approval('C-wrong-pin'));
+  assert.equal(calls().length, beforeCrash);
+  const diagnosticResult = pass(...diagnostic, ...approval(goodCard));
+  assert.equal(diagnosticResult.count, 0);
+  assert.equal(diagnosticResult.coverage, 'AVAILABLE_REPORTS_ONLY');
+  assert.ok(!calls().slice(beforeCrash).some(({ args }) => args[3] === 'processes' || args.includes('launch')));
+
   assert.equal(settle().status, 0);
   assert.deepEqual(row().returnedLoan.installProof, installed.installProof);
   assert.equal(row().project, owner);

@@ -30,6 +30,28 @@ res device crashes s21 --by "$H" --project "$P" --task "$T" --bundle org.example
 
 `--bundle` is required. Use ISO 8601 with a timezone or Unix seconds for `--since`; it defaults to the current lease start. `--out` is the summary JSON and `<out>.files/` holds matching reports, newest first. Reports with missing bundle or timestamp evidence are not included, and a Java/native crash seen in both Android sources is counted once when process and timestamp correlate. The summary contains the report count, newest timestamp and top frame when parseable. Only named iOS crash files are pulled, never a whole container or crash catalog. Reports are locally masked; `count: 0` means no matching retained report, not proof that the app never crashed.
 
+For iOS lifecycle investigations, add `--include-system` with an explicit `--since` and `--until` (inclusive start, exclusive end; at most two hours). Use `--task-dir` for the named orchestrator task unless the worker already supplies its task root. The installed bundle must be registered to this lease's project/task; account and loan slots need their matching `--approved-card`. `--pid` optionally narrows the evidence to a known historical process; it is never a standalone match for another app. No running process is required.
+
+```sh
+res device crashes iphone11 --by "$H" --project "$P" --task "$T" \
+  --bundle "$B" --approved-card "$CARD" --include-system \
+  --since 2026-12-12T06:15:00-08:00 --until 2026-12-12T06:26:00-08:00 \
+  --task-dir "$D" --out "$D/ios-lifecycle-crashes.json"
+```
+
+The opt-in mode reads named crash reports without deleting them. It looks for app, JetsamEvent, resource, and system termination reports, retains only matching structured app fields, and never publishes a raw system process table. Missing bundle IDs can be correlated by the installed executable name (and by PID when supplied); executable-only matches are labeled, not proof that the app was the process killed. `coverage: PARTIAL` means the scan hit a time/report limit or could not read a candidate. Even `AVAILABLE_REPORTS_ONLY` cannot prove that no termination occurred.
+
+## iOS lifecycle syslog
+
+```sh
+res device logs iphone11 --by "$H" --project "$P" --task "$T" \
+  --bundle "$B" --approved-card "$CARD" --task-dir "$D" \
+  --process runningboardd --process SpringBoard --process FrontBoard \
+  --seconds 660 --out "$D/ios-lifecycle.log"
+```
+
+Start the stream before the test block. It does not require a live app PID and can overlap same-lease app lifecycle actions. One iOS syslog relay per device is allowed. The repeatable `--process` selector accepts only allowlisted lifecycle daemons, and a row is retained only when its message names the exact guarded bundle. `--grep` optionally narrows messages further. Retained JSON lines contain only the time, daemon, sender PID and masked message; a truncation marker means some rows were omitted. There is no historical iOS syslog API in `res device`: the native archive collector has no bundle/process filter and would copy unrelated logs before local filtering. `--since-receipt` stays on the approved Android path.
+
 ## `perf`
 
 ```sh

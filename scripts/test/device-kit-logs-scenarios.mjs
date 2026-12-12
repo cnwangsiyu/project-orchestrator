@@ -42,7 +42,7 @@ assert.deepEqual(filtered([...giant, '\n', line('LYRIC_DIAG')], ['LYRIC_DIAG']),
   { text: line('LYRIC_DIAG'), oversized: false });
 assert.equal(filtered([...giant, 'LYRIC_DIAG\n'], ['LYRIC_DIAG']).oversized, true);
 
-withDeviceFixture(({ dir, env, bundle, label, app, update, calls, pass, blocked, setupAndroid, setupAndroidAccount, lease, register }) => {
+withDeviceFixture(({ dir, env, bundle, label, app, update, calls, pass, blocked, setupAndroid, setupAndroidAccount, lease, task, register }) => {
   setupAndroid();
   const input = path.join(dir, 'input.log');
   const output = name => path.join(dir, name + '.log');
@@ -126,5 +126,43 @@ withDeviceFixture(({ dir, env, bundle, label, app, update, calls, pass, blocked,
   const selective = iosLog('ios-flood-filtered', '--grep', 'LYRIC_DIAG');
   assert.equal(selective.truncated, undefined);
   assert.match(fs.readFileSync(selective.out, 'utf8'), /LYRIC_DIAG late marker/);
+
+  const taskDir = path.join(dir, '.claude', 'orchestrator', 'tasks', task);
+  fs.mkdirSync(taskDir, { recursive: true });
+  const systemOut = path.join(taskDir, 'system.log');
+  const scope = ['--process', 'runningboardd', '--process', 'SpringBoard', '--process', 'FrontBoard', '--task-dir', taskDir];
+  blocked('USAGE', 'logs', 'iphone11', ...app, '--process', 'arbitrary', '--task-dir', taskDir, '--out', systemOut);
+  blocked('USAGE', 'logs', 'iphone11', ...app, ...scope, '--process', 'runningboardd', '--out', systemOut);
+  blocked('USAGE', 'logs', 's21', ...app, ...scope, '--out', systemOut);
+  blocked('EVIDENCE_PATH', 'logs', 'iphone11', ...app, ...scope, '--out', output('outside-task'));
+  register('iphone11', 'foreign');
+  blocked('WRONG_OWNER', 'logs', 'iphone11', ...app, ...scope, '--out', systemOut);
+  register('iphone11');
+  update({ iosPID: 0, logStderr: 'unrelated raw relay diagnostic' });
+  const record = (process, message) => JSON.stringify({ filename: `/usr/libexec/${process}`, pid: 19,
+    timestamp: '2026-12-12T06:16:00-08:00', message, image_name: 'unrelated private metadata' }) + '\n';
+  fs.writeFileSync(input, record('runningboardd', `launching application<${bundle}>`)
+    + record('SpringBoard', `backgrounded ${bundle}`) + record('FrontBoard', `stopped ${bundle}`)
+    + record('ReportCrash', `unselected daemon ${bundle}`) + record('Fixture', `forged sender runningboardd[19]: ${bundle}`)
+    + record('runningboardd', `wrong bundle ${bundle}.other`) + record('SpringBoard', 'unrelated app')
+    + record('FrontBoard', `account private-fixture@example.invalid ${bundle}`)
+    + record('runningboardd', `${bundle} ` + 'x'.repeat(132_000))
+    + record('SpringBoard', `late record ${bundle}`) + '{"filename":"SpringBoard"');
+  const startSystem = calls().length;
+  const lifecycle = pass('logs', 'iphone11', ...app, ...scope, '--seconds', '8', '--out', systemOut);
+  assert.equal(lifecycle.truncated, true);
+  assert.equal(lifecycle.outputLimitBytes, retentionLimit);
+  const systemLog = fs.readFileSync(systemOut, 'utf8');
+  const rows = systemLog.trimEnd().split('\n');
+  assert.match(rows.pop(), /^\[TRUNCATED:/);
+  assert.deepEqual(rows.map(line => JSON.parse(line).process), ['runningboardd', 'SpringBoard', 'FrontBoard', 'FrontBoard', 'SpringBoard']);
+  assert.match(systemLog, /late record/);
+  assert.match(systemLog, /MASKED LINE: account data/);
+  assert.doesNotMatch(systemLog, /private-fixture|unrelated|forged sender|unselected daemon|wrong bundle/);
+  const systemCalls = calls().slice(startSystem);
+  assert.equal(systemCalls.filter(({ args }) => args[0] === 'syslog').length, 1);
+  assert.ok(systemCalls.some(({ args }) => args[0] === 'syslog' && args[1] === 'live' && args[3] === 'json'));
+  assert.ok(!systemCalls.some(({ args }) => args.includes('processes')), 'system logs do not require a live app PID');
+
 });
 console.log('device-kit logs scenarios passed');

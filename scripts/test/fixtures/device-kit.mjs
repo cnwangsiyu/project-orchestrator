@@ -454,7 +454,8 @@ else if (tool === 'xcrun') {
     };
     if (s.dvtScreenshotDelayMs) setTimeout(shot, s.dvtScreenshotDelayMs);
     else shot();
-  } else if (args[1] === 'live') logOutput('fixture app syslog');
+  } else if (args[0] === 'crash' && args[1] === 'ls' && s.emptyCrashListing) out('');
+  else if (args[1] === 'live') logOutput('fixture app syslog');
   else error('unexpected pymobiledevice3 call');
 } else if (tool === 'adb') {
   const action = args[2], script = args[3] ?? '';

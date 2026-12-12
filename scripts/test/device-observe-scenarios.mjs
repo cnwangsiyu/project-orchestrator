@@ -10,7 +10,7 @@ import { withDeviceFixture } from './fixtures/device-kit.mjs';
 import { doraObserveGeneration, doraObserveRecord } from '../lib/device-observe-dora.mjs';
 import { requestProjectLease, serveProjectLease } from '../res/dora-project.mjs';
 
-await withDeviceFixture(async ({ dir, bin, env, bundle, by, project, task, context, res, calls, lease, pass, blocked }) => {
+await withDeviceFixture(async ({ dir, bin, env, bundle, by, project, task, context, res, calls, lease, register, pass, blocked }) => {
   const where = file => path.join(dir, file);
   const fixtures = fs.readFileSync(new URL('./fixtures/device-observe.cjs', import.meta.url));
   const executable = path.join(bin, 'observe');
@@ -104,6 +104,33 @@ await withDeviceFixture(async ({ dir, bin, env, bundle, by, project, task, conte
   }
   const empty = pass('crashes', 'iphone11', '--bundle', bundle, '--since', '2026-12-09T01:10:00Z', '--out', where('no-crashes.json'));
   assert.deepEqual({ count: empty.count, newest: empty.newest, topFrame: empty.topFrame }, { count: 0, newest: null, topFrame: null });
+
+  const root = where(path.join('.claude', 'orchestrator', 'tasks', task));
+  fs.mkdirSync(root, { recursive: true });
+  const diagnostics = ['--bundle', bundle, '--include-system', '--task-dir', root, '--since', '2026-12-08T01:10:10Z'];
+  const crashWindow = [...diagnostics, '--until', '2026-12-08T01:12:00Z'];
+  const systemOut = path.join(root, 'system-crashes.json');
+  blocked('USAGE', 'crashes', 'iphone11', ...diagnostics, '--out', systemOut);
+  blocked('USAGE', 'crashes', 'iphone11', ...diagnostics, '--until', '2026-12-08T05:00:00Z', '--out', systemOut);
+  blocked('USAGE', 'crashes', 's21', ...crashWindow, '--out', systemOut);
+  blocked('EVIDENCE_PATH', 'crashes', 'iphone11', ...crashWindow, '--out', where('outside.json'));
+  const beforeGuard = calls().filter(row => row.args[0] === 'crash').length;
+  blocked('OWNER_UNVERIFIED', 'crashes', 'iphone11', ...crashWindow, '--name', 'Device Fixture', '--out', systemOut);
+  register('iphone11', 'other-project');
+  blocked('WRONG_OWNER', 'crashes', 'iphone11', ...crashWindow, '--out', systemOut);
+  assert.equal(calls().filter(row => row.args[0] === 'crash').length, beforeGuard);
+  register('iphone11');
+  const system = pass('crashes', 'iphone11', ...crashWindow, '--out', systemOut);
+  checkArtifact(system);
+  assert.deepEqual(system.files.map(file => file.type), ['resource', 'jetsam', 'system-termination']);
+  assert.equal(system.coverage, 'AVAILABLE_REPORTS_ONLY');
+  const jetsam = read(system.files[1].path);
+  assert.deepEqual(jetsam.processes, [{ match: 'executable', pid: 88, reason: 'per-process-limit', residentPages: 4096 }]);
+  assert.doesNotMatch(fs.readFileSync(system.files[1].path, 'utf8'), /private-fixture|ForeignFixture|highwater/);
+  assert.deepEqual(read(system.files[2].path).processes[0].termination, { namespace: 'FRONTBOARD', code: 123 });
+  const historicalPid = pass('crashes', 'iphone11', ...crashWindow, '--pid', '88', '--out', path.join(root, 'pid.json'));
+  assert.deepEqual(historicalPid.files.map(file => file.type), ['jetsam', 'system-termination']);
+  assert.equal(read(historicalPid.files[0].path).processes[0].match, 'executable+pid');
 
   const androidPerf = pass('perf', 's21', '--bundle', bundle, '--seconds', '2', '--perfetto', '--out', where('android-perf.json'));
   checkArtifact(androidPerf);
