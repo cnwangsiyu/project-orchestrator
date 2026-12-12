@@ -876,12 +876,28 @@ export function platform(profile, target, invoke, cache) {
   const shell = async (args, label = 'adb shell', options) => requireResult(
     await shellResult(args, options), label);
   const devicectl = (args, options) => invoke('xcrun', ['devicectl', 'device', ...args], options);
-  const coreInfo = async (kind, more = []) => {
-    const output = requireResult(await devicectl(['info', kind, '--device', target,
-      '--quiet', '--json-output', '-', ...more], { retry: true }), `CoreDevice ${kind}`);
-    const result = JSON.parse(output).result;
-    if (!result || typeof result !== 'object') throw Error(`missing CoreDevice ${kind} result`);
-    return result;
+  const coreInfo = async (kind, more = [], screenshotPid = false) => {
+    const args = ['info', kind, '--device', target, '--quiet', '--json-output', '-', ...more];
+    let result;
+    if (screenshotPid) {
+      // A busy shoot page can delay CoreDevice process enumeration. Leave the
+      // CLI time to report its own timeout before the host-side watchdog.
+      const read = async () => {
+        const receipt = await devicectl([...args, '--timeout', '20'], { timeout: 22_000 });
+        if (receipt.code !== 0 && /\b(?:timed out|timeout)\b/i.test(receipt.stderr.toString())) {
+          return { ...receipt, timedOut: true };
+        }
+        return receipt;
+      };
+      result = await read();
+      if (result.timedOut || result.code !== 0 && diagnose(result) === 'TRANSPORT') result = await read();
+    } else {
+      result = await devicectl(args, { retry: true });
+    }
+    const output = requireResult(result, `CoreDevice ${kind}`);
+    const parsed = JSON.parse(output).result;
+    if (!parsed || typeof parsed !== 'object') throw Error(`missing CoreDevice ${kind} result`);
+    return parsed;
   };
   const pmd = (args, options) => invoke('pymobiledevice3', [...args, '--udid', target], options);
   const dvt = (args, options) => pmd(['developer', 'dvt', ...args], options);
@@ -1027,7 +1043,7 @@ export function platform(profile, target, invoke, cache) {
       ...(typeof app.isDeveloperApp === 'boolean' && { developerSigned: app.isDeveloperApp }) } : null;
   }
 
-  async function pids(bundle, app, includeServices = false) {
+  async function pids(bundle, app, includeServices = false, { screenshot = false } = {}) {
     if (!ios) {
       if (includeServices) {
         const output = await shell(['ps', '-A', '-o', 'PID,NAME'], 'Android app process inventory');
@@ -1045,7 +1061,7 @@ export function platform(profile, target, invoke, cache) {
       return Number(text) ? [Number(text)] : [];
     }
     if (!app?.url) throw Error('installed CoreDevice app URL missing');
-    const { runningProcesses } = await coreInfo('processes');
+    const { runningProcesses } = await coreInfo('processes', [], screenshot);
     if (!Array.isArray(runningProcesses)) throw Error('unknown CoreDevice process inventory shape');
     const normalize = value => decodeURI(value.replace(/^file:\/\//, '').replace(/^\/private\/var\//, '/var/')).replace(/\/$/, '');
     const directory = normalize(app.url);

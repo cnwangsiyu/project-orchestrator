@@ -37,4 +37,40 @@ import { platform } from '../res/device-platform.mjs';
   await assert.rejects(device.pids(bundle, { url: directory }, true), /unverified CoreDevice PID/);
 }
 
+// The shoot-page screenshot read has a distinct budget and a single retry.
+{
+  const url = 'file:///private/var/containers/Bundle/Application/fixture/Fixture.app/';
+  const bundle = 'com.example.device.fixture', app = { url };
+  const config = { screenshot: true };
+  const replies = [];
+  let calls = 0;
+  const result = (code, stdout = '', stderr = '', timedOut = false) => ({
+    code, stdout: Buffer.from(stdout), stderr: Buffer.from(stderr), timedOut,
+  });
+  const timeout = result(null, '', '', true);
+  const cliTimeout = result(1, '', 'The CoreDevice operation timed out');
+  const disconnected = result(1, '', 'connection reset');
+  const success = result(0, JSON.stringify({ result: { runningProcesses: [{ processIdentifier: 3041, executable: url + 'Fixture' }] } }));
+  const device = platform({ platform: 'ios', transport: 'coredevice' }, 'FAKEIOS11', async (exe, args, options) => {
+    calls++;
+    assert.equal(exe, 'xcrun');
+    assert.deepEqual(args, ['devicectl', 'device', 'info', 'processes', '--device', 'FAKEIOS11',
+      '--quiet', '--json-output', '-', '--timeout', '20']);
+    assert.deepEqual(options, { timeout: 22_000 });
+    assert.ok(replies.length > 0, 'unexpected extra attempt');
+    return replies.shift();
+  });
+  for (const transient of [timeout, cliTimeout, disconnected]) {
+    const before = calls;
+    replies.push(transient, success);
+    assert.deepEqual(await device.pids(bundle, app, false, config), [3041]);
+    assert.equal(calls - before, 2);
+  }
+  replies.push(timeout, cliTimeout);
+  await assert.rejects(device.pids(bundle, app, false, config), { kind: 'TIMEOUT' });
+  replies.push(result(1, '', 'device is locked'));
+  await assert.rejects(device.pids(bundle, app, false, config), { kind: 'LOCKED' });
+  assert.equal(replies.length, 0);
+}
+
 console.log('device-platform pids scenarios passed');

@@ -105,6 +105,11 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
         || tool === 'xcrun' && args[3] === 'apps' || args[0] === 'apps' && args[1] === 'list'));
       const nativeShots = directCalls.filter(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'screenshot');
       assert.equal(nativeShots.length, 1);
+      if (id === 'iphone11') {
+        const processChecks = directCalls.filter(({ tool, args }) => tool === 'xcrun' && args[3] === 'processes');
+        assert.equal(processChecks.length, 2, 'baseline DVT must read the scoped PID before and after capture');
+        assert.ok(processChecks.every(({ args }) => args.at(-2) === '--timeout' && args.at(-1) === '20'));
+      }
       for (const flag of ['--userspace', '--no-mobdev2']) assert.equal(nativeShots[0].args.includes(flag), id === 'iphone11');
       const refusedStart = calls().length;
       blocked('USAGE', 'screenshot', id, ...app, '--dvt', '--wda', '--out', path.join(dir, 'mixed-direct.png'));
@@ -197,6 +202,9 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
     assert.equal(wakeTrace(directStart).length, 2);
     assert.deepEqual(reactivate.args.slice(1), ['device', 'process', 'launch', '--device', 'FAKEIOS11', bundle]);
     assert.equal(dvtCapture.args[2], 'screenshot');
+    const wakeProcessChecks = calls().slice(directStart).filter(({ tool, args }) => tool === 'xcrun' && args[3] === 'processes');
+    assert.equal(wakeProcessChecks.length, 3, 'wake must check the PID before launch, after launch, and after capture');
+    assert.ok(wakeProcessChecks.every(({ args }) => args.at(-2) === '--timeout' && args.at(-1) === '20'));
 
     update({ wdaBlack: true, ...home });
     const wdaStart = calls().length;

@@ -1852,10 +1852,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return { ...evidence, ...(out && { out: path.resolve(out) }) };
   }
 
+  const screenshotPids = app => device.pids(app.bundle, app, false, { screenshot: true });
+
   async function verifyCapturePid(app, pid, source) {
     if (app) {
       checkLaunchOnlyClaim(app);
-      const pids = await device.pids(app.bundle, app);
+      const pids = await screenshotPids(app);
       if (pids.length !== 1 || pids[0] !== pid) fail('APP_NOT_RUNNING', `owned app process changed during ${source} capture`);
     }
     checkLease();
@@ -2292,7 +2294,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       explainLaunch(result, id, opts.manual);
     }
     if (boundedConsole && ['VERIFY_APP', 'LOCKED', 'SIGNATURE_OR_VERSION', 'COREDEVICE_10002'].includes(diagnose(result))) explainLaunch(result, id, opts.manual);
-    const pids = await device.pids(opts.bundle, app);
+    const expectedPid = opts.expectedCapturePid;
+    const pids = expectedPid === undefined ? await device.pids(opts.bundle, app) : await screenshotPids(app);
+    if (expectedPid !== undefined && (pids.length !== 1 || pids[0] !== expectedPid)) {
+      fail('WAKE_UNVERIFIED', 'reactivation did not preserve the owned app PID; capture cancelled', { expectedPid, pids });
+    }
     if (!pids.length) fail('LAUNCH_UNVERIFIED', 'owned app PID absent after launch');
     if (dvtUrl) {
       const reported = result.stdout.toString().trim().match(/^Process launched with pid ([1-9]\d*)$/);
@@ -2313,13 +2319,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const opts = { bundle, name, 'approved-card': card, dvt, 'no-auto-alerts': true };
     const app = await owned(opts, 'launch');
     await trustPreflight(app, 'launch', opts);
-    const pids = await device.pids(bundle, app);
+    const pids = await screenshotPids(app);
     if (pids.length !== 1) fail('APP_NOT_RUNNING', '--wake requires one running process for the owned app', { pids });
     const [pid] = pids;
-    const launched = await launch(opts, app, !device.legacy, true);
-    if (launched?.pids.length !== 1 || launched.pids[0] !== pid) {
-      fail('WAKE_UNVERIFIED', 'reactivation did not preserve the owned app PID; capture cancelled',
-        { expectedPid: pid, pids: launched?.pids ?? [] });
+    if (!await launch({ ...opts, expectedCapturePid: pid }, app, !device.legacy, true)) {
+      fail('WAKE_UNVERIFIED', 'reactivation unavailable; capture cancelled');
     }
     await delay(1250); // Let the display settle, as in the standalone iOS wake path.
     return { bundle, pid, method: 'reactivate' };
@@ -3173,7 +3177,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       let pid = wake?.pid;
       if (app && !wake) {
         if (!device.ios || opts['wda-session'] === undefined) {
-          const pids = await device.pids(opts.bundle, app);
+          const pids = device.ios ? await screenshotPids(app) : await device.pids(opts.bundle, app);
           if (!pids.length) fail('APP_NOT_RUNNING', 'launch the exact owned app before capture');
           if (pids.length === 1) [pid] = pids;
         }
@@ -3189,7 +3193,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         const capture = await shot(opts.out, false);
         checkLease();
         checkLaunchOnlyClaim(app);
-        const pids = await device.pids(opts.bundle, app);
+        const pids = await screenshotPids(app);
         if (pids.length !== 1 || pids[0] !== pid) fail('APP_NOT_RUNNING', 'owned app process changed during zero-input capture');
         return { ...capture, source: 'dvt', noInput: true, pids, foreground: UNKNOWN,
           foregroundSource: device.legacy ? 'dvt-process' : 'coredevice-process', screen };
