@@ -308,7 +308,9 @@ try {
     assert.equal(f.receipt.permissionGrants, undefined);
     await f.clean();
   }
-  for (const scenario of ['camera', 'no-prompt', 'unknown', 'still-out-of-foreground']) {
+  for (const scenario of ['camera', 'camera-zh', 'no-prompt', 'unknown', 'still-out-of-foreground']) {
+    const succeeds = ['camera', 'camera-zh'].includes(scenario);
+    const grant = scenario === 'camera-zh' ? '允许' : 'Allow';
     const f = fixture();
     const stage = f.bdc.stage;
     f.bdc.stage = async (...args) => ({ ...await stage(...args), urlSchemes: ['fixturescheme'] });
@@ -324,28 +326,29 @@ try {
       dispatches++;
       inForeground = false;
       if (scenario === 'unknown') before = { text: 'Fixture confidentiality reminder', buttons: ['OK'] };
+      else if (scenario === 'camera-zh') before = { text: '“Fixture”想访问你的相机\n可拍摄照片和视频并应用特效。', buttons: ['不允许', '允许'] };
       else if (scenario !== 'no-prompt') before = { text: '"Fixture" Would Like to Access the Camera', buttons: ["Don't Allow", 'Allow'] };
     };
     const proof = path.join(dir, scenario + '-url-prompt.json');
     f.bdc.alert = async () => before;
     f.bdc.acceptAlert = async (id, button) => {
-      assert.deepEqual([id, button], [bundle, 'Allow']);
+      assert.deepEqual([id, button], [bundle, grant]);
       assert(fs.existsSync(proof) && fs.existsSync(proof.replace(/\.json$/, '.png')));
       grants++;
       before = noAlert;
-      inForeground = scenario === 'camera';
+      inForeground = succeeds;
     };
     const action = () => f.actions['open-url']({ bundle, url: 'fixturescheme://openShoot', 'alert-proof': proof });
-    if (scenario === 'camera') {
+    if (succeeds) {
       const result = await action();
       assert(result.foreground && result.evidence.bundleMatches === 1);
-      assert.deepEqual(result.alerts, [{ button: 'Allow' }]);
+      assert.deepEqual(result.alerts, [{ button: grant }]);
       assert.deepEqual(f.receipt.openUrlPermissionRecovery[0].finalEvidence, { bundleMatches: 1 });
     } else await assert.rejects(action(), /no approved permission|unrecognized-prompt|not verified in the foreground/);
     assert.equal(dispatches, 1);
-    assert.equal(grants, Number(['camera', 'still-out-of-foreground'].includes(scenario)));
+    assert.equal(grants, Number(succeeds || scenario === 'still-out-of-foreground'));
     assert.equal(fs.existsSync(proof), scenario !== 'no-prompt');
-    if (grants) assert.equal(f.receipt.permissionGrants[0].button, 'Allow');
+    if (grants) assert.equal(f.receipt.permissionGrants[0].button, grant);
     await f.clean();
     assert.equal(f.receipt.cleanup.apps, 'verified');
   }
@@ -928,7 +931,8 @@ with zipfile.ZipFile(filename, 'w') as z:
   const refused = await sendQuiet('launch', [...launchArgs, '--out', quietOut]);
   assert.deepEqual(refused, { status: 'FAILED', failure: 'Dora iOS syslog was not verified live; launch not dispatched',
     code: 'LOG_CAPTURE_NOT_READY', captureStartAt: null, dispatchAt: null, dispatched: false,
-    action: 'launch', releaseReceipt: quietReceipt });
+    capture: { status: 'UNVERIFIED', bytes: 0, reason: 'no bounded syslog records retained' },
+    action: 'launch', releaseReceipt: quietReceipt, partialReceipt: quietReceipt + '.partial.json' });
   await quiet;
   assert(!fs.existsSync(quietOut));
   const quietReadback = JSON.parse(fs.readFileSync(quietReceipt));
@@ -936,6 +940,76 @@ with zipfile.ZipFile(filename, 'w') as z:
   assert.equal(quietReadback.lastDiagnosticLaunch.dispatchAt, null);
   assert.equal(quietReadback.installs[0].cleanup, 'uninstalled; absence verified');
   assert.equal(quietReadback.cleanup.release, 'generation absent');
+
+  for (const mode of ['abort', 'expiry']) {
+    occupied = false; generation = `${mode}-generation`;
+    const ready = path.join(dir, `${mode}-ready.json`), receiptFile = path.join(dir, `${mode}-release.json`);
+    const partialFile = receiptFile + '.partial.json', out = path.join(dir, `${mode}.log`);
+    const firstRecord = 'Dec 12 00:42:29 fixture Fixture[7] <Notice>: retained record\n';
+    let dispatched = false;
+    const retained = { beforeUninstall: false, beforeRelease: false };
+    const readCheckpoint = () => fs.existsSync(partialFile) && fs.existsSync(out) && !fs.existsSync(receiptFile);
+    const run = doraLeaseCli('dora-lease', ['--minutes', '15', '--ready', ready, '--receipt', receiptFile, ...args], {
+      ...config,
+      runLease: (lease, controls) => runDoraIosLease(lease, {
+        ...controls, now: () => clock,
+        call: async (verb, ...values) => {
+          if (verb === 'release') retained.beforeRelease = readCheckpoint();
+          return call(verb, ...values);
+        },
+        startBdc: () => ({ ...f.bdc,
+          async connect() {}, async devices() {},
+          async info(field) { return field === 'ProductType' ? 'iPhone18,3' : osVersion; },
+          async close() { return true; }, async disconnect() { return true; },
+          async uninstall(...values) { retained.beforeUninstall = readCheckpoint(); return f.bdc.uninstall(...values); },
+          async stage(...values) { return { ...await f.bdc.stage(...values), urlSchemes: ['fixturescheme'] }; },
+          async openUrl() { dispatched = true; },
+          async foreground(...values) { return mode === 'abort' ? !dispatched : f.bdc.foreground(...values); },
+          async alert() { return { text: 'Fixture unrelated prompt', buttons: ['OK'] }; },
+          startLogs(app, _seconds, _timeout, { assertRunning }) {
+            assert.equal(app.bundle, bundle);
+            return { ready: Promise.resolve(new Date(clock).toISOString()), startWindow: () => true,
+              async finish() {
+                if (mode === 'expiry') {
+                  clock = expiry * 1000 - 134_999; // Inside cleanup reserve, still within ownership.
+                  assertRunning();
+                  assert.fail('capture should stop at the cleanup deadline');
+                }
+                assert.fail('the unknown prompt must abort before finish');
+              },
+              async readPartial() { return firstRecord + 'unterminated'; }, async close() {} };
+          },
+        }),
+      }),
+    });
+    for (let i = 0; i < 100 && !fs.existsSync(ready); i++) await pause(25);
+    const { session } = JSON.parse(fs.readFileSync(ready));
+    const send = (verb, values) => doraLeaseCli(verb, ['--session', session, ...args, ...values], config);
+    assert.equal((await send('install', installArgs)).status, 'PASS');
+    const result = mode === 'abort'
+      ? await send('open-url', ['--bundle', bundle, '--approved-card', id, '--url', 'fixturescheme://openShoot',
+        '--alert-proof', path.join(dir, 'abort-prompt.json'), '--out', out, '--seconds', '120'])
+      : await send('launch', [...launchArgs, '--out', out, '--seconds', '120']);
+    if (mode === 'abort') assert.match(result.failure, /unrecognized-prompt/);
+    assert.equal(result.status, 'FAILED');
+    assert.equal(result.dispatched, true);
+    assert.equal(result.capture.status, 'PARTIAL');
+    assert.equal(result.partialReceipt, partialFile);
+    assert.equal(fs.readFileSync(out, 'utf8'), firstRecord);
+    assert.equal(fs.statSync(out).mode & 0o777, 0o600);
+    const checkpoint = JSON.parse(fs.readFileSync(partialFile));
+    assert.equal(fs.statSync(partialFile).mode & 0o777, 0o600);
+    assert.equal(checkpoint.status, 'PARTIAL');
+    assert.equal(checkpoint.releaseReceipt, receiptFile);
+    assert.deepEqual(checkpoint.lastDiagnosticLaunch.capture, result.capture);
+    if (mode === 'expiry') assert.match(checkpoint.endReason, /lease cleanup deadline/);
+    const final = await run;
+    assert.deepEqual(retained, { beforeUninstall: true, beforeRelease: true });
+    assert.equal(final.cleanup.release, 'generation absent');
+    assert.equal(final.installs[0].cleanup, 'uninstalled; absence verified');
+    assert.equal(final.partialReceipt, partialFile);
+    assert.equal(iosQuarantines(root).length, 0);
+  }
 
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
 

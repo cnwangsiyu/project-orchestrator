@@ -45,6 +45,22 @@ assert(parseDoraUi('ios-alert', bundle, name, JSON.stringify({
 })).blocked);
 assert.equal(ios('"Fixture" Would Like to Access the Camera', ['OK']).button, 'OK');
 assert.equal(ios('"Fixture" Would Like to Access the Microphone', ['OK']).button, 'OK');
+const cameraZh = '“TikTok T-Staff”想访问你的相机';
+const cameraBody = '可拍摄照片和视频并应用特效。';
+const tstaff = (text, buttons, button) => parseDoraUi('ios-alert', bundle, 'TikTok T-Staff', JSON.stringify({ text, buttons, button }));
+assert.deepEqual(tstaff(`${cameraZh}\n${cameraBody}`, ['不允许', '允许']), { button: '允许' });
+assert.deepEqual(tstaff(cameraZh, ['好', '拒绝']), { button: '好' });
+assert.deepEqual(ios('「Fixture」想访问您的麦克风', ['拒绝', '好']), { button: '好' });
+assert.deepEqual(ios('“Fixture”想访问你的本地网络', ['允许', '不允许']), { button: '允许' });
+assert.deepEqual(ios('"Fixture" Would Like to Access the Camera', ["Don’t Allow", 'Allow']), { button: 'Allow' });
+for (const buttons of [['允许', '允许'], ['允许', '跳过'], ['不允许', '允许', '设置']]) {
+  assert(tstaff(cameraZh, buttons).blocked);
+}
+assert(tstaff(cameraZh, ['不允许', '允许'], '不允许').blocked);
+assert(tstaff('“Other”想访问你的相机\nTikTok T-Staff', ['不允许', '允许']).blocked);
+assert(tstaff('“TikTok T-Staff Helper”想访问你的相机', ['不允许', '允许']).blocked);
+assert(tstaff('“TikTok T-Staff”想修改设置', ['不允许', '允许']).blocked);
+assert(tstaff(`${cameraZh}\nConfirm Payment`, ['不允许', '允许']).blocked);
 assert.equal(ios('', []).none, true);
 
 const controller = 'com.android.permissioncontroller';

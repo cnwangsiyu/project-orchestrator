@@ -356,16 +356,15 @@ export function privateBdc(profile) {
       const output = await run(['get-current-app', ...flags(timeout)], timeout, false);
       return foregroundIs(output.toString().trim(), bundle, record);
     },
-    async logs(app, seconds, timeout) {
-      const file = path.join(scratch, randomUUID() + '.log');
-      try {
-        try { await run(syslogArgs(app, file, timeout), Math.min(seconds * 1000, timeout), false); }
-        catch (error) { if (error.code !== 'TIMEOUT') throw error; }
-        need(logStat(file), 'BDC did not produce bounded app-filtered logs');
-        return maskLogText(fs.readFileSync(file, 'utf8')).text;
-      } finally { fs.rmSync(file, { force: true }); }
+    async logs(app, seconds, timeout, { assertRunning, onPartial } = {}) {
+      const stream = this.startLogs(app, seconds, timeout, { assertRunning, liveRequired: false });
+      try { return await stream.finish(); }
+      catch (error) {
+        if (onPartial) onPartial(await stream.readPartial());
+        throw error;
+      } finally { await stream.close(); }
     },
-    startLogs(app, seconds, timeout, { assertRunning = () => {}, readyMs = 20_000, clock = Date.now } = {}) {
+    startLogs(app, seconds, timeout, { assertRunning = () => {}, readyMs = 20_000, clock = Date.now, liveRequired = true } = {}) {
       const file = path.join(scratch, randomUUID() + '.log');
       const args = syslogArgs(app, file, timeout);
       const controller = new AbortController();
@@ -376,7 +375,7 @@ export function privateBdc(profile) {
       const active = () => !exited && !controller.signal.aborted && performance.now() < (cutoff ?? deadline);
       const done = command(profile.bdc.path, args, 'private BDC syslog', {
         env, timeout, signal: controller.signal, onExit: () => { exited = true; },
-      }).then(() => false, error => windowEnded && error.code === 'ABORTED').finally(() => {
+      }).then(result => !liveRequired && result.code === 0, error => windowEnded && error.code === 'ABORTED').finally(() => {
         exited = true;
         clearInterval(monitor);
         clearTimeout(windowTimer);
@@ -386,7 +385,7 @@ export function privateBdc(profile) {
         try {
           assertRunning();
           const stat = logStat(file);
-          if (captureStartAt === undefined) {
+          if (liveRequired && captureStartAt === undefined) {
             if (!active() || performance.now() >= readyDeadline) controller.abort();
             else if (hasRelayRecord(file, stat?.size)) {
               captureStartAt = new Date(clock()).toISOString();
@@ -395,24 +394,40 @@ export function privateBdc(profile) {
           }
         } catch { controller.abort(); }
       }, 50);
+      const startWindow = () => {
+        if ((liveRequired && !captureStartAt) || !active()) return false;
+        if (cutoff === undefined) {
+          const window = seconds * 1000;
+          const end = performance.now() + window;
+          if (end >= deadline) return false;
+          cutoff = end;
+          windowTimer = setTimeout(() => {
+            if (exited || controller.signal.aborted) return;
+            windowEnded = true;
+            controller.abort();
+          }, window);
+        }
+        return true;
+      };
+      if (!liveRequired) startWindow();
       return {
-        ready,
-        startWindow() {
-          if (!captureStartAt || !active()) return false;
-          if (cutoff === undefined) {
-            if (performance.now() + seconds * 1000 >= deadline) return false;
-            cutoff = performance.now() + seconds * 1000;
-            windowTimer = setTimeout(() => {
-              if (exited || controller.signal.aborted) return;
-              windowEnded = true;
-              controller.abort();
-            }, seconds * 1000);
-          }
-          return true;
-        },
+        ready, startWindow,
         async finish() {
           need(await done && logStat(file), 'BDC syslog stream did not complete the capture window');
           return maskLogText(fs.readFileSync(file, 'utf8')).text;
+        },
+        async readPartial() {
+          controller.abort();
+          await done;
+          try {
+            const stat = logStat(file);
+            if (!stat?.size || (liveRequired && !captureStartAt && !hasRelayRecord(file, stat.size))) return undefined;
+            // The child is reaped. Never publish a truncated final record;
+            // a partial line may also have split a redaction pattern.
+            const bytes = fs.readFileSync(file);
+            const end = bytes.lastIndexOf(0x0a);
+            return end < 0 ? undefined : maskLogText(bytes.toString('utf8', 0, end + 1)).text;
+          } catch { return undefined; }
         },
         async close() {
           controller.abort();
@@ -705,7 +720,7 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
       if (recovery || operate) need(versionVerified, 'BDC did not verify the leased iOS version');
     });
     if (operate) {
-      completed = await operate({ bdc, phone, gate, tapLease, rebootOnline: () => gate(false, true), rebootSupported: profile.reboot === 'bdc-reboot', budget, renew, receipt, providerGeneration: sessionId, deadline: () => deadline,
+      completed = await operate({ bdc, phone, gate, tapLease, rebootOnline: () => gate(false, true), rebootSupported: profile.reboot === 'bdc-reboot', budget, renew, receipt, providerGeneration: sessionId, now, deadline: () => deadline,
         setCleanup: callback => { operationCleanup = callback; } });
       return receipt;
     }

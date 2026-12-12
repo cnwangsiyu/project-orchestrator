@@ -11,9 +11,10 @@ const en = (title, yes = 'Allow', no = "Don't Allow") => ({ title, buttons: [yes
 const zh = (title, yes = '\u5141\u8bb8', no = '\u4e0d\u5141\u8bb8') => ({ title, buttons: [yes, no] });
 const appName = 'Device Fixture';
 const camera = en('"Device Fixture" Would Like to Access the Camera');
+const cameraZh = zh('“Device Fixture”想访问你的相机');
 const cases = [
   ['microphone', en('"Device Fixture" Would Like to Access the Microphone'), zh('\u201cDevice Fixture\u201d\u60f3\u8981\u8bbf\u95ee\u9ea6\u514b\u98ce')],
-  ['camera', camera, zh('\u201cDevice Fixture\u201d\u60f3\u8981\u8bbf\u95ee\u76f8\u673a')],
+  ['camera', camera, cameraZh, zh('\u201cDevice Fixture\u201d\u60f3\u8981\u8bbf\u95ee\u76f8\u673a')],
   ['photos', en('"Device Fixture" Would Like to Access Your Photos', 'Select Photos'),
     zh('\u201cDevice Fixture\u201d\u60f3\u8981\u8bbf\u95ee\u4f60\u7684\u7167\u7247', '\u9009\u62e9\u7167\u7247')],
   ['local-network', en('"Device Fixture" Would Like to Find and Connect to Devices on Your Local Network'),
@@ -52,14 +53,29 @@ for (const [title, labels, kind, expected] of [
 ]) samples.push([title, labels, appName, false, [], null, [kind, expected]]);
 samples.push([camera.title, ['Allow', 'Allow'], appName, false, [], null, ['camera', null]]);
 samples.push([camera.title, camera.buttons, appName, true, [], null, ['camera', "Don't Allow"]]);
+const scoped = [
+  [cameraZh.title, ['不允许', '允许'], 'camera', '允许'],
+  ['「Device Fixture」想访问你的麦克风', ['好', '拒绝'], 'microphone', '好'],
+  ['“Device Fixture”想访问您的本地网络', ['拒绝', '好'], 'local-network', '好'],
+  ['“Other”想访问你的相机', ['不允许', '允许'], 'unrecognized', null],
+  [cameraZh.title, ['确定', '允许'], 'camera', null],
+  [cameraZh.title, ['不允许', '允许', '设置'], 'camera', null],
+  [cameraZh.title, ['不允许', '允许'], 'camera', null, ['Confirm Payment']],
+];
 const policy = fs.readFileSync(new URL('../res/device-wda-alerts.py', import.meta.url), 'utf8');
 const checked = spawnSync('python3', ['-B', '-c', policy + '\n' + [
   'import json, sys',
-  'for *args, expected in json.load(sys.stdin):',
+  'ordinary, scoped, app = json.load(sys.stdin)',
+  'for *args, expected in ordinary:',
   '    actual = classify_alert(*args)',
   '    if list(actual) != expected:',
   '        raise SystemExit(f"unexpected alert classification {actual!r}; expected {expected!r}")',
-].join('\n')], { input: JSON.stringify(samples), encoding: 'utf8' });
+  'for title, labels, kind, expected, *body in scoped:',
+  '    for borrowed in (False, True):',
+  '        actual = classify_scoped_permission(title, labels, app, body[0] if body else [], None, borrowed=borrowed, pair_only=True)',
+  '        if actual != (kind, expected):',
+  '            raise SystemExit(f"unexpected scoped alert classification {actual!r}; expected {(kind, expected)!r}")',
+].join('\n')], { input: JSON.stringify([samples, scoped, appName]), encoding: 'utf8' });
 assert.equal(checked.status, 0, checked.stderr || checked.error?.message);
 
 withDeviceFixture(({ lease, update, register, bundle, app, pass, blocked, registryPath, calls, dir }) => {

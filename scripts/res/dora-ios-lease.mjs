@@ -143,9 +143,9 @@ const definiteRejection = ({ outcome, evidence }) => ['RESIGN_FAILED', 'INSTALL_
   && Number.isInteger(evidence?.exitCode) && !evidence.inconsistent && !evidence.categories?.includes('timeout')
   && evidence.categories?.some(item => ['resign-failed', 'install-failed'].includes(item));
 
-export function leaseActions(io, { root, serial, context, stop, assertRunning, now = Date.now, taskDir,
+export function leaseActions(io, { root, serial, context, stop, assertRunning = () => {}, now = io.now ?? Date.now, taskDir,
   authorize = approveInstall, guard = guardDoraIosApp, submitEdge = submitEdgeIos, readEdge = readEdgeIos,
-  cancelEdge = cancelEdgeIos, official = officialDora, pause = delay } = {}) {
+  cancelEdge = cancelEdgeIos, official = officialDora, pause = delay, assertCaptureClient = () => {} } = {}) {
   const { bdc, phone, gate, budget, renew, deadline, receipt, setCleanup } = io;
   const installed = new Map(), freshInstalls = new Set();
   let tapApp;
@@ -153,7 +153,22 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
   const reserve = () => 25_000 + installed.size * 110_000;
   const timeFor = (duration, extra = 0) => need(now() + reserve() + duration + extra < deadline(),
     'not enough verified lease time for the action and cleanup');
-  const observe = (action, cleanup = false, cap = 20_000) => phone(action, cleanup, cap);
+  let capturing = false;
+  const captureCheck = () => {
+    assertRunning();
+    assertCaptureClient();
+    if (now() + reserve() >= deadline()) {
+      receipt.endReason = 'Dora iOS capture interrupted at the lease cleanup deadline';
+      need(false, receipt.endReason);
+    }
+  };
+  const observe = (action, cleanup = false, cap = 20_000) => {
+    if (!cleanup && capturing) captureCheck();
+    return phone(timeout => {
+      if (!cleanup && capturing) captureCheck();
+      return action(timeout);
+    }, cleanup, cap);
+  };
   const ownedApp = async bundle => {
     const app = installed.get(bundle);
     need(app?.verified && !rejected(app), 'bundle has no verified install from this lease');
@@ -185,6 +200,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
       need(typeof running === 'boolean', 'owned process state unverified before terminate-existing');
       if (running) {
         await guardApp(app); await customLaunchProof(app, cardId); await gate();
+        if (capturing) captureCheck();
         await bdc.terminate(bundle, budget(35_000));
       }
       return running;
@@ -195,17 +211,36 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
     await gate();
   }
   function saveLogs(bundle, out, seconds, text) {
+    taskOutput(root, context, out, '.log', taskDir);
     writeNew(out, text);
     return { bundle, out, source: 'BDC syslog filtered by the verified IPA executable name', seconds,
       level: 'provider-default', stdoutCaptured: false, bytes: Buffer.byteLength(text) };
   }
+  function savePartialLogs(app, out, seconds, text) {
+    text = text?.slice(0, text.lastIndexOf('\n') + 1);
+    if (!text || Buffer.byteLength(text) > 24 * 1024 * 1024) {
+      return { status: unknown, bytes: 0, reason: 'no bounded syslog records retained' };
+    }
+    try { return { ...saveLogs(app.bundle, out, seconds, text), status: 'PARTIAL' }; }
+    catch { return { status: unknown, reason: 'partial syslog could not be published' }; }
+  }
   async function collectLogs(app, out, seconds) {
     const { bundle } = app;
-    await observe(timeout => bdc.app(app, timeout));
-    need(await observe(timeout => bdc.processExists(bundle, timeout)), 'test app is not running');
-    const text = await observe(timeout => bdc.logs(app, seconds, timeout), false, seconds * 1000 + 10_000);
-    need(await observe(timeout => bdc.processExists(bundle, timeout)), 'test app stopped during logs');
-    return saveLogs(bundle, out, seconds, text);
+    let text, started = false;
+    capturing = true;
+    try {
+      await observe(timeout => bdc.app(app, timeout));
+      need(await observe(timeout => bdc.processExists(bundle, timeout)), 'test app is not running');
+      await observe(async timeout => {
+        started = true;
+        text = await bdc.logs(app, seconds, timeout, { assertRunning: captureCheck, onPartial: value => { text = value; } });
+      }, false, seconds * 1000 + 10_000);
+      need(await observe(timeout => bdc.processExists(bundle, timeout)), 'test app stopped during logs');
+      return saveLogs(bundle, out, seconds, text);
+    } catch (error) {
+      if (started) error.captureEvidence = receipt.lastLogCapture = savePartialLogs(app, out, seconds, text);
+      throw error;
+    } finally { capturing = false; }
   }
   async function withLaunchCapture(app, out, seconds, diagnostic, run) {
     if (!out) return run(() => {});
@@ -220,26 +255,39 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
       Object.assign(diagnostic, { captureFailure: code });
       return Object.assign(new DoraError(message), { code, captureTiming: { ...timing, dispatched } });
     };
-    let stream;
+    let stream, text;
+    capturing = true;
     try {
       await observe(async timeout => {
-        try { stream = bdc.startLogs(app, seconds, timeout, { assertRunning, clock: now }); }
+        try { stream = bdc.startLogs(app, seconds, timeout, { assertRunning: captureCheck, clock: now }); }
         catch { throw captureFailure(); }
         diagnostic.captureStartAt = timing.captureStartAt = await stream.ready;
         if (!timing.captureStartAt) throw captureFailure();
       }, false, seconds * 1000 + 60_000);
       const result = await run(() => {
+        captureCheck();
         if (!stream.startWindow()) throw captureFailure(timing.dispatchAt !== null);
         const field = timing.dispatchAt === null ? 'dispatchAt' : 'fallbackDispatchAt';
         diagnostic[field] = timing[field] = new Date(now()).toISOString();
       });
-      let text;
       try { text = await stream.finish(); } catch { throw captureFailure(); }
       await observe(timeout => bdc.app(app, timeout));
       need(await observe(timeout => bdc.processExists(app.bundle, timeout)), 'test app stopped during logs');
       diagnostic.capture = saveLogs(app.bundle, out, seconds, text);
       return { ...result, ...timing, capture: diagnostic.capture };
-    } finally { await stream?.close(); }
+    } catch (error) {
+      if (stream) {
+        // This is a local read of an already owned, scoped stream, not a new
+        // device command. It must work even when the lease fence is closed.
+        text ??= await stream.readPartial?.();
+        error.captureEvidence = diagnostic.capture = savePartialLogs(app, out, seconds, text);
+        error.captureTiming ??= { ...timing, dispatched: timing.dispatchAt !== null };
+      }
+      throw error;
+    } finally {
+      capturing = false;
+      await stream?.close();
+    }
   }
   const foreground = (bundle, record) => observe(timeout => bdc.foreground(bundle, timeout, record));
   const verifiedScreens = new Map();
@@ -784,10 +832,13 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning, n
 
 const reply = (socket, result) => { if (!socket.destroyed) socket.end(json(result)); };
 const failure = error => ({ status: 'FAILED', failure: safeMessage(error),
-  ...(error.captureTiming && { code: error.code, ...error.captureTiming }) });
+  ...error.captureTiming, ...(error.code && error.captureTiming && { code: error.code }),
+  ...(error.captureEvidence && { capture: error.captureEvidence }) });
 
-async function serve(io, { root, serial, context, stop, assertRunning, taskDir, readyFile, receiptFile, autoRenew, emit = () => {} }) {
-  const { actions, reserve } = leaseActions(io, { root, serial, context, stop, assertRunning, taskDir });
+async function serve(io, { root, serial, context, stop, assertRunning, taskDir, readyFile, receiptFile, checkpoint, autoRenew, emit = () => {} }) {
+  let captureClient;
+  const assertCaptureClient = () => need(!captureClient?.destroyed, 'Dora iOS capture interrupted by client disconnect');
+  const { actions, reserve } = leaseActions(io, { root, serial, context, stop, assertRunning, taskDir, assertCaptureClient });
   const session = randomUUID(), dir = socketDir(session), endpoint = path.join(dir, 's');
   fs.mkdirSync(dir, { mode: 0o700 });
   const clients = new Set();
@@ -821,6 +872,7 @@ async function serve(io, { root, serial, context, stop, assertRunning, taskDir, 
       try {
         assertRunning();
         if (action === 'release') { releaseClient = socket; finish(true); return; }
+        if (opts.out && ['launch', 'open-url', 'logs'].includes(action)) captureClient = socket;
         const result = action === 'renew' && autoRenew
           ? { deadline: new Date(await io.renew(duration(opts.minutes), autoRenew.deadline)).toISOString() }
           : await actions[action](opts);
@@ -828,9 +880,10 @@ async function serve(io, { root, serial, context, stop, assertRunning, taskDir, 
         reply(socket, { status: 'PASS', action, ...result });
       } catch (error) {
         io.receipt.failure = safeMessage(error);
-        reply(socket, { ...failure(error), action, releaseReceipt: receiptFile });
+        const partialReceipt = checkpoint(io.receipt, action);
+        reply(socket, { ...failure(error), action, releaseReceipt: receiptFile, ...(partialReceipt && { partialReceipt }) });
         finish(false);
-      } finally { busy = false; }
+      } finally { busy = false; captureClient = undefined; }
     };
     socket.on('data', receive);
   });
@@ -846,7 +899,7 @@ async function serve(io, { root, serial, context, stop, assertRunning, taskDir, 
       if (busy || stopping) return;
       try { assertRunning(); }
       catch { io.receipt.endReason = 'lease owner exited or interrupted'; finish(false); return; }
-      if (Date.now() + reserve() >= io.deadline()) {
+      if ((io.now ?? Date.now)() + reserve() >= io.deadline()) {
         io.receipt.endReason = 'automatic cleanup before expiry'; finish(true); return;
       }
       const seconds = autoRenew && doraAutoRenew(autoRenew.deadline, autoRenew.seconds, io.deadline(), reserve());
@@ -859,6 +912,7 @@ async function serve(io, { root, serial, context, stop, assertRunning, taskDir, 
       finally { busy = false; }
     }, 500);
     const clean = await done;
+    if (io.receipt.endReason || io.receipt.failure) checkpoint(io.receipt);
     return { clean, releaseClient };
   } finally {
     clearInterval(timer);
@@ -926,6 +980,11 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
   const receiptFile = opts.receipt ?? path.join(dir, `dora-ios-receipt-${randomUUID()}.json`);
   need(readyFile !== receiptFile, 'use distinct ready and release receipt paths');
   taskOutput(root, context, readyFile, '.json', dir); taskOutput(root, context, receiptFile, '.json', dir);
+  const partialFile = `${receiptFile}.partial.json`;
+  if (verb === 'dora-lease') {
+    need(readyFile !== partialFile, 'use distinct ready and partial receipt paths');
+    taskOutput(root, context, partialFile, '.json', dir);
+  }
   const seconds = verb === 'dora-cleanup' ? Math.min(1800, profile.maxLeaseSec) : duration(opts.minutes ?? '30');
   need(Number.isInteger(profile.maxLeaseSec) && seconds <= profile.maxLeaseSec, 'Dora iOS duration exceeds the profile limit');
   const totalSeconds = opts['auto-renew-max-minutes'] ? duration(opts['auto-renew-max-minutes']) : null;
@@ -962,6 +1021,15 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
       if (!recovery) requireNoIosQuarantine(root, target.serial);
       const stop = recovery ?? beginIosQuarantine(root, target, receiptFile, context);
       const assertRunning = () => { running(); stop.check(); };
+      const checkpoint = (receipt, action) => {
+        if (receipt.partialReceipt) return receipt.partialReceipt;
+        try {
+          taskOutput(root, context, partialFile, '.json', dir);
+          writeNew(partialFile, json({ ...receipt, ...context, status: 'PARTIAL', action, releaseReceipt: receiptFile }));
+          receipt.partialReceipt = partialFile;
+          return partialFile;
+        } catch { receipt.partialReceiptStatus = unknown; }
+      };
       const operate = async io => {
         if (recovery) {
           const { recover } = leaseActions(io, { root, serial: target.serial, context, stop, assertRunning });
@@ -970,10 +1038,11 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
         }
         if (oneShot) {
           const { actions } = leaseActions(io, { root, serial: target.serial, context, taskDir: dir, stop, assertRunning });
-          await oneShot((action, options) => actions[action](options), { device: 'dora-ios', ...context });
+          try { await oneShot((action, options) => actions[action](options), { device: 'dora-ios', ...context }); }
+          catch (error) { io.receipt.failure = safeMessage(error); checkpoint(io.receipt); throw error; }
           return true;
         }
-        const result = await serve(io, { root, serial: target.serial, context, stop, assertRunning, taskDir: dir, readyFile, receiptFile, autoRenew, emit });
+        const result = await serve(io, { root, serial: target.serial, context, stop, assertRunning, taskDir: dir, readyFile, receiptFile, checkpoint, autoRenew, emit });
         releaseClient = result.releaseClient;
         return result.clean;
       };
