@@ -1045,6 +1045,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       fail('PROTECTED_APP', 'iOS tap permits only a project-owned test app and runner');
     }
     const packageOperation = ['install', 'prepare-replacement'].includes(action);
+    const loanRow = replacement?.row ?? launchOnlyRow;
+    const loan = loanRow?.replacement;
+    const crossProjectTestLoan = device.ios && loan && !loan.launchOnly && !protectedApp
+      && !protectedIdentity(bundle, loanRow.name, loanRow.project)
+      && (loan.phase === 'pending' ? loanRow.project !== loan.project
+        : loan.phase === 'active' && loan.owner !== loanRow.project && !protectedIdentity(bundle, loan.name, loan.owner));
+    const cardLoanInstall = crossProjectTestLoan && action === 'install' && opts['approved-card']
+      && !opts['fresh-container'] && replacement && !replacement.reclaimFor && !replacement.swap && !loan.swapShas;
+    const cardLoanAction = crossProjectTestLoan && loan.phase === 'active' && loan.approvedCard
+      && ['launch', 'open-url', 'terminate'].includes(action);
     const inPlace = (packageOperation || action === 'preflight') && profile.inPlaceOnlyApps?.includes(bundle);
     const androidAccountAction = !device.ios && androidCardActions.has(action);
     let approval;
@@ -1080,6 +1090,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       approval = await accountApproval(opts, action, false);
     } else if (!ownUi && !device.ios && (androidScopedActions.has(action) || androidAccountAction && opts['approved-card'])) {
       fail('PROTECTED_APP', 'requires a supported Android account app');
+    } else if (cardLoanAction) {
+      if (opts['approved-card'] !== loan.approvedCard || opts['unattended-proof'] || opts['payload-url']) {
+        fail('PROTECTED_APP', 'use the recorded loan card and open-url for card-listed navigation');
+      }
+      approval = await accountApproval(opts, action, false);
+    } else if (cardLoanInstall) {
+      // Approval belongs to this prepared loan, not to the ordinary test slot.
+      approval = await accountApproval(opts, action, true, replacement);
     } else if (action === 'install' && device.ios && opts['fresh-container'] && opts['approved-card']
       && profile.freshContainerCardApps?.includes(bundle)) {
       // This slot supports card-backed fresh installs without changing its ordinary Lynx test-build policy.
@@ -1211,6 +1229,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('IDENTITY_UNVERIFIED', 'installed app no longer matches the launch-only loan');
       }
       await approval.check({ installedSha256: proof.sha256, installedAppSha256: proof.appSha256, requireTestPin: true });
+    } else if (cardLoanAction || cardLoanInstall && replacement.restoreFor) {
+      const proof = await persistedIOSProof(opts, app, loanRow);
+      if (!proof || proof.sha256 !== loan.sha256) {
+        fail('IDENTITY_UNVERIFIED', 'installed test build no longer matches the card-pinned loan');
+      }
+      approval.decision = await approval.check({ installedSha256: proof.sha256, installedAppSha256: proof.appSha256, requireTestPin: true });
     } else if (approval?.requiresInstalledSha && !packageOperation && !borrowedAlert) {
       const identity = device.ios && iosInstallIdentity(app);
       const installed = ownLaunchProof ?? (identity && (cache.get(bundle, identity)

@@ -249,6 +249,12 @@ res device terminate ID --by BORROWER_HOLDER --project BORROWER --task BORROWER_
 
 The kit checks the prepared transfer, recorded approver, installed name/version and unchanged registry before dispatch. It logs owner, borrower and approver, reads back that the app stopped, and retains original ownership. On CoreDevice, terminate and install use the same process scope: exact PIDs inside the installed app path, including nested extensions. Foreground checks still use the main app only. This grants no other operation on the owner's app.
 
+### Card-pinned in-place loans of iOS test builds
+
+A non-account iOS test slot such as Lynx’s `com.zhiliaoapp.musically.ep` can use a card-pinned in-place loan without changing its ordinary owner policy. First record the owner’s consent with the cross-project `device-app claim` above (no card on that claim and no swap pins). Then use the same borrower lease and `--approved-card CARD` to stop the original with `--replace-approved-by OWNER`, install with `--replace-approved-by OWNER`, launch or open the card-listed URL, stop the test build without an owner flag, and install the original with `--restore-for OWNER`.
+
+Have both pinned artifacts before starting a loan that must be restored. The card must pin the candidate in `testArtifactSha256` and the exact original in `restoreArtifactSha256` for that device. The kit checks the test build’s installed proof before launch, URL navigation, stop or restore. iPhone 8 still cannot deliver an iOS system URL through classic DVT; use iPhone 11 when the test requires that operation. Do not use `--fresh-container` for this in-place flow.
+
 ### Original owner reclaim with a newer build
 
 Run `res device reclaim-run ID --bundle B --artifact /absolute/Owner.app [--terminate]` as the original owner for an active loan. It takes its own lease, checks the recorded loan, prepares reclaim, terminates the borrower, installs and verifies the owner build, performs a launch check, and returns the lease. Use `--owner-attests-release BORROWER` when the borrower released the slot. An expired loan returns registry ownership on the next read, so it no longer needs this loan reclaim workflow. Use `loan-settle` when only registry ownership should change. Do not start an automatic waiter. Use `--fresh-container` only if both builds are identified non-account tests and the device is not S21.
