@@ -232,7 +232,7 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
       { detached: true, stdio: [onInput ? 'pipe' : 'ignore', 'pipe', 'pipe', ...transportFds], env: env && { ...process.env, ...env } });
     if (onInput) { child.stdin.on('error', () => {}); onInput(child.stdin); }
     const stdout = [], stderr = [];
-    let size = 0, timeoutReason, idleTimer, error, truncated = false;
+    let size = 0, timeoutReason, idleTimer, error, truncated = false, lastWatchdogThermal;
     const cut = new Set();
     const kill = () => {
       if (!child.pid || child.exitCode !== null || child.signalCode) return;
@@ -274,8 +274,11 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
       }
       else { error ??= new DeviceError('OUTPUT_LIMIT', 'native output exceeded limit'); kill(); }
     };
-    const filtered = systemLog ? iosSystemLogFilter(systemLog.processes, systemLog.bundle, logGrep, maskLifecycleLog, finish(stdout),
-      () => { truncated = true; }) : logGrep && logLineFilter(logGrep, logFormat, finish(stdout), () => {
+    const retainStdout = finish(stdout);
+    const filtered = systemLog ? iosSystemLogFilter(systemLog.processes, systemLog.bundle, logGrep, maskLifecycleLog, (chunk, thermal) => {
+      if (thermal && chunk.length <= outputLimit - size) lastWatchdogThermal = thermal;
+      retainStdout(chunk);
+    }, () => { truncated = true; }) : logGrep && logLineFilter(logGrep, logFormat, retainStdout, () => {
       if (truncateLogs) { truncated = true; return; }
       error ??= new DeviceError('OUTPUT_LIMIT', 'matching log line exceeded limit'); kill();
     });
@@ -309,7 +312,7 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
           return cut.has(channel) ? bytes.subarray(0, bytes.lastIndexOf(10) + 1) : bytes;
         };
         resolve({ code, timedOut: !!timeoutReason, timeoutReason, executedAt, stdout: retain(stdout), stderr: retain(stderr),
-          ...(truncated && { truncated, outputLimitBytes: outputLimit }) });
+          ...(lastWatchdogThermal && { lastWatchdogThermal }), ...(truncated && { truncated, outputLimitBytes: outputLimit }) });
       }
     });
   });
@@ -4315,6 +4318,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         checkLifecycleClaim(app);
         writeNew(out, result.stdout.toString() + (result.truncated ? '[TRUNCATED: iOS syslog output omitted by retention limits]\n' : ''));
         return { source: 'bundle-filtered iOS system syslog (live)', bundle: opts.bundle, processes: opts.process, out,
+          ...(result.lastWatchdogThermal && { lastWatchdogThermal: result.lastWatchdogThermal }),
           ...(result.truncated && { truncated: true, outputLimitBytes: result.outputLimitBytes }) };
       }
       if (opts['task-dir']) fail('USAGE', '--task-dir on logs requires --process');

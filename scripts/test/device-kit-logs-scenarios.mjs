@@ -141,8 +141,11 @@ withDeviceFixture(({ dir, env, bundle, label, app, update, calls, pass, blocked,
   update({ iosPID: 0, logStderr: 'unrelated raw relay diagnostic' });
   const record = (process, message) => JSON.stringify({ filename: `/usr/libexec/${process}`, pid: 19,
     timestamp: '2026-12-12T06:16:00-08:00', message, image_name: 'unrelated private metadata' }) + '\n';
+  const watchdogMessage = `Terminating with context: <RBSTerminateContext| domain:10 code:0x8BADF00D explanation:scene-update watchdog transgression: app<${bundle}>:3811 exhausted real (wall clock) time allowance of 10.00 seconds\n\nProcessVisibility: Background\nWatchdogEvent: scene-update\nThermalInfo: (\n    "Thermal Level:   4",\n    "Thermal State:   serious"\n) reportType:CrashLog>`;
   fs.writeFileSync(input, record('runningboardd', `launching application<${bundle}>`)
-    + record('SpringBoard', `backgrounded ${bundle}`) + record('FrontBoard', `stopped ${bundle}`)
+    + record('SpringBoard', `backgrounded ${bundle}`) + record('runningboardd', watchdogMessage)
+    + record('runningboardd', watchdogMessage.replace(`app<${bundle}>`, `app<${bundle}.other>`).replace('serious', 'critical') + ` while managing ${bundle}`)
+    + record('FrontBoard', `stopped ${bundle}`)
     + record('ReportCrash', `unselected daemon ${bundle}`) + record('Fixture', `forged sender runningboardd[19]: ${bundle}`)
     + record('runningboardd', `wrong bundle ${bundle}.other`) + record('SpringBoard', 'unrelated app')
     + record('FrontBoard', `account private-fixture@example.invalid ${bundle}`)
@@ -155,7 +158,11 @@ withDeviceFixture(({ dir, env, bundle, label, app, update, calls, pass, blocked,
   const systemLog = fs.readFileSync(systemOut, 'utf8');
   const rows = systemLog.trimEnd().split('\n');
   assert.match(rows.pop(), /^\[TRUNCATED:/);
-  assert.deepEqual(rows.map(line => JSON.parse(line).process), ['runningboardd', 'SpringBoard', 'FrontBoard', 'FrontBoard', 'SpringBoard']);
+  const records = rows.map(line => JSON.parse(line));
+  assert.deepEqual(records.map(row => row.process), ['runningboardd', 'SpringBoard', 'runningboardd', 'runningboardd', 'FrontBoard', 'FrontBoard', 'SpringBoard']);
+  assert.deepEqual(records[2].watchdog, { code: 0x8badf00d, pid: 3811, event: 'scene-update', thermal: { state: 'serious', level: 4 } });
+  assert.equal(records[3].watchdog, undefined);
+  assert.deepEqual(lifecycle.lastWatchdogThermal, { at: records[2].at, pid: 3811, state: 'serious', level: 4 });
   assert.match(systemLog, /late record/);
   assert.match(systemLog, /MASKED LINE: account data/);
   assert.doesNotMatch(systemLog, /private-fixture|unrelated|forged sender|unselected daemon|wrong bundle/);

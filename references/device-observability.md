@@ -39,7 +39,9 @@ res device crashes iphone11 --by "$H" --project "$P" --task "$T" \
   --task-dir "$D" --out "$D/ios-lifecycle-crashes.json"
 ```
 
-The opt-in mode reads named crash reports without deleting them. It looks for app, JetsamEvent, resource, and system termination reports, retains only matching structured app fields, and never publishes a raw system process table. Missing bundle IDs can be correlated by the installed executable name (and by PID when supplied); executable-only matches are labeled, not proof that the app was the process killed. `coverage: PARTIAL` means the scan hit a time/report limit or could not read a candidate. Even `AVAILABLE_REPORTS_ONLY` cannot prove that no termination occurred.
+The opt-in mode reads named crash reports without deleting them. It considers installed app name variants and system categories such as JetsamEvent, ExcResource, ExcUserFault, and FrontBoard/watchdog (including `.ips.synced` files). It labels scoped `0x8BADF00D` and other identified watchdog reports `watchdog` and retains their named event and thermal fields when present. It never publishes a raw system process table. Correlation uses the report's exact bundle, an unambiguous watchdog victim in the termination reason, or the installed executable name (and PID when supplied); executable-only matches are labeled, not proof that the app was killed.
+
+For windows ending in the last two minutes or later, the query can re-list twice (after three and then five seconds) to pick up late or incomplete reports within the same lease and scan limits. It does not force the device to move or flush its reports. `scan.listings` records the number of attempts; `coverage: PARTIAL` means the scan hit a limit or could not read a listing or candidate. A live `reportType:CrashLog` request is not evidence that an `.ips` was saved or exposed to the crash-copy service. Use the live log if no matching file is visible; even `AVAILABLE_REPORTS_ONLY` cannot rule out a termination.
 
 ## iOS lifecycle syslog
 
@@ -50,7 +52,7 @@ res device logs iphone11 --by "$H" --project "$P" --task "$T" \
   --seconds 660 --out "$D/ios-lifecycle.log"
 ```
 
-Start the stream before the test block. It does not require a live app PID and can overlap same-lease app lifecycle actions. One iOS syslog relay per device is allowed. The repeatable `--process` selector accepts only allowlisted lifecycle daemons, and a row is retained only when its message names the exact guarded bundle. `--grep` optionally narrows messages further. Retained JSON lines contain only the time, daemon, sender PID and masked message; a truncation marker means some rows were omitted. There is no historical iOS syslog API in `res device`: the native archive collector has no bundle/process filter and would copy unrelated logs before local filtering. `--since-receipt` stays on the approved Android path.
+Start the stream before the test block. It does not require a live app PID and can overlap same-lease app lifecycle actions. One iOS syslog relay per device is allowed. The repeatable `--process` selector accepts only allowlisted lifecycle daemons, and a row is retained only when its message names the exact guarded bundle. `--grep` optionally narrows messages further. Retained JSON lines contain the time, daemon, sender PID, and masked message. When a watchdog line identifies the guarded victim, the row can also include its watchdog code, victim PID, event, and thermal state/level. The command receipt includes `lastWatchdogThermal` when observed in a retained row; this is the event's thermal reading, not the current device state. A truncation marker means some rows were omitted. There is no historical iOS syslog API in `res device`: the native archive collector has no bundle/process filter and would copy unrelated logs before local filtering. `--since-receipt` stays on the approved Android path.
 
 ## `perf`
 

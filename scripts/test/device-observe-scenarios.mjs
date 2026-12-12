@@ -131,6 +131,30 @@ await withDeviceFixture(async ({ dir, bin, env, bundle, by, project, task, conte
   const historicalPid = pass('crashes', 'iphone11', ...crashWindow, '--pid', '88', '--out', path.join(root, 'pid.json'));
   assert.deepEqual(historicalPid.files.map(file => file.type), ['jetsam', 'system-termination']);
   assert.equal(read(historicalPid.files[0].path).processes[0].match, 'executable+pid');
+  assert.equal(historicalPid.scan.listings, 1, 'historical windows must not wait for a flush');
+
+  const watchdogWindow = time => ['--bundle', bundle, '--include-system', '--task-dir', root,
+    '--since', new Date(time - 1000).toISOString(), '--until', new Date(time + 1000).toISOString()];
+  const watchdogTime = Date.now();
+  fs.writeFileSync(where('watchdog-time'), new Date(watchdogTime).toISOString());
+  const beforeWatchdog = calls().length;
+  const watchdog = pass('crashes', 'iphone11', ...watchdogWindow(watchdogTime), '--pid', '3811', '--out', path.join(root, 'watchdog.json'));
+  assert.deepEqual(watchdog.scan, { candidates: 4, examined: 5, unreadable: 0, limited: false, listings: 2 });
+  assert.deepEqual(watchdog.files.map(file => file.type), ['watchdog', 'watchdog', 'watchdog']);
+  for (const file of watchdog.files) {
+    checkArtifact(file);
+    assert.deepEqual(read(file.path).processes, [{ match: 'bundle', pid: 3811, reason: 'watchdog', termination: {
+      namespace: 'FRONTBOARD', code: 0x8badf00d, event: 'scene-update', thermal: { state: 'serious', level: 4 },
+    } }]);
+    assert.doesNotMatch(fs.readFileSync(file.path, 'utf8'), /fixture-container|PreviousName|ReportCrash|wall clock/);
+  }
+  assert.equal(calls().slice(beforeWatchdog).filter(({ args }) => args[0] === 'crash' && args[1] === 'pull' && args[3].includes('ExcUserFault')).length, 2);
+  const rehearsalTime = watchdogTime - 10 * 60_000;
+  fs.writeFileSync(where('watchdog-time'), new Date(rehearsalTime).toISOString());
+  const wrongPid = pass('crashes', 'iphone11', ...watchdogWindow(rehearsalTime), '--pid', '19', '--out', path.join(root, 'watchdog-wrong-pid.json'));
+  assert.equal(wrongPid.count, 0, 'the crash reporter PID is not the watchdog victim');
+  assert.equal(wrongPid.coverage, 'AVAILABLE_REPORTS_ONLY');
+  fs.unlinkSync(where('watchdog-time'));
 
   const androidPerf = pass('perf', 's21', '--bundle', bundle, '--seconds', '2', '--perfetto', '--out', where('android-perf.json'));
   checkArtifact(androidPerf);

@@ -72,10 +72,38 @@ async function run() {
     assert.ok(['FAKEIOS8', 'FAKEIOS11'].includes(selector));
     if (args[0] === 'apps') {
       assert.deepEqual(args.slice(0, 3), ['apps', 'query', bundle]);
-      return json({ [bundle]: { CFBundleIdentifier: bundle, CFBundleExecutable: 'Fixture', CFBundleDisplayName: process.env.FIXTURE_NAME,
+      return json({ [bundle]: { CFBundleIdentifier: bundle, CFBundleExecutable: 'Fixture', CFBundleName: 'PreviousName', CFBundleDisplayName: process.env.FIXTURE_NAME,
         CFBundleShortVersionString: '1.0', CFBundleVersion: '1', Path: '/Applications/Fixture.app' } });
     }
     if (args[0] === 'crash') {
+      if (fs.existsSync(state('watchdog-time'))) {
+        const at = fs.readFileSync(state('watchdog-time'), 'utf8');
+        const stamp = at.slice(0, 10) + '-' + at.slice(11, 19).replaceAll(':', '');
+        const staged = `/Retired/Watchdog/ExcUserFault-${stamp}.ips.synced`;
+        const renamed = `/PreviousName-${stamp}.ips.synced`;
+        const legacy = `/FrontBoard-${stamp}.crash`;
+        const foreign = `/Watchdog-${stamp}.ips`;
+        const ticks = state('watchdog-listings');
+        const listed = Number(fs.existsSync(ticks) ? fs.readFileSync(ticks, 'utf8') : 0);
+        if (args[1] === 'ls') {
+          assert.deepEqual(args.slice(2, 5), ['/', '--depth', '3']);
+          fs.writeFileSync(ticks, String(listed + 1));
+          return console.log((listed ? [staged, renamed, legacy, foreign, `/Other-${stamp}.ips`] : [staged]).join('\n'));
+        }
+        assert.equal(args[1], 'pull');
+        assert.ok(!args.includes('--erase'));
+        const remote = args[3];
+        const cause = `<RBSTerminateContext| domain:10 code:0x8BADF00D explanation:scene-update watchdog transgression: app<${bundle}(fixture-container)>:3811 exhausted real (wall clock) time allowance of 10.00 seconds\n\nProcessVisibility: Background\nWatchdogEvent: scene-update\nThermalInfo: (\n    "Thermal Level:   4",\n    "Thermal State:   serious"\n) reportType:CrashLog>`;
+        let text;
+        if (remote === staged) text = listed === 1 ? '{' : JSON.stringify({ timestamp: at, bug_type: '309' }) + '\n'
+          + JSON.stringify({ bundleID: 'com.apple.ReportCrash', procName: 'ReportCrash', pid: 19, termination: { namespace: 'FRONTBOARD', reasons: [cause] } });
+        if (remote === renamed) text = JSON.stringify({ captureTime: at, procName: 'PreviousName', bundleInfo: { CFBundleIdentifier: bundle },
+          pid: 3811, termination: { namespace: 'FRONTBOARD', code: 2343432205, explanation: cause } });
+        if (remote === legacy) text = `Process: PreviousName [3811]\nIdentifier: ${bundle}\nDate/Time: ${at}\nTermination Reason: Namespace FRONTBOARD, Code 0x8badf00d\nTermination Description: ${cause}\n\nThread 0 Crashed:\n`;
+        if (remote === foreign) text = JSON.stringify({ captureTime: at, pid: 3811, bundleID: bundle + '.other', termination: { namespace: 'FRONTBOARD', code: '0x8BADF00D', explanation: cause } });
+        assert.ok(text, 'only named scoped aliases and lifecycle reports may be pulled');
+        return fs.writeFileSync(path.join(args[2], path.basename(remote)), text);
+      }
       if (args[1] === 'ls') return console.log([crash, otherCrash, '/Other-2026-12-08-011000.ips', '/Fixture-2026-11-08-011000.ips',
         jetsam, unrelatedJetsam, resource, boundary, termination].join('\n'));
       assert.equal(args[1], 'pull');

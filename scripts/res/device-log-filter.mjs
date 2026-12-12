@@ -1,4 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
+import { watchdogCode, watchdogDetails, watchdogSignature, watchdogTargetPid } from '../lib/ios-watchdog.mjs';
 
 export const nativeOutputLimit = 24 * 1024 * 1024;
 export const maxLogGreps = 16;
@@ -103,7 +104,10 @@ export function iosSystemLogFilter(processes, bundle, needles, mask, append, ove
       if (selected.has(process) && typeof row.message === 'string' && scoped.test(row.message)
         && (!needles || needles.some(text => row.message.includes(text)))) {
         const at = typeof row.timestamp === 'string' && /^\d{4}-\d\d-\d\dT[\d:.+-]+Z?$/.test(row.timestamp) ? row.timestamp : null;
-        append(Buffer.from(JSON.stringify({ at, process, pid: Number.isSafeInteger(row.pid) ? row.pid : null, message: mask(row.message) }) + '\n'));
+        const targetPid = watchdogSignature.test(row.message) && watchdogTargetPid(row.message, bundle);
+        const watchdog = targetPid ? { code: watchdogCode, pid: targetPid, ...watchdogDetails(row.message) } : undefined;
+        append(Buffer.from(JSON.stringify({ at, process, pid: Number.isSafeInteger(row.pid) ? row.pid : null,
+          message: mask(row.message), watchdog }) + '\n'), watchdog?.thermal && { at, pid: targetPid, ...watchdog.thermal });
       }
     }
     bytes = 0; pieces = [];
