@@ -186,6 +186,24 @@ each heavy/light gate. The existing journal and audit denial counters use
 `io-pressure`, and queued waiters retry through the normal dynamic gate poll
 path. The FIFO load override cannot override I/O pressure.
 
+### Measured devbox host rows
+
+An owner-approved `devbox-host-*` row automatically uses weighted admission;
+`DEVBOX_DYNAMIC_HOSTS` applies only to the numbered-row compatibility rollout.
+`devbox-hosts.json` is an observed facts cache, not permission to admit a host.
+`devbox-run` uses the p75 of the last 21 successful observations within 14 days
+for repeat single-lane commands (same project, command and budget class), capped
+by any lower explicit request. Cold classes retain the requested or pool default
+budget. Kit fixture batches use their per-suite p75 observations and planned
+concurrent width; explicit unit-worker batches retain their per-worker contract.
+
+On a dynamic host row, the CPU and memory estimate covers transfer and startup.
+While exact-owner workload observations are fresh and a fresh host sample covers
+execution, measured pressure takes over: live CPU provides a floor on host load
+rather than adding a second charge. Missing or stale evidence restores the
+estimate. Disk and remote cleanup ownership remain held until confirmed return.
+Mini2 facts appear in Mini2 status and audit, not the Linux devbox probe summary.
+
 ## Changes in v1.9
 
 - Enrolled CN hosts gate new numbered heavy and light slot claims using Linux's **5-minute load average** and `MemAvailable`. Admit if `load5 + reserved cores + task cores <= cores × load-per-core` and `MemAvailable - reserved GiB - task GiB >= memory floor`. A per-host guard shares the reservation budget between both pools and direct takes. Each admitted start reserves its estimated cost for five minutes, including starts that used static fallback and runs that have already returned. The registered open rows remain the hard cap.
