@@ -380,9 +380,9 @@ with patch.object(pathlib.Path,'resolve',resolve):
   assert.equal(hash(remoteScripts.inspect), '171a3a72fd8f2620d6b00450cac2ddbbd1e871d1569126531401273c7a08d937', 'inspect wire snapshot includes workspace ownership and recursive slot hygiene');
   assert.equal(hash(remoteScripts.checkout), '72fb5ec6fc93aa6fa5461d443b771b27638aa1ff0d2ce06f50ae39fe143babd3', 'checkout wire snapshot includes workspace ownership and recursive slot hygiene');
   assert.equal(hash(remoteScripts.submodule), '6e429f7f9f3ccd75488950fdce9e0db7c58da2905f50695a284d49ae80742f8a', 'submodule wire snapshot includes workspace ownership and recursive slot hygiene');
-  assert.equal(hash(remoteScripts.run), '5fd73972129782ff864b381bfe54803a0203d909f410388c3b63ce7c32496887', 'run wire snapshot includes fractional scope weight and resource readback');
-  assert.equal(hash(remoteScripts.cleanup), '8ed4801237e3b7ac66149ced5fc2164c3a6ce5586a82877daec2b97f90e98b55', 'cleanup emits optional resource readback on stderr after guarded TMPDIR removal');
-  assert.equal(hash(remoteScripts.reconnect), '2e6ca4dd47e3526482bdfabbab1c612b726fa9998e3df0d0abc28c210c92dd1a', 'reconnect emits optional resource readback on stderr after guarded TMPDIR recovery');
+  assert.equal(hash(remoteScripts.run), 'e4615bf423c54eb58a38213ca35a0083a7f9519ba1288b47a9aee251d16731d1', 'run wire snapshot includes fractional scope weight and resource readback');
+  assert.equal(hash(remoteScripts.cleanup), '52933407d57faa207cc64f22179e0e58b456a0a87597bf074d17aff6426d5356', 'cleanup emits optional resource readback on stderr after guarded TMPDIR removal');
+  assert.equal(hash(remoteScripts.reconnect), '72eb12be90ff39366d36aefaf89c1a1c2ba7452bac7811e83517fd7f4d1efd34', 'reconnect emits optional resource readback on stderr after guarded TMPDIR recovery');
   for (const [operation, source] of Object.entries(remoteScripts)) assert.equal(treeScript(operation, source, '', {}), source, 'legacy script unchanged: ' + operation);
   const scripts = fileURLToPath(new URL('../', import.meta.url));
   for (const operation of ['inspect', 'checkout', 'run', 'input-map', 'inputs-ready', 'dead-slot']) {

@@ -324,6 +324,7 @@ if(op==='cleanup'){
   const tmpCleanup=cp.spawnSync('python3',['-c',c.tmpdirPython,'cleanup',d.control],{encoding:'utf8'});
   if(tmpCleanup.status)throw Error(tmpCleanup.stderr);
  if(c.runtimeResources)console.error('DEVBOX_RUNTIME_RESOURCES='+JSON.stringify(c.runtimeResources));
+ if(c.observedUsage)console.error('DEVBOX_OBSERVED_USAGE='+JSON.stringify(c.observedUsage));
  console.error('DEVBOX_CLEANUP='+JSON.stringify({run:path.basename(d.control),pgid:12345,count:0,ownerAlive:false}));
  event('group-gone',{host});console.log('group-gone');return;
 }
@@ -1221,7 +1222,7 @@ async function sshDropScenarios() {
   assert.deepEqual(finished.summary.shards[0].attempts[0].runtimeResources, runtimeResources);
   returned(normal);
 
-  const measured = fixture({ runtimeResources: { observedCores: 2.5, observedRssBytes: 2**29 } });
+  const measured = fixture({ observedUsage: { cores: 2.5, rssBytes: 2**29 } });
   const large = ['--cores', '50.75', '--mem-gib', '8'];
   for (const expected of [['50.75', '8'], ['2.500000', '0.500000']]) {
     const result = await run(measured, large, 'true');

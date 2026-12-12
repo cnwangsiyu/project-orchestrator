@@ -1397,8 +1397,8 @@ finally:
     try:
         if scoped and scope_receipt.exists(): runtime_resources=json.loads(scope_receipt.read_text())
     except (OSError, ValueError): pass
-    runtime_resources.update(observedCores=peak_cpu,observedRssBytes=peak_rss)
-    save('done.json',{'gone':gone,'exit':result if gone else 70,'peakRssBytes':peak_rss,'commandDurationSec':time.monotonic()-command_start if command_start is not None else 0,'runtimeResources':runtime_resources})
+    observed_usage={'cores':peak_cpu,'rssBytes':peak_rss} if command_start is not None else None
+    save('done.json',{'gone':gone,'exit':result if gone else 70,'peakRssBytes':peak_rss,'commandDurationSec':time.monotonic()-command_start if command_start is not None else 0,'runtimeResources':runtime_resources,'observedUsage':observed_usage})
 sys.exit(result if gone else 70)
 `,
   'dead-slot': pythonHeader + `import re, subprocess
@@ -1434,8 +1434,10 @@ print(json.dumps({'clean':count==0,'count':count,'worktrees':len(paths)}))
   reconnect: pythonHeader + remoteRunIdentity + runTmpdirPython + `done=ctl/'done.json'; owner=ctl/'owner.json'; group=ctl/'group.json'
 if done.exists() and read_own(done)['gone'] and group_gone():
     cleanup_run_tmpdir(ctl)
-    resources=read_own(done).get('runtimeResources')
+    receipt=read_own(done)
+    resources=receipt.get('runtimeResources'); usage=receipt.get('observedUsage')
     if resources: print('DEVBOX_RUNTIME_RESOURCES='+json.dumps(resources), file=sys.stderr)
+    if usage: print('DEVBOX_OBSERVED_USAGE='+json.dumps(usage), file=sys.stderr)
     print('group-gone')
 elif owner.exists() and alive(read_own(owner)) or group.exists() and not group_gone():
     print('group-running')
@@ -1505,8 +1507,10 @@ while time.monotonic()<limit:
     if not value['count'] and not value['ownerAlive']:
         cleanup_run_tmpdir(ctl)
         done=ctl/'done.json'
-        resources=read_own(done).get('runtimeResources') if done.exists() else None
+        receipt=read_own(done) if done.exists() else {}
+        resources=receipt.get('runtimeResources'); usage=receipt.get('observedUsage')
         if resources: print('DEVBOX_RUNTIME_RESOURCES='+json.dumps(resources), file=sys.stderr)
+        if usage: print('DEVBOX_OBSERVED_USAGE='+json.dumps(usage), file=sys.stderr)
         report(value); print('group-gone'); sys.exit(0)
     if time.monotonic()>limit-18: signal_group(signal.SIGKILL)
     time.sleep(.1)
@@ -1673,6 +1677,8 @@ async function sshCall(row, operation, data, opts = {}) {
 function recordRuntimeResources(attempt, stderr) {
   const value = /^DEVBOX_RUNTIME_RESOURCES=(.+)$/m.exec(stderr)?.[1];
   try { if (value) attempt.runtimeResources = JSON.parse(value); } catch { /* Optional readback was incomplete. */ }
+  const usage = /^DEVBOX_OBSERVED_USAGE=(.+)$/m.exec(stderr)?.[1];
+  try { if (usage) attempt.observedUsage = JSON.parse(usage); } catch { /* Optional readback was incomplete. */ }
 }
 
 async function reconnectRun(row, data, state, attempt, requireAccess = false) {
@@ -2899,7 +2905,7 @@ async function recordTimings(repoId, commandKey, shards, costClass) {
       }
       if (attempt.exit || !attempt.returned || !attempt.commandDurationSec) continue;
       if (costClass && attempt.commandStarted && !attempt.retainedRun) {
-        const { observedCores: cores, observedRssBytes: rss } = attempt.runtimeResources || {};
+        const { cores, rssBytes: rss } = attempt.observedUsage || {};
         const costs = command.costs ||= {};
         costs[costClass] = recentUsage([...(costs[costClass] ?? []), { at: Date.now(), cores, memory: rss / GiB }]);
       }
