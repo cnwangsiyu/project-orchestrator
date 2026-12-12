@@ -293,7 +293,12 @@ withDeviceFixture(({ res, dir, env, context, project, task, lease, register, upd
   blocked('CAPTURE_BLACK', 'screenshot', device, ...slot, ...approval(goodCard), '--out', sample);
   assert.equal(fs.existsSync(sample), false, 'black PNG must not be published');
   update({ dvtBlack: false });
-  assert.equal(pass('screenshot', device, ...slot, ...approval(goodCard), '--out', sample).image, 'visible');
+  update({ coreAppsError: true });
+  const observed = pass('screenshot', device, ...slot, ...approval(goodCard), '--dvt', '--out', sample);
+  assert.equal(observed.image, 'visible');
+  assert.equal(observed.source, 'dvt');
+  assert.deepEqual(observed.pids, [200]);
+  update({ coreAppsError: false });
   const beforeStop = calls().length;
   assert.equal(pass('terminate', device, ...slot, ...approval(goodCard)).stopped, true);
   const kills = calls().slice(beforeStop).filter(call => call.args[3] === 'terminate');

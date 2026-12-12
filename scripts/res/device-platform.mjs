@@ -1,6 +1,7 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { androidRecordingScript } from './device-screenrecord.mjs';
 import { recordingDevicePath } from './device-recording-recovery.mjs';
 import { createHash } from 'node:crypto';
@@ -677,7 +678,9 @@ const screenshotDvt = `
 set -eu
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
-"$device_tool" developer dvt screenshot --udid "$1" "$d/screen.png" >&2
+target=$1
+shift
+"$device_tool" developer dvt screenshot --udid "$target" "$@" "$d/screen.png" >&2
 cat "$d/screen.png"
 `;
 const thermalTrace = `
@@ -946,7 +949,7 @@ export function platform(profile, target, invoke, cache) {
   }
 
   async function installed(bundle, { fresh = false, allowMissingVersion = false, reconcile = false, includeSystemApp = false,
-    knownApks = [], requireSigners = true, includeInspection = false } = {}) {
+    knownApks = [], requireSigners = true, includeInspection = false, targetedIOS = false } = {}) {
     if (fresh && ios) cache?.drop(bundle);
     if (!ios) {
       const observed = await androidProbe(bundle);
@@ -986,6 +989,20 @@ export function platform(profile, target, invoke, cache) {
         else cache?.remember(app);
       }
       return includeInspection ? { ...app, inspection } : app;
+    }
+    if (targetedIOS) {
+      // InstallationProxy Lookup only requests this bundle, not the app inventory.
+      const output = await pmd(['apps', 'query', bundle], { timeout: 8000 });
+      const records = JSON.parse(requireResult(output, 'iOS app lookup'));
+      if (!records || typeof records !== 'object' || Array.isArray(records)) throw Error('invalid iOS app lookup');
+      const item = records[bundle];
+      if (!item) return null;
+      if (item.CFBundleIdentifier !== bundle || typeof item.Path !== 'string' || !/^\/[^\0\r\n]+\.app\/?$/.test(item.Path)) {
+        throw Error('installed iOS app lookup identity or path unverified');
+      }
+      const dir = item.Path.replace(/\/$/, '');
+      const url = legacy ? dir : pathToFileURL(dir.replace(/^\/var\//, '/private/var/') + '/').href;
+      return appMetadata(bundle, item.CFBundleDisplayName || item.CFBundleName, item.CFBundleShortVersionString, item.CFBundleVersion, url);
     }
     // The iOS inventory already contains the full identity; always read it live.
     if (legacy) {
@@ -1366,7 +1383,9 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5" "$6"
       ? JSON.parse(await execute('python3', ['-B', '-c', plistInfo, file, ...(identity ? ['identity'] : [])], 'iOS package metadata'))
       : apkMetadata(await execute('sh', ['-c', inspectApk, 'inspect-apk', file], 'APK metadata', { timeout: apkInspectionMs(fs.statSync(file).size) })),
     hash: file => artifactDigest(file, invoke, ios ? undefined : apkInspectionMs(fs.statSync(file).size)),
-    screenshot: (operation = true, options) => ios ? invoke('sh', ['-c', screenshotDvt, 'screenshot', target], { retry: true, operation, deviceTool: 'pymobiledevice3' })
+    screenshot: (operation = true, options) => ios ? invoke('sh', ['-c', screenshotDvt, 'screenshot', target,
+      ...(!legacy && options?.directDvt ? ['--no-mobdev2', '--userspace'] : [])],
+    { retry: true, operation, deviceTool: 'pymobiledevice3', ...options })
       : adb(['exec-out', 'screencap', '-p'], { retry: true, operation, ...options }),
     screenrecord: (file, seconds, lifetime, options) => {
       if (ios || !recordingDevicePath.test(file)) throw Error('invalid recording path or platform');

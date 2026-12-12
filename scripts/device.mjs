@@ -73,7 +73,7 @@ const options = {
   text: ['bundle', 'name', 'approved-card', 'selector', 'value', 'submit', 'task-dir', 'out', ...wdaOptions],
   terminate: ['bundle', 'name', 'approved-card', 'unattended-proof', 'replace-approved-by', 'reclaim-for'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep'],
-  screenshot: ['bundle', 'name', 'out', 'approved-card', 'no-input', 'wda', ...wdaOptions],
+  screenshot: ['bundle', 'name', 'out', 'approved-card', 'no-input', 'dvt', 'wda', ...wdaOptions],
   screenrecord: ['bundle', 'name', 'out', 'approved-card', 'seconds'],
   ...observabilityOptions,
   'safe-state': ['snapshot', 'restore', 'preset', 'observe', 'receipt', 'wda-session', 'wda-bundle', 'wda-name', 'manual-readback', 'reason'],
@@ -113,7 +113,7 @@ function parse(verb, args, global = false, warn = console.error) {
       const flag = /^--[a-z][a-z0-9-]*$/.test(args[i]) ? ' ' + args[i] : '';
       fail('USAGE', `unknown option${flag} for ${verb}`);
     }
-    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'terminate-existing', 'audio', 'perfetto', 'clear', 'reuse-only', 'dvt-url-argument', 'no-input', 'wda'].includes(name)) {
+    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'terminate-existing', 'audio', 'perfetto', 'clear', 'reuse-only', 'dvt-url-argument', 'no-input', 'dvt', 'wda'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -221,14 +221,15 @@ async function lock(name, checkLease, action, { label = 'transport', mode = 'exc
 }
 
 function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, transportFds = [], onStdout, onInput, onCancel, outputFd,
-  outputLimit = nativeOutputLimit, progress, env }) {
+  outputLimit = nativeOutputLimit, truncateLogs = false, progress, env }) {
   return new Promise((resolve, reject) => {
     const executedAt = new Date().toISOString();
     const child = spawn(process.execPath, [path.join(here, 'res/device-capture-child.mjs'), String(process.pid), String(transportFds.length), exe, ...args],
       { detached: true, stdio: [onInput ? 'pipe' : 'ignore', 'pipe', 'pipe', ...transportFds], env: env && { ...process.env, ...env } });
     if (onInput) { child.stdin.on('error', () => {}); onInput(child.stdin); }
     const stdout = [], stderr = [];
-    let size = 0, timeoutReason, idleTimer, error;
+    let size = 0, timeoutReason, idleTimer, error, truncated = false;
+    const cut = new Set();
     const kill = () => {
       if (!child.pid || child.exitCode !== null || child.signalCode) return;
       try { process.kill(-child.pid, 'SIGKILL'); } catch (caught) { if (caught.code !== 'ESRCH') error ??= caught; }
@@ -246,6 +247,12 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
       idleTimer = setTimeout(() => expire('idle'), progress.idleMs());
     };
     const finish = channel => chunk => {
+      if (truncateLogs && chunk.length > outputLimit - size) {
+        truncated = true;
+        cut.add(channel);
+        chunk = chunk.subarray(0, outputLimit - size);
+        if (!chunk.length) return;
+      }
       size += chunk.length;
       if (size <= outputLimit) {
         if (progress?.ingest(channel === stdout ? 0 : 1, chunk) && !timeoutReason) armIdle();
@@ -264,6 +271,7 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
       else { error ??= new DeviceError('OUTPUT_LIMIT', 'native output exceeded limit'); kill(); }
     };
     const filtered = logGrep && logLineFilter(logGrep, logFormat, finish(stdout), () => {
+      if (truncateLogs) { truncated = true; return; }
       error ??= new DeviceError('OUTPUT_LIMIT', 'matching log line exceeded limit'); kill();
     });
     child.stdout.on('data', filtered ? chunk => filtered.write(chunk) : finish(stdout));
@@ -288,7 +296,15 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
       process.removeListener('SIGTERM', terminate);
       if (code === 127 && !error) error = new DeviceError('TOOL_MISSING', `${path.basename(exe)} failed to start`);
       if (error) reject(error);
-      else resolve({ code, timedOut: !!timeoutReason, timeoutReason, executedAt, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) });
+      else {
+        const retain = channel => {
+          const bytes = Buffer.concat(channel);
+          // Never pass a byte-cut log line to the text masker.
+          return cut.has(channel) ? bytes.subarray(0, bytes.lastIndexOf(10) + 1) : bytes;
+        };
+        resolve({ code, timedOut: !!timeoutReason, timeoutReason, executedAt, stdout: retain(stdout), stderr: retain(stderr),
+          ...(truncated && { truncated, outputLimitBytes: outputLimit }) });
+      }
     });
   });
 }
@@ -1054,7 +1070,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const cardLoanInstall = crossProjectTestLoan && action === 'install' && opts['approved-card']
       && !opts['fresh-container'] && replacement && !replacement.reclaimFor && !replacement.swap && !loan.swapShas;
     const cardLoanAction = crossProjectTestLoan && loan.phase === 'active' && loan.approvedCard
-      && ['launch', 'open-url', 'terminate'].includes(action);
+      && (['launch', 'open-url', 'terminate'].includes(action) || action === 'screenshot' && opts.dvt);
     const inPlace = (packageOperation || action === 'preflight') && profile.inPlaceOnlyApps?.includes(bundle);
     const androidAccountAction = !device.ios && androidCardActions.has(action);
     let approval;
@@ -1157,7 +1173,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       fail('OWNER_UNVERIFIED', 'UI input requires an owned test app registration, not a pending or card-scoped transfer');
     }
     const app = await device.installed(bundle, { fresh: !!alertClaim || !!launchOnly || borrowedAlert || packageOperation || !!stopTest || action === 'screenrecord', allowMissingVersion,
-      includeSystemApp: settingsLifecycle, knownApks: registeredApks(bundle, replacement?.row ?? row), requireSigners: packageOperation });
+      includeSystemApp: settingsLifecycle, knownApks: registeredApks(bundle, replacement?.row ?? row),
+      requireSigners: packageOperation, targetedIOS: action === 'screenshot' && opts.dvt });
     const removedBorrower = replacement?.reclaim?.removedBorrower && !app;
     const retryReclaim = replacement?.reclaimFor && reclaimArtifactObserved(app, bundle, replacement.reclaim);
     const pendingTest = pendingRestore || stopTest;
@@ -1375,7 +1392,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
   }
 
-  async function iosWda(opts, targetBundle, registered, automatic = false) {
+  async function iosWda(opts, targetBundle, registered, automatic = false, { screenshotOnly = false } = {}) {
     if (!profile.wda) fail('IOS_TAP_UNAVAILABLE', 'no WDA backend for this device');
     if (runnerBackend) return runnerBackend;
     const selected = await selectIosRunner(opts, targetBundle, registered);
@@ -1468,7 +1485,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
       }
       if (!failure) {
-        const check = await invokeWda('tap', { checkBinding: true, bundle: automatic ? 'auto' : targetBundle ?? 'auto' });
+        const check = await invokeWda('tap', { checkBinding: true, bundle: automatic ? 'auto' : targetBundle ?? 'auto',
+          ...(screenshotOnly && { screenshotOnly }) });
         try { failure = JSON.parse(check.stdout); } catch {}
         if (check.code === 0 && !check.timedOut && failure?.status === 'PASS') {
           bindingReadiness = failure.readiness;
@@ -1830,6 +1848,28 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return { ...evidence, ...(out && { out: path.resolve(out) }) };
   }
 
+  async function directDvtScreenshot(opts, app, pid) {
+    if (app && !pid) fail('APP_NOT_RUNNING', 'DVT capture requires one owned app process');
+    const screen = await device.screen();
+    if (screen.locked !== false || screen.unlockedSinceBoot !== true) {
+      fail('SCREEN_LOCKED', 'DVT capture requires a verified unlocked device', { screen });
+    }
+    const result = await device.screenshot(false, { directDvt: true, retry: false });
+    requireResult(result, 'DVT screenshot');
+    const evidence = screenCapture(result.stdout, ios);
+    requireVisibleIOSCapture(evidence, 'dvt');
+    checkLease();
+    if (app) {
+      checkLaunchOnlyClaim(app);
+      const pids = await device.pids(app.bundle, app);
+      if (pids.length !== 1 || pids[0] !== pid) fail('APP_NOT_RUNNING', 'owned app process changed during DVT capture');
+    }
+    taskOutputAvailable(opts.out);
+    writeNew(opts.out, result.stdout);
+    return { ...evidence, source: 'dvt', noInput: true, foreground: UNKNOWN,
+      ...(app && { pids: [pid] }), out: path.resolve(opts.out) };
+  }
+
   async function iosScreenshot(opts, app, pid) {
     const explicit = opts['wda-session'] !== undefined;
     const requireWda = explicit || opts.wda || opts['wda-bundle'] !== undefined || opts['wda-name'] !== undefined;
@@ -1839,7 +1879,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const source = explicit ? 'bound-wda' : 'wda';
       let png, evidence;
       try {
-        const backend = explicit ? await boundWda(opts, app?.bundle) : await iosWda(opts, app?.bundle, runners);
+        const backend = explicit ? await boundWda(opts, app?.bundle)
+          : await iosWda(opts, app?.bundle, runners, false, { screenshotOnly: true });
         if (app) checkLaunchOnlyClaim(app);
         png = await wdaShot(backend, app?.bundle ?? 'com.apple.springboard', pid);
         evidence = screenCapture(png, ios);
@@ -3086,11 +3127,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         } });
     },
     screenshot: async opts => {
+      if (opts.dvt && (!device.ios || opts.wda || wdaOptions.some(name => opts[name] !== undefined))) {
+        fail('USAGE', '--dvt is iOS-only and conflicts with WDA options');
+      }
       if (opts['no-input'] && (!device.ios || !opts.bundle || opts.wda || wdaOptions.some(name => opts[name] !== undefined))) {
         fail('USAGE', '--no-input screenshot requires a scoped iOS app and no WDA options');
       }
       const approvedAndroid = !device.ios && (!!opts['approved-card'] || profile.accountBundleNames?.includes(opts.bundle));
-      (approvedAndroid ? taskOutputAvailable : outputAvailable)(opts.out);
+      (opts.dvt || approvedAndroid ? taskOutputAvailable : outputAvailable)(opts.out);
       const scoped = opts.bundle || opts.name || opts['approved-card'];
       const app = scoped ? await owned(opts, 'screenshot') : undefined;
       let pid;
@@ -3102,6 +3146,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
         checkLaunchOnlyClaim(app);
       }
+      if (opts.dvt) return directDvtScreenshot(opts, app, pid);
       if (opts['no-input']) {
         if (!pid) fail('APP_NOT_RUNNING', 'zero-input capture requires one owned app process');
         const screen = await device.screen();
@@ -4176,7 +4221,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       let source, result, receiptSince;
       if (device.ios) {
         source = 'process-filtered syslog; use launch --out for stderr receipts';
-        result = await device.iosLog(path.basename(app.url ?? app.name, '.app'), capture);
+        result = await device.iosLog(path.basename(app.url ?? app.name, '.app'),
+          { ...capture, truncateLogs: true, outputLimit: 32 * 1024 * 1024 });
       } else if (approvedAndroid) {
         source = 'PID-filtered Android run-window logcat';
         let since = await androidClock();
@@ -4199,10 +4245,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         source = 'PID-filtered logcat';
         result = await device.adb(['logcat', `--pid=${pid}`, '-T', '1', ...(opts.grep ? ['-v', 'threadtime'] : [])], capture);
       }
-      writeNew(opts.out, consoleEvidence(result));
+      writeNew(opts.out, consoleEvidence(result) + (result.truncated
+        ? '\n[TRUNCATED: iOS syslog output omitted by retention limits]\n' : ''));
       if (!result.timedOut) requireResult(result, 'log capture');
       const coverage = receiptSince && (androidLogCoversSince(result.stdout, receiptSince) ? 'VERIFIED' : UNKNOWN);
       return { source, pid, out: path.resolve(opts.out), ...(opts.grep && { grep: opts.grep.map(value => masked(value)) }),
+        ...(result.truncated && { truncated: true, outputLimitBytes: result.outputLimitBytes }),
         ...(coverage && { coverage }), ...(coverage === UNKNOWN && {
           message: 'Log coverage is UNVERIFIED: no returned line establishes coverage at the receipt start time; older entries may have rolled out.',
         }) };

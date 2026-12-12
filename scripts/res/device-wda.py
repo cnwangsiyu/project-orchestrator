@@ -566,8 +566,10 @@ def run_tap(target, session, request, width, height):
     marker = request.get('runnerMarker')
     if request.get('checkBinding') is True:
         try:
-            with usb_wda(TestTap, target, session, width, height, runner=request['runnerBundle'],
-                         runner_marker=marker, tool_lookup=request.get('toolLookup')) as client:
+            # Screenshot-only binding uses no coordinates. Runner and session
+            # checks still run, as do the observation's foreground checks.
+            with usb_wda(TestTap, target, session, width, height, calibrate=not request.get('screenshotOnly'),
+                         runner=request['runnerBundle'], runner_marker=marker, tool_lookup=request.get('toolLookup')) as client:
                 started = time.monotonic()
                 client.binding(request['bundle'], bool(marker))
                 readiness = dict(client.readiness, sessionSettingsMs=round((time.monotonic() - started) * 1000))

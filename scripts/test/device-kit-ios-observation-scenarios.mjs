@@ -88,6 +88,28 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
       const registry = JSON.parse(fs.readFileSync(registryPath));
       registry.devices[id][runner] = { project: 'shared', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
       fs.writeFileSync(registryPath, JSON.stringify(registry));
+      // T505: CoreDevice couldn't list apps while the prop was running. Even
+      // with a registered runner, explicit DVT must never consult WDA.
+      update({ coreAppsError: true, legacyInventoryAfterTimeout: 'error', dvtScreenshotDelayMs: 0 });
+      const directStart = calls().length;
+      const direct = pass('screenshot', id, ...app, '--dvt', '--out', path.join(dir, id + '-direct.png'));
+      assert.equal(direct.source, 'dvt');
+      assert.equal(direct.noInput, true);
+      assert.equal(direct.foreground, 'UNVERIFIED');
+      assert.deepEqual(direct.pids, [200]);
+      assert.equal(fs.statSync(direct.out).mode & 0o777, 0o600);
+      const directCalls = calls().slice(directStart);
+      assert.ok(directCalls.some(({ tool, args }) => tool === 'pymobiledevice3' && args[0] === 'apps' && args[1] === 'query' && args[2] === bundle));
+      assert.ok(!directCalls.some(({ tool, args }) => tool === 'wda' || args.includes('xcuitest')
+        || tool === 'xcrun' && args[3] === 'apps' || args[0] === 'apps' && args[1] === 'list'));
+      const nativeShots = directCalls.filter(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'screenshot');
+      assert.equal(nativeShots.length, 1);
+      for (const flag of ['--userspace', '--no-mobdev2']) assert.equal(nativeShots[0].args.includes(flag), id === 'iphone11');
+      const refusedStart = calls().length;
+      blocked('USAGE', 'screenshot', id, ...app, '--dvt', '--wda', '--out', path.join(dir, 'mixed-direct.png'));
+      blocked('EVIDENCE_PATH', 'screenshot', id, ...app, '--dvt', '--out', path.join(dir, '..', path.basename(dir) + '.png'));
+      assert.equal(calls().length, refusedStart);
+      update({ coreAppsError: false, legacyInventoryAfterTimeout: undefined });
       const noInputStart = calls().length;
       const native = pass('screenshot', id, ...app, '--no-input', '--out', path.join(dir, id + '-no-input.png'));
       assert.equal(native.source, 'dvt');

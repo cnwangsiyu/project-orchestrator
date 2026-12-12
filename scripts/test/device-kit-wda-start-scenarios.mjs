@@ -1,6 +1,7 @@
 import '../lib/suite-direct-hint.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
@@ -27,7 +28,7 @@ function transportArgs(calls) {
   return start.args.slice(3, start.args.indexOf('--env'));
 }
 
-withWdaFixture(({ lease, register, update, pass, blocked, blockedAfterForegroundWait, calls, read, registryPath, bundle, env }) => {
+withWdaFixture(({ dir, lease, register, update, pass, blocked, blockedAfterForegroundWait, calls, read, registryPath, bundle, env }) => {
   const id = 'iphone11', runner = 'org.example.shared.wda';
   blocked('LEASE_REQUIRED', 'wda-status', id);
   lease(id);
@@ -132,7 +133,19 @@ withWdaFixture(({ lease, register, update, pass, blocked, blockedAfterForeground
   assert.ok(!calls().slice(timeoutStart).some(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'xcuitest'
     || tool === 'xcrun' && args[3] === 'terminate'));
 
-  update({ wdaRunnerPid: 0, wdaCalibrationHang: false, wdaAlert: 'Unrecognized alert', wdaAlertAt: 0 });
+  // T505 panel pilot: status answered in 8 ms but display calibration
+  // timed out. Standalone screenshot binding doesn't need display geometry.
+  update({ wdaObservation: true });
+  const shotStart = calls().length;
+  const shot = pass('screenshot', id, '--bundle', bundle, '--wda', '--out', path.join(dir, 'under-load.png'));
+  assert.equal(shot.source, 'wda');
+  const shotReads = calls().slice(shotStart).filter(({ tool }) => tool === 'wda');
+  assert.ok(shotReads.some(({ args }) => args[1] === '/screenshot'));
+  assert.ok(!shotReads.some(({ args }) => args[1] === '/window/size' || /tap|click|apps\/launch/.test(args[1])));
+  assert.equal(shotReads.filter(({ args }) => args[1] === '/wda/apps/list').length, 2);
+  assert.equal(read().wdaRunnerPid, 201);
+
+  update({ wdaRunnerPid: 0, wdaObservation: false, wdaCalibrationHang: false, wdaAlert: 'Unrecognized alert', wdaAlertAt: 0 });
   const blockedStart = calls().length;
   blocked('ALERT_PRESENT', 'launch', id, '--bundle', bundle, '--check-alerts-only');
   assert.ok(!calls().slice(blockedStart).some(({ tool, args }) => tool === 'wda' && /tap|click/.test(args[1])));

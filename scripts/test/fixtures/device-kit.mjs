@@ -268,6 +268,7 @@ else if (tool === 'xcrun') {
       if (legacy && !s.legacyUnlocked) error('unsupported device');
       json({ result: { passcodeRequired: !!s.rebootLocked, unlockedSinceBoot: !s.rebootLocked } });
     } else if (args[3] === 'apps') {
+      if (s.coreAppsError) error('CoreDevice app inventory timed out');
       if (s.dropRead) { s.dropRead = false; save(); error('CoreDeviceError 7000 connection closed'); }
       const full = args.includes('--include-all-apps');
       if (full && s.coreAllAppsError) error('CoreDevice full app inventory unavailable');
@@ -382,12 +383,18 @@ else if (tool === 'xcrun') {
       CFBundleVersion: '1', Path: s.wdaRunnerPath ?? '/Runner.app' };
     json(apps);
   }
-  else if (args[1] === 'query') json({ [bundle]: { CFBundleIdentifier: bundle,
-    CFBundleVersion: (after('--udid') === 'FAKEIOS8' ? s.legacyVersion : s.coreVersion ?? '1.0/1').split('/')[1],
-    Container: s.iosContainer, CFBundleURLTypes: s.iosURLTypes, Entitlements: {
-      'com.apple.developer.team-identifier': s.iosTeam ?? 'ABCDEFGHIJ', 'application-identifier': (s.iosPrefix ?? 'ABCDEFGHIJ') + '.' + bundle,
-      'get-task-allow': s.iosDeveloperSigned,
-    } } });
+  else if (args[1] === 'query') {
+    const legacy = after('--udid') === 'FAKEIOS8';
+    const [version, build] = (legacy ? s.legacyVersion : s.coreVersion ?? '1.0/1').split('/');
+    if (args[2] !== bundle) error('unexpected app lookup bundle');
+    json({ [bundle]: { CFBundleIdentifier: bundle, CFBundleDisplayName: legacy ? label : s.coreName ?? label,
+      CFBundleShortVersionString: version, CFBundleVersion: build,
+      Path: legacy ? '/Fixture.app' : decodeURI((s.coreAppURL ?? appURL).slice(7)).replace(/^\/private\/var\//, '/var/').replace(/\/$/, ''),
+      Container: s.iosContainer, CFBundleURLTypes: s.iosURLTypes, Entitlements: {
+        'com.apple.developer.team-identifier': s.iosTeam ?? 'ABCDEFGHIJ', 'application-identifier': (s.iosPrefix ?? 'ABCDEFGHIJ') + '.' + bundle,
+        'get-task-allow': s.iosDeveloperSigned,
+      } } });
+  }
   else if (args[1] === 'uninstall') {
     if (after('--udid') !== 'FAKEIOS8' || args.at(-1) !== bundle) error('unexpected legacy removal');
     s.legacyMissing = true; s.legacyPID = 0; save();

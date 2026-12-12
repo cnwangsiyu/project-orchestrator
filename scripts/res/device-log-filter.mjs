@@ -26,8 +26,8 @@ export function androidLogCoversSince(stdout, since) {
 }
 
 // Keep at most one output-limit-sized pending line, even if an unmatched line
-// has no newline. Continue looking for a match after overflow: a matching
-// oversized line must fail rather than silently truncate its evidence.
+// has no newline. Continue looking for a match after overflow so the caller
+// can fail or mark missing evidence if an oversized line would have matched.
 export function logLineFilter(needles, format, append, overflow) {
   const overlap = Math.max(...needles.map(value => value.length)) - 1;
   let decoder, chunks, bytes, prefix, tail, matched, message, ignored;

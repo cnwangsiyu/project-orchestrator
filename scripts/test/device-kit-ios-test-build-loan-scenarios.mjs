@@ -69,6 +69,17 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z:
       update({ coreAppURL: null });
       pass('launch', phone, ...named, ...cardArgs, '--no-auto-alerts');
       pass('open-url', phone, ...named, ...cardArgs, '--url', readOnlyUrl);
+      update({ coreAppsError: true });
+      const shot = (name, args = cardArgs) => ['screenshot', phone, ...named, ...args,
+        '--dvt', '--out', path.join(dir, name + '.png')];
+      blocked('PROTECTED_APP', ...shot('missing-card', []));
+      blocked('PROTECTED_APP', ...shot('wrong-card', approval(otherCard)));
+      const captured = pass(...shot('loan-panel'));
+      assert.equal(captured.source, 'dvt');
+      assert.deepEqual(captured.pids, [200]);
+      update({ coreAppURL: 'file:///different/Fixture.app/' });
+      blocked('IDENTITY_UNVERIFIED', ...shot('wrong-installed-path'));
+      update({ coreAppsError: false, coreAppURL: null });
     } else {
       blocked('DVT_URL_UNSUPPORTED', 'open-url', phone, ...named, ...cardArgs, '--url', readOnlyUrl);
       pass('launch', phone, ...named, ...cardArgs, '--no-auto-alerts');

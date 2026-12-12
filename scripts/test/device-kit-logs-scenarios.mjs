@@ -104,5 +104,27 @@ withDeviceFixture(({ dir, env, bundle, label, app, update, calls, pass, blocked,
   pass('logs', 'iphone8', ...app, '--grep', 'LYRIC_DIAG', '--out', output('ios'));
   assert.match(fs.readFileSync(output('ios'), 'utf8'), /LYRIC_DIAG ios/);
   assert.ok(calls().some(row => row.tool === 'pymobiledevice3' && row.args.includes('--process-name')));
+
+  // T505: a requested 90s syslog failed with OUTPUT_LIMIT after 82.5s.
+  lease('iphone11'); register('iphone11'); update({ iosPID: 330 });
+  const iosLog = (name, ...args) => pass('logs', 'iphone11', ...app, '--seconds', '90', '--out', output(name), ...args);
+  const iosLine = message => `12-12 09:35:00 phone Fixture[330] <Notice>: ${message}\n`;
+  const flooded = fs.openSync(input, 'w');
+  const iosNoise = iosLine('x'.repeat(8192));
+  const retentionLimit = 32 * 1024 * 1024;
+  for (let bytes = 0; bytes <= retentionLimit; bytes += Buffer.byteLength(iosNoise)) fs.writeSync(flooded, iosNoise);
+  fs.writeSync(flooded, iosLine('LYRIC_DIAG late marker'));
+  fs.closeSync(flooded);
+  const truncated = iosLog('ios-flood');
+  assert.equal(truncated.truncated, true);
+  assert.equal(truncated.outputLimitBytes, retentionLimit);
+  const prefix = fs.readFileSync(truncated.out, 'utf8');
+  assert.match(prefix, /Fixture\[330\] <Notice>:/);
+  assert.ok(prefix.includes(iosNoise + '\n[stderr]'), 'retained text ends on a whole log line');
+  assert.match(prefix, /\[TRUNCATED: iOS syslog output omitted/);
+  assert.doesNotMatch(prefix, /late marker/);
+  const selective = iosLog('ios-flood-filtered', '--grep', 'LYRIC_DIAG');
+  assert.equal(selective.truncated, undefined);
+  assert.match(fs.readFileSync(selective.out, 'utf8'), /LYRIC_DIAG late marker/);
 });
 console.log('device-kit logs scenarios passed');
