@@ -24,6 +24,12 @@ The inbox, reply-language (1500 ms) and tool-guard (3000 ms) budgets are defined
 start after static module loading. The digest can use up to 1.6 seconds for worker pushes and output; inbox pushes
 retain their shorter sub-budget and defer to the watcher.
 
+The reply-language hook adds a Chinese reminder on prompt submission and independently checks Stop for
+orchestrator replies, including turns triggered by task notifications. It uses supplied reply text or a bounded
+transcript tail, retrying briefly if the final row has not flushed. Oversized prompt/task data does not bypass
+Stop; oversized reply text falls back to the transcript. On a Stop continuation, only the language hook's own
+block in the immediately preceding Stop of that turn suppresses another rewrite request.
+
 `_shared/rules-seen.json` is the acknowledgement file, keyed by session id with `host`, `title`, optional `project`,
 `version`, `at` (epoch milliseconds) and cached `orchestrator` recognition. A nonblocking lock serializes merged
 updates. State is staged before output and atomically renamed after successful stdout delivery; a crash or failed
