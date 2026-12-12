@@ -65,7 +65,7 @@ export const retiredWorkers = rows => {
 };
 const parseRows = (text) => text.split('\n').flatMap((line) => {
   try { const row = JSON.parse(line); return typeof row?.id === 'string' && typeof row.runId === 'string' && Number.isFinite(row.t)
-    && (row.owner == null || validOwner(row.owner)) && ['running', 'finished', 'completed', 'truncated', 'failed', 'owner-interrupted', 'cancelled', 'retired', 'stalled', 're-routed', 'needs-user', 'follower-ended', 'observed', 'message', 'owner-alert', 'question', 'answered'].includes(row.event) ? [row] : []; } catch { return []; }
+    && (row.owner == null || validOwner(row.owner)) && ['running', 'finished', 'completed', 'truncated', 'failed', 'owner-interrupted', 'cancelled', 'retired', 'stalled', 're-routed', 'needs-user', 'incomplete-report', 'follower-ended', 'observed', 'message', 'owner-alert', 'question', 'answered'].includes(row.event) ? [row] : []; } catch { return []; }
 });
 const readText = (file) => { try { return fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return ''; throw e; } };
 const fullOwner = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);

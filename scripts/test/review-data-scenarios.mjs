@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { readWorkerItems, recordWorkerItem } from '../lib/worker-disposition.mjs';
 import { fileURLToPath } from 'node:url';
 
 const scripts = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -114,19 +115,66 @@ try {
   const recent = { kind: 'outcome', project: 'p', name: 'non-code', t: now - h, result: 'rework', cause: 'infra', rounds: 2, first: pick };
   fs.appendFileSync(routeLog, [old, { ...old, t: now, correction: true, note: 'Corrected after completion' }, recent].map(JSON.stringify).join('\n') + '\n');
   const eventShared = path.join(home, '.claude/orchestrator/_shared'); fs.mkdirSync(eventShared, { recursive: true });
-  const question = { id: 'question', runId: 'question-run', event: 'question', owner: 'owner', account: 'trae', thread: 'thread', questionId: 'q', t: now - h, expiresAt: now - 20 * 60000, default: 'continue' };
-  fs.mkdirSync(path.join(eventShared, 'worker-event-history'));
-  fs.writeFileSync(path.join(eventShared, 'worker-event-history/questions.jsonl'), JSON.stringify(question) + '\n');
-  fs.writeFileSync(path.join(eventShared, 'worker-events.jsonl'), '');
-  const statistics = JSON.parse(execFileSync(process.execPath, [review, '--hours', '24', '--json'], { env: { ...env, RULES_SHARED: eventShared }, encoding: 'utf8' }));
+  const owner = 'b48e3f93-9bd2-4aee-8ce8-67675bfe28f4';
+  const makeQuestion = (questionId, extra = {}) => ({ id: `ask-${questionId}`, questionId, event: 'question', owner, account: 'trae',
+    thread: `thread-${questionId}`, runId: `run-${questionId}`, turn: `turn-${questionId}`, project: 'p', task: `task-${questionId}`,
+    t: now - h, expiresAt: now - 20 * 60000, ...extra });
+  const askIds = ['open', 'default', 'empty-default', 'answered', 'completed', 'reporting', 'retired', 'reused-thread',
+    'untracked', 'item-disposal', 'task-disposal', 'manual-close', 'future'];
+  const asks = Object.fromEntries(askIds.map(id => [id, makeQuestion(id, {
+    ...(id === 'default' ? { default: 'continue' } : id === 'empty-default' ? { default: '' } : {}),
+    ...(id === 'future' ? { expiresAt: now + h } : {})
+  })]));
+  const lifecycle = (question, event, extra = {}) => ({ ...question, id: `${event}-${question.questionId}`, event,
+    t: event === 'running' ? now - 2 * h : now - 1000, ...extra });
+  const running = askIds.map(id => lifecycle(asks[id], 'running'));
+  const history = path.join(eventShared, 'worker-event-history');
+  fs.mkdirSync(history);
+  const writeRows = (file, rows) => fs.writeFileSync(file, rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+  writeRows(path.join(history, 'questions.jsonl'), [...Object.values(asks), ...running,
+    lifecycle(asks.answered, 'answered'), lifecycle(asks.completed, 'needs-user', { status: 'completed', settled: true }),
+    lifecycle(asks['reused-thread'], 'completed')]);
+  const hotLog = path.join(eventShared, 'worker-events.jsonl');
+  writeRows(hotLog, [...running.filter(row => !['untracked', 'reused-thread'].includes(row.questionId)),
+    lifecycle(asks.reporting, 'running', { id: 'reporting', t: now - 1000, status: 'completed', reporting: true }),
+    lifecycle(asks.retired, 'retired'), lifecycle(asks['reused-thread'], 'running', {
+      id: 'next-turn', turn: 'next-turn', runId: 'next-run', t: now - 500
+    })]);
+  const reviewEnv = { ...env, RULES_SHARED: eventShared };
+  const runWorker = (...args) => spawnSync(process.execPath, [path.join(scripts, 'codex-worker.mjs'), ...args], { env: reviewEnv, encoding: 'utf8' });
+  const item = recordWorkerItem(asks['item-disposal'], { shared: eventShared });
+  recordWorkerItem(asks['task-disposal'], { shared: eventShared });
+  for (const args of [[item], ['--task', asks['task-disposal'].task, '--project', 'p']]) {
+    const disposed = runWorker('dispose', ...args, '--as', 'cancelled', '--owner', owner);
+    assert.equal(disposed.status, 0, disposed.stderr);
+  }
+  const collect = () => JSON.parse(execFileSync(process.execPath, [review, '--hours', '24', '--json', '--cached'], { env: reviewEnv, encoding: 'utf8' }));
+  const workerIds = results => results.overdueQuestions.filter(row => row.account).map(row => row.questionId).sort();
+  const statistics = collect();
   assert.ok(!statistics.outcomes.byCause.spec, 'a correction does not move old completion into the current report window');
   assert.equal(statistics.outcomes.byVendor.codex.nonCodeRework, 1);
   assert.equal(statistics.outcomes.byVendor.codex.firstPass, '0/1');
   assert.equal(statistics.outcomes.corrected.find(r => r.task.endsWith('/old-finished')).completedAt, old.t);
-  assert.equal(statistics.overdueQuestions.length, 1); assert.equal(statistics.overdueQuestions[0].questionId, 'q');
+  assert.deepEqual(workerIds(statistics), ['manual-close', 'open']);
+  const close = (id, by = owner, reason = 'Already resolved') => runWorker('close-question', '--question', id, '--owner', by, '--reason', reason);
+  assert.match(close('manual-close', 'effe5869-40d8-4a1c-8401-1221fa3e239f').stderr, /no such question for this launching owner/);
+  assert.match(close('future').stderr, /only for expired questions/);
+  assert.match(close('manual-close', owner, ' ').stderr, /needs --question/);
+  const beforeEvents = fs.readFileSync(hotLog, 'utf8');
+  for (const id of ['manual-close', 'untracked']) {
+    const closed = close(id);
+    assert.equal(closed.status, 0, closed.stderr);
+    assert.match(closed.stdout, new RegExp(`closed question ${id}`));
+  }
+  assert.equal(close('manual-close', owner, 'duplicate request').status, 0);
+  assert.equal(fs.readFileSync(hotLog, 'utf8'), beforeEvents, 'closure neither answers nor wakes the worker');
+  assert.ok(!fs.existsSync(path.join(eventShared, 'worker-replies')));
+  const items = await readWorkerItems({ owner, shared: eventShared, includeDisposed: true });
+  assert.equal(items.find(row => row.questionId === 'manual-close').disposition.reason, 'Already resolved');
+  assert.deepEqual(workerIds(collect()), ['open']);
   assert.equal(statistics.residents.status, 'UNCONFIGURED');
   assert.match(statistics.reviews.evidenceBasis, /routing decisions/);
-  console.log('PASS completion windows, non-code rework, overdue questions and missing resident registration');
+  console.log('PASS completion windows, non-code rework, overdue lifecycle, owner closure and missing resident registration');
 
   const completed = ['auto-task', 'missing-task', 'review-R'].map((name, i) => ({id: `done-${i}`, runId: `run-${i}`, owner: 'owner',
     event: 'finished', t: now - 1000, project: 'p', name, category: name === 'review-R' ? 'review' : 'implement'}));

@@ -27,7 +27,9 @@ import { review as resourceReview } from './resource-review.mjs';
 import { utilisationLines } from './lib/resource-utilisation.mjs';
 import { ETA, median } from './lib/eta.mjs';
 import { checkResidents } from './resident-check.mjs';
-import { auditWorkerEvents, readEvents, eventFile } from './lib/worker-events.mjs';
+import { auditWorkerEvents, inbox, readEventHistory, readEvents, eventFile } from './lib/worker-events.mjs';
+import { readWorkerItems, workerQuestionItemId } from './lib/worker-disposition.mjs';
+import { terminalWorker } from './lib/worker-running.mjs';
 
 const argv = process.argv.slice(2);
 const opt = (k) => { const i = argv.indexOf(`--${k}`); return i < 0 ? null : argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : true; };
@@ -443,18 +445,32 @@ const resourceFiles = [RESOURCE_LOG, ...Array.from({ length: 6 }, (_, i) => `${R
 const resourceRows = await readJsonl(resourceFiles, since - 600000);
 const resources = resourceReview(resourceRows.rows, { hours: H, quotaRecords: snaps });
 const utilisation = { ...resources.utilisation, coverage: resources.coverage, readErrors: resourceRows.errors };
-const workerInbox = auditWorkerEvents(undefined, since);
-const eventHistory = path.join(rulesShared(), 'worker-event-history');
-let retained = [];
-try { retained = fs.readdirSync(eventHistory, { withFileTypes: true }).filter(entry => entry.isFile() && entry.name.endsWith('.jsonl'))
-  .flatMap(entry => lines(path.join(eventHistory, entry.name))); } catch {}
-const events = [...new Map([...retained, ...readEvents()].map(row => [row.id, row])).values()];
-const answered = new Set(events.filter(row => row.event === 'answered').map(row => `${row.account}/${row.thread}/${row.questionId}`));
-const overdueQuestions = events.filter(row => row.event === 'question' && row.expiresAt <= Date.now()
-  && !answered.has(`${row.account}/${row.thread}/${row.questionId}`)).map(row => ({ owner: row.owner, account: row.account,
-    thread: row.thread, name: row.name ?? null, questionId: row.questionId, askedAt: row.t, expiresAt: row.expiresAt, default: row.default ?? null }));
-// Worker-to-owner questions use their existing deadline and health rules.
+const currentEvents = readEvents(), events = readEventHistory();
+const workerInbox = auditWorkerEvents(events, since);
+const overdueQuestionRows = async now => {
+  const ownedItem = (row, id = workerQuestionItemId(row)) => JSON.stringify([row.owner, id]);
+  const answered = new Set(events.filter(row => row.event === 'answered').map(row => ownedItem(row)));
+  // A deadline with a default is a handoff back to the worker, not an overdue
+  // owner action. The timeout contract doesn't prove subsequent work succeeded.
+  const candidates = events.filter(row => row.event === 'question' && row.owner && row.thread && row.questionId
+    && Number.isFinite(row.expiresAt) && row.expiresAt <= now && row.default == null && !answered.has(ownedItem(row)));
+  const owners = [...new Set(candidates.map(row => row.owner))];
+  const turnIdentity = (row, turn = row.turn) => JSON.stringify([row.owner, row.account, row.thread, turn ?? null, turn ? null : row.runId]);
+  const activeTurns = rows => new Set(owners.flatMap(owner => inbox(rows, owner, undefined, now).running
+    .filter(row => row.thread && !terminalWorker(row)).flatMap(row => [turnIdentity(row), turnIdentity(row, null)])));
+  // Hot tracking is required; the archive can disqualify a settled turn but
+  // cannot make an untracked one active. A later turn on the same thread is not the ask's turn.
+  const tracked = activeTurns(currentEvents), unsettled = activeTurns(events);
+  const open = candidates.filter(row => tracked.has(turnIdentity(row)) && unsettled.has(turnIdentity(row)));
+  if (!open.length) return [];
+  const disposed = new Set((await Promise.all([...new Set(open.map(row => row.owner))]
+    .map(owner => readWorkerItems({ owner, includeDisposed: true })))).flat()
+    .filter(row => row.event === 'question' && row.disposition).map(row => ownedItem(row, row.id)));
+  return open.filter(row => !disposed.has(ownedItem(row)));
+};
 const cardNow = Date.now();
+const overdueQuestions = (await overdueQuestionRows(cardNow)).map(row => ({ owner: row.owner, account: row.account,
+  thread: row.thread, name: row.name ?? null, questionId: row.questionId, askedAt: row.t, expiresAt: row.expiresAt, default: null }));
 if (!isNightMode(cardNow)) {
   const state = await readCardLog(path.join(rulesShared(), 'board'), cardNow);
   for (const card of overdueUserCards(state, cardNow)) overdueQuestions.push({ project: card.project, name: oneLine(card.title),
@@ -478,7 +494,7 @@ const terminalEvents = events.filter(row => ['finished', 'failed'].includes(row.
 const terminal = [...new Map(terminalEvents.filter(row => row.project && row.name && !isReviewDecision(row))
   .map(row => [`${row.project}/${bareName(row.project, row.name).replace(/-(fix|r)\d+$/, '')}`, row])).values()];
 outcomes.autoCoverage = {
-  completed: fs.existsSync(eventFile()) || retained.length ? terminal.length : null,
+  completed: fs.existsSync(eventFile()) || events.length ? terminal.length : null,
   autoCompleted: terminal.filter(row => all.some(o => o.kind === 'outcome' && o.auto === true && outcomeOwns(o.project, o.name, row))).length,
   unknownTerminalIdentity: terminalEvents.filter(row => !row.project || !row.name).length,
   basis: 'named finished/failed worker-event tasks in the window; missing terminal identity is UNKNOWN'
@@ -502,5 +518,5 @@ show('model catalog', catalog);
 show('global rules', globalRules);
 show('worker inbox (delivery acknowledgement, not task acceptance)', workerInbox);
 
-show('questions older than their timeout (no recorded answer)', overdueQuestions);
+show('overdue questions that still need owner action', overdueQuestions);
 show('resident worker liveness', residents);
