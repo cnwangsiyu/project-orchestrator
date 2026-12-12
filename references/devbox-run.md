@@ -32,8 +32,13 @@ node scripts/devbox-run.mjs prewarm \
 VE/vesdk Android work must specify **`--need vesdk-android`**. The capability
 belongs only on boxes provisioned with that toolchain; a large CPU count does
 not establish readiness. Other examples include `--need node,chromium`.
-Multiple `--need` arguments combine their requirements. Every required
-capability must appear in the slot's `caps=...` registry description.
+Multiple `--need` arguments combine their requirements. Most capabilities come
+from the slot's `caps=...` registry description. **VAK `@video-agent/perception-core`
+tests must pass `--need cxx`** to `devbox-run.mjs`, before the `--` command delimiter
+(or alongside `--commands-file` for a compiler-dependent batch). `cxx` means the
+exact `clang++` executable is on the runner's bootstrapped PATH and `clang++ --version`
+succeeds. A generic `c++`, GCC, or a versioned-only compiler does not qualify.
+Unproven, missing and stale compiler capabilities are ineligible, even if preferred.
 A `prefer=vesdk-android` slot ranks first for eligible requests that need
 `vesdk-android` and last for generic work. Generic jobs may use it when the
 other eligible slots are occupied.
@@ -113,7 +118,7 @@ advisory waiting demand; it does not automatically stop preparation or preempt a
 | `--affinity KEY` | Defaults to repository identity + branch/ref |
 | `--prefer-host IP`, `--prefer-slot ID` | Preferred box or slot, subject to availability, capabilities and FIFO |
 | `--priority high --for REASON` | Queued release/nightly admission, only for a [registered caller tuple](res-contract.md); does not preempt a lease |
-| `--need CAP[,CAP]` | Required registry capabilities |
+| `--need CAP[,CAP]` | Required capabilities, including probe-derived `cxx` for `clang++` |
 | `--exclude-slot ID[,ID]`, `--exclude-host IP[,IP]` | Initially skip these slots or hosts. Both options are repeatable. |
 | `--exclude-reason TEXT` | State a reason and keep caller exclusions for the entire wait. Include the reason in the worker report when adding exclusions or a slot preference. |
 | `--submodules` | Transfer recursively pinned commits from initialized local submodules, including unpublished commits. |
@@ -143,10 +148,17 @@ The local command watchdog allows 15 seconds for the supervisor to reap and
 publish its exit; the remote deadline itself is exact.
 
 Summaries, shards and attempts expose `outcome`: `success`, `command-failed`,
-`command-timeout`, `queue-transfer-timeout`, `cancelled`, `preparation-failed`
-or `runner-failed` (a later runner operation failed after a successful command).
+`command-timeout`, `queue-transfer-timeout`, `cancelled`, `preparation-failed`,
+`infra` or `runner-failed` (a later runner operation failed after a successful command).
 Prewarm summaries can also report `already-cached` (exit 0) or `nothing-seeded`
 (exit 75).
+A failed command with a concrete missing build-tool spawn diagnostic can return
+`outcome: "infra"`, `reason: "missing-toolchain"` and
+`toolchain: { "code": "ENOENT", "tools": ["clang++"] }`. The original exit code
+is retained. In TAP output, a missing-tool diagnostic must explain every failed
+record; unrelated assertion failures remain command failures. Consumers should
+use the typed receipt, not infer a product red from TAP `not ok` alone.
+
 Timeouts also record `expiredBudget: "command"` or `"queue-transfer"` on shards
 and attempts. Queue/transfer expiry prints “queue/transfer limit reached;
 command did not get its budget” and is a preparation limit, with exit 125.
@@ -1035,6 +1047,14 @@ A failed refresh retains last-known facts without renewing their age; missing
 initial facts fail rather than inventing eight cores. Free
 space is checked on the workspace filesystem for every run. Consumers label
 expired probe measurements stale and prefer fresh admission metrics for placement.
+
+`_shared/devbox-toolchains.json` stores tool paths and versions (`clang++`, `clang`, `c++`)
+with the registered target and a separate one-hour freshness window. The lease sweep
+and `devbox-run --need cxx` refresh these read-only SSH observations when needed;
+`res slot-host` exposes `tools`, `toolchainsAt` and the effective `caps`. `res place`
+uses the cached capability without SSH. Run `node scripts/devbox-run.mjs probe-toolchains`
+for a fresh read-only diagnosis across registered open CN hosts, even those not
+currently admitting leases. This command does not update the cache or install anything.
 
 ## VE Android Source-Only Recipe
 

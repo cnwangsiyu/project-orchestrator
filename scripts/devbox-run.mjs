@@ -30,6 +30,7 @@ import { vakInstallPython } from './lib/devbox-vak-install.mjs';
 import { slotScopePython, slotHygienePython } from './lib/devbox-slot-hygiene.mjs';
 import { gcTreeId, treeGitRetentionPython, treeSettings, treePreference, treeScript } from './lib/devbox-trees.mjs';
 import { withHomebrewEnv, withHomebrewPath } from './lib/homebrew-path.mjs';
+import { toolchainFailure } from './lib/devbox-toolchain.mjs';
 
 const script = fs.realpathSync(fileURLToPath(import.meta.url)), here = path.dirname(script);
 const GiB = 1024 ** 3;
@@ -175,7 +176,14 @@ const devboxHostRow = /^devbox-host-([A-Za-z0-9][A-Za-z0-9_.-]*)$/;
 const foreignPlatform = description => [...description.matchAll(/(?:^|\s)os=([^\s]+)/gi)]
   .some(([, platform]) => platform.toLowerCase() !== 'linux');
 
-function registryRows(dir, { includeLegacyRoots = false } = {}) {
+function controllerRegistry(dir) {
+  const result = spawnSync(bundledRes, ['devbox-registry'], {
+    env: withHomebrewEnv({ ...process.env, RULES_SHARED: dir, RES_DIR: dir }), encoding: 'utf8', timeout: 30000, maxBuffer: 8 * 2 ** 20 });
+  if (result.status !== 0) throw Error('devbox catalog failed: ' + (result.stderr || result.error?.message || result.status));
+  return JSON.parse(result.stdout);
+}
+
+function registryRows(dir, { includeLegacyRoots = false, includeProbedCaps = false } = {}) {
   const text = fs.readFileSync(path.join(dir, 'resources.tsv'), 'utf8');
   const entries = text.trim().split('\n').map(line => {
     const [slot, kind, policy, , ...description] = line.split('\t');
@@ -201,10 +209,7 @@ function registryRows(dir, { includeLegacyRoots = false } = {}) {
         defined.set(slot, source);
       }
     }
-    const result = spawnSync(bundledRes, ['devbox-registry'], {
-      env: withHomebrewEnv({ ...process.env, RULES_SHARED: dir, RES_DIR: dir }), encoding: 'utf8', timeout: 30000, maxBuffer: 8 * 2 ** 20 });
-    if (result.status !== 0) throw Error('dynamic devbox catalog failed: ' + (result.stderr || result.error?.message || result.status));
-    return JSON.parse(result.stdout).filter(row => {
+    return controllerRegistry(dir).filter(row => {
       if (row.kind !== 'remote' || typeof row.slot !== 'string' || nonLinux.has(row.host)) return false;
       const matches = source => source && source.target === row.target && source.host === row.host && source.user === row.user;
       if (defined.has(row.slot) || !row.dynamic) return !row.dynamic && matches(defined.get(row.slot));
@@ -212,11 +217,14 @@ function registryRows(dir, { includeLegacyRoots = false } = {}) {
         || row.slot.startsWith(source.prefix) && /^[1-9][0-9]*$/.test(row.slot.slice(source.prefix.length))));
     });
   }
+  const observed = includeProbedCaps ? new Map(controllerRegistry(dir).map(row => [row.slot, row])) : new Map();
   return entries.flatMap(([slot, kind, policy, description]) => {
     if (foreignPlatform(description)) return [];
     const addresses = [...description.matchAll(/\b([A-Za-z_][A-Za-z0-9_.-]*)@((?:\d{1,3}\.){3}\d{1,3})\b/g)];
     const unique = [...new Set(addresses.map(m => `${m[1]}@${m[2]}`))];
-    const caps = /\bcaps=([A-Za-z0-9_,.-]+)/.exec(description)?.[1].split(',') || [];
+    const caps = (/\bcaps=([A-Za-z0-9_,.-]+)/.exec(description)?.[1].split(',') || []).filter(cap => cap !== 'cxx');
+    const matching = observed.get(slot);
+    if (unique.length === 1 && matching?.target === unique[0] && matching.caps.includes('cxx')) caps.push('cxx');
     const registeredRoot = includeLegacyRoots && /(?:^|\s)root=([^\s]+)/.exec(description)?.[1];
     return [{ slot, kind, policy, caps, ...(registeredRoot ? { registeredRoot } : {}),
       ...(unique.length === 1 ? { user: addresses[0][1], host: addresses[0][2], target: unique[0] } : {}) }];
@@ -237,12 +245,12 @@ export function dynamicShardCapacity(rows, opts) {
   return count;
 }
 
-export function readRegistry(dir, pool) {
+export function readRegistry(dir, pool, options) {
   if (pool !== 'devbox-cn' && pool !== 'devbox-cn-light') return [];
   const pattern = legacyPoolSlot(pool);
   // Verified host-row leases (including generated aliases) are shared by both
   // weighted pools. Only standalone legacy slots belong to a single pool.
-  return registryRows(dir).filter(row => row.kind === 'remote' && (row.policy === 'open' || row.dynamic && row.resolverOnly) && (row.dynamic || pattern.test(row.slot)));
+  return registryRows(dir, options).filter(row => row.kind === 'remote' && (row.policy === 'open' || row.dynamic && row.resolverOnly) && (row.dynamic || pattern.test(row.slot)));
 }
 
 export const devboxLeaseRows = () => registryRows(sharedDir(), { includeLegacyRoots: true }).filter(row => row.kind === 'remote' && row.target
@@ -273,9 +281,11 @@ const eligibleSlot = (opts, row) => !row.resolverOnly && hasCapabilities(opts, r
   && (!opts.prewarm || opts.host === undefined || row.host === opts.host)
   && !opts.excludeSlot.includes(row.slot) && !opts.excludeHost.includes(row.host);
 const uniqueRows = rows => [...new Map(rows.map(row => [row.slot, row])).values()];
-const runRows = opts => (opts.prewarm
-  ? uniqueRows([...readRegistry(sharedDir(), 'devbox-cn'), ...readRegistry(sharedDir(), 'devbox-cn-light')])
-  : readRegistry(sharedDir(), opts.pool)).filter(row=>!row.resolverOnly);
+const runRows = opts => {
+  const read = pool => readRegistry(sharedDir(), pool, { includeProbedCaps: opts.need.includes('cxx') });
+  return (opts.prewarm ? uniqueRows([...read('devbox-cn'), ...read('devbox-cn-light')]) : read(opts.pool))
+    .filter(row => !row.resolverOnly);
+};
 
 function quarantinedHosts(dir) {
   let health;
@@ -915,7 +925,40 @@ def require_pinned_objects(repo,commit,kind):
 const unitWorkerCode = pythonHeader + fs.readFileSync(path.join(here, 'lib/devbox-unit-workers.py'), 'utf8');
 const unitWorkersScript = unitWorkerCode + '\nrun(d)\n';
 
+const devboxBootstrap = 'if [ -f "$HOME/devbox-env.sh" ]; then . "$HOME/devbox-env.sh"; else export PATH="$HOME/.local/node/bin:$HOME/.local/bin:$PATH"; fi';
+const toolchainsPython = `import shutil, subprocess
+
+def probe_toolchains():
+    tools={}
+    for tool in ['clang++','clang','c++']:
+        try:
+            result=subprocess.run(['bash','-lc',${JSON.stringify(devboxBootstrap)}+'\\n'+
+                'p=$(type -P "$1") || exit 127; printf "\\\\nDEVBOX_TOOL=%s\\\\n" "$p"; exec "$p" --version',
+                'devbox-toolchain-probe',tool], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, errors='replace', timeout=2)
+            lines=result.stdout.rpartition('\\nDEVBOX_TOOL=')[2].splitlines()
+            tools[tool]={'path':lines[0],'version':lines[1][:256] if len(lines)>1 and result.returncode==0 else None} if lines else None
+        except (OSError,subprocess.TimeoutExpired): tools[tool]=None
+    return tools
+`;
+
 export const remoteScripts = {
+  toolchains: pythonHeader + toolchainsPython + `tools=probe_toolchains()
+receipt={'tools':tools}
+if d.get('diagnostic') and not (tools['clang++'] or {}).get('version'):
+    home=pathlib.Path.home()
+    candidates=[home/'vak-tools'/'bin'/'clang++',home/'.local'/'bin'/'clang++']
+    candidates+=list(pathlib.Path('/usr/bin').glob('clang++-*'))
+    candidates+=list(pathlib.Path('/usr/lib').glob('llvm-*/bin/clang++'))
+    receipt['installedCandidates']=[str(p) for p in candidates if p.is_file() and os.access(p,os.X_OK)]
+    receipt['packageManager']=next((name for name in ['apt-get','dnf','yum'] if shutil.which(name)),None)
+    if receipt['packageManager']=='apt-get':
+        try:
+            policy=subprocess.check_output(['apt-cache','policy','clang','clang-14'],text=True,timeout=3,stderr=subprocess.DEVNULL)
+            receipt['aptPackage']=[line.strip() for line in policy.splitlines() if line in ('clang:', 'clang-14:') or line.strip().startswith(('Installed:', 'Candidate:'))]
+        except (OSError,subprocess.SubprocessError): pass
+print(json.dumps(receipt))
+`,
   'upload-probe': pythonHeader + uploadProbePython,
   'cleanup-pending': pythonHeader + cleanupEvidencePython,
   'list-retained': pythonHeader + retentionPython + `print(json.dumps(retained_inventory(d['root'])))\n`,
@@ -1331,7 +1374,7 @@ try:
     else:
         if d.get('validateVakInstall'): validate_vak_install(d['workspace'])
         d['env']={**d['env'],'TMPDIR':create_run_tmpdir(ctl)}
-        bootstrap='if [ -f "$HOME/devbox-env.sh" ]; then . "$HOME/devbox-env.sh"; else export PATH="$HOME/.local/node/bin:$HOME/.local/bin:$PATH"; fi'
+        bootstrap=${JSON.stringify(devboxBootstrap)}
         exports='; '.join('export '+key+'='+shlex.quote(value) for key,value in d['env'].items())
         parallel=('export GRADLE_OPTS="'+'\u0024{GRADLE_OPTS:+\u0024GRADLE_OPTS }-Dorg.gradle.workers.max='+str(d['cpus'])+'"') if d.get('cpus') else ''
         shell=bootstrap+'\\n'+exports+'\\n'+parallel+'\\n'+d['command']
@@ -2429,6 +2472,33 @@ async function mergeState(file, key, value, state, deadline) {
   }, undefined, state, deadline);
 }
 
+export async function refreshToolchains(rows, state, { diagnostic = false } = {}) {
+  const file = path.join(sharedDir(), 'devbox-toolchains.json');
+  const hosts = new Map(rows.filter(row => row.target && row.policy === 'open' && !row.resolverOnly).map(row => [row.host, row]));
+  const current = host => {
+    try { return JSON.parse(fs.readFileSync(file, 'utf8'))[host]; } catch { return null; }
+  };
+  return Promise.all([...hosts].sort(([a], [b]) => a.localeCompare(b)).map(async ([host, row]) => {
+    const probe = async () => {
+      const cached = diagnostic ? null : current(host);
+      const age = Date.now() / 1000 - cached?.probedAt;
+      if (cached?.target === row.target && age >= 0 && age < 3600) return { host, ...cached };
+      const result = await ssh(row, 'toolchains', { diagnostic }, { state, timeout: 12000, noRetry: true, killGrace: 1000 });
+      if (result.code) return { host, exit: result.code };
+      const { tools, packageManager, installedCandidates, aptPackage } = JSON.parse(result.stdout);
+      if (!['clang++', 'clang', 'c++'].every(tool => Object.hasOwn(tools, tool) && (tools[tool] === null
+          || typeof tools[tool]?.path === 'string' && path.posix.isAbsolute(tools[tool].path)
+          && (tools[tool].version === null || typeof tools[tool].version === 'string')))) throw Error('invalid toolchain probe');
+      const fact = { target: row.target, probedAt: Date.now() / 1000, tools };
+      if (!diagnostic) await mergeState(file, host, fact, state);
+      return diagnostic ? { host, tools, packageManager, installedCandidates, aptPackage } : { host, ...fact };
+    };
+    try {
+      return diagnostic ? await probe() : await withStateLock(path.join(sharedDir(), `devbox-toolchains-${host}`), probe, 260, state);
+    } catch { return { host, exit: 1 }; } // Unknown never grants a capability.
+  }));
+}
+
 function dynamicMetricHosts() {
   try {
     const fd = fs.openSync(path.join(sharedDir(), 'machine.conf'), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
@@ -3224,6 +3294,7 @@ async function shard(opts) {
     while (!state.cancel || assigned) {
       opts.deadline = budgets.queue();
       const attempt = { slot: assigned?.slot || null, host: null, exit: 1, durationSec: 0, log, returned: false };
+      const toolchain = toolchainFailure();
       const attemptStart = Date.now(); let row, data, acquiredAt, prepared = false, launched = false, clean = true, ownsParentSlot = false;
       liveState.update({ admittedAt: null, commandStartedAt: null, slot: assigned?.slot || null });
       liveState.phase('slotWaitAdmission');
@@ -3625,7 +3696,8 @@ async function shard(opts) {
           return true;
         };
         const result = await ssh(row, 'run', { ...data, memoryBytes, cpuWeightCores, stream: true, command: job, commandMarker, measureClaim, cpus: attempt.cpus, validateVakInstall: opts.validateVakInstall, env: { ...caches, ...opts.env, ...cpuEnvironment(attempt.cpus), DEVBOX_MEMORY_BYTES: String(memoryBytes), DEVBOX_RUN_RECEIPT: `${workspace}/.devbox-run.json`, ...(inputMap?{DEVBOX_INPUTS_FILE:inputMap,DEVBOX_INPUTS_DIR:`${root}/inputs`}:{}) }, seconds: opts.timeout * 60 }, {
-          state, timeout: remaining(), onOutput: emit, deferOutputEnd: true, interceptStderr: observeUsage,
+          state, timeout: remaining(), deferOutputEnd: true, interceptStderr: observeUsage,
+          onOutput: line => { toolchain.observe(line); emit(line); },
           onStdoutLine: line => {
             if (line !== commandMarker || attempt.commandStarted) return;
             if (!budgets.command()) return;
@@ -3655,7 +3727,9 @@ async function shard(opts) {
         if (result.signal) attempt.commandSignal = result.signal;
         if (result.code === 72 && /(?:^|\n)DEVBOX_LAUNCH_DISK_GUARD(?:\n|$)/.test(result.stderr)) attempt.diskGuard = true;
         if (attempt.sshDropped) {
-          const recoveredExit = await recoverRunResult(row, data, state, result.stdoutBytes, emit, result.stdoutPrivateBlockOpen, result.stdoutSink);
+          const recoveredExit = await recoverRunResult(row, data, state, result.stdoutBytes, line => {
+            toolchain.observe(line); emit(line);
+          }, result.stdoutPrivateBlockOpen, result.stdoutSink);
           if (recoveredExit !== null) {
             attempt.exit = state.cancel || recoveredExit;
             attempt.commandExit = recoveredExit;
@@ -3680,6 +3754,12 @@ async function shard(opts) {
         // Execution has ended; readback has its own bounded connection budgets.
         budgets.finish();
         Object.assign(attempt, commandOutcome(state.cancel || (attempt.commandExit ?? attempt.exit), budgets.expiredBudget, attempt.commandSignal, launched));
+        if (!state.cancel && attempt.outcome === 'command-failed' && attempt.commandExit !== undefined
+            && (!attempt.sshDropped || attempt.sshDropRecovered)) {
+          const failure = toolchain.reason(attempt.commandExit);
+          if (failure) Object.assign(attempt, failure, { outcome: 'infra',
+            message: `infrastructure: missing toolchain executable (${failure.toolchain.tools.join(', ')}; ENOENT)` });
+        }
         // A recovered receipt establishes command execution even if its start marker
         // was lost with the stream. Deadline status always outranks transport status.
         if (budgets.expiredBudget) attempt.exit = budgets.expiredBudget === 'queue-transfer' ? 125 : 124;
@@ -3923,14 +4003,18 @@ async function shard(opts) {
       ? attempts.findLast(attempt => attempt.diskGuard || failedSlots.has(attempt.slot)) || last : last;
     let exit = state.cancel || (flaky && !opts.allowFlaky ? firstFailure : result?.exit ?? 1);
     const outcome = state.cancel ? commandOutcome(exit, budgets.expiredBudget, undefined, Boolean(last?.commandExit !== undefined)) : commandOutcome(exit, result?.expiredBudget, undefined, Boolean(result?.commandExit !== undefined));
-    if (!state.cancel && exit !== 0 && last?.outcome === 'success') outcome.outcome = 'runner-failed';
+    const decisive = flaky && !opts.allowFlaky ? attempts.find(attempt => attempt.exit === firstFailure) : result;
+    const infra = !state.cancel && exit !== 0 && decisive?.outcome === 'infra' ? decisive : null;
+    if (infra) outcome.outcome = 'infra';
+    else if (!state.cancel && exit !== 0 && last?.outcome === 'success') outcome.outcome = 'runner-failed';
     try { liveState.update({ status: 'complete', slot: last?.slot || null, exit, outcome: outcome.outcome }); }
     catch { state.stop(74); exit = state.cancel; }
     // A state publication error is caught by the publisher to preserve cleanup.
     // It must still invalidate a command that otherwise succeeded.
     if (!exit && state.cancel) { exit = state.cancel; outcome.outcome = 'runner-failed'; }
     return { shard: opts.shard, slot: last?.slot || null, host: last?.host || null, exit, outcome: outcome.outcome, ...(outcome.expiredBudget ? { expiredBudget: outcome.expiredBudget } : {}), flaky, stateFile, resEvents, ...(last?.skipped ? { skipped: true } : {}),
-      ...(last?.sshDropRecovered ? { sshDropRecovered: true } : {}), ...(last?.reason ? { reason: last.reason } : {}),
+      ...(last?.sshDropRecovered ? { sshDropRecovered: true } : {}),
+      ...(infra ? { reason: infra.reason, toolchain: infra.toolchain } : last?.reason === 'ssh-drop-unconfirmed' ? { reason: last.reason } : {}),
       ...(opts.units ? { units: opts.units } : {}), ...(softExclusionsDropped ? { softExclusionsDropped } : {}), durationSec: (Date.now() - started) / 1000, log, attempts };
   } finally {
     budgets.finish(); clearInterval(stateHeartbeat); clearInterval(parentWatch); fs.closeSync(fd);
@@ -4493,6 +4577,12 @@ async function probeUpload(args) {
 }
 
 async function main(args) {
+  if (args[0] === 'probe-toolchains' && args.length === 1) {
+    const receipts = await refreshToolchains(devboxLeaseRows(), undefined, { diagnostic: true });
+    if (!receipts.length) throw Error('no registered CN devbox hosts');
+    for (const receipt of receipts) console.log(JSON.stringify(receipt));
+    return receipts.some(receipt => receipt.exit) ? 1 : 0;
+  }
   if(args[0]==='probe-upload') return probeUpload(args.slice(1));
   if (args[0] === 'check-cleanup-pending') {
     if (args.length!==3 || args[1]!=='--slot') throw Error('check-cleanup-pending --slot ID');
@@ -4528,7 +4618,7 @@ async function main(args) {
   const opts = parseArgs(args);
   if (opts.help) {
     console.log('Artifacts: --artifact-fetch all|manifest (default all); --artifact-timeout MIN (size-scaled connection cap, default 120); --artifact-streams 1..4 (default 1); --retain-hours HOURS (default 24, max 72); --retain-on-fail; fetch-artifact --manifest FILE --name NAME --out FILE [--timeout MIN]; list-retained [--host IP]; retire-artifacts --receipt UUID [--host IP]');
-    console.log('Usage: devbox-run.mjs [--project P] --task T --repo PATH [--ref COMMIT|HEAD|worktree] [--pool devbox-cn|devbox-cn-light] [--priority high --for REASON] [--shards N|auto] [--units-file PATH | --commands-file JSON] [--workers N] [--serial] [--serial-units-file PATH] [--target-seconds N] [--worker-trees] [--artifact GLOB]... [--fetch-timeout MIN] [--artifact-timeout MIN] [--out DIR] [--timeout MIN] [--queue-timeout MIN|auto] [--env K=V]... [--rerun-on-fail] [--allow-flaky] [--affinity KEY] [--cores N] [--mem-gib GiB | --memory GiB] [--disk-gib GiB] [--prefer-host IP] [--prefer-slot ID] [--need CAP]... [--exclude-slot IDS] [--exclude-host IPS] [--exclude-reason TEXT] [--submodules] [--watch-pid PID] [--input MANIFEST]... [--inputs JSON] [--warm-cost DURATION] [-- COMMAND]\n       devbox-run.mjs prewarm --project P --repo PATH [--ref main] [--command COMMAND] [--wait-idle MIN] [--need CAP]... [--input MANIFEST]...\n       devbox-run.mjs gc [--host IP] [--days N]\n       devbox-run.mjs stop --out DIR --run-id UUID\nCOMMAND supports {shard}, {shards} and {units}. --timeout bounds the remote command (default 120 min). --queue-timeout bounds cumulative queue/upload/input preparation (default max(timeout, 30) min); cleanup and artifact readback follow. See references/devbox-run.md.');
+    console.log('Usage: devbox-run.mjs [--project P] --task T --repo PATH [--ref COMMIT|HEAD|worktree] [--pool devbox-cn|devbox-cn-light] [--priority high --for REASON] [--shards N|auto] [--units-file PATH | --commands-file JSON] [--workers N] [--serial] [--serial-units-file PATH] [--target-seconds N] [--worker-trees] [--artifact GLOB]... [--fetch-timeout MIN] [--artifact-timeout MIN] [--out DIR] [--timeout MIN] [--queue-timeout MIN|auto] [--env K=V]... [--rerun-on-fail] [--allow-flaky] [--affinity KEY] [--cores N] [--mem-gib GiB | --memory GiB] [--disk-gib GiB] [--prefer-host IP] [--prefer-slot ID] [--need CAP]... [--exclude-slot IDS] [--exclude-host IPS] [--exclude-reason TEXT] [--submodules] [--watch-pid PID] [--input MANIFEST]... [--inputs JSON] [--warm-cost DURATION] [-- COMMAND]\n       devbox-run.mjs prewarm --project P --repo PATH [--ref main] [--command COMMAND] [--wait-idle MIN] [--need CAP]... [--input MANIFEST]...\n       devbox-run.mjs probe-toolchains\n       devbox-run.mjs gc [--host IP] [--days N]\n       devbox-run.mjs stop --out DIR --run-id UUID\nCOMMAND supports {shard}, {shards} and {units}. --timeout bounds the remote command (default 120 min). --queue-timeout bounds cumulative queue/upload/input preparation (default max(timeout, 30) min); cleanup and artifact readback follow. See references/devbox-run.md.');
     return 0;
   }
   if (opts.gc) {
@@ -4561,6 +4651,7 @@ async function main(args) {
     else try { process.kill(watchPid, 0); } catch { stop(143); }
   }, 1000);
   try {
+    if (opts.need.includes('cxx')) await refreshToolchains(runRows(opts), state);
     if (opts.parentSlot) {
       const row = runRows(opts).find(item => item.slot === opts.parentSlot && hasCapabilities(opts, item));
       const hold = row && readHold(row)?.fields;
@@ -4707,7 +4798,10 @@ async function main(args) {
       child.send({ ...opts, ...extra, runId, units: plan.groups[index], shard: index + 1, parentPid: process.pid });
       if (state.cancel) signalChild('SIGTERM');
     })));
-    let exit = state.cancel || shards.find(item => item.exit)?.exit || 0;
+    const firstFailed = shards.find(item => item.exit);
+    // Infrastructure in one shard must not hide a different failure in another.
+    const decisive = firstFailed?.outcome === 'infra' ? shards.find(item => item.exit && item.outcome !== 'infra') || firstFailed : firstFailed;
+    let exit = state.cancel || firstFailed?.exit || 0;
     const warming = prewarm ? prewarmOutcome(prewarm, shards, exit) : null;
     if (warming) { exit = warming.exit; console.log(warming.message); }
     // The shipped commit may be synthetic. Use sourceCommit for the original pin when present.
@@ -4717,11 +4811,12 @@ async function main(args) {
       ...(opts.snapshot.snapshotCommit ? { sourceCommit: opts.snapshot.sourceCommit, snapshotCommit: opts.snapshot.snapshotCommit } : {}),
       commandHash: createHash('sha256').update(opts.command).digest('hex'),
       ...(opts.projectCommands ? { projectCommands: opts.projectCommands } : {}),
-      time: new Date().toISOString(), exit, outcome: warming?.outcome || (exit === 0 ? 'success' : shards.find(item => item.exit === exit)?.outcome || commandOutcome(exit).outcome), commandTimeoutMin: opts.timeout, queueTimeoutMin: opts.queueTimeout, ...(opts.preparationBudget ? { preparationBudget: opts.preparationBudget } : {}), mode: opts.prewarm ? 'prewarm' : 'run', requestedShards, shardPlan: plan, shards,
+      time: new Date().toISOString(), exit, outcome: warming?.outcome || (state.cancel ? commandOutcome(exit).outcome : decisive?.outcome || commandOutcome(exit).outcome), commandTimeoutMin: opts.timeout, queueTimeoutMin: opts.queueTimeout, ...(opts.preparationBudget ? { preparationBudget: opts.preparationBudget } : {}), mode: opts.prewarm ? 'prewarm' : 'run', requestedShards, shardPlan: plan, shards,
       ...(warming ? { prewarm:warming.receipt, message:warming.message } : {}) };
     try { await recordTimings(opts.snapshot.storeKey, commandKey, shards, costClass); }
     catch (error) { summary.timingError = error.message; summary.exit = exit ||= 74; console.error(`timing history: ${error.message}`); }
     if (summary.timingError) summary.outcome = 'runner-failed';
+    if (summary.outcome === 'infra') Object.assign(summary, { reason: decisive.reason, toolchain: decisive.toolchain });
     const expiredBudget = shards.find(item => item.exit === exit)?.expiredBudget;
     if (expiredBudget) summary.expiredBudget = expiredBudget;
     writeJSON(path.join(opts.out, 'summary.json'), summary);

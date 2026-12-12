@@ -2,7 +2,7 @@ import { sameProject } from './project-aliases.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { confirmDeadSlot, devboxLeaseRows, oldDeadHold, readHold, refreshHostMetrics,
+import { confirmDeadSlot, devboxLeaseRows, oldDeadHold, readHold, refreshHostMetrics, refreshToolchains,
   returnConfirmedDead } from '../devbox-run.mjs';
 import { LOGIN_ALERT_OWNER as RULES_OWNER } from './company-login.mjs';
 import { rulesShared } from './global-rules.mjs';
@@ -77,6 +77,6 @@ export async function sweepDevboxLeases({ sessions = [], clock = Date.now } = {}
     }
     writeJson(file, { holders });
     const leased = rows.filter(row => readHold(row)?.fields.by);
-    await refreshHostMetrics(leased, state, { periodic: true });
+    await Promise.all([refreshHostMetrics(leased, state, { periodic: true }), refreshToolchains(rows, state)]);
   } finally { unlock(); }
 }
