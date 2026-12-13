@@ -5,7 +5,7 @@ import { quotaHeadroomPolicy } from './quota-headroom.mjs';
 import { personalFallbackPolicy, fallbackUnavailable } from './personal-fallback.mjs';
 import { activePersonalPriority } from './personal-priority.mjs';
 import { RUN_USAGE_HISTORY_MS } from './ttadk-reserve.mjs';
-import { TRAE_QUEUE_FRESH_MS } from '../trae-queue-evidence.mjs';
+import { TRAE_QUEUE_FRESH_MS, validTraeTurnQueueSample } from '../trae-queue-evidence.mjs';
 import { loginIssue } from '../company-login.mjs';
 
 export const FRESHNESS = freeze({ cacheMs: 600000, telemetryMs: 1800000, quotaMs: 1800000 });
@@ -151,6 +151,8 @@ export function createSnapshot(raw, options = {}) {
       loadPercent: obs(l.loadPercent, `${prefix}.loadPercent`, nonnegative, FRESHNESS.telemetryMs),
       loadSource: ['model', 'family', 'account'].includes(l.loadSource) ? l.loadSource : 'UNKNOWN',
       ownWaiting:obs(l.ownWaiting,`${prefix}.ownWaiting`,bool,queueMs),
+      ...(l.liveQueues === undefined ? {} : { liveQueues:obs(l.liveQueues,`${prefix}.liveQueues`,
+        v => Array.isArray(v) && v.every(validTraeTurnQueueSample),queueMs) }),
       lowQueue:obs(l.lowQueue,`${prefix}.lowQueue`,object,queueMs),
       lowStart:obs(l.lowStart,`${prefix}.lowStart`,nonnegative,queueMs),
       ...(l.lowProbe === undefined ? {} : { lowProbe:obs(l.lowProbe,`${prefix}.lowProbe`,v=>object(v) && (v.state === 'started'

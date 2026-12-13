@@ -26,7 +26,7 @@ import { companyRowCanServe, normalCompanyOrder, normalCompanyCanServe, normalQu
 import { candidateAudit } from './route-audit.mjs';
 import { company, known, isAstra, newestRelease, policyModel } from './pipeline/common.mjs';
 import { exclusionRefs, flagArgs } from './route-args.mjs';
-import { checkExclusionEvidence, exclusionCounterfactuals, assertExclusionsJustified } from './route-exclusions.mjs';
+import { checkExclusionEvidence, describeExclusions, exclusionCounterfactuals, assertExclusionsJustified } from './route-exclusions.mjs';
 import { nextRouteArgs, routeFlag, setRouteFlag, turnHasWork, turnHasRunningTools } from './worker-reroute.mjs';
 import { shellQuote } from './pipeline/presentation.mjs';
 import { readQueue, queueHome, queueDecisionKey as key, queueDecisionFile, readQueueDecision,
@@ -196,7 +196,7 @@ export function queueOptionPlan(context, row, queue, candidateId, decisionId, us
   // persisted yet when rendering the options for that very notice.
   const sourceExclusion = evidence.find(e => e.selector === sourceSelector);
   if (sourceExclusion) sourceExclusion.ref = ref;
-  const exclusions = evidence.map(({selector,ref,suppliedRefs}) => ({selector,ref,suppliedRefs,status:ref?'verified':'warned'}));
+  const exclusions = describeExclusions(snapshot,evidence);
   const view=renderPlan(plan,{...context,snapshot,exclusions,owner:row.owner,digest:loadDigest()});
   const resumedReview = REVIEW_CATEGORIES.includes(task.category) ? reviewRetrySource(task, snapshot.reviewHistory) : null;
   if (resumedReview) view.reviewResumeOf = resumedReview.auditId;

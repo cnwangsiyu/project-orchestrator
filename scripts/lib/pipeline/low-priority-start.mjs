@@ -1,9 +1,9 @@
 import { known } from './common.mjs';
-import { traeQueueValue, TRAE_PROBE_INSTANT_MS } from '../trae-queue-evidence.mjs';
+import { liveTraeQueue, traeQueueValue, TRAE_PROBE_INSTANT_MS } from '../trae-queue-evidence.mjs';
 
 export const lowPriorityProbe = (lane, now) => {
   const probe = traeQueueValue(lane.lowProbe, now);
-  if (!probe) return null;
+  if (!probe || liveTraeQueue(lane, now, 'low-priority')) return null;
   // A later observation on the model itself can supersede a probe; a sibling's
   // family queue cannot.
   if ([lane.lowQueue, lane.lowStart, lane.ownWaiting].some(o =>

@@ -84,9 +84,10 @@ export function presentRoute(plan, view, context) {
     ref: null, suppliedRefs:exclusionRefs(f['exclude-reason']), status:'preview' }));
   const fixedNotes = [];
   const notes = [...view.notes,...(t.policyNotes??[])], why = [...(t.policyNotes??[])], tellUser = [...view.tellUser], needsUserOK = [...view.needsOK];
-  for (const {selector, ref, suppliedRefs, status} of exclusions) {
+  for (const {selector, ref, suppliedRefs, status, liveQueues = []} of exclusions) {
     if (status === 'warned') why.push(`WARN exclusion ${selector}: REF ${suppliedRefs.join(',') || '(missing)'} is unverified; no restored lane was selected with a confirmed start within ${QUEUE_NO_WORK_DEADLINE_MIN} min.`);
     else if (ref) why.push(`Honoured exclusion ${selector}; REF ${ref}.`);
+    for (const q of liveQueues) why.push(`Exclusion ${selector}: ${q.account}:${q.model} ${q.pool} queue, thread ${q.thread}, position ${q.position ?? '?'}, ${q.ageMin.toFixed(1)} min queued; ${q.stalled ? 'no queue progress' : `estimated remaining ${q.remainingMin.toFixed(1)} min`}.`);
   }
   if (plan.kind !== 'launch' && plan.trace) tellUser.push(companyLaneSummary(plan, snapshot));
   if (t.browserHost) {

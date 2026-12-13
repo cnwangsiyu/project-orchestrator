@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { noteFailure, noteSuccess } from '../lib/trae-health.mjs';
+import { traeTurnQueueHistory } from '../lib/trae-queue-evidence.mjs';
 
 const route = new URL('../route.mjs', import.meta.url).pathname;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'astra-telemetry-'));
@@ -31,15 +32,21 @@ const fixture = () => ({ checkedAt: now, codexAccounts: [
     seenAt: now, models: [SOL], windows: [], usage: { used: 10, limit: 100, resetsAt: now + 12 * 3600000 } },
 ] });
 const write = (file, value) => fs.writeFileSync(path.join(home, file), JSON.stringify(value));
+const workerEvents = path.join(tmp, 'worker-events.jsonl');
 const clear = () => {
   for (const file of ['queue-status.json', 'thread-models.json', 'lane-state.json', 'queue-state.json', 'worker-health.json']) fs.rmSync(path.join(home, file), { force: true });
+  fs.rmSync(workerEvents, { force: true });
 };
-let checks = 0;
-const check = (label, setup, expected = ASTRA, account = 'trae', args = []) => {
+const prepare = setup => {
   clear(); const raw = fixture(); setup?.(raw.codexAccounts[0], raw);
   fs.writeFileSync(env.QUOTA_CACHE, JSON.stringify(raw));
-  const o = JSON.parse(execFileSync(process.execPath, [route, 'implement-hard', '--impact', 'service', '--writes', ...fixtureExclusions(args,tmp,now), '--dry', '--json'],
-    { env, encoding: 'utf8', maxBuffer: 16 << 20 }));
+};
+const run = args => JSON.parse(execFileSync(process.execPath, [route, 'implement-hard', '--impact', 'service', '--writes', ...args, '--dry', '--json'],
+  { env, encoding: 'utf8', maxBuffer: 16 << 20, stdio: ['ignore','pipe','pipe'] }));
+let checks = 0;
+const check = (label, setup, expected = ASTRA, account = 'trae', args = []) => {
+  prepare(setup);
+  const o = run(fixtureExclusions(args,tmp,now));
   assert.equal(o.kind, 'launch', label); assert.equal(o.pick.model, expected, label); assert.equal(o.pick.account, account, label);
   assert.ok(o.pick.command); assert.equal(o.needsUserOK.length, 0, label);
   checks++; console.log(`PASS ${label}: ${expected}@${account}`); return o;
@@ -51,6 +58,58 @@ try {
   assert.deepEqual(noLoad.plan.primary.estimate.balance.astraUnitsEvidence, { used: 0, limit: 58 });
   const newer = 'gpt-6.2-astra';
   const upgraded = tr => { tr.models.push(newer); tr.quota.daily[newer] = bucket(1); };
+  const excludeAstra = ['--exclude-model', newer];
+  const waiting = ({ at = now - minute, span = 120, from = 156, to = 149,
+    lowPriority = false, depleted = false, lastAdvanceAt = at, event = {}, model = newer, rollup = {} } = {}) => tr => {
+    tr.models = [newer, SOL]; tr.quota.daily[newer] = bucket(depleted ? 58 : 1);
+    const thread = 'live-astra-thread', turnId = 'live-astra-turn', since = at - span * minute;
+    const first = { modelId:model, turnId, state:'queued', since, at:since, position:from, modelQuotaLowPriority:lowPriority };
+    const latest = { ...first, at, position:to, lastAdvanceAt };
+    write('queue-status.json', { [thread]: { ...latest, ...traeTurnQueueHistory(latest,{...first,...traeTurnQueueHistory(first)}) } });
+    write('lane-state.json', { [newer]: { t:now, state:'ready', position:0, lastProgressAt:now, ...rollup } });
+    fs.writeFileSync(workerEvents, JSON.stringify({ id:'live-event', runId:'live-run', t:at, event:'running', account:'trae',
+      owner:'fixture-owner', thread, turn:turnId, ...event }) + '\n');
+  };
+  const astraEstimate = o => o.plan.trace.candidates.find(r => r.candidate.accountId === 'trae' && r.candidate.modelId === newer).estimate;
+  const live = check('live Astra 156 -> 149 over two hours overrides a sibling turn ready sample', waiting(), SOL);
+  assert.equal(astraEstimate(live).startDelayMin, 149 / (7 / 120));
+  prepare(waiting());
+  const excluded = run(excludeAstra);
+  assert.equal(excluded.pick.model, SOL);
+  assert.equal(excluded.exclusions[0].status, 'observed');
+  assert.deepEqual(excluded.exclusions[0].liveQueues.map(q => [q.account,q.model,q.thread,q.position,q.ageMin,q.pool]),
+    [['trae',newer,'live-astra-thread',149,121,'priority']]);
+  assert.match(excluded.why.join('\n'), /thread live-astra-thread, position 149, 121\.0 min queued; estimated remaining 2554\.3 min/);
+  prepare(waiting({ depleted:true, lowPriority:true }));
+  const low = run(['--exclude-lane', `trae:${newer}`]);
+  assert.equal(low.exclusions[0].liveQueues[0].pool,'low-priority');
+  assert.equal(low.exclusions[0].liveQueues[0].remainingMin,149 / (7 / 120));
+
+  prepare(waiting({ span:21, from:149, lastAdvanceAt:now - 22 * minute }));
+  const stalled = run(excludeAstra);
+  assert.equal(stalled.exclusions[0].liveQueues[0].stalled,true);
+  assert.match(stalled.why.join('\n'), /position 149, 22\.0 min queued; no queue progress/);
+  const recent = check('a live queue without a measured drain is not a stall at exactly twenty minutes',
+    waiting({ span:20, from:149, lastAdvanceAt:now - 21 * minute }), newer);
+  assert.equal(astraEstimate(recent).startDelayMin,null);
+  assert.equal(astraEstimate(recent).stalled,false);
+  const rejectUnproved = () => assert.throws(() => run(excludeAstra), error => error.status === 2
+    && /EXCLUSION_UNJUSTIFIED/.test(error.stderr));
+  prepare(waiting({ span:10, from:60, to:40 }));
+  assert.equal(astraEstimate(run([])).startDelayMin,20);
+  rejectUnproved();
+  for (const [label, options] of [
+    ['different priority pool', { lowPriority:true, rollup:{state:'waiting',position:149,drainPerMin:0,lowPriority:true} }],
+    ['different model', { model:SOL }],
+    ['stale sample', { at:now - 10 * minute - 1 }],
+    ['terminal turn', { event:{event:'observed',status:'interrupted'} }],
+    ['superseded turn', { event:{turn:'replacement-turn'} }],
+    ['different account', { event:{account:'ttadk'} }],
+  ]) {
+    check(`ignore queue from ${label}`, waiting(options), newer);
+    rejectUnproved();
+  }
+  console.log('PASS observed exclusion includes exact account/model/pool and thread, position, age and remaining wait');
   check('TRAE selects its newest listed Astra with fresh daily units', upgraded, newer);
   const retry = check('quality retry on upgraded Astra advances effort', upgraded, newer, 'trae',
     ['--failures', '1', '--actual', `codex:${ASTRA}:high@trae`]);

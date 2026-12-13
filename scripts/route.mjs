@@ -19,7 +19,7 @@ import { taskLaunchPaths } from './lib/launch-paths.mjs';
 import { validateResTaskDir } from './lib/worker-launch.mjs';
 import { approvalMismatchHints, mismatchHintText } from './lib/approval-diagnostics.mjs';
 import { candidateAudit } from './lib/route-audit.mjs';
-import { checkExclusionEvidence, exclusionCounterfactuals, assertExclusionsJustified } from './lib/route-exclusions.mjs';
+import { checkExclusionEvidence, describeExclusions, exclusionCounterfactuals, assertExclusionsJustified } from './lib/route-exclusions.mjs';
 import { shellQuote } from './lib/pipeline/presentation.mjs';
 import { launchContract, validateTaskContract, assertBriefTuple, assertArtifactContract, readBriefContract, contractError } from './lib/launch-contract.mjs';
 
@@ -88,8 +88,7 @@ try {
       context = await acquire(evidence);
       evidence = checked(context.task,context.now,context.snapshot);
     }
-    context.exclusions = evidence.map(({ selector, ref, suppliedRefs }) => ({ selector, ref, suppliedRefs,
-      status:ref ? 'verified' : 'warned' }));
+    context.exclusions = describeExclusions(context.snapshot,evidence);
     // Acquire providers before taking the short account-selection lock. The
     // pure snapshot carries the counter; only a nondry personal launch advances it.
     const select = () => {

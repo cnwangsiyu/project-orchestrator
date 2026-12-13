@@ -76,7 +76,7 @@ export const readLaneState = (home, now = Date.now()) => home ? Object.fromEntri
     const t = num(r.t), ageMin = age(t, now);
     if (ageMin == null) return [];
     return [[model.toLowerCase(), { t, ageMin, position: num(r.position), drainPerMin: num(r.drainPerMin),
-      lowQueue: r.lowQueue, lowStart: r.lowStart, startTracked: r.startTracked,
+      lowQueue: r.lowQueue, lowStart: r.lowStart, lowPriority: r.lowPriority, startTracked: r.startTracked,
       lastProgressAt: num(r.lastProgressAt), itemsPerMin: num(r.itemsPerMin),
       state: ['queued', 'waiting', 'ready'].includes(r.state) ? r.state : 'unknown' }]];
   })) : {};
@@ -91,16 +91,16 @@ const writeLaneState = (home, model, sample, now = Date.now()) => {
     const rows = readLaneState(home, now), prev = rows[model], t = num(sample.t) ?? now;
     let drainPerMin = null;
     if (prev && sample.position != null && prev.position != null && t > prev.t && freshTraeQueueTime(prev.t,t)
-      && ['queued', 'waiting'].includes(prev.state)) {
+      && ['queued', 'waiting'].includes(prev.state) && (prev.lowPriority ?? null) === (sample.lowPriority ?? null)) {
       const dt = (t - prev.t) / 60000, drop = prev.position - sample.position;
       if (dt > 0 && drop >= 0) drainPerMin = drop / dt;
     }
     rows[model] = { t, lowQueue: sample.lowQueue ?? prev?.lowQueue, lowStart: sample.lowStart ?? prev?.lowStart,
-      startTracked: true, position: num(sample.position), drainPerMin,
+      startTracked: true, position: num(sample.position), drainPerMin, lowPriority: sample.lowPriority,
       lastProgressAt: sample.progress ? t : sample.state === 'ready' ? prev?.lastProgressAt ?? null : null,
       itemsPerMin: num(sample.itemsPerMin) ?? (sample.state === 'ready' ? prev?.itemsPerMin ?? null : null),
       state: ['queued', 'waiting', 'ready'].includes(sample.state) ? sample.state : 'unknown' };
-    const clean = Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, { t: v.t, lowQueue: v.lowQueue, lowStart: v.lowStart, startTracked: v.startTracked, position: v.position,
+    const clean = Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, { t: v.t, lowQueue: v.lowQueue, lowStart: v.lowStart, lowPriority: v.lowPriority, startTracked: v.startTracked, position: v.position,
       drainPerMin: v.drainPerMin, lastProgressAt: v.lastProgressAt, itemsPerMin: v.itemsPerMin, state: v.state }]));
     const tmp = `${file}.${process.pid}`;
     try { fs.writeFileSync(tmp, JSON.stringify(clean)); fs.renameSync(tmp, file); }
@@ -150,7 +150,8 @@ export const createQueueRecorder = (home, model, submittedAt = null) => {
     if (stopped || !home || !idOK(family)) return;
     const position = num(event.position);
     const high = position > BALANCE.queuePosition ? { t, position } : pending?.high;
-    pending = { t, position, state: event.state ?? 'queued', lowPriority: event.modelQuotaLowPriority ?? event.lowPriority ?? null,
+    const lowPriority = event.modelQuotaLowPriority ?? event.lowPriority ?? null;
+    pending = { t, position, state: event.state ?? 'queued', lowPriority,
       ...(high ? { high } : {}) };
     let lowQueue, lowStart;
     if (!sawWork && typeof pending.lowPriority === 'boolean') lowPriorityTurn = pending.lowPriority;
@@ -174,7 +175,7 @@ export const createQueueRecorder = (home, model, submittedAt = null) => {
     }
     if (!timer) flush();
     if (idOK(key)) writeLaneState(home, key, { t, position, state: event.state ?? 'queued',
-      lowQueue, lowStart, progress: !!event.progress, itemsPerMin: event.itemsPerMin }, t);
+      lowQueue, lowStart, lowPriority, progress: !!event.progress, itemsPerMin: event.itemsPerMin }, t);
   };
   record.stop = () => { stopped = true; if (timer) clearTimeout(timer); timer = null; pending = null; };
   return record;
