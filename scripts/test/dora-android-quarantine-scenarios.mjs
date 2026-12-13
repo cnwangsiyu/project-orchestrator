@@ -19,7 +19,7 @@ const bundle = 'org.example.project', sha256 = 'a'.repeat(64), card = 'C-project
 const staged = `/data/local/tmp/res-dora-apk-${'a'.repeat(32)}`;
 const target = { serial: 'DORA-123', model: 'Pixel 9', sdk: 34 };
 // Recovery uses the journaled SHA, not a new marker proof from an APK on the host.
-const second = 'com.zhiliaoapp.musically.ep', originalHome = process.env.HOME, originalTaskDir = process.env.CODEX_WORKER_TASK_DIR;
+const second = 'com.zhiliaoapp.musically', originalHome = process.env.HOME, originalTaskDir = process.env.CODEX_WORKER_TASK_DIR;
 const cleanup = { release: 'generation absent', adb: 'stopped', registration: 'deregistered', disconnect: 'disconnected', packages: 'all absent' };
 try {
   for (const folder of [dir, path.join(root, 'board'), path.join(root, 'locks')]) fs.mkdirSync(folder, { recursive: true });
@@ -29,6 +29,10 @@ try {
       testApkSha256: sha256, title: 'Test the app' },
     { id: card, event: 'answered', at: '2026-12-04T00:01:00Z', approved: true },
   ].map(row => JSON.stringify(row)).join('\n') + '\n');
+  const registry = path.join(root, 'device-apps.json');
+  const foreign = { project: 'lynx-view', task: 'T267', name: 'TikTok', version: '1.0/1', at: 1 };
+  const claims = { schema: 1, devices: { s21: { [second]: foreign } } };
+  fs.writeFileSync(registry, JSON.stringify(claims));
   const pending = beginAndroidQuarantine(root, prior, context, target);
   pending.recordStage(staged);
   assert.throws(() => pending.recordStage(staged), /invalid Dora staging inventory/);
@@ -60,6 +64,7 @@ try {
         await session.serve({ checkpoint: async () => assertRunning(), checkedUsers: async () => [0, 10], assertBudget() {},
           async recover(apps, stages) {
             assert.deepEqual(stages, suffix.startsWith('old-') ? [] : [staged]);
+            for (const { bundle } of apps) await session.guard(bundle);
             seen.push(...apps.map(app => app.bundle));
             if (fail === 'mismatch') throw new DoraError('journaled APK hash differs');
             if (changed) fs.appendFileSync(marker, '\n');
@@ -71,6 +76,12 @@ try {
     },
   });
   await assert.rejects(reconcile('wrong-prior', { wrongPrior: true }), /exact quarantined task and prior receipt/);
+  claims.devices[target.serial] = { [second]: foreign };
+  fs.writeFileSync(registry, JSON.stringify(claims));
+  await assert.rejects(reconcile('foreign-current-phone'), /Dora device-app guard refused/);
+  assert.equal(fs.readFileSync(marker, 'utf8'), originalMarker);
+  delete claims.devices[target.serial];
+  fs.writeFileSync(registry, JSON.stringify(claims));
   assert.equal(attempts, 0);
   for (const [suffix, options] of [['wrong-target', { wrongTarget: true }], ['mismatch', { fail: 'mismatch' }],
     ['release', { fail: 'release' }], ['stage', { fail: 'stage' }]]) {

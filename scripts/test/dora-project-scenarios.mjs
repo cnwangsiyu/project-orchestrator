@@ -3,7 +3,7 @@ import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { androidInstallGuard, candidateGuard, discover, requestProjectLease, requireProjectRenewal, serveProjectLease, taskDirectory } from '../res/dora-project.mjs';
+import { androidInstallGuard, candidateGuard, discover, doraAndroidAppGuard, requestProjectLease, requireProjectRenewal, serveProjectLease, taskDirectory } from '../res/dora-project.mjs';
 import { grant, projectActions } from '../res/dora-project-actions.mjs';
 import { doraObserveGeneration } from '../lib/device-observe-dora.mjs';
 import { DoraError } from '../res/dora-common.mjs';
@@ -63,13 +63,20 @@ try {
   fs.writeFileSync(path.join(root, 'locks', `.device-kit-dora-android-${generation}-quarantine.json`), JSON.stringify({ generation, project: 'old-project', task: context.task }), { mode: 0o600 });
   assert.equal(doraObserveGeneration(root, context), generation);
 
+  const registry = path.join(root, 'device-apps.json');
+  const claim = { project: 'other-project', task: 'fixture-owner', name, version: '1.0/1', at: 1 };
+  const state = { schema: 1, devices: { s21: { [bundle]: claim } } };
+  const writeClaims = () => fs.writeFileSync(registry, JSON.stringify(state));
+  writeClaims();
+  const guard = doraAndroidAppGuard(root, row.serial, context.project);
+
   const calls = [], capture = path.join(root, 'screenshot.png'), logFile = path.join(root, 'app.log');
   let installed, mode = 'button', occluded = false, removed = false, badHierarchy = false, timedOut = false, atDispatch, emptyDumps = 0, failSplit = false, wmTransportTimeout = true;
   const xml = () => `<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation="0"><node package="${bundle}" class="android.widget.FrameLayout" bounds="[0,0][300,600]" enabled="true" clickable="false"><node package="${bundle}" resource-id="${bundle}:id/${mode}" class="android.widget.${mode === 'editor' ? 'EditText' : 'Button'}" text="${mode === 'editor' ? 'Private editable content' : 'Tap'}" bounds="[30,30][100,100]" enabled="true" clickable="true" password="false" focused="${mode === 'editor'}"/></node></hierarchy>`;
   let stopLeavesProcess = true;
   const ops = {
     assertBudget() {},
-    async verify(app) { assert.equal(app, bundle); assert(installed); return installed; },
+    async verify(app) { assert.equal(app, bundle); assert(installed); await guard(app); return installed; },
     async dump() { return { outcome: 'PASS', output: 'mCurrentFocus=Window{home u0 com.android.launcher/.Home}' }; },
     async checkpoint() { if (removed) throw new DoraError('lease generation changed'); },
     async install(apk) { calls.push('install'); installed = apk; return { bundle, sha256 }; },
@@ -160,6 +167,13 @@ try {
   await install();
   await assert.rejects(run('alert', { ...scope, button: 'Allow' }), /--button is unsupported/);
   await run('launch', scope);
+  state.devices[row.serial] = { [bundle]: claim };
+  writeClaims();
+  const beforeRefusedLaunch = calls.length;
+  await assert.rejects(run('launch', scope), /Dora device-app guard refused/);
+  assert.equal(calls.length, beforeRefusedLaunch);
+  delete state.devices[row.serial];
+  writeClaims();
   await run('open-url', { ...scope, url: 'project://preview' });
   const beforeDenied = calls.length;
   await run('open-url', { ...scope, url: 'project://different' });

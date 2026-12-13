@@ -291,17 +291,21 @@ export function androidInstallGuard(profiles) {
   };
 }
 
-function appGuard(root, serial, project) {
+export function doraAndroidAppGuard(root, serial, project) {
   return async target => {
     guardSystemPackage(target);
     const registry = path.join(root, 'device-apps.json');
-    const claims = fs.existsSync(registry) ? JSON.parse(fs.readFileSync(registry, 'utf8')).devices : {};
-    need(claims && typeof claims === 'object' && !Array.isArray(claims), 'Dora app-ownership registry is unverified');
-    for (const device of new Set([label, serial, ...Object.keys(claims).filter(id => claims[id]?.[target])])) {
-      const result = await command(process.execPath, [path.join(here, 'device-apps.mjs'), 'check', root, device, target, project], 'Dora device-app guard');
-      need(result.code === 5 && clean(result.output) === 'UNREGISTERED' || result.code === 0 && clean(result.output) === 'OWNED-BY-YOU'
-        && !claims[device]?.[target]?.replacement, 'Dora device-app guard refused; check ownership with both project owners');
-    }
+    if (!fs.existsSync(registry)) return;
+    const state = JSON.parse(fs.readFileSync(registry, 'utf8'));
+    const claims = state?.devices;
+    need(state?.schema === 1 && claims && typeof claims === 'object' && !Array.isArray(claims), 'Dora app-ownership registry is unverified');
+    // Claims reserve a slot on a particular phone, not the package name on
+    // other phones. Dora separately proves its lease generation and APK hash.
+    const claim = claims[serial]?.[target];
+    if (claim === undefined) return;
+    const result = await command(process.execPath, [path.join(here, 'device-apps.mjs'), 'check', root, serial, target, project], 'Dora device-app guard');
+    need(result.code === 5 && clean(result.output) === 'UNREGISTERED' || result.code === 0 && clean(result.output) === 'OWNED-BY-YOU'
+      && !claim?.replacement, 'Dora device-app guard refused; check ownership with both project owners');
   };
 }
 
@@ -318,7 +322,7 @@ export async function reconcileAndroid({ root, dir, context, prior, receipt, pro
   checkCandidate({ serial, model });
   need(Number.isInteger(sdk) && sdk >= profile.fixture.minSdk && sdk <= 99, 'quarantined Android SDK is unverified');
   const check = () => { assertRunning(); pending.check(); };
-  const guard = appGuard(root, serial, context.project);
+  const guard = doraAndroidAppGuard(root, serial, context.project);
   for (const { bundle } of packages) await guard(bundle);
   let recovered = false, resume;
   if (pending.record.providerGeneration) {
@@ -393,7 +397,7 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
     return await lock(deviceLock, assertRunning, async () => {
       requireNoQuarantine(root, serial);
       await checkCard();
-      const guard = appGuard(root, serial, context.project);
+      const guard = doraAndroidAppGuard(root, serial, context.project);
       if (bundle) await guard(bundle);
       const pending = beginAndroidQuarantine(root, receiptPath, owner, { serial, model, sdk }, { scoped: true });
       let finish;

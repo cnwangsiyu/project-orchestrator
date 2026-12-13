@@ -8,7 +8,8 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { TikTokPipeline } from '../tiktok-unattended.mjs';
 import { fileDigest } from '../lib/tiktok-unattended-proof.mjs';
-import { androidInstallGuard, stageApk } from '../res/dora-project.mjs';
+import { androidInstallGuard, doraAndroidAppGuard, stageApk } from '../res/dora-project.mjs';
+import { profiles } from '../res/device-host.mjs';
 import { projectActions } from '../res/dora-project-actions.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'unattended-verification-'));
@@ -129,11 +130,20 @@ try {
   const androidCoverage = verify(artifact('android-coverage', 'android', dex({ coverage: true })), 'android');
   assert.equal(androidCoverage.androidBuildConfig.passed, true); assert.equal(androidCoverage.coverage.passed, false);
 
-  const protectedBundle = 'com.zhiliaoapp.musically.ep';
+  const protectedBundle = 'com.zhiliaoapp.musically';
   const accountBundle = 'org.example.account';
   const patternedBundle = 'org.example.lynx';
-  const approveInstall = androidInstallGuard({ local: { platform: 'android', protectedApps: [protectedBundle],
+  const approveInstall = androidInstallGuard({ ...profiles, local: { platform: 'android',
     accountBundleNames: [accountBundle], protectedBundlePatterns: ['[.]lynx$'] } });
+  const serial = 'DORA-FIXTURE-1', project = 'webview';
+  const registry = path.join(root, 'device-apps.json');
+  const localClaim = { project: 'lynx-view', task: 'T267', name: 'TikTok', version: '1.0/1', at: 1 };
+  const claims = { schema: 1, devices: Object.fromEntries(['s21', 'iphone11', 'DORA-FIXTURE-2']
+    .map(device => [device, { [protectedBundle]: localClaim }])) };
+  const writeClaims = () => fs.writeFileSync(registry, JSON.stringify(claims));
+  writeClaims();
+  fs.writeFileSync(path.join(root, 'resources.tsv'), 's21\tdevice\topen\tLOCAL-S21\tfixture\niphone11\tdevice\topen\tLOCAL-IOS\tfixture\n');
+  const guard = doraAndroidAppGuard(root, serial, project);
   const installed = [];
   const installFixture = async (apk, bundle, pin = fileDigest(apk), stage = stageApk) => {
     const install = projectActions({ profile: { fixture: {} }, context: {}, dir: root, approveInstall,
@@ -141,6 +151,7 @@ try {
       ops: { async checkpoint() {}, async install(candidate) {
         assert.notEqual(candidate.artifact, apk, 'install must use the private staged file');
         assert.equal(fileDigest(candidate.artifact), pin);
+        await guard(candidate.bundle);
         installed.push(candidate.bundle);
       } } });
     return install('install', { bundle, artifact: apk, sha256: pin });
@@ -148,6 +159,24 @@ try {
   const markerApk = artifact('dora-marker', 'android', dex(), { bundle: protectedBundle });
   const noMarkerApk = artifact('dora-no-marker', 'android', dex({ field: false }), { bundle: protectedBundle });
   await installFixture(markerApk, protectedBundle);
+  const localGuard = fileURLToPath(new URL('../device-app-guard.sh', import.meta.url));
+  const res = fileURLToPath(new URL('../res/res', import.meta.url));
+  for (const device of ['s21', 'iphone11']) {
+    const result = spawnSync('/bin/bash', [localGuard, '--device', device, '--bundle', protectedBundle, '--project', project,
+      '--expect-name', 'TikTok', '--actual-name', 'TikTok', '--actual-version', '1.0/1', '--operation', 'install'], {
+      env: { ...process.env, RULES_SHARED: root, RES_DIR: root, DEVICE_APP_RES: res }, encoding: 'utf8',
+    });
+    assert.equal(result.status, 3, result.stderr);
+    assert.match(result.stderr, /OWNED-BY-OTHER lynx-view/);
+  }
+  claims.devices[serial] = { [protectedBundle]: localClaim };
+  writeClaims();
+  await assert.rejects(installFixture(markerApk, protectedBundle), /Dora device-app guard refused/);
+  claims.devices[serial][protectedBundle] = { ...localClaim, project, replacement: { phase: 'pending' } };
+  writeClaims();
+  await assert.rejects(guard(protectedBundle), /Dora device-app guard refused/);
+  delete claims.devices[serial];
+  writeClaims();
   await assert.rejects(installFixture(noMarkerApk, protectedBundle), /without a verified unattended BuildConfig marker/);
   for (const bundle of [accountBundle, patternedBundle]) {
     const apk = artifact(bundle, 'android', dex({ enabled: false }), { bundle });
