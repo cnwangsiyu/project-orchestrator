@@ -722,8 +722,8 @@ class SystemAlert(TestTap):
         raise TapRefused('FOREGROUND_MISMATCH', **evidence)
 
     def sample_alert(self, req):
-        active_application = self.binding('auto' if req.get('transferPermission') or req.get('borrowedPermission')
-                                          else req['bundle'], bool(req.get('runnerMarker')))
+        scoped = any(req.get(flag) for flag in ('transferPermission', 'borrowedPermission', 'ownDvtPermission'))
+        active_application = self.binding('auto' if scoped else req['bundle'], bool(req.get('runnerMarker')))
         alert = self.call('/alert/text', no_alert_ok=True)
         tree = None
         if alert is no_alert:
@@ -746,7 +746,8 @@ class SystemAlert(TestTap):
     def verified_alert(self, req, lines, tree=None):
         bundle, pid, name = req['bundle'], req.get('pid'), req['name']
         transferred, borrowed = req.get('transferPermission'), req.get('borrowedPermission')
-        scoped = transferred or borrowed
+        own_dvt = req.get('ownDvtPermission')
+        scoped = transferred or borrowed or own_dvt
         source_only = tree is not None
         if source_only and len(tree[1]) == 1:
             lines = tree[1][0][3]
@@ -800,7 +801,7 @@ class SystemAlert(TestTap):
         source_app, alert, visible, text, labels = alerts[0]
         if not all(isinstance(label, str) for label in labels):
             source_refused('alert labels are unverified')
-        if (mixed or source_only and reported_buttons) and sorted(labels) != sorted(reported_buttons):
+        if (mixed or own_dvt or source_only and reported_buttons) and sorted(labels) != sorted(reported_buttons):
             source_refused('alert buttons in app tree disagree with WDA system alert readback')
         # XML attributes may fold newlines between body paragraphs. On the
         # mixed surface still require the exact standalone title and body words.
@@ -811,7 +812,11 @@ class SystemAlert(TestTap):
         precise = [n for n in visible if n.tag == 'XCUIElementTypeSwitch' and n.get('value') == '0'
                    and n.get('label') in ('Precise Location', 'Precise', '精确位置')]
         if scoped:
-            kind, button = classify_scoped_permission(title, labels, name, body, req.get('button'), borrowed=borrowed, pair_only=mixed or transferred or source_only)
+            requested = req.get('button')
+            kind, button = classify_scoped_permission(title, labels, name, body, None if own_dvt else requested,
+                                                      borrowed=borrowed, pair_only=mixed or transferred or own_dvt or source_only)
+            if own_dvt and requested is not None and requested != button:
+                button = None
         else:
             kind, button = classify_alert(title, labels, name, req['dismiss'], body, req.get('button'))
         if req.get('pinnedDvt') and not scoped:

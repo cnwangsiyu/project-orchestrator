@@ -37,6 +37,42 @@ withDeviceFixture(({
   assert.equal(woken.locked, 'UNVERIFIED');
   assert.ok(calls().some(row => row.tool === 'pymobiledevice3' && row.args[2] === 'launch'));
   assert.ok(calls().some(row => row.tool === 'xcrun' && row.args[3] === 'launch' && row.args.includes('FAKEIOS8')));
+  const permissionLines = [
+    { text: `“${label}” would like to`, x: 0.49, y: 0.29, height: 0.04 },
+    { text: 'find and connect to devices', x: 0.50, y: 0.35, height: 0.04 },
+    { text: 'on your local network', x: 0.49, y: 0.41, height: 0.05 },
+    { text: 'App-provided body stays private', x: 0.50, y: 0.47, height: 0.04 },
+    { text: 'Don’t Allow', x: 0.26, y: 0.63, height: 0.04 },
+    { text: 'Allow', x: 0.74, y: 0.63, height: 0.04 },
+  ];
+  update({ permissionLines });
+  const beforeAlert = calls().length;
+  const pendingAlert = receipt(blocked('OWN_APP_ALERT_PENDING', 'preflight', 'iphone8', ...app));
+  assert.equal(pendingAlert.ready, false);
+  assert.equal(pendingAlert.unlockState, 'UNLOCKED_OWN_APP_ALERT_PENDING');
+  assert.equal(pendingAlert.nativeLockState, 'UNVERIFIED');
+  assert.deepEqual(pendingAlert.alert, { bundle, kind: 'local-network', source: 'dvt-frame-ocr',
+    title: `“${label}” would like to find and connect to devices on your local network`, buttons: ['Don’t Allow', 'Allow'] });
+  assert.ok(!JSON.stringify(pendingAlert).includes('App-provided body'));
+  const alertFrame = path.join(dir, 'pending-permission.png');
+  const unlockAlert = receipt(blocked('OWN_APP_ALERT_PENDING', 'ensure-unlocked', 'iphone8', ...app, '--out', alertFrame));
+  assert.equal(unlockAlert.capture.out, alertFrame);
+  assert.equal(fs.statSync(alertFrame).mode & 0o777, 0o600);
+  assert.ok(calls().slice(beforeAlert).every(({ tool, args }) => tool !== 'wda' && !args.includes('xcuitest') && !args.includes('launch')));
+  for (const state of [
+    { permissionLines: [{ ...permissionLines[0], text: '“Other App” would like to' }, ...permissionLines.slice(1)] },
+    { permissionLines: [...permissionLines, { text: 'Extra Control', x: 0.5, y: 0.63, height: 0.04 }] },
+    { permissionExtraApps: { 'org.example.other': { CFBundleDisplayName: label, CFBundleShortVersionString: '1.0', CFBundleVersion: '1' } } },
+    { permissionOcrUnavailable: true },
+    { legacyBlack: true },
+  ]) {
+    update({ permissionLines, permissionExtraApps: null, permissionOcrUnavailable: false, legacyBlack: false, ...state });
+    blocked('UNLOCK_UNVERIFIED', 'preflight', 'iphone8', ...app);
+  }
+  update({ legacyBlack: false, permissionLines, legacyUnlocked: true, rebootLocked: true });
+  const lockedAlert = blocked('NEEDS_HUMAN', 'preflight', 'iphone8', ...app);
+  assert.equal(receipt(lockedAlert).alert, undefined, 'native lock state wins over pixels');
+  update({ permissionLines: null, legacyUnlocked: false, rebootLocked: false });
   assert.equal(pass('volume', 'iphone8').value, 'UNVERIFIED');
   assert.match(blocked('NEEDS_HUMAN', 'volume', 'iphone8', '--set', '0').stderr, /^needs human: /);
   const stderr = path.join(dir, 'legacy-stderr.log');

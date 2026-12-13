@@ -250,7 +250,13 @@ else if (tool === 'iproxy') {
 else if (tool === 'xcrun') {
   if (args[0] === 'swift') {
     const request = JSON.parse(fs.readFileSync(0, 'utf8'));
-    if (!request.image || typeof request.text !== 'string') error('invalid OCR request');
+    if (!request.image) error('invalid OCR request');
+    if (request.mode === 'permission-lines') {
+      if (s.permissionOcrUnavailable) error('fixture permission OCR unavailable');
+      json(s.permissionLines ?? []);
+      process.exit(0);
+    }
+    if (typeof request.text !== 'string') error('invalid OCR request');
     s.ocrReads = (s.ocrReads ?? 0) + 1; save();
     if (s.ocrUnavailable) error('fixture OCR unavailable');
     json({ matches: s.ocrMoved && s.ocrReads % 2 === 0
@@ -388,7 +394,7 @@ else if (tool === 'xcrun') {
       CFBundleVersion: build === '-' ? undefined : build, Path: '/Fixture.app' } };
     if ((s.wdaLegacy && !s.wdaMissing) || (s.wdaDvt && s.wdaRunnerInstalled)) apps[s.wdaBundle] = { CFBundleDisplayName: 'Fixture WDA', CFBundleShortVersionString: '1.0',
       CFBundleVersion: '1', Path: s.wdaRunnerPath ?? '/Runner.app' };
-    json(apps);
+    json(args.includes('--type') ? apps : { ...apps, ...s.permissionExtraApps });
   }
   else if (args[1] === 'query') {
     const legacy = after('--udid') === 'FAKEIOS8';

@@ -8,6 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagnose, fields, iosAlertDisplayName, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
+import { iosPermissionFrame } from './res/device-ios-permission-frame.mjs';
 import { waitForReboot } from './res/device-reboot.mjs';
 import { networkRoutes, netrouteSnapshot, routeBaseline, routeLine, routeRemedy, routeVerdict } from './res/device-netroute.mjs';
 import { androidRuntimeGrants } from './res/device-runtime-grants.mjs';
@@ -1115,7 +1116,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const approvedAndroidPreflight = !device.ios && action === 'preflight' && !!opts['approved-card'];
     if (launchOnly || borrowedAlert) {
       approval = await accountApproval(opts, action, false, undefined, ownLaunch);
-    } else if (pinnedDvt && iosTap && !alertClaim) {
+    } else if (pinnedDvt && iosTap && !alertClaim && (action !== 'alert' || opts['approved-card'])) {
       approval = await accountApproval(opts, action, false);
     } else if (unattended && (!protectedApp || accountHost && profile.inPlaceOnlyApps?.includes(bundle))) {
       // The proof changes package/stop admission only, never the launch guard.
@@ -1649,14 +1650,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const out = opts.out && path.resolve(opts.out);
     const paths = out && Array.from({ length: alertLimit }, (_, index) => out + '.alert-' + (index + 1) + '.png');
     if (paths) paths.forEach(taskOutputAvailable);
-    const scoped = !!(app.alertTransfer || app.borrowedAlertProof);
+    const scoped = !!(app.alertTransfer || app.borrowedAlertProof || app.ownDvtPermissionClaim);
     const name = app.alertName ?? (scoped ? iosAlertDisplayName(app.name, app.version) : app.name);
     const base = { bundle: app.bundle, name, pid, button: opts.button, dismiss, verifyForeground: !!launchReadback,
       ...(launchReadback && { launchedAtMs: launchReadback.launchedAtMs }),
       ...(app.alertTransfer && { transferPermission: true }),
+      ...(app.ownDvtPermissionClaim && { ownDvtPermission: true }),
       ...(app.borrowedAlertProof && { borrowedPermission: true }),
       ...(scoped && id === 'iphone11' && { mixedPermissionTree: true }),
-      ...(pinnedDvt && !app.alertTransfer && { grant: app.dvtAlertGrant ?? false }),
+      ...(pinnedDvt && !scoped && { grant: app.dvtAlertGrant ?? false }),
       ...(opts['check-alerts-only'] && { checkOnly: true }) };
     const verifyUniqueName = async () => {
       try { return await device.hasUniqueIOSDisplayName(app.bundle, app.name, scoped ? app.version : undefined); }
@@ -1717,6 +1719,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             refuse({ ...probe, reason: 'alert app display name not verified as unique by installed-app inventory' });
           }
           if (app.alertTransfer) verifyAlertClaim(app);
+          if (app.ownDvtPermissionClaim && JSON.stringify(ownPermissionClaim(app)) !== JSON.stringify(app.ownDvtPermissionClaim)) {
+            fail('OWNER_UNVERIFIED', 'permission app registration changed before input');
+          }
           if (app.borrowedAlertProof) await checkBorrowedAlertClaim(app);
           const screenshot = paths?.[handled.length];
           if (screenshot) {
@@ -1730,6 +1735,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           const entry = { kind: probe.kind, button: masked(probe.button), appName: masked(app.name), at: new Date().toISOString(),
             ...(app.alertTransfer && { ...app.alertTransfer, title: masked(probe.alertTitle) }),
             ...(app.borrowedAlertProof && { permissionScope: 'borrowed-test-build', title: masked(probe.alertTitle) }),
+            ...(app.ownDvtPermissionClaim && { permissionScope: 'own-test-app', title: masked(probe.alertTitle) }),
             ...(screenshot && { screenshot }) };
           const detail = ' alert=' + JSON.stringify(entry);
           logAccountAction('alert', app.bundle, cardId, detail + ' result=PENDING');
@@ -2548,6 +2554,49 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       ...(readOnly && { alertReadback: 'CLEAR' }), ...(alertRecovery && { alertRecovery }) };
   }
 
+  async function checkIosPermissionFrame(opts, state, app, bytes) {
+    if (!device.legacy || !app || state.locked === true) return;
+    const { bundle, name, version } = app;
+    const claim = ownPermissionClaim(app);
+    if (!claim) return;
+    let alert;
+    try {
+      if (!bytes) {
+        const frame = await device.screenshot(false, { timeout: 10_000, retry: false });
+        if (frame.code !== 0 || frame.timedOut || screenCapture(frame.stdout, true).image !== 'visible') return;
+        bytes = frame.stdout;
+      }
+      if (bytes.length > 4 * 1024 * 1024) return;
+      const request = JSON.stringify({ mode: 'permission-lines', image: bytes.toString('base64') });
+      const read = await invoke('xcrun', ['swift', path.join(here, 'res/device-ocr.swift')],
+        { timeout: 10_000, outputLimit: 32_000, onInput: input => input.end(request) });
+      if (read.code !== 0 || read.timedOut) return;
+      alert = iosPermissionFrame(JSON.parse(read.stdout), iosAlertDisplayName(name, version));
+      if (!alert || !await device.hasUniqueIOSDisplayName(bundle, name, version)) return;
+    } catch (error) {
+      if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;
+      return; // Missing observation is not unlock evidence.
+    }
+    checkLease();
+    const after = await device.screen();
+    if (after.locked === true) human(`请点亮并解锁 ${id}，停在主屏幕。`, { screen: after });
+    if (JSON.stringify(ownPermissionClaim(app)) !== JSON.stringify(claim)) {
+      fail('OWNER_UNVERIFIED', 'permission app registration changed during screen readback');
+    }
+    if (opts.out) writeNew(opts.out, bytes);
+    fail('OWN_APP_ALERT_PENDING', 'unlocked screen with an own-app permission prompt; clear it before dependent steps', {
+      unlockState: 'UNLOCKED_OWN_APP_ALERT_PENDING', nativeLockState: after.locked, ready: false,
+      alert: { bundle, ...alert, source: 'dvt-frame-ocr' },
+      ...(opts.out && { capture: { out: path.resolve(opts.out), image: 'visible' } }),
+    });
+  }
+
+  function ownPermissionClaim({ bundle, name, version }) {
+    const claim = registryRow(bundle);
+    if (claim?.project === context.project && claim.name === name && claim.version === version
+      && !claim.replacement && !claim.reclaim && !claim.iosInstallPending && !protectedIdentity(bundle, name)) return claim;
+  }
+
   async function wake(opts, unlock, guardedApp) {
     if (opts.out) outputAvailable(opts.out);
     if (!device.ios) {
@@ -2565,8 +2614,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const app = guardedApp ?? await owned(opts, 'wake');
     let state = await device.screen();
     if (state.locked === true) human(`请点亮并解锁 ${id}，停在主屏幕。`, state);
+    if (unlock) await checkIosPermissionFrame(opts, state, app);
     await trustPreflight(app, 'wake', opts);
-    let launched, captureResult;
+    let launched, captureResult, bytes;
     for (const method of profile.wake) {
       checkWakeHelperClaim(app);
       const core = method === 'coredevice';
@@ -2577,12 +2627,19 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       if (!launched) continue;
       await delay(1250);
-      captureResult = await shot(undefined, false);
+      const frame = await device.screenshot(false);
+      requireResult(frame, 'screenshot');
+      bytes = frame.stdout;
+      captureResult = screenCapture(bytes, true);
       if (captureResult.image !== 'black') break;
     }
     if (!launched || !captureResult) fail('WAKE_UNVERIFIED', 'launch or screen capture unavailable');
-    if (opts.out) captureResult = await shot(opts.out, false);
     state = await device.screen();
+    if (captureResult.image === 'visible' && (unlock || opts.wake)) await checkIosPermissionFrame(opts, state, app, bytes);
+    if (opts.out) {
+      writeNew(opts.out, bytes);
+      captureResult = { ...captureResult, out: path.resolve(opts.out) };
+    }
     const result = { ...launched, ...state, capture: captureResult, foreground: UNKNOWN };
     if (state.locked === true) human(`请点亮并解锁 ${id}，停在主屏幕。`, result);
     if (captureResult.image === 'black') fail('BLACK_CAPTURE', 'owned app launched but image is all black; inspect display and prompt evidence', result);
@@ -3217,6 +3274,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           fail('USAGE', '--approved-card on preflight requires iOS --wake or a read-only check of the exact Android app');
         }
         if (opts.out && !opts.wake) fail('USAGE', 'preflight --out requires --wake');
+        if (opts.out) outputAvailable(opts.out);
         if (opts['offline-ok'] && !opts.wake) fail('USAGE', 'preflight --offline-ok requires --wake');
         const wakeApp = device.ios && opts.wake ? await owned(opts, 'wake') : null;
         view.transport = await device.connected();
@@ -3227,8 +3285,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           checkLease();
           radios.observe(evidence.fields, evidence.source, evidence.observedAt);
         }
+        let app;
         if (opts.bundle || opts.name) {
-          const app = wakeApp ?? await owned(opts, 'preflight');
+          app = wakeApp ?? await owned(opts, 'preflight');
           view.ownership = { verified: true, bundle: app.bundle, version: app.version };
           if (!opts.wake) await trustPreflight(app, 'preflight');
         }
@@ -3238,6 +3297,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           view.thermal = await device.thermal();
           if (view.thermal.ready !== true) fail('THERMAL_GATE', 'thermal gate exceeded or unverified');
         }
+        if (device.ios) await checkIosPermissionFrame(opts, view.screen, app);
         if (opts.wake) view.screen = await wake(opts, false, wakeApp);
         if (opts.bundle && evidence.fields?.foregroundBundle === opts.bundle && evidence.fields.foregroundActive === true) {
           view.foreground = opts.bundle;
@@ -3655,11 +3715,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         : opts.reason !== undefined) {
         fail('USAGE', 'alert transfer requires --transfer-approved-by OWNER and --reason TEXT with --accept or --button, without --approved-card or --out');
       }
-      if (pinnedDvt && !transfer && (!opts['approved-card'] || protectedIdentity(opts.bundle, opts.name, context.project))) {
-        fail('PROTECTED_APP', 'iPhone 8 alert handling requires a card-pinned owned test app');
+      const ownDvtPermission = pinnedDvt && !transfer && !opts['approved-card'] && !opts.dismiss && !opts.out
+        && !protectedIdentity(opts.bundle, opts.name);
+      if (pinnedDvt && !transfer && !ownDvtPermission
+        && (!opts['approved-card'] || protectedIdentity(opts.bundle, opts.name))) {
+        fail('PROTECTED_APP', 'iPhone 8 alert handling requires a card-pinned test app or an exact own-app permission grant');
       }
       let grant;
       const app = await owned(opts, 'alert', undefined, decision => { grant = decision?.scope.alerts; });
+      if (ownDvtPermission) {
+        app.ownDvtPermissionClaim = ownPermissionClaim(app);
+        if (!app.ownDvtPermissionClaim) fail('OWNER_UNVERIFIED', 'iPhone 8 permission grant requires an ordinary same-project app registration');
+      }
       if (pinnedDvt) app.dvtAlertGrant = grant;
       if (!device.ios) {
         const alerts = [];
@@ -3676,7 +3743,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           nextCommand: `res device-app list --device ${id}`,
         });
       }
-      const scoped = transfer || !!app.borrowedAlertProof;
+      const scoped = transfer || !!(app.borrowedAlertProof || app.ownDvtPermissionClaim);
       const wda = await iosWda(opts, app.bundle, runners, scoped);
       const pids = scoped ? [] : await wdaPids(app);
       if (!scoped && pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');

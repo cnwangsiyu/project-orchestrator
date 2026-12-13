@@ -53,6 +53,8 @@ The dump includes text and descriptions from the app's focused window, not from 
 
 `--thermal` enables the performance gate. S21 uses battery temperature ≤29.5°C. iOS uses the worst observed xctrace thermal interval in the sample window and requires state <2. Unknown readings fail the thermal gate. On iOS 16, the lock query may yield `UNVERIFIED` even after a successful wake. Use `preflight --wake --out FILE` to attempt the owned app wake in the readiness view. A fresh calibrated `--observe` with `foregroundActive: true` and its exact `foregroundBundle` can satisfy legacy readiness. The kit separates link state, lock state, black pixels, own process and app ownership.
 
+On iPhone 8, `preflight --bundle BUNDLE --name NAME` and app-scoped `ensure-unlocked` can return `OWN_APP_ALERT_PENDING` (`unlockState: UNLOCKED_OWN_APP_ALERT_PENDING`, `ready: false`) for a recognizable own-app permission prompt. Pass the **alert requester**, not a different wake helper. The read-only DVT frame identifies a supported English title and exact Allow/Don't Allow pair; the live installed name must uniquely match the existing same-project registration. The receipt reports only the title/buttons and preserves the independent `nativeLockState`, which may still be `UNVERIFIED`. A known lock wins over pixels. This diagnostic never sends input, proves native unlock or foreground, or allows a `run` plan to continue. Unrecognized or unreadable frames do not establish readiness.
+
 Use `res device run ID --plan PATH` for a JSON array of argument arrays, such as:
 
 ```json

@@ -1,4 +1,4 @@
-// Internal helper: local screenshot OCR, returning exact match boxes only.
+// Internal helper: local screenshot OCR. Permission lines go to the private controller pipe only.
 import Foundation
 import Vision
 import ImageIO
@@ -6,13 +6,27 @@ import ImageIO
 do {
     let input = FileHandle.standardInput.readDataToEndOfFile()
     guard let request = try JSONSerialization.jsonObject(with: input) as? [String: String],
-          let encoded = request["image"], let text = request["text"],
+          let encoded = request["image"], request["text"] != nil || request["mode"] == "permission-lines",
           let bytes = Data(base64Encoded: encoded), bytes.count <= 4 * 1024 * 1024,
           let source = CGImageSourceCreateWithData(bytes as CFData, nil),
           let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { exit(1) }
     let recognition = VNRecognizeTextRequest()
     recognition.recognitionLevel = .accurate
     recognition.usesLanguageCorrection = false
+    if request["mode"] == "permission-lines" {
+        // The iPhone 8 portrait permission panel is centred. Ignore the status bar and other edge content.
+        recognition.regionOfInterest = CGRect(x: 0.13, y: 0.23, width: 0.74, height: 0.54)
+        try VNImageRequestHandler(cgImage: image).perform([recognition])
+        let rows: [[String: Any]] = (recognition.results ?? []).compactMap { row in
+            guard let candidate = row.topCandidates(1).first, candidate.string.count <= 256 else { return nil }
+            let box = row.boundingBox
+            return ["text": candidate.string, "x": box.midX, "y": 1 - box.midY, "height": box.height]
+        }
+        guard rows.count <= 32 else { exit(1) }
+        FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: rows))
+        exit(0)
+    }
+    guard let text = request["text"] else { exit(1) }
     try VNImageRequestHandler(cgImage: image).perform([recognition])
     let matches = try (recognition.results ?? []).flatMap { row -> [[String: Double]] in
         guard let candidate = row.topCandidates(1).first,

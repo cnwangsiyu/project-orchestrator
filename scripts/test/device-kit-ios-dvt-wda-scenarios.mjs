@@ -213,6 +213,29 @@ withDeviceFixture(({ env, dir, bundle, label, project, task, app, lease, update,
   assert.equal(approved.alerts[0].button, 'Allow');
   assert.equal(alertClicks(), 5);
   assertStopped();
+  registryAfterLaunch.devices[id][bundle].project = project;
+  fs.writeFileSync(registryPath, JSON.stringify(registryAfterLaunch));
+  const localNetwork = { ...camera,
+    title: '“Device Fixture” would like to find and connect to devices on your local network',
+    buttons: ["Don't Allow", 'Allow'], appAlsoForeground: false };
+  // Real iOS 16 capitalization differs from the canonical title casing.
+  for (const prompt of [{ ...localNetwork, appOwned: true }, { ...localNetwork, title: localNetwork.title.replace(label, 'Foreign') },
+    { ...localNetwork, buttons: [...localNetwork.buttons, 'Extra'] }]) {
+    update({ wdaSystemAlerts: [prompt] });
+    blocked('ALERT_PRESENT', 'alert', id, ...app, ...runnerArgs, '--button', 'Allow');
+    assert.equal(alertClicks(), 5);
+    assertStopped();
+  }
+  update({ wdaSystemAlerts: [localNetwork] });
+  blocked('ALERT_PRESENT', 'alert', id, ...app, ...runnerArgs, '--button', "Don't Allow");
+  assert.equal(alertClicks(), 5);
+  assertStopped();
+  const own = pass('alert', id, ...app, ...runnerArgs, '--button', 'Allow').alerts[0];
+  assert.deepEqual({ kind: own.kind, button: own.button, scope: own.permissionScope },
+    { kind: 'local-network', button: 'Allow', scope: 'own-test-app' });
+  assert.equal(alertClicks(), 6);
+  assertStopped();
+
   assert.ok(!calls().some(row => row.tool === 'wda' && row.args[0] === 'POST'
     && /\/alert\/(?:accept|dismiss)|\/wda\/tap/.test(row.args[1])));
   console.log('device-kit ios DVT WDA scenarios passed');

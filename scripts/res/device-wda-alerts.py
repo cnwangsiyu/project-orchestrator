@@ -11,7 +11,8 @@ titles = {
     'microphone': permission('Access the Microphone', '\u8bbf\u95ee\u9ea6\u514b\u98ce'),
     'camera': permission('Access the Camera', '\u8bbf\u95ee\u76f8\u673a'),
     'photos': permission('Access Your Photos', '\u8bbf\u95ee\u4f60\u7684\u7167\u7247'),
-    'local-network': permission('Find and Connect to Devices on Your Local Network', '\u67e5\u627e\u5e76\u8fde\u63a5\u5230\u672c\u5730\u7f51\u7edc\u4e0a\u7684\u8bbe\u5907'),
+    'local-network': permission('Find and Connect to Devices on Your Local Network', '\u67e5\u627e\u5e76\u8fde\u63a5\u5230\u672c\u5730\u7f51\u7edc\u4e0a\u7684\u8bbe\u5907')
+        + (('en', '"{app}" would like to find and connect to devices on your local network'),),
     'notifications': permission('Send You Notifications', '\u7ed9\u4f60\u53d1\u9001\u901a\u77e5'),
     'bluetooth': permission('Use Bluetooth', '\u4f7f\u7528\u84dd\u7259'),
     'motion': permission('Access Your Motion & Fitness Activity', '\u8bbf\u95ee\u4f60\u7684\u8fd0\u52a8\u4e0e\u5065\u8eab\u6d3b\u52a8'),
