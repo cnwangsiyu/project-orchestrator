@@ -51,6 +51,7 @@ const options = {
   'wda-status': [...wdaOptions, 'reuse-only'],
   preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe', 'approved-card', 'offline-ok'],
   wake: ['bundle', 'name', 'out', 'approved-card', 'offline-ok'],
+  'verify-wake-helper': ['bundle', 'name'],
   'screen-state': ['out'],
   'ensure-unlocked': ['bundle', 'name', 'out', 'offline-ok'],
   'prepare-replacement': ['bundle', 'name', 'version', 'sha256', 'approved-card', 'artifact'],
@@ -1022,6 +1023,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   async function owned(opts, action, replacement, onApproval, stale) {
     const { bundle, name } = opts;
     const lifecycle = device.ios && (action === 'crashes' || action === 'logs' && opts.process);
+    const verifyWakeHelper = action === 'verify-wake-helper';
+    const legacyWake = device.legacy && (action === 'wake' || verifyWakeHelper);
     if (!bundlePattern.test(bundle ?? '') || !textLine(name)) fail('USAGE', 'exact --bundle and --name are required');
     const approver = action === 'alert' && opts['transfer-approved-by'];
     const alertClaim = approver && registryRow(bundle);
@@ -1154,7 +1157,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const aliases = profile.appRegistryNameAliases?.[bundle];
     const allowMissingVersion = device.ios && ['terminate', 'launch'].includes(action)
       && !protectedApp && !profile.accountBundleNames?.includes(bundle);
-    const row = alertClaim || (lifecycle || leaseUi || cardId || unattended || aliases || allowMissingVersion || ownedOpenUrl || ownUi ? registryRow(bundle) : null);
+    const row = alertClaim || (legacyWake || lifecycle || leaseUi || cardId || unattended || aliases || allowMissingVersion || ownedOpenUrl || ownUi ? registryRow(bundle) : null);
+    // A legacy wake helper is an ordinary same-project registration, not a loan or a proven build.
+    const wakeHelperClaim = legacyWake && !opts['approved-card'] && !protectedIdentity(bundle, name)
+      && !profile.accountBundleNames?.includes(bundle) && !profile.inPlaceOnlyApps?.includes(bundle)
+      && !profile.freshContainerCardApps?.includes(bundle) && row?.project === context.project && row.name === name
+      && !row.replacement && !row.reclaim && !row.returnedLoan && !row.iosInstallPending
+      && !row.installProof && !row.unattendedInstallProof ? row : undefined;
     const pendingRestore = replacement?.restoreFor && pendingSelf(replacement.row);
     const pendingStop = action === 'terminate' && pendingSelf(row);
     const stopTest = pendingStop && pendingStop.name === name ? pendingStop : null;
@@ -1196,7 +1205,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if ((ownUi || leaseUi) && (line !== 'OWNED-BY-YOU' || row?.reclaim || row?.replacement?.phase === 'pending')) {
       fail('OWNER_UNVERIFIED', 'UI input requires an owned test app registration, not a pending or card-scoped transfer');
     }
-    const app = await device.installed(bundle, { fresh: !!alertClaim || !!launchOnly || borrowedAlert || packageOperation || !!stopTest || action === 'screenrecord', allowMissingVersion,
+    if (verifyWakeHelper && (line !== 'OWNED-BY-YOU' || !wakeHelperClaim)) {
+      fail('OWNER_UNVERIFIED', 'wake helper verification requires the exact ordinary project-owned registration');
+    }
+    const app = await device.installed(bundle, { fresh: !!alertClaim || !!launchOnly || borrowedAlert || packageOperation || !!stopTest || action === 'screenrecord',
+      allowMissingVersion: allowMissingVersion || !!wakeHelperClaim,
       includeSystemApp: settingsLifecycle, knownApks: registeredApks(bundle, replacement?.row ?? row),
       requireSigners: packageOperation, targetedIOS: lifecycle || opts.dvt && ['screenshot', 'launch'].includes(action) });
     const removedBorrower = replacement?.reclaim?.removedBorrower && !app;
@@ -1228,6 +1241,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (settingsLifecycle && /^file:\/\/\/Applications\/Preferences\.app\/?$/.test(app?.url ?? '')) {
       actualVersion = actualVersion.split('/')[0];
     }
+    if (wakeHelperClaim && app) verifyLegacyWakeMetadata(app, wakeHelperClaim, verifyWakeHelper);
     if (app?.incomplete) {
       if (row?.project !== context.project || row.name !== name || app.name !== name
         || !(row.version === actualVersion || row.version === 'unknown' && actualVersion === '-/-')) {
@@ -1306,11 +1320,44 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
     }
     if (lifecycle) verifiedApp = { ...verifiedApp, lifecycleClaim: row };
+    if (wakeHelperClaim && (app.incomplete || verifyWakeHelper)) verifiedApp = { ...verifiedApp, wakeHelperClaim };
     if (launchOnly) return { ...verifiedApp, launchOnlyClaim: launchOnlyRow };
     if (alertClaim) return { ...verifiedApp, alertClaim, ...(alertName && { alertName }), alertTransfer: {
       owner: alertClaim.project, approvedBy: approver, reason: masked(opts.reason),
     } };
     return ownedOpenUrl ? { ...verifiedApp, urlClaim: row } : verifiedApp;
+  }
+
+  function verifyLegacyWakeMetadata(app, claim, readOnly) {
+    const registered = claim.version === 'unknown' ? '-/-' : claim.version;
+    const registeredFields = registered.split('/');
+    const legacyVersion = registeredFields.length === 2 && registeredFields.includes('-');
+    // Full-version wake continues to use the existing app guard.
+    if (!readOnly && !app.incomplete && !legacyVersion) return;
+    const contextArgs = `--by ${shellQuote(context.by)} --project ${shellQuote(context.project)} --task ${shellQuote(context.task)}`;
+    const appArgs = `--bundle ${shellQuote(app.bundle)} --name ${shellQuote(claim.name)}`;
+    const reproofCommand = `res device verify-wake-helper ${id} ${contextArgs} ${appArgs}`;
+    const details = { bundle: app.bundle, registeredVersion: claim.version, observedVersion: app.version, reproofCommand };
+    if (app.name !== claim.name || !/^\/[^\0\r\n]+\.app\/?$/.test(app.url ?? '')) {
+      fail('WAKE_HELPER_METADATA_MISMATCH', `wake helper name or installed app path did not match; verify the owned helper with: ${reproofCommand}`, details);
+    }
+    if ((!app.incomplete && !legacyVersion) || app.version === registered) return;
+    const observedFields = app.version.split('/');
+    if (legacyVersion && !app.incomplete && textLine(app.version) && observedFields.length === 2
+      && registeredFields.every((field, i) => field === '-' || field === observedFields[i])) {
+      const schemes = (claim.urlSchemes ?? []).map(scheme => ` --url-scheme ${shellQuote(scheme)}`).join('');
+      const repairCommand = `res device-app claim --device ${id} ${appArgs} ${contextArgs} --version ${shellQuote(app.version)}${schemes}`;
+      fail('WAKE_HELPER_METADATA_MISMATCH', `wake helper now reports complete version metadata; refresh the registration with: ${repairCommand}`, { ...details, repairCommand });
+    }
+    fail('WAKE_HELPER_METADATA_MISMATCH', `wake helper version fields did not match; verify the owned helper with: ${reproofCommand}`, details);
+  }
+
+  function checkWakeHelperClaim(app) {
+    if (!app.wakeHelperClaim) return;
+    checkLease();
+    if (JSON.stringify(registryRow(app.bundle)) !== JSON.stringify(app.wakeHelperClaim)) {
+      fail('OWNER_UNVERIFIED', 'wake helper registration changed after installed metadata verification');
+    }
   }
 
   function verifyAlertClaim(app) {
@@ -2521,6 +2568,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     await trustPreflight(app, 'wake', opts);
     let launched, captureResult;
     for (const method of profile.wake) {
+      checkWakeHelperClaim(app);
       const core = method === 'coredevice';
       try { launched = await launch(opts, app, core, true); }
       catch (error) {
@@ -3209,6 +3257,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return wake(opts, true);
     },
     wake: opts => wake(opts, false),
+    'verify-wake-helper': async opts => {
+      if (!device.legacy) fail('DEVICE_UNSUPPORTED', 'wake helper verification requires a legacy iOS DVT device');
+      const app = await owned(opts, 'verify-wake-helper');
+      checkWakeHelperClaim(app);
+      return { bundle: app.bundle, name: app.name, version: app.version, registeredVersion: app.wakeHelperClaim.version,
+        metadata: app.incomplete ? 'legacy-version-fields-missing' : 'complete', installProof: false };
+    },
     screenrecord: async opts => {
       if (device.ios) fail('DEVICE_UNSUPPORTED', 'screenrecord supports Android only');
       if (!/^[1-9][0-9]{0,2}$/.test(opts.seconds ?? '') || Number(opts.seconds) > 180) fail('USAGE', '--seconds must be 1–180');

@@ -95,6 +95,54 @@ withDeviceFixture(({
   register('iphone8', project, '2.0/-');
   assert.equal(pass('terminate', 'iphone8', ...app).stopped, true);
 
+  // T418: the same-project wake helper was claimed by an earlier task as `unknown`
+  // and the iPhone 8 inventory omitted both version fields; there was no install proof.
+  const wakeHelperFields = { transferApprovedBy: 'previous-owner', transferReason: 'Fixture helper handoff' };
+  register('iphone8', project, 'unknown', 'previous-task', wakeHelperFields);
+  update({ legacyVersion: '-/-', legacyBlack: false });
+  const helperRegistry = path.join(dir, 'device-apps.json');
+  const legacyClaim = fs.readFileSync(helperRegistry, 'utf8');
+  const beforeHelperVerify = calls().length;
+  const { executedAt, ...helperMetadata } = pass('verify-wake-helper', 'iphone8', ...app);
+  assert.ok(Date.parse(executedAt));
+  assert.deepEqual(helperMetadata, { bundle, name: label, version: '-/-', registeredVersion: 'unknown',
+    metadata: 'legacy-version-fields-missing', installProof: false });
+  assert.deepEqual(calls().slice(beforeHelperVerify).map(({ tool, args }) => [tool, args.slice(0, 4)]),
+    [['pymobiledevice3', ['apps', 'list', '--type', 'User']]]);
+  assert.equal(fs.readFileSync(helperRegistry, 'utf8'), legacyClaim);
+  assert.equal(pass('wake', 'iphone8', ...app).installedVersion, '-/-');
+  const unlocked = receipt(blocked('UNLOCK_UNVERIFIED', 'ensure-unlocked', 'iphone8', ...app));
+  assert.equal(unlocked.capture.image, 'visible', 'legacy metadata does not substitute for positive unlock readback');
+  assert.equal(fs.readFileSync(helperRegistry, 'utf8'), legacyClaim);
+
+  register('iphone8', project, '2.0/-', 'previous-task', { ...wakeHelperFields, urlSchemes: ['fixture'] });
+  update({ legacyVersion: '2.0/-' });
+  assert.equal(pass('wake', 'iphone8', ...app).installedVersion, '2.0/-');
+  const beforeHelperRefusal = calls().length;
+  update({ legacyVersion: '3.0/-' });
+  const conflict = receipt(blocked('WAKE_HELPER_METADATA_MISMATCH', 'wake', 'iphone8', ...app));
+  assert.match(conflict.reproofCommand, /^res device verify-wake-helper iphone8 /);
+  assert.equal(conflict.repairCommand, undefined, 'do not suggest a metadata claim for conflicting known version fields');
+  update({ legacyVersion: '2.0/2' });
+  const repair = receipt(blocked('WAKE_HELPER_METADATA_MISMATCH', 'preflight', 'iphone8', ...app, '--wake'));
+  assert.equal(repair.repairCommand,
+    `res device-app claim --device iphone8 --bundle '${bundle}' --name '${label}' --by '${context[1]}' --project '${project}' --task '${task}' --version '2.0/2' --url-scheme 'fixture'`);
+  register('iphone8', 'another-project', 'unknown', 'previous-task', wakeHelperFields);
+  blocked('WRONG_OWNER', 'wake', 'iphone8', ...app);
+  register('iphone8', project, 'unknown', 'previous-task', { installProof: { fixture: true } });
+  update({ legacyVersion: '-/-' });
+  blocked('OWNER_UNVERIFIED', 'verify-wake-helper', 'iphone8', ...app);
+  const strict = blocked('FAILED', 'wake', 'iphone8', ...app);
+  assert.match(strict.stderr, /installed app metadata incomplete/);
+  assert.ok(calls().slice(beforeHelperRefusal).every(({ args }) => !args.includes('launch')));
+  register('iphone8', project, '2.0/-', 'previous-task', { ...wakeHelperFields, urlSchemes: ['fixture'] });
+  update({ legacyVersion: '2.0/2' });
+  const repaired = spawnSync('bash', ['-c', repair.repairCommand.replace(/^res /, '"$1" '), '_', res],
+    { cwd: dir, env, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(repaired.status, 0, repaired.stderr);
+  assert.equal(pass('verify-wake-helper', 'iphone8', ...app).metadata, 'complete');
+  assert.equal(pass('wake', 'iphone8', ...app).installedVersion, '2.0/2');
+
   const legacySnapshot = path.join(dir, 'legacy-snapshot.json');
   const legacyJournal = path.join(dir, 'notes', 'iphone8.radio.jsonl');
   const legacyRadio = () => pass('info', 'iphone8').radio;
@@ -249,6 +297,7 @@ withDeviceFixture(({
   lease('s21');
   assert.match(blocked('MANUAL_READBACK_UNAVAILABLE', 'safe-state', 's21', ...online).stderr, /use --observe/);
   lease('iphone11');
+  blocked('DEVICE_UNSUPPORTED', 'verify-wake-helper', 'iphone11', ...app);
   assert.match(blocked('MANUAL_READBACK_UNAVAILABLE', 'safe-state', 'iphone11', ...online).stderr, /use --observe/);
 
   const beforeOwnedIos = calls().length;
