@@ -195,18 +195,27 @@ withDeviceFixture(({ res, dir, env, context, project, task, lease, register, upd
   update({ awake: true, locked: false, coreName: 'TikTok', coreVersion: '1.0/1', iosPID: 0 });
   const scope = { devices: [device], deviceTestPackage: bundle, testArtifactSha256: pin, restoreArtifactSha256: originalPin };
   const goodCard = 'C-ios-borrower-replacement';
-  addCard(goodCard, scope);
+  const title = 'Approve both borrower builds';
+  const by = '9850afbb-edd7-492b-b885-913ccbf40020';
+  const target = { devices: [device], deviceTestPackage: bundle };
+  addCard(goodCard, { ...target, title });
+  appendCards(card(goodCard, 'scope', project, { by, scopeSource: title, testArtifactSha256: originalPin }),
+    card(goodCard, 'scope', project, { by, scopeSource: title, testArtifactSha256: pin }));
   addCard('C-wrong-pin', { ...scope, testArtifactSha256: 'b'.repeat(64) });
-  addCard('C-wrong-restore', { ...scope, restoreArtifactSha256: 'b'.repeat(64) });
+  addCard('C-wrong-installed', { ...target, testArtifactSha256: pin });
+  addCard('C-ignored-installed', { ...target, testArtifactSha256: pin, title });
+  appendCards(card('C-ignored-installed', 'scope', project, { by: 'peer-session', scopeSource: title, testArtifactSha256: originalPin }));
   appendCards(card('C-unanswered', 'asked', project, scope));
   const row = () => JSON.parse(fs.readFileSync(registryPath)).devices[device][bundle];
   const prepare = (...flags) => spawnSync(res, ['device-app', 'claim', '--device', device, '--bundle', bundle,
     ...context, '--name', 'TikTok', '--version', '2.0/2', '--prepare-replacement', pin, ...flags], { env, encoding: 'utf8' });
   const writes = () => calls().filter(call => call.args.includes('install') || call.args.includes('uninstall'));
   const beforeWrites = writes();
-  for (const flags of [[], approval('C-unanswered'), approval('C-wrong-pin'), approval('C-wrong-restore')]) {
+  for (const [flags, message] of [[[]], [approval('C-unanswered')], [approval('C-wrong-pin'), /test artifact SHA-256/],
+    [approval('C-wrong-installed'), /installed artifact SHA-256/], [approval('C-ignored-installed'), /installed artifact SHA-256/]]) {
     const result = prepare(...flags);
     assert.notEqual(result.status, 0, result.stdout);
+    if (message) assert.match(result.stderr, message);
     assert.deepEqual(row().replacement, parent);
   }
   const prepared = prepare(...approval(goodCard));

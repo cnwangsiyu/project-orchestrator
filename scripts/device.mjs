@@ -3865,7 +3865,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
         const approval = await accountApproval(opts, 'prepare-replacement', true);
         const originalAppSha = [verified, cached].find(item => item?.sha256 === originalSha)?.appSha256;
-        ({ artifactEquivalence } = await approval.check({ restoreSha256: originalSha, restoreInstalledAppSha256: originalAppSha }));
+        ({ artifactEquivalence } = await approval.check(borrowed
+          ? { installedSha256: originalSha, installedAppSha256: originalAppSha }
+          : { restoreSha256: originalSha, restoreInstalledAppSha256: originalAppSha }));
         original = { name: app.name, version: app.version, sha256: originalSha, identity };
       } else {
         if (!app.sha256 || !app.signers.length || app.split) {

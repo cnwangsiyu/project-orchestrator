@@ -45,10 +45,10 @@ try {
   let card = await read();
   assert.equal(card.requiresInstalledSha, true);
   assert.equal(card.refusal({ testSha256: alpha, restoreSha256: original }), null);
-  assert.match(card.refusal({ testSha256: beta }), /SHA-256 is not approved/);
-  assert.match(card.refusal({ testSha256: original }), /SHA-256 is not approved/);
-  assert.match(card.refusal({ restoreSha256: alpha }), /SHA-256 is not approved/);
-  assert.match(card.refusal({ installedSha256: original }), /SHA-256 is not approved/);
+  assert.match(card.refusal({ testSha256: beta }), /^test artifact SHA-256 is not approved/);
+  assert.match(card.refusal({ testSha256: original }), /^test artifact SHA-256 is not approved/);
+  assert.match(card.refusal({ restoreSha256: alpha }), /^restore artifact SHA-256 is not approved/);
+  assert.match(card.refusal({ installedSha256: original }), /^installed artifact SHA-256 is not approved/);
   assert.equal(card.refusal({ installedSha256: original, allowInstalledRestore: true }), null);
   assert.match(card.refusal({ installedSha256: beta, allowInstalledRestore: true }), /SHA-256 is not approved/);
   assert.match((await read({ project: 'other' })).error, /lease project/);
@@ -156,8 +156,40 @@ try {
   assert.match((await read()).refusal({ testSha256: beta }), /SHA-256 is not approved/);
   for (const scopeSource of [question, cardId]) {
     await save({ ...asked, question }, answered, { ...scope, by: rulesOwner, scopeSource });
-    assert.match((await read()).refusal({ testSha256: beta }), /SHA-256 is not approved/);
+    assert.match((await read()).refusal({ testSha256: beta }), /test artifact SHA-256 is not approved.*scopeSource does not exactly match the card's first asked title/);
   }
+
+  const resend = { ...asked, title: 'Updated display title', at: '2025-01-01T10:00:30Z' };
+  await save(asked, resend, answered, { ...scope, by: rulesOwner, scopeSource: resend.title });
+  assert.match((await read()).refusal({ testSha256: beta }), /scopeSource does not exactly match the card's first asked title/);
+  await save(asked, resend, answered, { ...scope, by: rulesOwner });
+  assert.equal((await read()).refusal({ testSha256: beta }), null);
+
+  const incoming = 'd'.repeat(64), unknown = 'e'.repeat(64), stale = 'f'.repeat(64);
+  const swap = installedSha256 => ({ testSha256: incoming, installedSha256 });
+  const newBuild = { ...scope, by: rulesOwner, testApkSha256: incoming,
+    deviceTestReadOnlyUrl: secondUrl, deviceTestKeys: ['BACK'], deviceTestUiTargets: ['text:Preview'],
+    deviceTestScreenRecord: true, deviceTestScreenRecordMaxSeconds: 5 };
+  await save(asked, answered, { ...scope, by: rulesOwner }, newBuild,
+    { ...scope, by: 'peer-session', testApkSha256: unknown },
+    { ...scope, by: rulesOwner, scopeSource: 'Updated display title', testApkSha256: stale });
+  card = await readIOS();
+  for (const prior of [alpha, beta, original]) assert.equal(card.refusal(swap(prior)), null);
+  assert.equal(card.refusal({ ...swap(beta), url: secondUrl, key: 'BACK', selector: 'text:Preview', screenRecordSeconds: 5 }), null);
+  assert.match(card.refusal({ ...swap(beta), url: firstUrl }), /^test artifact SHA-256 is not approved/);
+  assert.match(card.refusal({ ...swap(beta), key: 'HOME' }), /keyevent requires/);
+  assert.match(card.refusal({ ...swap(beta), selector: 'text:Other' }), /UI selector/);
+  assert.match(card.refusal({ ...swap(beta), screenRecordSeconds: 6 }), /card cap/);
+  assert.match(card.refusal(swap(unknown)), /^installed artifact SHA-256 is not approved/);
+  assert.match(card.refusal(swap('0'.repeat(64))), /^installed artifact SHA-256 is not approved/);
+  assert.match(card.refusal(swap(stale)), /installed artifact SHA-256 is not approved.*scopeSource/);
+  assert.match(card.refusal({ testSha256: incoming, restoreSha256: beta }), /^restore artifact SHA-256 is not approved/);
+  const verifiedSwap = await card.evaluateIPA({ testSha256: 'c'.repeat(64), installedSha256: stale, installedAppSha256: beta }, 'testSha256', () => incoming);
+  assert.deepEqual(verifiedSwap.artifactEquivalence.map(match => match.field), ['testSha256', 'installedSha256']);
+
+  await save(asked, answered, newBuild, { ...scope, by: rulesOwner, devices: ['iphone11'] },
+    { ...scope, by: rulesOwner, deviceTestPackage: 'com.example.other' }, { ...scope, by: rulesOwner, deviceTestTransport: 'dora-resign' });
+  assert.match((await read()).refusal(swap(beta)), /^installed artifact SHA-256 is not approved/);
 
   const moves = { ...scope, devices: ['iphone11'], deviceTestPackage: 'com.example.other' };
   const newTarget = { device: 'iphone11', bundle: 'com.example.other' };
@@ -175,7 +207,7 @@ try {
   await save(asked, owner, answered, { ...owner, project: 'other' }, { ...owner, scopeSource: 'other' },
     { ...owner, at: '2025-01-01T10:00:30Z' }, { ...owner, at: '2099-01-01T10:00:00Z' },
     { ...owner, by: `${rulesOwner}-other` });
-  assert.equal((await read()).refusal({ testSha256: beta }), scopeChange);
+  assert.match((await read()).refusal({ testSha256: beta }), /^scope change needs a new user card or the rules owner; ignored 1 scope row/);
   await save(asked, { ...answered, testArtifactSha256: 'not-a-sha' });
   assert.match((await read()).error, /invalid device test scope/);
   const selector = 'text:Feliz Navidad@row:José Feliciano', text = 'Feliz Navidad';

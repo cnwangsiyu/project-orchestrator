@@ -4,7 +4,8 @@ import { readCardLog } from './card-log.mjs';
 
 const rulesOwner = '9850afbb-edd7-492b-b885-913ccbf40020';
 const scopeChange = 'scope change needs a new user card or the rules owner';
-const shaRefusal = 'artifact SHA-256 is not approved or could not be verified for this device and package';
+const shaRefusal = 'SHA-256 is not approved or could not be verified for this device and package in a matching card scope';
+const shaLabels = { testSha256: 'test artifact', installedSha256: 'installed artifact', restoreSha256: 'restore artifact' };
 const idPattern = /^[A-Za-z0-9._-]{1,120}$/;
 const bundlePattern = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,253}\.[A-Za-z0-9_-]+$/;
 const shaPattern = /^[a-f0-9]{64}$/;
@@ -83,14 +84,21 @@ export async function readCardApproval(data, { cardId, project, device, bundle, 
   if (!askScope || !answerScope) return { error: 'approval card contains invalid device test scope' };
   const base = mergeScope(askScope, answerScope);
   const trusted = [base], ignored = [];
-  const scopeSource = asked.title ?? asked.question ?? cardId;
+  const target = scope => scope.bundle === bundle && scope.devices?.includes(device);
+  const firstAsked = card.sends[0].row;
+  const scopeSource = firstAsked.title ?? firstAsked.question ?? cardId;
+  let sourceMismatches = 0;
   for (const row of card.scopes ?? []) {
-    if (!same(row.project, project) || !textLine(scopeSource) || row.scopeSource !== scopeSource) continue;
+    if (!same(row.project, project)) continue;
     const change = scopeFields(row);
     if (!change) continue;
-    (row.by === rulesOwner ? trusted : ignored).push(mergeScope(base, change));
+    const scope = mergeScope(base, change);
+    if (!textLine(scopeSource) || row.scopeSource !== scopeSource) {
+      if (target(scope)) sourceMismatches++;
+      continue;
+    }
+    (row.by === rulesOwner ? trusted : ignored).push(scope);
   }
-  const target = scope => scope.bundle === bundle && scope.devices?.includes(device);
   const targets = trusted.filter(target), ignoredTargets = ignored.filter(target);
   const isPinned = scope => scope.testShas !== undefined || scope.restoreShas !== undefined;
   const requiresInstalledSha = targets.some(isPinned);
@@ -133,25 +141,40 @@ export async function readCardApproval(data, { cardId, project, device, bundle, 
             : supplements.get(sha);
         return !!alternate && !!shas?.includes(alternate.appSha256) && { field: name, ...alternate };
       };
-      const matchShas = (scope, pinned, allowAlternates = true) => {
-        if (requireTestPin && !scope.testShas?.length) return null;
-        const checked = [
-          !Object.hasOwn(request, 'testSha256') || hasSha(scope.testShas, 'testSha256', allowAlternates),
-          !Object.hasOwn(request, 'restoreSha256') || hasSha(scope.restoreShas, 'restoreSha256', allowAlternates),
-          !Object.hasOwn(request, 'installedSha256') || !pinned || hasSha(scope.testShas, 'installedSha256', allowAlternates)
-            || allowInstalledRestore && hasSha(scope.restoreShas, 'installedSha256', allowAlternates),
-        ];
-        return checked.every(Boolean) ? checked.filter(match => match !== true) : null;
-      };
       const withTransport = targets.filter(matchesTransport);
+      // The installed build is evidence for a swap, not a grant of the new
+      // build's permissions. Only the installed check can cross trusted rows.
+      const replacement = Object.hasOwn(request, 'testSha256') && Object.hasOwn(request, 'installedSha256');
+      const pinnedInstalled = (scope, allowRestore, allowAlternates) => hasSha(scope.testShas, 'installedSha256', allowAlternates)
+        || allowRestore && hasSha(scope.restoreShas, 'installedSha256', allowAlternates);
+      const replacementInstalled = allowAlternates => {
+        // Prefer exact pins over IPA-to-app equivalence across rows.
+        for (const alternates of allowAlternates ? [false, true] : [false]) {
+          for (const scope of withTransport) {
+            const evidence = pinnedInstalled(scope, true, alternates);
+            if (evidence) return evidence;
+          }
+        }
+        return false;
+      };
+      const installedEvidence = replacement && replacementInstalled(true);
+      const matchShas = (scope, pinned, allowAlternates = true) => ({
+        testSha256: !Object.hasOwn(request, 'testSha256') || hasSha(scope.testShas, 'testSha256', allowAlternates),
+        restoreSha256: !Object.hasOwn(request, 'restoreSha256') || hasSha(scope.restoreShas, 'restoreSha256', allowAlternates),
+        installedSha256: !Object.hasOwn(request, 'installedSha256') || (replacement
+          ? allowAlternates ? installedEvidence : replacementInstalled(false)
+          : !pinned || pinnedInstalled(scope, allowInstalledRestore, allowAlternates)),
+      });
+      const isAllowed = checked => Object.values(checked).every(Boolean);
       const withUrl = withTransport.filter(matchesUrl), withKey = withUrl.filter(matchesKey);
       const withSelector = withKey.filter(matchesSelector), withText = withSelector.filter(matchesText);
       const withField = withText.filter(matchesField), permitted = withField.filter(matchesSubmit);
       const recording = permitted.filter(matchesRecording);
-      for (const scope of recording) {
-        if (request.uninstall && scope.uninstall !== true) continue;
-        const artifactEquivalence = matchShas(scope, requiresInstalledSha);
-        if (!artifactEquivalence) continue;
+      const eligible = recording.filter(scope => (!request.uninstall || scope.uninstall === true) && (!requireTestPin || scope.testShas?.length));
+      const checkedScopes = eligible.map(scope => [scope, matchShas(scope, requiresInstalledSha)]);
+      for (const [scope, checked] of checkedScopes) {
+        if (!isAllowed(checked)) continue;
+        const artifactEquivalence = Object.values(checked).filter(match => match !== true);
         const evidence = targets.filter(scope => !Object.hasOwn(request, 'installedSha256') || !requiresInstalledSha
           || hasSha(scope.testShas, 'installedSha256', true));
         const selectors = evidence.flatMap(scope => [...(scope.uiTargets ?? []), ...(scope.textField ? [scope.textField] : [])]);
@@ -159,7 +182,9 @@ export async function readCardApproval(data, { cardId, project, device, bundle, 
       }
       if (ignoredTargets.some(scope => matchesTransport(scope) && matchesUrl(scope) && matchesKey(scope) && matchesSelector(scope) && matchesText(scope)
         && matchesField(scope) && matchesSubmit(scope) && matchesRecording(scope) && (!request.uninstall || scope.uninstall === true)
-        && matchShas(scope, requiresInstalledSha || isPinned(scope), false))) return { error: scopeChange };
+        && (!requireTestPin || scope.testShas?.length) && isAllowed(matchShas(scope, requiresInstalledSha || isPinned(scope), false)))) {
+        return { error: scopeChange };
+      }
       if (!targets.length) return { error: 'approval card must identify the exact device and package' };
       if (request.uninstall && !recording.some(scope => scope.uninstall === true)) return { error: 'explicit deviceUninstall:true approval required' };
       if (!withTransport.length) return { error: 'approval card must name the exact device test transport' };
@@ -173,19 +198,32 @@ export async function readCardApproval(data, { cardId, project, device, bundle, 
       if (requireTestPin && !recording.some(scope => scope.testShas?.length)) {
         return { error: 'iOS tap and alert handling require a test artifact SHA-256 pin in the same card scope' };
       }
-      return { error: shaRefusal };
+      // Report the failed field(s) among the rows that got furthest, without
+      // treating the fields that matched different rows as a valid grant.
+      const failures = checkedScopes.map(([, checked]) => Object.keys(shaLabels).filter(name => !checked[name]));
+      const fewest = Math.min(...failures.map(fields => fields.length));
+      const failed = Object.keys(shaLabels).filter(name => failures.some(fields => fields.length === fewest && fields.includes(name)));
+      const labels = failed.map(name => shaLabels[name]);
+      return { error: `${labels.join(' and/or ')} ${shaRefusal}`, shaFailure: true };
+  }
+
+  function result({ shaFailure, ...decision }) {
+    if (decision.error && sourceMismatches) {
+      decision.error += `; ignored ${sourceMismatches} scope row(s) whose scopeSource does not exactly match the card's first asked title (or its fallback)`;
+    }
+    return decision;
   }
 
   return {
     requiresInstalledSha,
-    evaluate(request, { nonIpaField } = {}) { return evaluate(request, { field: nonIpaField }); },
+    evaluate(request, { nonIpaField } = {}) { return result(evaluate(request, { field: nonIpaField })); },
     async evaluateIPA(request, field, verify) {
       // When a file is available, an unverified log row cannot override its measured digest.
       const decision = evaluate(request, { field });
-      if (!ios || ![shaRefusal, scopeChange].includes(decision.error) || !['testSha256', 'restoreSha256'].includes(field)
-        || !matches(shaPattern)(request[field])) return decision;
+      if (!ios || !(decision.shaFailure || decision.error === scopeChange) || !['testSha256', 'restoreSha256'].includes(field)
+        || !matches(shaPattern)(request[field])) return result(decision);
       const appSha256 = await verify();
-      return matches(shaPattern)(appSha256) ? evaluate(request, { field, appSha256 }) : decision;
+      return result(matches(shaPattern)(appSha256) ? evaluate(request, { field, appSha256 }) : decision);
     },
     refusal(request) { return this.evaluate(request).error ?? null; },
   };
