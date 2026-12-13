@@ -97,6 +97,7 @@ import { notifyQueueOwner, queueNoticeDue, pendingQueueChoice, claimQueueChoice,
 import { readQueueCutover, readQueueCutoverTurn, stopQueueCutoverTurn, reconcileQueueCutovers } from './lib/queue-cutover.mjs';
 import { recordTerminalAttempt, recordCutoverTerminal } from './lib/attempt-reconciliation.mjs';
 import { queueHandoffDue,queueHasNotMoved,queueRemainingWait,queueRetryDelayMs } from './lib/queue-patience.mjs';
+import { traeTurnQueueHistory } from './lib/trae-queue-evidence.mjs';
 import { queuePolicy, depletedLaunchWarning } from './lib/queue-stall-watch.mjs';
 import { sharedCliEnv, workerShellConfig, kitSuitePreamble, containsPath, validateResTaskDir, resQueryPython, resWorkerSandbox, resWorkerSandboxVerified, inheritedLaunch, savedLaunch, saveLaunch, recordLaunchModel, readRequestBufferExceededAt, markRequestBufferExceeded, clearRequestBufferExceeded, recordRequestBufferSettlement, markOwnerInterrupt, ownerInterruptAt, recordTurnInterruptRequest, retirementHint, recordRetirementEvidence, claimWorkerHandoff, releaseWorkerHandoff, recordQueueHandoffRetry } from './lib/worker-launch.mjs';
 import { recordWorkerOutcome, reviewSeat, reviewInstructions } from './lib/worker-outcome.mjs';
@@ -2994,10 +2995,12 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
       return;
     }
     if (!['waiting','queued'].includes(state) && !workStarted) return;
-    const queue = { state, lastActivityAt, lastAdvanceAt, modelId: opts.model ?? threadModel(PROF?.home, threadId), position: pos, modelQuotaLowPriority: p.modelQuotaLowPriority === true, since: observedQueueSince, turnId,workStarted,
+    const queue = { state, lastActivityAt, lastAdvanceAt, modelId: ownerRow.model, position: pos, modelQuotaLowPriority: p.modelQuotaLowPriority === true, since: observedQueueSince, turnId,workStarted,
       workedMinutesBefore:workedBeforeKnown?workedMs/60000:null,firstWorkAt:firstWorkObservedAt,runningTools:runningTools.size,at: t };
+    if (PROF?.kind === 'trae' && queueWaiting(queue)) Object.assign(queue,
+      traeTurnQueueHistory({...queue,modelQuotaLowPriority:p.modelQuotaLowPriority},currentQueue()));
     if (PROF?.home) saveQueue(PROF.home, threadId, queue);
-    recordQueue?.(p, t);
+    recordQueue?.({...p,modelQuotaLowPriority:PROF?.kind === 'trae' && queueWaiting(queue) ? queue.modelQuotaLowPriority : p.modelQuotaLowPriority}, t);
     if (queueWaiting(queue)) { runningSince = null; completedItems = 0; if (checkPatience(t, pos)) return; }
     else {
       queueSince = observedQueueSince = queuePosition = lastPrintedQueue = lastAdvanceAt = null;
@@ -3080,7 +3083,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     }
     if (m.method === 'item/completed' && p.item?.type === 'agentMessage' && p.item.text) final = streamCompletion.final = p.item.text;
     else if (m.method === 'thread/tokenUsage/updated') usage = p.tokenUsage?.total;
-    else if (m.method === 'queue/status' && (p.threadId === threadId || p.turnId === turnId)) queueUpdate(p);
+    else if (m.method === 'queue/status' && (p.turnId ? p.turnId === turnId && (!p.threadId || p.threadId === threadId) : p.threadId === threadId)) queueUpdate(p);
     else if (handingOff && m.method === 'turn/completed' && (p.turn?.id ?? p.turnId) === turnId) deferredCompletion = p;
     else if (!reporting && m.method === 'turn/completed' && (p.turn?.id ?? p.turnId) === turnId) {
       reporting = true;

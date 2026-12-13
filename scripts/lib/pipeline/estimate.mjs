@@ -1,5 +1,5 @@
 import { lowPriorityProbe, lowPriorityStart, dayExhaustion } from './low-priority-start.mjs';
-import { traeQueueValue } from '../trae-queue-evidence.mjs';
+import { liveTraeQueue, traeQueueValue } from '../trae-queue-evidence.mjs';
 import { workMinutes, requestsFor, laneEta, ttadkEta, patienceMinutes, ETA } from '../eta.mjs';
 import { known, freeze, reason } from './common.mjs';
 import { company, policyModel, isAstra } from './common.mjs';
@@ -71,7 +71,8 @@ function laneStartEstimate(a, l, now, workMin, requests, capacityReset, boundedP
   const observedLowQueue = probe ? probe.state === 'queued' : liveLowQueue;
   const effectiveMode = !highPriority && (liveLowQueue || observedLowQueue) ? 'low-priority' : quotaMode;
   const congested = !highPriority && !probe && load !== null && load > TRAE_LOW_PRIORITY_LOAD_SKIP_PERCENT;
-  const queued=probe ? probe.state === 'queued' : observedLowQueue||position>0||['queued','waiting'].includes(state);
+  const liveQueue = a.kind === 'trae' && !capacityReset ? liveTraeQueue(l, now, effectiveMode) : null;
+  const queued=!!liveQueue || (probe ? probe.state === 'queued' : observedLowQueue||position>0||['queued','waiting'].includes(state));
   const recent = a.kind === 'trae' && isAstra(l.modelId) && !probe ? queueValue(l.recentQueue) : null;
   const recentAstraQueue = recent?.blocked === true;
   const unreadableRecent = recentAstraQueue && Array.isArray(recent.sources) && recent.sources.length > 0
@@ -91,7 +92,12 @@ function laneStartEstimate(a, l, now, workMin, requests, capacityReset, boundedP
       unknown: ready === null && !directClear && !(position !== null && drainPerMin > 0) && !astraNoLoad, startDelayMin: ready === null ? 0 : Math.max(0, (ready - now) / 60000) });
   // Startup for a new depleted turn is distinct from throughput of running turns.
   const low = (depleted || observedLowQueue || probe) && lowPriorityStart(l, now, probe);
-  if (boundedProbeQueue) {
+  // A ready sample from another turn (or an optimistic quota-based readyAt)
+  // cannot erase an observed wait in this exact model and priority pool.
+  if (liveQueue) {
+    raw = liveQueue.stalled ? {stalled:true,basis:'stalled'}
+      : laneEta({workMin,requests,position:liveQueue.position,drainPerMin:liveQueue.drainPerMin,state:'queued'});
+  } else if (boundedProbeQueue) {
     raw = {startDelayMin:null,completionMin:null,unknown:true,basis:'unknown'};
   } else if (!capacityReset && low?.stalled) {
     raw = {startDelayMin:null,completionMin:null,stalled:true,basis:'stalled'};
@@ -102,13 +108,14 @@ function laneStartEstimate(a, l, now, workMin, requests, capacityReset, boundedP
   } else if (!capacityReset && low && !raw?.stalled && (low.unmeasured || !(directReady || raw.basis === 'queue'))) {
     raw = {...raw,unknown:true,basis:'unknown'};
   }
-  const stalled = raw?.stalled === true || !capacityReset && a.kind === 'trae' && recentAstraQueue && !unreadableRecent;
-  const unverifiedQueue = !capacityReset && unreadableRecent && !directClear && raw?.basis !== 'queue';
+  const stalled = raw?.stalled === true || !liveQueue && !capacityReset && a.kind === 'trae' && recentAstraQueue && !unreadableRecent;
+  const unverifiedQueue = !liveQueue && !capacityReset && unreadableRecent && !directClear && raw?.basis !== 'queue';
   // laneEta carries an optimistic zero for an unknown start, not evidence.
   const directQueueWait = !raw?.unknown && finite(raw?.startDelayMin) ? raw.startDelayMin : null;
   const queueEstimateMin = !stalled && !unverifiedQueue ? directQueueWait : null;
   const admission = a.kind === 'trae' ? traeLaneAdmission({ mode:effectiveMode, usage:dq, now, loadPercent:load,
     queueEstimateMin, observedStall:stalled, unverifiedQueue, capacityReset, probe:probe?.state ?? null }) : null;
+  if (admission && liveQueue) admission.liveQueue = liveQueue;
   const startDelayMin = admission ? admission.queueEstimateMin : directQueueWait;
   const unknown = !stalled && startDelayMin === null;
   const basis = stalled ? 'stalled' : unknown ? 'unknown' : admission && !capacityReset

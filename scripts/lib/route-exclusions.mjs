@@ -8,7 +8,8 @@ import { sameProject } from './project-aliases.mjs';
 import { readRegularFile, replaceRegularFile } from './shared-file.mjs';
 import { exclusionMatches } from './pipeline/filters.mjs';
 import { candidateParts, enumerateCandidates } from './pipeline/candidates.mjs';
-import { idOK, known, modelId } from './pipeline/common.mjs';
+import { familyOf, idOK, known, modelId } from './pipeline/common.mjs';
+import { traeAdmissionForLane } from './pipeline/estimate.mjs';
 import { browserCategories, supportsBrowserHostProof } from './browser-host.mjs';
 import { QUEUE_NO_WORK_DEADLINE_MIN } from './pipeline/policy.mjs';
 import { createTaskSpec } from './pipeline/taskspec.mjs';
@@ -117,6 +118,27 @@ export function checkExclusionEvidence(task, { now, shared = rulesShared(), snap
     }
   }
   return [...matches.values()];
+}
+
+// A slow observation explains this exact lane, not a blanket account/model
+// exclusion. Keep running the counterfactuals so a different fast lane can veto.
+export function describeExclusions(snapshot, evidence) {
+  if (!evidence.length) return [];
+  const slow = snapshot.lanes.flatMap(lane => {
+    if (!lane.liveQueues) return [];
+    const account = snapshot.accounts.find(a => a.id === lane.accountId);
+    if (account?.kind !== 'trae') return [];
+    const queue = traeAdmissionForLane(account,lane,snapshot.decisionAt)?.liveQueue;
+    if (!queue || !(queue.stalled || queue.remainingMin > QUEUE_NO_WORK_DEADLINE_MIN)) return [];
+    const { accountId, modelId } = lane;
+    return [{ account, lane:{accountId,modelId,family:familyOf(modelId)}, queue }];
+  });
+  return evidence.map(({selector,exclusion,ref,suppliedRefs}) => {
+    const liveQueues = slow.filter(row => exclusionMatches(exclusion,row.account,row.lane))
+      .map(({lane,queue}) => ({ account:lane.accountId,model:lane.modelId,...queue }));
+    return { selector,ref,suppliedRefs,status:ref ? 'verified' : liveQueues.length ? 'observed' : 'warned',
+      ...(liveQueues.length ? {liveQueues} : {}) };
+  });
 }
 
 function withoutUnverifiedExclusions(task, evidence) {

@@ -23,7 +23,7 @@ import { activePersonalPriority, PERSONAL_PRIORITY_FILE } from './pipeline/perso
 import { availableTtadkModels } from './ttadk-model-access.mjs';
 import { modelLoad } from './company-load.mjs';
 import { probeLowPriorityModel, readLowPriorityProbe, ROUTE_PROBE_BUDGET_MS } from './trae-low-priority-probe.mjs';
-import { freshTraeQueueTime, traeQueueValue, TRAE_QUEUE_FRESH_MS } from './trae-queue-evidence.mjs';
+import { freshTraeQueueTime, liveTraeQueue, traeQueueValue, traeTurnQueueSample, TRAE_QUEUE_FRESH_MS } from './trae-queue-evidence.mjs';
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
 import { readPriorityQuotaData } from './priority-quota-data.mjs';
 import { isQueueOrStall } from './trae-health.mjs';
@@ -32,7 +32,8 @@ import { readHubDrain } from './hub-admission.mjs';
 import { routePure } from './pipeline/index.mjs';
 import { dayExhaustion } from './pipeline/low-priority-start.mjs';
 import { modelPreference, policyEffort, traeStrongDecision, QUEUE_NO_WORK_DEADLINE_MIN, traeStrongSource } from './pipeline/policy.mjs';
-import { readQueue } from './worker-queue.mjs';
+import { readQueue, queueWaiting, queueBusy } from './worker-queue.mjs';
+import { processWorker, workerKey, workerRunStates } from './worker-events.mjs';
 import { committedCutovers, cutoverTerminalReceipt, sameAttemptTurn, terminalAttemptStates } from './attempt-reconciliation.mjs';
 import { readLeases } from './resource-data.mjs';
 import { publishPersonalQuota, readRoutingObservations, saveRoutingObservations } from './routing-observations.mjs';
@@ -247,7 +248,8 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       && r.from.workStarted === false && r.cancellationEvidenceId?.startsWith('cancelled-no-work:'))
       terminalReceipts.push({...r,account:r.from.account,thread:r.from.threadId,turn:r.from.turnId,state:'cancelled-no-work'});
   }
-  const workerReceipts=lines(path.join(shared,'worker-events.jsonl')).filter(scopedReceipt);
+  const workerEvents = lines(path.join(shared,'worker-events.jsonl')).filter(r => r.t <= now);
+  const workerReceipts=workerEvents.filter(scopedReceipt);
   for (const r of workerReceipts) {
     if (r.event === 'retired' || r.event === 'owner-interrupted' && r.status === 'interrupted'
       || r.event === 'running' && r.status === 'interrupted')
@@ -510,6 +512,11 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   const at = data?.checkedAt, globalStamp = (value, sampledAt = at, maxAgeMs = 600000) => ({ status: 'KNOWN', value, sampledAt, receivedAt: now, maxAgeMs, source: 'public-status-cache' });
   const baseCaps = (vision = true) => ({ search: true, browser: vision, 'signed-in-browser': vision, 'desktop-tool': vision, vision, 'image-generation': true, 'claude-tools': true });
   const models = new Map(), normalized = [], lanes = [], health = [];
+  const liveWorkers = new Map();
+  // A newer turn on the same thread, or a terminal observation, supersedes a
+  // retained queue file row. No hub RPC or provider probe is needed here.
+  for (const { row } of [...workerRunStates(workerEvents).values()].sort((a,b) => a.i - b.i))
+    if (!processWorker(row)) liveWorkers.set(workerKey(row), row);
   const add = (a, isClaude = false) => {
     const accountAt = isClaude ? data.claudeSeenAt ?? at : a.seenAt ?? at;
     const stamp = (value, sampledAt = accountAt, maxAgeMs = 600000) => ({...globalStamp(value,sampledAt,maxAgeMs),
@@ -596,6 +603,20 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     const telemetry = home ? readHealth(path.join(home,'lane-state.json')) : {}, load = object(a.load) ? a.load : {};
     const queueStatus = kind === 'trae' && home ? readHealth(path.join(home,'queue-status.json')) : {};
     const threadModels = kind === 'trae' && home ? readHealth(path.join(home,'thread-models.json')) : {};
+    const legacyQueueStatus = object(queueStatus) ? Object.fromEntries(Object.entries(queueStatus)
+      .filter(([,q]) => !q?.turnId || !Number.isFinite(q.since))) : queueStatus;
+    const queuesByModel = new Map();
+    for (const [thread, q] of Object.entries(queueStatus ?? {})) {
+      if (!q?.turnId || !queueWaiting(q) || queueBusy(q, now)) continue;
+      const worker = liveWorkers.get(workerKey({account:name,thread}));
+      if (worker?.turn !== q.turnId || worker.settled || worker.reporting || terminalAttemptStates.has(worker.status)
+        || !(worker.event === 'running' || worker.mayRun === true)) continue;
+      const model = modelId(q.modelId ?? q.model ?? worker.model ?? threadModels?.[thread]);
+      const sample = traeTurnQueueSample(thread,q,now);
+      if (!sample) continue;
+      if (!queuesByModel.has(model)) queuesByModel.set(model,[]);
+      queuesByModel.get(model).push(sample);
+    }
     for (const m of catalog) {
       const family = familyOf(m), vision = !['deepseek','kimi'].includes(family), modelCaps = baseCaps(vision);
       models.set(m, { id:m, efforts: ['low','medium','high','xhigh','max'], capabilities:modelCaps, largeOutput: family !== 'deepseek' });
@@ -604,14 +625,18 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       const explicitFree = (a.quotaKeys && Object.hasOwn(a.quotaKeys,m) && a.quotaKeys[m] === null)
         || (freshQuota && Object.values(daily).some(b=>object(b)&&nonnegative(b.used)&&typeof b.limit==='number'&&b.limit>0&&b.resetsAt>now) && !Object.hasOwn(daily,m) && !['astra','sol','gpt-5.6-sol'].includes(policyModel(m)));
       const mode = kind !== 'trae' ? 'standard' : freshQuota && object(q) && nonnegative(q.used) && typeof q.limit==='number' && q.limit>0 && q.resetsAt>now ? (q.depleted || q.used >= q.limit || q.remaining === 0 ? 'low-priority' : 'priority') : explicitFree ? 'bucket-free' : 'UNKNOWN';
-      const direct = telemetry?.[m], directLoad = modelLoad(load,m,now);
+      const direct = telemetry?.[m], directLoad = modelLoad(load,m,now), queues = queuesByModel.get(m);
       const queueMs = kind === 'trae' ? TRAE_QUEUE_FRESH_MS : 1800000;
-      const waiterAt = object(queueStatus) ? Object.entries(queueStatus).reduce((latest,[thread,row]) => {
+      const rolledPool = queues?.find(q => q.at === direct?.t)?.pool;
+      const lowPriority = direct?.lowPriority ?? (rolledPool === 'low-priority' ? true : rolledPool === 'priority' ? false : null);
+      const wrongPool = kind === 'trae' && mode !== 'UNKNOWN' && typeof lowPriority === 'boolean'
+        && lowPriority !== (mode === 'low-priority');
+      const waiterAt = object(legacyQueueStatus) ? Object.entries(legacyQueueStatus).reduce((latest,[thread,row]) => {
         const t = row?.at ?? row?.t;
         return freshTraeQueueTime(t,now) && (['queued','waiting','stalled'].includes(row.state) || row.stalled === true)
           && modelId(row.modelId ?? row.model ?? threadModels?.[thread]) === m ? Math.max(latest ?? 0,t) : latest;
       },null) : null;
-      const astraRecent = kind === 'trae' && isAstra(m) ? recentAstraQueue(m,queueStatus,threadModels,telemetry,h,now) : null;
+      const astraRecent = kind === 'trae' && isAstra(m) ? recentAstraQueue(m,legacyQueueStatus,threadModels,telemetry,h,now) : null;
       const probe = kind === 'trae' && home
         ? readLowPriorityProbe(home,m,q?.resetsAt,now) : null;
       // Older workers recorded a no-position ready sample only on work/progress,
@@ -623,13 +648,15 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         : stamp(direct?.lowStart?.minutes, direct?.lowStart?.t, queueMs);
       lanes.push({ id:`${name}:${m}:hub`, accountId:name, modelId:m, harness: isClaude?'claude-bg':'hub', efforts:declared(['low','medium','high','xhigh','max']),
         modeEvidence:stamp(mode,kind==='trae'?sample:at,1800000), selectable:true, capabilities:Object.fromEntries(Object.entries(caps).map(([k,v])=>[k,declared(v)])),
-        readyAt: kind !== 'trae' || mode === 'priority' || mode === 'bucket-free' ? stamp(now) : direct?.state==='ready'&&direct?.position===0 ? stamp(direct.t,direct.t,queueMs):null,
-        position:stamp(direct?.position,direct?.t,queueMs), drainPerMin:stamp(direct?.drainPerMin,direct?.t,queueMs), progressAt:stamp(direct?.lastProgressAt,direct?.lastProgressAt,queueMs),
-        ownWaiting: waiterAt === null ? stamp(object(queueStatus) ? false : null,now,queueMs) : stamp(true,waiterAt,queueMs),
+        readyAt: kind !== 'trae' || mode === 'priority' || mode === 'bucket-free' ? stamp(now) : !wrongPool&&direct?.state==='ready'&&direct?.position===0 ? stamp(direct.t,direct.t,queueMs):null,
+        position:stamp(wrongPool ? null : direct?.position,direct?.t,queueMs), drainPerMin:stamp(wrongPool ? null : direct?.drainPerMin,direct?.t,queueMs),
+        progressAt:stamp(wrongPool ? null : direct?.lastProgressAt,direct?.lastProgressAt,queueMs),
+        ownWaiting: waiterAt === null ? stamp(object(legacyQueueStatus) ? false : null,now,queueMs) : stamp(true,waiterAt,queueMs),
+        ...(queues?.length ? {liveQueues:{...stamp(queues,Math.max(...queues.map(q=>q.at)),queueMs),source:'live-turn-queue'}} : {}),
         lowQueue: stamp(direct?.lowQueue, direct?.lowQueue?.t, queueMs),
         lowStart,
         ...(probe ? {lowProbe:stamp(probe,probe.t,queueMs)} : {}),
-        queueState:stamp(direct?.state,direct?.t,queueMs),
+        queueState:stamp(wrongPool ? null : direct?.state,direct?.t,queueMs),
         ...(isAstra(m)&&astraRecent?{recentQueue:stamp(astraRecent.value,astraRecent.sampledAt,queueMs),hubHealthy:stamp(a.healthy)}:{}),
         loadPercent:stamp(directLoad?.percent,directLoad?.t,1800000), loadSource: directLoad?.source??'UNKNOWN' });
     }
@@ -707,7 +734,7 @@ export async function acquireDispatchRoute(parsed, options = {}) {
       const resetsAt = dayExhaustion(account,lane,now)?.until;
       if (!(resetsAt > now)) continue;
       const evidence = key => traeQueueValue(lane[key],now);
-      if (evidence('lowProbe') || evidence('lowStart') !== null || evidence('lowQueue') || evidence('ownWaiting')
+      if (liveTraeQueue(lane,now,'low-priority') || evidence('lowProbe') || evidence('lowStart') !== null || evidence('lowQueue') || evidence('ownWaiting')
         || evidence('position') > 0 || ['queued','waiting'].includes(evidence('queueState'))) continue;
       eligible.set(lane.id,{home:profile.home,hub:profile.hub,model:profile.modelIds?.[lane.modelId] ?? lane.modelId,resetsAt});
     }
