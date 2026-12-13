@@ -711,7 +711,8 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     if (session) {
       receipt.packages = [];
       for (const [bundle, app] of [...ownedInstalls].reverse()) {
-        const row = { bundle, sha256: app.sha256, installOutcome: app.installOutcome, cleanup: UNKNOWN };
+        const row = { bundle, sha256: app.sha256, installOutcome: app.installOutcome, cleanup: UNKNOWN,
+          ...(app.coverage && { coverage: app.coverage, coverageEvidence: app.coverageEvidence }) };
         receipt.packages.push(row);
         try {
           await checkpoint(true);

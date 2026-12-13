@@ -1,0 +1,17 @@
+{
+  "5501cbf7722a1ad81e33682d498ab7f207201c9ae146ce58dc8061456b0f63e7": {
+    "bundle": "com.zhiliaoapp.musically",
+    "bitsJobId": "1013377654",
+    "sdkNativeFiles": [
+      "lib/arm64-v8a/libNLEEditorJni.so",
+      "lib/arm64-v8a/libNLEMediaJni.so",
+      "lib/arm64-v8a/libNLEMediaPublicJni.so",
+      "lib/arm64-v8a/libNLEMediaRemoteJni.so",
+      "lib/arm64-v8a/libNLEResourcesDAVJni.so",
+      "lib/arm64-v8a/libNLETemplateModelJni.so",
+      "lib/arm64-v8a/libfbcovruntime.so",
+      "lib/arm64-v8a/libttvesdk.so",
+      "lib/arm64-v8a/libvebytevc1enc10bwrapper.so"
+    ]
+  }
+}

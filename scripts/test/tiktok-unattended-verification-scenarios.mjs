@@ -12,7 +12,7 @@ import { androidInstallGuard, doraAndroidAppGuard, stageApk } from '../res/dora-
 import { profiles } from '../res/device-host.mjs';
 import { projectActions } from '../res/dora-project-actions.mjs';
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'unattended-verification-'));
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'unattended-verification-')));
 const script = fileURLToPath(new URL('../lib/tiktok-package-verify.py', import.meta.url));
 const descriptor = 'Lcom/ss/android/ugc/aweme/offline/feedbacker/BuildConfig;';
 const python = (args, input) => {
@@ -145,8 +145,8 @@ try {
   fs.writeFileSync(path.join(root, 'resources.tsv'), 's21\tdevice\topen\tLOCAL-S21\tfixture\niphone11\tdevice\topen\tLOCAL-IOS\tfixture\n');
   const guard = doraAndroidAppGuard(root, serial, project);
   const installed = [];
-  const installFixture = async (apk, bundle, pin = fileDigest(apk), stage = stageApk) => {
-    const install = projectActions({ profile: { fixture: {} }, context: {}, dir: root, approveInstall,
+  const installFixture = async (apk, bundle, pin = fileDigest(apk), stage = stageApk, extra = {}, approve = approveInstall) => {
+    const install = projectActions({ profile: { fixture: {} }, context: {}, dir: root, approveInstall: approve,
       stage: (file, sha) => stage(file, sha, async () => ({ bundle, name: 'Fixture' })),
       ops: { async checkpoint() {}, async install(candidate) {
         assert.notEqual(candidate.artifact, apk, 'install must use the private staged file');
@@ -154,7 +154,7 @@ try {
         await guard(candidate.bundle);
         installed.push(candidate.bundle);
       } } });
-    return install('install', { bundle, artifact: apk, sha256: pin });
+    return install('install', { bundle, artifact: apk, sha256: pin, ...extra });
   };
   const markerApk = artifact('dora-marker', 'android', dex(), { bundle: protectedBundle });
   const noMarkerApk = artifact('dora-no-marker', 'android', dex({ field: false }), { bundle: protectedBundle });
@@ -191,6 +191,45 @@ try {
     ...await stageApk(file, undefined, inspect), sha256: sha,
   })), /without a verified unattended BuildConfig marker for this APK SHA-256/);
   assert.deepEqual(installed, [protectedBundle]);
+
+  // Use the real verifier with a scratch policy so tests cannot bless arbitrary production APKs.
+  const fixtureVerifier = path.join(root, 'tiktok-package-verify.py');
+  fs.copyFileSync(script, fixtureVerifier);
+  const instrumentedSdk = { 'arm64-v8a/libSdk.so': { counters: ['__llvm_prf_cnts'] },
+    'arm64-v8a/libSdk2.so': { counters: ['__llvm_prf_cnts'] } };
+  const hostSo = { 'arm64-v8a/libHost.so': { counters: ['__llvm_prf_cnts'] } };
+  const reference = artifact('approved-reference', 'android', dex({ field: false, coverage: true }), {
+    bundle: protectedBundle, native: { ...instrumentedSdk, ...hostSo },
+  });
+  const refSha = fileDigest(reference);
+  fs.writeFileSync(path.join(root, 'dora-android-coverage-references.json'), JSON.stringify({
+    [refSha]: { bundle: protectedBundle, bitsJobId: 'fixture-job', sdkNativeFiles: Object.keys(instrumentedSdk).map(name => `lib/${name}`) },
+  }));
+  const approveReference = androidInstallGuard(profiles, { verifier: fixtureVerifier });
+  const referenceOpts = { 'coverage-reference': reference, 'coverage-reference-sha': refSha };
+  const makeCandidate = (label, native, code = dex()) => artifact(label, 'android', code, { bundle: protectedBundle, native });
+  const matched = makeCandidate('sdk-matched', instrumentedSdk);
+  const attempt = (apk, opts = referenceOpts) => installFixture(apk, protectedBundle, fileDigest(apk), stageApk, opts, approveReference);
+  // First prove this actually needs the exception, then verify the action receipt.
+  await assert.rejects(attempt(matched, {}), /refuses APK coverage instrumentation/);
+  const receiptPath = path.join(root, 'matched-install-receipt.json');
+  const receipt = await attempt(matched, { ...referenceOpts, receipt: receiptPath });
+  assert.equal(receipt.coverage, 'sdk-instrumented-matching-approved');
+  assert.deepEqual(receipt.coverageEvidence.reference, { sha256: refSha, bitsJobId: 'fixture-job' });
+  assert.deepEqual(receipt.coverageEvidence.instrumented.map(row => row.file), Object.keys(instrumentedSdk).map(name => `lib/${name}`));
+  assert(receipt.coverageEvidence.instrumented.every(row => /^[a-f0-9]{64}$/.test(row.sha256) && row.sha256 === row.referenceSha256));
+  assert.deepEqual(JSON.parse(fs.readFileSync(receiptPath)).coverageEvidence, receipt.coverageEvidence);
+  assert.equal(installed.length, 2);
+  const changed = makeCandidate('sdk-mismatch', { ...instrumentedSdk,
+    'arm64-v8a/libSdk2.so': { counters: ['__llvm_prf_cnts'], data: 'one changed byte sequence' } });
+  await assert.rejects(attempt(changed), /SDK_FILE_MISMATCH/);
+  await assert.rejects(attempt(makeCandidate('host', { ...instrumentedSdk, ...hostSo })), /NON_SDK_INSTRUMENTATION/);
+  await assert.rejects(attempt(makeCandidate('jacoco', instrumentedSdk, dex({ coverage: true }))), /NON_SDK_INSTRUMENTATION/);
+  await assert.rejects(attempt(makeCandidate('marker-off', instrumentedSdk, dex({ enabled: false }))), /BuildConfig marker/);
+  await assert.rejects(attempt(matched, { ...referenceOpts, 'coverage-reference': matched }), /REFERENCE_SHA256_MISMATCH/);
+  await assert.rejects(attempt(matched, { 'coverage-reference': matched, 'coverage-reference-sha': fileDigest(matched) }), /UNAPPROVED_REFERENCE/);
+  await assert.rejects(attempt(matched, { 'coverage-reference': reference }), /coverage requires/);
+  assert.equal(installed.length, 2);
 
   const weakHooks = [ ['__gcov_dump', 2, 0], ['__gcov_flush', 2, 0] ];
   const weak = artifact('android-weak-undefined', 'android', dex(), { native: {

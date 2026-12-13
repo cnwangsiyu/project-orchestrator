@@ -16,7 +16,7 @@ export const shaPattern = /^[a-f0-9]{64}$/;
 export const idPattern = /^[A-Za-z0-9._-]{1,120}$/;
 export const bundlePattern = /^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+$/;
 export const actionOptions = {
-  install: ['bundle', 'name', 'approved-card', 'artifact', 'sha256', 'receipt'],
+  install: ['bundle', 'name', 'approved-card', 'artifact', 'sha256', 'receipt', 'coverage-reference', 'coverage-reference-sha'],
   launch: ['bundle', 'name', 'approved-card'],
   terminate: ['bundle', 'name', 'approved-card'],
   'open-url': ['bundle', 'name', 'approved-card', 'url', 'receipt'],
@@ -39,6 +39,14 @@ const safeText = value => /^[A-Za-z][A-Za-z0-9 .,'!?_-]{0,63}$/.test(value ?? ''
   && !sensitive.test(value) && !/\d{4}|[a-z0-9_-]{20}/i.test(value)
   && value.split(/\s+/).every(word => !(/[0-9]/.test(word) && /[a-z]/i.test(word)));
 const masked = value => maskLogText(value).text.split(/\r?\n/).map(line => sensitive.test(line) ? '[MASKED LINE]' : line).join('\n');
+
+export function coverageReferenceOptions(opts) {
+  const artifact = opts['coverage-reference'], sha256 = opts['coverage-reference-sha'];
+  if (artifact === undefined && sha256 === undefined) return;
+  need(path.isAbsolute(artifact ?? '') && artifact.endsWith('.apk') && shaPattern.test(sha256 ?? ''),
+    'coverage requires --coverage-reference /absolute/approved.apk and --coverage-reference-sha SHA256');
+  return { artifact, sha256 };
+}
 
 export function isFixture(profile, bundle, sha256, cardId) {
   return bundle === profile.fixture.bundle && sha256 === profile.fixture.signedSha256;
@@ -195,16 +203,17 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
       await grant(board, context, bundle, cardId, { testSha256: opts.sha256 }, readApproval);
       if (bundle === profile.fixture.bundle && opts.sha256) need(isFixture(profile, bundle, opts.sha256, cardId),
         'Dora fixture card permits only the existing blank fixture');
+      const reference = coverageReferenceOptions(opts);
       const candidate = await stage(opts.artifact, opts.sha256);
       try {
         name ??= candidate.name;
         need(candidate.bundle === bundle && candidate.name === name && (!opts.sha256 || candidate.sha256 === opts.sha256),
           'Dora signed APK metadata differs from the requested package, name or SHA-256');
-        await approveInstall(candidate);
+        const coverage = await approveInstall(candidate, reference);
         await grant(board, context, bundle, cardId, { testSha256: opts.sha256 }, readApproval);
-        const result = await ops.install({ ...candidate, cardId });
+        const result = await ops.install({ ...candidate, cardId, ...coverage });
         await ops.checkpoint();
-        return writeReceipt({ ...base(action, bundle, cardId), ...result, name, version: candidate.version, signers: candidate.signers });
+        return writeReceipt({ ...base(action, bundle, cardId), ...result, ...coverage, name, version: candidate.version, signers: candidate.signers });
       } finally { candidate.dispose(); }
     }
 

@@ -26,6 +26,9 @@ const profile = leaseProfiles['dora-android'];
 const { bundle, activity, marker, tag } = profile.fixture;
 const serial = 'FAKE-DORA', model = 'Model31', sdk = 34, target = '192.0.2.16:7744';
 const now = 1796389000000, fingerprint = 'a'.repeat(64);
+const coverage = 'sdk-instrumented-matching-approved';
+const coverageEvidence = { reference: { sha256: 'b'.repeat(64), bitsJobId: 'fixture-job' },
+  instrumented: [{ file: 'lib/arm64-v8a/libSdk.so', sha256: fingerprint, referenceSha256: fingerprint }] };
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/cl8AAAAASUVORK5CYII=', 'base64');
 const res = fileURLToPath(new URL('../res/res', import.meta.url));
 
@@ -310,7 +313,8 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
       },
       serve: async ops => {
         if (options.recovery) { await ops.recover([{ bundle, sha256: fingerprint }]); return; }
-        await ops.install({ bundle, sha256: fingerprint, artifact: options.large ? largeApk : '/task/fixture.apk' });
+        await ops.install({ bundle, sha256: fingerprint, artifact: options.large ? largeApk : '/task/fixture.apk',
+          ...(options.coverage && { coverage, coverageEvidence }) });
         await ops.verify(bundle);
         if (options.large) return;
         await ops.install({ bundle: second, sha256: 'd'.repeat(64), artifact: '/task/second.apk' });
@@ -364,8 +368,12 @@ for (const failure of ['leaseStolen', 'lostOnRenew']) {
   assert.equal(lost.result.cleanup.adb, 'stopped');
 }
 
-const journaled = await scenario({ projectLease: true, checkJournal: true });
+const journaled = await scenario({ projectLease: true, checkJournal: true, coverage: true });
 assert.equal(journaled.result.status, 'PASS');
+const audited = journaled.result.packages.find(row => row.bundle === bundle);
+assert.equal(audited.coverage, coverage);
+assert.deepEqual(audited.coverageEvidence, coverageEvidence);
+assert.equal(audited.cleanup, 'ABSENCE_VERIFIED');
 assert.deepEqual(journaled.calls.filter(step => /^(journal|install)/.test(step)), ['journal', 'install', 'journalSecond', 'installSecond']);
 
 const large = { projectLease: true, large: true, checkJournal: true };

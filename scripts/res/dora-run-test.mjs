@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolveTalkbackIdentity } from '../lib/worker-talkback.mjs';
 import { command, need } from './dora-common.mjs';
-import { inspectProjectApk, evidencePath, idPattern } from './dora-project-actions.mjs';
+import { coverageReferenceOptions, inspectProjectApk, evidencePath, idPattern } from './dora-project-actions.mjs';
 import { doraProjectCli, taskDirectory } from './dora-project.mjs';
 import { doraLeaseCli } from './dora-ios-lease.mjs';
 
@@ -55,7 +55,7 @@ export function tapOptions(value) {
 export async function doraRunTest(id, args, deps) {
   const { root, inspect = artifactMetadata } = deps;
   const names = ['by', 'project', 'task', 'artifact', 'bundle', 'sha256', 'name', 'model', 'os', 'sdk',
-    'minutes', 'task-dir', 'tap', 'screenshot', 'record', 'record-out', 'approved-card'];
+    'minutes', 'task-dir', 'tap', 'screenshot', 'record', 'record-out', 'approved-card', 'coverage-reference', 'coverage-reference-sha'];
   const opts = {};
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
@@ -65,6 +65,8 @@ export async function doraRunTest(id, args, deps) {
   }
   const platform = id === 'dora-android' ? 'android' : 'ios';
   need(platform === 'android' || opts.sdk === undefined, '--sdk is Android only; use --os for iOS');
+  const coverageReference = coverageReferenceOptions(opts);
+  need(platform === 'android' || !coverageReference, 'coverage references are Dora Android only');
   const context = doraIdentity(opts);
   const dir = deps.dir ?? taskDirectory(root, context, { supplied: opts['task-dir'] ?? process.env.CODEX_WORKER_TASK_DIR });
   const metadata = await inspect(opts.artifact, platform, opts.sha256);
@@ -90,7 +92,8 @@ export async function doraRunTest(id, args, deps) {
       actions.push({ action: verb, ...result });
     };
     await run('install', { bundle: metadata.bundle, artifact: opts.artifact, sha256: metadata.sha256,
-      ...(platform === 'android' ? { name: metadata.name } : {}) });
+      ...(platform === 'android' ? { name: metadata.name } : {}),
+      ...(coverageReference && { 'coverage-reference': coverageReference.artifact, 'coverage-reference-sha': coverageReference.sha256 }) });
     await run('launch', { bundle: metadata.bundle });
     if (platform === 'ios') await run('get-current-app', { bundle: metadata.bundle });
     if (tap) await run('tap', { bundle: metadata.bundle, ...tap });

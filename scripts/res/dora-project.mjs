@@ -272,15 +272,16 @@ function guardSystemPackage(bundle) {
   need(!androidSystemPackage.test(bundle), 'Dora refuses Android system packages');
 }
 
-export function androidInstallGuard(profiles) {
+export function androidInstallGuard(profiles, { verifier = fileURLToPath(new URL('../lib/tiktok-package-verify.py', import.meta.url)) } = {}) {
   const protectedProfiles = Object.values(profiles).filter(row => row.platform === 'android');
-  const verifier = fileURLToPath(new URL('../lib/tiktok-package-verify.py', import.meta.url));
-  return async ({ bundle, artifact, sha256 }) => {
+  return async ({ bundle, artifact, sha256 }, reference) => {
     guardSystemPackage(bundle);
-    if (!protectedProfiles.some(row => row.protectedApps?.includes(bundle) || row.accountBundleNames?.includes(bundle)
+    if (!reference && !protectedProfiles.some(row => row.protectedApps?.includes(bundle) || row.accountBundleNames?.includes(bundle)
       || row.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(bundle)))) return;
     const { code, output } = await command('python3', ['-I', verifier, '--platform', 'android', '--expected-bundle', bundle,
-      '--artifact', artifact, '--report', path.join(path.dirname(artifact), 'unattended.json')], 'Dora unattended APK verification', { timeout: 300_000 });
+      '--artifact', artifact, '--report', path.join(path.dirname(artifact), 'unattended.json'),
+      ...(reference ? ['--coverage-reference', reference.artifact, '--coverage-reference-sha', reference.sha256] : [])],
+    'Dora unattended APK verification', { timeout: 300_000 });
     let proof;
     if (code === 0) {
       try { proof = JSON.parse(output); } catch { /* Refuse unverifiable output below. */ }
@@ -288,6 +289,18 @@ export function androidInstallGuard(profiles) {
     need(proof && proof.sha256 === sha256 && proof.bundle === bundle && proof.marker?.checked === true && proof.marker.passed === true
       && proof.androidBuildConfig?.checked === true && proof.androidBuildConfig.passed === true,
     'Dora refuses protected or account app packages without a verified unattended BuildConfig marker for this APK SHA-256');
+    const coverage = proof.coverage;
+    const failure = ['UNAPPROVED_REFERENCE', 'NON_SDK_INSTRUMENTATION', 'REFERENCE_SHA256_MISMATCH', 'REFERENCE_UNVERIFIED', 'SDK_FILE_MISMATCH']
+      .includes(coverage?.failure) ? ` (${coverage.failure})` : '';
+    need(proof.passed === true && coverage?.checked === true && coverage.passed === true,
+      `Dora refuses APK coverage instrumentation without a verified approved SDK reference${failure}`);
+    if (!coverage.instrumented.length) return;
+    need(reference && coverage.status === 'sdk-instrumented-matching-approved' && coverage.reference?.sha256 === reference.sha256,
+      'Dora coverage reference proof is unverified');
+    return { coverage: coverage.status, coverageEvidence: {
+      reference: { sha256: coverage.reference.sha256, bitsJobId: coverage.reference.bitsJobId },
+      instrumented: coverage.instrumented,
+    } };
   };
 }
 

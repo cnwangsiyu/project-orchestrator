@@ -24,7 +24,7 @@ try {
   assert.deepEqual(tapOptions('text:Start'), { 'element-text': 'Start' });
   assert.throws(() => tapOptions('12'), /--tap/);
   const simulate = async (args, failureAt, id = 'dora-android') => {
-    const trace = [];
+    const trace = [], received = [];
     const result = await doraRunTest(id, args, { dir, root: dir, inspect: async () => metadata,
       leaseCli: async (verb, leaseArgs, { operate }) => {
         assert.equal(verb, 'dora-lease');
@@ -37,6 +37,7 @@ try {
             assert.equal(opts.bundle, metadata.bundle);
             assert(!Object.hasOwn(opts, 'approved-card'));
             trace.push(action);
+            received.push(opts);
             if (action === failureAt) throw new DoraError('fixture action failed');
             return { status: 'PASS', ...(action === 'record' && { out: opts.out }) };
           }, {});
@@ -44,7 +45,7 @@ try {
         finally { trace.push('uninstall', 'release', 'readback'); }
         return { status, failure, cleanup: { packages: 'all absent', release: 'generation absent' } };
       } });
-    return { trace, result };
+    return { trace, result, received };
   };
   const success = await simulate([...base, '--approved-card', 'obsolete-card', '--tap', '5,6',
     '--screenshot', path.join(dir, 's.png'), '--record', '5']);
@@ -58,6 +59,16 @@ try {
     assert.deepEqual(failed.trace.slice(-3), ['uninstall', 'release', 'readback']);
     assert.equal(failed.result.actions.length, androidActions.indexOf(action));
   }
+  const reference = ['--coverage-reference', '/approved.apk', '--coverage-reference-sha', 'c'.repeat(64)];
+  const matching = await simulate([...base, ...reference]);
+  assert.equal(matching.result.status, 'PASS');
+  assert.equal(matching.received[0]['coverage-reference'], '/approved.apk');
+  assert.equal(matching.received[0]['coverage-reference-sha'], reference.at(-1));
+  assert(matching.received.slice(1).every(opts => !Object.hasOwn(opts, 'coverage-reference')));
+  await assert.rejects(simulate([...base, ...reference.slice(0, 2)]), /coverage requires/);
+  await assert.rejects(simulate([...base, ...reference.slice(2)]), /coverage requires/);
+  await assert.rejects(simulate([...base, ...reference.slice(0, -1), 'bad-sha']), /coverage requires/);
+  await assert.rejects(simulate([...base.slice(0, -1), '/fixture.ipa', ...reference], undefined, 'dora-ios'), /Android only/);
   const ios = await simulate([...base.slice(0, -1), '/fixture.ipa'], undefined, 'dora-ios');
   assert.deepEqual(ios.trace, ['occupy', 'install', 'launch', 'get-current-app', 'uninstall', 'release', 'readback']);
   const unsupported = await simulate([...base, '--record', '5'], undefined, 'dora-ios');

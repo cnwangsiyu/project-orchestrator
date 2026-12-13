@@ -2,8 +2,10 @@
 import argparse
 import hashlib
 import json
+import os
 import plistlib
 import re
+import stat
 import struct
 import zipfile
 import zlib
@@ -233,7 +235,64 @@ def elf_coverage(buf):
             sorted(h.decode(errors='replace') for h in hooks))
 
 
-def inspect(artifact, platform, markers, configs, expected_bundle=None):
+def check_coverage_reference(coverage, reference, sha256, bundle):
+    coverage['reference'] = {'artifact': str(reference), 'sha256': sha256}
+    refs = Path(__file__).with_name('dora-android-coverage-references.json')
+    approved = json.loads(refs.read_text()).get(sha256)
+    if not approved or approved['bundle'] != bundle:
+        return 'UNAPPROVED_REFERENCE'
+    coverage['reference']['bitsJobId'] = approved['bitsJobId']
+    instrumented = coverage['instrumented']
+    matches = set(approved['sdkNativeFiles'])
+    if any(row['file'] not in matches or not re.fullmatch(r'lib/[^/]+/[^/]+\.so', row['file'])
+           or any('jacoco' in signature.lower() for signature in row['signatures']) for row in instrumented):
+        return 'NON_SDK_INSTRUMENTATION'
+    try:
+        # Hash and read the same regular file, reject symlinks and a reference
+        # changed during verification. Never extract APK entries to disk.
+        fd = os.open(reference, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as source:
+            before = os.fstat(source.fileno())
+            if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= 1 << 30:
+                return 'REFERENCE_UNVERIFIED'
+            digest = hashlib.sha256()
+            remaining = before.st_size
+            while remaining:
+                chunk = source.read(min(remaining, 1 << 20))
+                if not chunk:
+                    return 'REFERENCE_UNVERIFIED'
+                remaining -= len(chunk)
+                digest.update(chunk)
+            if digest.hexdigest() != sha256:
+                return 'REFERENCE_SHA256_MISMATCH'
+            with zipfile.ZipFile(source) as archive:
+                names = archive.namelist()
+                if len(names) != len(set(names)) or manifest_metadata(archive.read('AndroidManifest.xml'))['bundle'] != bundle:
+                    return 'REFERENCE_UNVERIFIED'
+                for row in instrumented:
+                    if row['file'] not in names:
+                        continue
+                    entry = archive.getinfo(row['file'])
+                    if entry.is_dir() or entry.file_size > 1 << 30:
+                        return 'REFERENCE_UNVERIFIED'
+                    digest = hashlib.sha256()
+                    with archive.open(entry) as member:
+                        for chunk in iter(lambda: member.read(1 << 20), b''):
+                            digest.update(chunk)
+                    row['referenceSha256'] = digest.hexdigest()
+            after = os.fstat(source.fileno())
+            if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                return 'REFERENCE_UNVERIFIED'
+    except (OSError, zipfile.BadZipFile, KeyError, ValueError, struct.error):
+        return 'REFERENCE_UNVERIFIED'
+    if any(row['sha256'] != row.get('referenceSha256') for row in instrumented):
+        return 'SDK_FILE_MISMATCH'
+    if instrumented:
+        coverage['status'] = 'sdk-instrumented-matching-approved'
+    return None
+
+
+def inspect(artifact, platform, markers, configs, expected_bundle=None, coverage_reference=None):
     report = {'schema': 1, 'platform': platform, 'artifact': str(artifact), 'passed': False,
               'marker': {'checked': False, 'passed': False, 'required': markers, 'found': {m: [] for m in markers}},
               'coverage': {'checked': False, 'passed': False, 'instrumented': [], 'weakUndefinedHooks': []},
@@ -294,10 +353,19 @@ def inspect(artifact, platform, markers, configs, expected_bundle=None):
                 else:
                     signatures = [p.decode() for p in COVERAGE if p in buf]
                 if signatures:
-                    report['coverage']['instrumented'].append({'file': name, 'signatures': signatures})
+                    row = {'file': name, 'signatures': signatures}
+                    if coverage_reference:
+                        row['sha256'] = hashlib.sha256(buf).hexdigest()
+                    report['coverage']['instrumented'].append(row)
             if not report['codeFiles']:
                 raise ValueError('package contains no inspected code')
-            report['coverage'].update(checked=True, passed=not report['coverage']['instrumented'])
+            coverage = report['coverage']
+            coverage.update(checked=True, passed=not coverage['instrumented'])
+            if coverage_reference:
+                failure = check_coverage_reference(coverage, *coverage_reference, metadata['bundle'])
+                coverage['passed'] = failure is None
+                if failure:
+                    coverage['failure'] = failure
             if platform == 'ios':
                 report['marker'].update(checked=True, passed=bool(markers) and all(report['marker']['found'].values()))
                 flag_ok = report['marker']['passed']
@@ -321,8 +389,17 @@ if __name__ == '__main__':
     parser.add_argument('--android-build-config', action='append')
     parser.add_argument('--report', required=True, type=Path)
     parser.add_argument('--expected-bundle')
+    parser.add_argument('--coverage-reference', type=Path)
+    parser.add_argument('--coverage-reference-sha')
     args = parser.parse_args()
-    result = inspect(args.artifact, args.platform, args.marker, args.android_build_config or [DEFAULT_CONFIG], args.expected_bundle)
+    reference = None
+    if args.coverage_reference is not None or args.coverage_reference_sha is not None:
+        if (args.platform != 'android' or args.coverage_reference is None or not args.coverage_reference.is_absolute()
+                or args.coverage_reference.suffix != '.apk' or not re.fullmatch(r'[a-f0-9]{64}', args.coverage_reference_sha or '')):
+            parser.error('coverage requires an Android APK reference and its SHA-256')
+        reference = (args.coverage_reference, args.coverage_reference_sha)
+    result = inspect(args.artifact, args.platform, args.marker, args.android_build_config or [DEFAULT_CONFIG], args.expected_bundle,
+                     reference)
     with args.report.open('x') as stream:
         json.dump(result, stream, indent=2); stream.write('\n')
     print(json.dumps(result))
