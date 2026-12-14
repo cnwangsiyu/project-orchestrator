@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { rulesShared, SKILL_ROOT } from './global-rules.mjs';
 
-export const readSmall = async (file, limit = 65536) => {
+export const readSmall = async (file, limit = 262144) => {
   let fd;
   try {
     fd = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
