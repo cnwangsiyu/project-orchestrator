@@ -302,6 +302,7 @@ const addedDeviceHelp = [
   'res cap set|list|lift                 manage dated temporary compute limits (res cap --help)',
   'res check <device> --by <holder>      read active lease; exit 75 on PREEMPTED',
   '                                      take/wait accept --priority low|normal for registered devices',
+  'res device status <id>                read only; no lease required',
   'res device artifact-digest <path>    print the local artifact SHA-256; no lease required',
   'res device reprove-own-build iphone11 --bundle B --artifact /absolute/test.app --sha256 SHA --approved-card CARD',
   '                                      reapply an already borrowed test build in place and refresh proof',
