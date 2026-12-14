@@ -120,7 +120,9 @@ import { captureMaskAudit, finishMaskAudit } from './lib/worker-mask-audit.mjs';
 import { serveIdentity } from './browser-identity.mjs';
 import { assertMaskTarget, checkedMaskPath, safeTempRoot } from './lib/masking-scope.mjs';
 import { maskPasswordStyleValues } from './lib/nightly-audit.mjs';
-import { canonicalPathOptions, canonicalBriefPrompt } from './lib/launch-paths.mjs';
+import { canonicalPath, canonicalPathOptions, canonicalBriefPrompt } from './lib/launch-paths.mjs';
+import { startResDeviceStatusBroker } from './lib/res-device-status-broker.mjs';
+import { deviceRouteCommand } from './lib/brief-lint.mjs';
 import { CONTEXT_MODES, supportsLegacyLargeContext } from './lib/trae-context.mjs';
 import { workerContextPolicy } from './lib/worker-context-policy.mjs';
 import { acquireWorkerStart } from './lib/worker-start-guard.mjs';
@@ -1075,6 +1077,20 @@ if (opts['needs-res']) {
     fs.mkdirSync(scratch, { recursive: true, mode: 0o700 });
     if (fs.realpathSync.native(scratch) !== scratch) throw Error('--needs-res scratch directory changed during setup');
     if (taskDir !== undefined) opts['task-dir'] = taskDir;
+    const env = resSandboxConfig.shell_environment_policy.set;
+    env.RES_DEVICE_STATUS_BROKER = '';
+    env.RES_DEVICE_ROUTE_COMMAND = deviceRouteCommand({ cwd: opts.cwd, taskDir, name: resTaskName(opts),
+      project: opts.project ?? routedMetadata?.project, owner: resolveOwner(opts.owner) });
+    if (['start', 'turn', 'wait'].includes(cmd)) {
+      const broker = startResDeviceStatusBroker(env.RES_DIR, {
+        queryPython: env.RES_QUERY_PYTHON,
+        writableRoots: roots.map(root => canonicalPath(root)),
+      });
+      if (broker) {
+        process.once('exit', broker.close);
+        env.RES_DEVICE_STATUS_BROKER = broker.directory;
+      }
+    }
   } catch (error) { die(error.message); }
 }
 if (!opts['needs-res'] && account !== 'cursor' && opts['task-dir']) {

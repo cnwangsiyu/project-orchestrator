@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { lintBrief } from '../lib/brief-lint.mjs';
+import { deviceRouteWarning, lintBrief } from '../lib/brief-lint.mjs';
 import { renderBrief } from '../new-brief.mjs';
 
 const direct = lintBrief('Run `node scripts/test/route-scenarios.mjs`. No push.');
@@ -18,6 +18,16 @@ assert.deepEqual(lintBrief('Do not run node scripts/test/a-scenarios.mjs. Do not
 assert.deepEqual(lintBrief('No push. Commit on the task branch. Run npm test. Stop only owned PIDs.'), []);
 assert.match(lintBrief('Do not commit; no push.', { category: 'device' })[0], /lease/);
 assert.match(lintBrief('Use the shared device. Do not commit; no push. Hold a lease and return it.')[0], /yield/);
+const bounded = { needsRes: true, cwd: '/test workspace', taskDir: '/tasks/R-fixture', name: 'R-fixture' };
+for (const text of ['Run the device tests.', 'Take a device lease on S21.', 'res take iphone11', 'res device run-test dora-ios']) {
+  const warning = deviceRouteWarning(text, bounded);
+  assert.match(warning, /DEVICE_ROUTE_REQUIRED:.*route\.mjs build-run --impact throwaway --needs-device/);
+  assert.match(warning, /--cwd '\/test workspace' --task-dir \/tasks\/R-fixture --name R-fixture/);
+  assert.equal(deviceRouteWarning(text, { ...bounded, needsDevice: true }), undefined);
+}
+assert.equal(deviceRouteWarning('Run `res device status s21` only. Do not take a device lease.', bounded), undefined);
+assert.equal(deviceRouteWarning('Read with res device artifact-digest FILE. Never run res device screenrecord.', bounded), undefined);
+assert.match(deviceRouteWarning('', { ...bounded, deviceLease: true }), /DEVICE_ROUTE_REQUIRED/);
 for (const kind of ['kit-change', 'device', 'review', 'research']) {
   const brief = renderBrief(kind, 'R-fixture');
   assert.match(brief, /PID-only stops/);

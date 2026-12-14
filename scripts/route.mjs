@@ -17,6 +17,7 @@ import { readReviewReport, reviewBriefHash, reviewLaunchProblem, reviewTaskDirPr
 import { launcherIdentity, validOwner } from './lib/worker-events.mjs';
 import { taskLaunchPaths } from './lib/launch-paths.mjs';
 import { validateResTaskDir } from './lib/worker-launch.mjs';
+import { deviceRouteWarning } from './lib/brief-lint.mjs';
 import { approvalMismatchHints, mismatchHintText } from './lib/approval-diagnostics.mjs';
 import { candidateAudit } from './lib/route-audit.mjs';
 import { checkExclusionEvidence, describeExclusions, exclusionCounterfactuals, assertExclusionsJustified } from './lib/route-exclusions.mjs';
@@ -57,20 +58,23 @@ try {
       throw Object.assign(Error(`usage: route.mjs ${task.category} --browser-origins <comma list> [options]; name the allowed sites explicitly`), { code: 'BROWSER_ORIGINS_REQUIRED', exitCode: 2 });
     if (task.flags.owner !== undefined && !validOwner(task.flags.owner)) throw Error('--owner needs a public session ID');
     const reviewRun = REVIEW_CATEGORIES.includes(task.category);
-    const reviewBrief = reviewRun && task.flags['task-dir'] ? readBriefContract(task.taskDir).text : undefined;
-    const dirProblem = reviewTaskDirProblem(task.category, { cwd: task.flags.cwd, taskDir: task.flags['task-dir'], brief: reviewBrief });
+    const briefText = task.flags['task-dir'] ? readBriefContract(task.taskDir).text : undefined;
+    const owner = launcherIdentity(task.flags.owner).sessionId;
+    const warning = deviceRouteWarning(briefText, { needsRes: task.needsRes, needsDevice: task.flags['needs-device'],
+      deviceLease: task.flags['device-lease'], cwd: task.flags.cwd, taskDir: task.flags['task-dir'], name: task.flags.name,
+      project: task.project, owner });
+    if (warning) console.warn(`route: ${warning}`);
+    const dirProblem = reviewTaskDirProblem(task.category, { cwd: task.flags.cwd, taskDir: task.flags['task-dir'], brief: reviewRun ? briefText : undefined });
     if (dirProblem) throw contractError(dirProblem.code, dirProblem.text);
     let reviewHash;
     if (task.flags['task-dir']) {
-      const text = reviewRun ? reviewBrief : readBriefContract(task.taskDir).text;
       if (reviewRun) {
-        reviewHash = reviewBriefHash(text);
+        reviewHash = reviewBriefHash(briefText);
         task = createTaskSpec({ ...task, briefHash: reviewHash });
       }
-      const problem = reviewLaunchProblem(task, text, readReviewReport(task.taskDir));
+      const problem = reviewLaunchProblem(task, briefText, readReviewReport(task.taskDir));
       if (problem) throw contractError(problem.code, problem.text);
     }
-    const owner = launcherIdentity(task.flags.owner).sessionId;
     const workerScope = { project: task.project, name: task.flags.name, replace: !!task.flags.replace };
     const workers = await taskWorkerState(workerScope);
     const input = {...task,owner:owner??'UNKNOWN'};

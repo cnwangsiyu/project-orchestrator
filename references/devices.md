@@ -9,6 +9,13 @@ Route workers that will lease or operate a physical or remote device with
 selects `danger-full-access` so the worker can reach ADB, usbmuxd or the remote
 transport; it does not grant device approval or a lease. Use `--needs-res`
 without `--needs-device` for bounded resource queries and non-device holds.
+For a link and holder read with no lease or app action, run `res device status ID`
+(or `res status ID`). The bounded launcher brokers the link check on the host
+for registered open phones; it grants no direct device sockets or registry writes.
+The aggregate status lists devices but does not probe their links in a bounded
+worker. `UNVERIFIED` means the broker did not supply a link result, not that the
+phone disconnected. Device leases and actions stop with `DEVICE_ROUTE_REQUIRED`
+on a bounded route; use the printed `--needs-device` route if the task needs them.
 
 If `res status` or `res take` reports `adb unavailable`, check Android
 platform-tools or pin an executable with `RES_ADB`. `adb server unreachable`

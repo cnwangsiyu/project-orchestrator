@@ -34,7 +34,7 @@ fi
 # the system Bash creates here-document files in the working directory.
 if [ -n "${RES_QUERY_SCRATCH:-}" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
   case "${1:-}:${2:-}" in
-    status:*|holder:*|check:*|device-lease:*|audit:*|slot-host:*|device-app:check|device-app:list)
+    status:*|device:status|device-status-link:*|holder:*|check:*|device-lease:*|audit:*|slot-host:*|device-app:check|device-app:list)
       RES_PYTHON="${RES_QUERY_PYTHON:-python3}"
       if [ "$PWD" != "$RES_QUERY_SCRATCH" ]; then
         query_res="$RES_SELF_COMMAND"
@@ -645,9 +645,37 @@ def is_ios_device(id, device):
     return id.startswith(('iphone', 'ipad', 'ios')) or bool(re.fullmatch(r'[0-9a-fA-F]{40}|[0-9a-fA-F]{8}-[0-9a-fA-F]{16}', device))
 
 
+def brokered_device_link(id):
+    import stat
+    directory = os.environ['RES_DEVICE_STATUS_BROKER']
+    unavailable = 'UNVERIFIED (host device status broker unavailable)'
+    if not directory: return unavailable
+    try:
+        fd = os.open(os.path.join(directory, id), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError:
+        return unavailable
+    try:
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode): return unavailable
+        # EOF means the serving launcher exited, or has not opened its side yet.
+        deadline = time.monotonic() + 32
+        data = b''
+        while time.monotonic() < deadline:
+            try: data += os.read(fd, 512 - len(data))
+            except BlockingIOError: pass
+            if b'\n' in data:
+                return data.split(b'\n', 1)[0].decode('ascii', errors='replace')
+            if len(data) == 512 or not os.path.isdir(directory): break
+            time.sleep(0.05)
+        return unavailable
+    finally:
+        os.close(fd)
+
+
 def device_link(root, id, row):
     device = row[2]
     if device == '-': return '-'
+    if row[1] == 'never': return 'not probed'
+    if 'RES_DEVICE_STATUS_BROKER' in os.environ: return brokered_device_link(id)
     if device_profile_host(id) == 'mini2':
         import subprocess
         helper = os.path.join(os.path.dirname(os.path.realpath(os.environ['RES_SELF_COMMAND'])), 'device-host.mjs')
@@ -659,7 +687,6 @@ def device_link(root, id, row):
         except (OSError, subprocess.TimeoutExpired):
             return 'unknown'
 
-    if row[1] == 'never': return 'not probed'
     deadline = time.monotonic() + 0.65
     ios = is_ios_device(id, device)
     adb = None if ios else os.environ.get('_RES_DEVICE_ADB')
@@ -812,6 +839,12 @@ def observation_main(root, action, id, by=''):
             value=json.loads(result.stdout)
             rows[id]=['remote',value['policy'],'-',value['target']+' caps='+','.join(value['caps'])+' dynamic-host-row']
     if id and id not in rows: raise ValueError("unknown resource '%s'" % id)
+    if action == 'device-status-link':
+        kind, policy, target, _ = rows[id]
+        if kind != 'device' or policy != 'open' or target == '-':
+            raise ValueError('host device status probe is not permitted by the registry')
+        print(device_link(root, id, rows[id]))
+        return
     if action in ('device-lease', 'check'):
         kind, policy, target, _ = rows[id]
         if kind != 'device' or policy not in ('open', 'ask-user') or target == '-':
@@ -893,7 +926,9 @@ def observation_main(root, action, id, by=''):
             if priority.get('preempted'): detail += ' · PREEMPTED by ' + priority['preemptWaiter']
         if row[2] != '-' and row[1] != 'never': radio_devices.append(name)
         link = device_link(root, name, row) if id else '-'
-        if not id and row[2] != '-':
+        if not id and row[2] != '-' and 'RES_DEVICE_STATUS_BROKER' in os.environ:
+            link = 'not probed' if row[1] == 'never' else 'use res device status ' + name
+        elif not id and row[2] != '-':
             link = os.environ['RES_STATUS_IOS' if is_ios_device(name, row[2]) else 'RES_STATUS_ADB']
             for line in os.environ.get('RES_STATUS_DEVS', '').splitlines():
                 if ' ' + row[2] + ' (' in ' ' + line:
@@ -1037,7 +1072,7 @@ elif [ "${1:-}" = status ] && [ "$#" -eq 2 ] && [ -r "$REG" ] && [[ "$2" != heav
     if [ "$observed_id" = "$2" ]; then
       if [ "$observed_kind" != remote ]; then
         fast_observer=1
-        if [ "$observed_device" != - ] && [ "$observed_policy" != never ]; then load_device_tools; fi
+        if [ "$observed_device" != - ] && [ "$observed_policy" != never ] && [ -z "${RES_DEVICE_STATUS_BROKER+x}" ]; then load_device_tools; fi
       fi
       break
     fi
@@ -1118,6 +1153,7 @@ res device reprove-own-build iphone11 --bundle B --artifact /absolute/test.app -
                                       reapply an already borrowed test build in place and refresh proof
 res device fresh-container-reinstall iphone11 --bundle B --artifact /absolute/test.app --sha256 SHA --approved-card CARD --backup-artifact /absolute/same-test.ipa
                                       remove a proven borrowed test build, verify absence and reinstall
+res device status <id>                read only; no lease required
 res device-app check --device <id> --bundle <bundle-id> --project <slug> [--expect-name <display-name>]
 res device-app claim --device <id> --bundle <bundle-id> --project <slug> --name <display-name> --version <version/build> --task <task> --by <lease-holder> [--url-scheme <scheme> (repeatable) | --transfer-approved-by <owner> --reason <text> [--prepare-replacement <sha256> [--artifact <absolute.ipa>] [--loan-swap-sha256 <sha256> (repeatable)] [--loan-window-ends-at <ISO time>]] | --prepare-replacement <sha256> --approved-card <card> [--artifact <absolute.ipa>]]
 res device-app claim --device <id> --bundle <bundle-id> --project <owner> --task <task> --by <holder> --name <owner-app> --version <version/build> --prepare-reclaim <sha256> [--approved-card <account-card>] --reason <release reason> (--owner-attests-release <borrower> | --loan-window-ended-at <past ISO time>)
@@ -1134,6 +1170,14 @@ EOF
 }
 
 die() { echo "res: $*" >&2; exit 1; }
+device_route_required() {
+  printf 'res: DEVICE_ROUTE_REQUIRED: this bounded --needs-res route can read device status only. Re-route device leases and actions with:\n  %s\n' \
+    "${RES_DEVICE_ROUTE_COMMAND:-node scripts/route.mjs build-run --impact throwaway --needs-device}" >&2
+  exit 4
+}
+require_device_route() {
+  if [ "${RES_DEVICE_STATUS_BROKER+x}" = x ]; then device_route_required; fi
+}
 now() { date '+%Y-%m-%d %H:%M'; }
 
 local_host() { printf '%s\n' "$HOSTNAME"; }
@@ -1482,6 +1526,7 @@ reclaim_stale_heavy() (
 
 cmd_wait() {
   local id="${1:-}"; shift || true; need_id "$id"
+  if [ "${RES_DEVICE_STATUS_BROKER+x}" = x ] && registry_record "$id" && [ "$REG_KIND" = device ]; then device_route_required; fi
   local timeout= args=() duration deadline remaining delay=1 rc reading load_poll ALLOW_PID=1 ALLOW_DEVICE_PRIORITY=1
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -4953,7 +4998,7 @@ cmd_status() {
       pool_report status "$1"
       return $?
     fi
-    if [ "$REG_DEVICE" != - ] && [ "$REG_POLICY" != never ]; then load_device_tools; fi
+    if [ "$REG_DEVICE" != - ] && [ "$REG_POLICY" != never ] && [ -z "${RES_DEVICE_STATUS_BROKER+x}" ]; then load_device_tools; fi
     observe_resource status "$1" || return $?
     show_notes "$1"
     return 0
@@ -4966,7 +5011,7 @@ cmd_status() {
     pool_report status "${1:-}"
     return $?
   fi
-  probe
+  if [ -z "${RES_DEVICE_STATUS_BROKER+x}" ]; then probe; fi
   observe_resource status '' || return $?
   pool_report cleanup-pending-status ''
   pool_report scores
@@ -5000,6 +5045,7 @@ device_priority_bin() {
 cmd_take() {
   local id="${1:-}" ALLOW_PID=1 ALLOW_DEVICE_PRIORITY=1; shift || true
   registry_record "$id" || die "unknown resource '$id'"
+  if [ "$REG_KIND" = device ]; then require_device_route; fi
   parse "$@"
   [ -n "$BY" ] && [ -n "$PROJECT" ] && [ -n "$PURPOSE" ] || die "take needs --by, --project and --for"
   validate_pid
@@ -5204,6 +5250,7 @@ cmd_extend() {
 cmd_return() {
   local id="${1:-}"; shift || true
   registry_record "$id" || die "unknown resource '$id'"
+  if [ "$REG_KIND" = device ]; then require_device_route; fi
   parse "$@"
   [ -n "$BY" ] || die "return needs --by"
   if [ "$REG_KIND" = remote ] && [ "$REG_DEVICE" = - ]; then
@@ -5532,10 +5579,25 @@ case "${1:-}" in
   device-lease)
     shift; [ "$#" -eq 2 ] || die 'device-lease needs ID and holder'
     observe_resource device-lease "$@" ;;
+  device-status-link)
+    shift
+    [ "$#" -eq 1 ] && [[ "$1" =~ ^[a-z0-9-]+$ ]] || die 'device-status-link requires one device id'
+    load_device_tools
+    observe_resource device-status-link "$1" ;;
   device)
     shift
+    if [ "${1:-}" = status ]; then
+      [ "$#" -eq 2 ] && [[ "$2" =~ ^[a-zA-Z0-9_.-]+$ ]] || die 'device status requires one registered device id'
+      [ -f "$REG" ] && registry_record "$2" && [ "$REG_KIND" = device ] || die "unknown device '$2'"
+      cmd_status "$2"
+      exit $?
+    fi
+    case "${1:-}:${2:-}" in :*|--help:*|artifact-digest:*) ;; *) require_device_route ;; esac
     exec node "$(dirname "$(realpath "$RES_SELF_COMMAND")")/../device.mjs" "$@" ;;
-  device-app) shift; cmd_device_app "$@" ;;
+  device-app)
+    shift
+    case "${1:-}" in claim|loan-settle) require_device_route ;; esac
+    cmd_device_app "$@" ;;
   log) shift; cmd_log "$@" ;;
   -h|--help|help|'') usage ;;
   *) usage >&2; exit 1 ;;

@@ -368,7 +368,9 @@ The worker can write its report there. The launcher stores its final message
 and JSONL in `tasks/.launcher/<name>/`. For a worker that will lease or operate
 an attached or remote device, use `--needs-device` instead: it selects
 `danger-full-access` for device transports and does not grant a device lease or
-approval. See [devices](devices.md). One-shot exec always includes
+approval. `--needs-res` brokers targeted `res device status ID` reads only.
+Brief lint warns if a bounded-only route asks for a device lease or test; the
+CLI stops such device actions with `DEVICE_ROUTE_REQUIRED`. See [devices](devices.md). One-shot exec always includes
 `--skip-git-repo-check`; failed startup prints the stderr tail and records a failed
 worker event. `--network on|off` carries the requested access without widening
 filesystem permissions, including read-only workers. Device/account notes follow

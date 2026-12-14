@@ -1,4 +1,6 @@
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { shellQuote } from './pipeline/presentation.mjs';
 import { readRegularFile } from './shared-file.mjs';
 
 const runAll = /\brun-all(?:\.mjs)?\b/i;
@@ -7,7 +9,32 @@ const standalone = /\bnode\b[^\n;|&]*?\s[`'\"]?(?:\.\/)?scripts\/test\/(?!run-al
 const bareSuite = /\b[\w-]+-scenarios\.mjs\b/gi;
 const testsAllowed = text => standalone.test(text) || /(?:\b(?:run|execute|rerun|re-run)\b[^\n]{0,80}\b(?:tests?|suites?|fixtures?|run-all|pytest|unittest)\b|\b(?:npm|pnpm|yarn|uv|cargo|go)\s+(?:run )?test\b)/i.test(text);
 
-export function lintBrief(text, { category } = {}) {
+const phone = /\b(?:iphone\d+|s21|dora-(?:ios|android|pool)|shared (?:test )?(?:phone|device))\b/i;
+const deviceCli = /\bres\s+device\s+([a-z][\w-]*)/gi;
+const deviceActions = text => text.split(/\n|(?<=[.!?;])\s+/).some(line => {
+  if (/^\s*(?:[-*]\s*)?(?:do not|never|no|without)\b/i.test(line)) return false;
+  const verbs = [...line.matchAll(deviceCli)].map(([, verb]) => verb.toLowerCase());
+  if (verbs.some(verb => !['status', 'artifact-digest', 'help'].includes(verb))) return true;
+  if (/\bres\s+(?:take|wait|return)\s+[`'"]?(?:iphone\d+|s21|dora-(?:ios|android))\b/i.test(line)) return true;
+  if (verbs.length || /\b(?:read.only|status.only)\b/i.test(line)) return false;
+  return /\b(?:run|execute|perform|take|hold|acquire|return|release|need|requires?)\b[^;.!?]{0,60}\b(?:device|phone)\s+(?:leases?|tests?)\b/i.test(line)
+    || (phone.test(line) && /\b(?:take|lease|install on|tests?|reboot|operate|use)\b/i.test(line));
+});
+
+export function deviceRouteCommand({ cwd, taskDir, name, project, owner } = {}) {
+  const fields = { cwd, 'task-dir': taskDir, name, project, owner };
+  return [process.execPath, fileURLToPath(new URL('../route.mjs', import.meta.url)), 'build-run', '--impact', 'throwaway', '--needs-device',
+    ...Object.entries(fields).filter(([, value]) => value).flatMap(([key, value]) => [`--${key}`, value]),
+  ].map(shellQuote).join(' ');
+}
+
+export function deviceRouteWarning(text, context = {}) {
+  if (context.needsRes && !context.needsDevice && (context.deviceLease || deviceActions(text ?? '')))
+    return `DEVICE_ROUTE_REQUIRED: --needs-res only brokers device status; route device leases/tests with ${deviceRouteCommand(context)}`;
+}
+
+export function lintBrief(text, context = {}) {
+  const { category } = context;
   const warnings = [];
   // Drop negated directions before inferring that an execution is in scope.
   const instructions = text.split('\n').filter(line => !/^\s*(?:[-*]\s*)?(?:do not|never|no)\s+(?:run|execute|tests?|suites?|fixtures?)\b/i.test(line)).join('\n');
@@ -22,7 +49,9 @@ export function lintBrief(text, { category } = {}) {
   const noPush = /\b(?:no (?:git )?push(?:es)?|do not (?:git )?push|never (?:git )?push|local commits? only)\b/i.test(text);
   const commit = /\b(?:local commits?|no commits?|(?:do not|never|may|can|only) commit|commit (?:only|on|to|instructions))\b/i.test(text);
   if (!noPush || !commit) warnings.push('git boundary: state no push and whether the worker should make local commits');
-  const device = category === 'device' || /<!--\s*brief-kind:\s*device\s*-->|\bres\s+(?:device\b|(?:take|wait|return)\s+(?:iphone\d+|s21|dora-android)\b)|\b(?:take|install on|test on|reboot|operate|use)\b[^\n]{0,50}\b(?:iphone\d+|s21|dora-android|shared (?:test )?(?:phone|device))\b/i.test(instructions);
+  const device = category === 'device' || /<!--\s*brief-kind:\s*device\s*-->/i.test(instructions) || deviceActions(instructions);
+  const routeWarning = deviceRouteWarning(text, context);
+  if (routeWarning) warnings.push(routeWarning);
   const lease = /\blease\b/i.test(text) && /\b(?:return|hand back|release)\b/i.test(text);
   const yieldRule = /\byield\b[^\n]{0,150}\b(?:queue|queued|queues|preempt)|\b(?:queued|queues|preempt)\b[^\n]{0,150}\byield\b/i.test(text);
   if (device && (!lease || !yieldRule)) warnings.push('shared device: state the res lease/return and yield-to-queued-work sentence');

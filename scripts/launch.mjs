@@ -86,8 +86,19 @@ async function supervise(taskDir, relaunch, strict, routeArgs) {
         throw contractError('UNROUTED_LAUNCH', 'route.out is missing', repairLaunch({ taskDir, cwd: taskDir, name: path.basename(taskDir), owner: resolveOwner() }));
       }
     }
-    const needsDevice = savedRoute?.detachedLaunch?.device || routeArgs.some(arg => /^--(?:needs-device|device-lease|device)(?:=|$)/.test(arg));
-    const warnings = lintBriefFile(taskDir, { category: needsDevice ? 'device' : savedRoute?.category ?? routeArgs[0] });
+    const lintArgs = savedRoute?.launchContract?.routeArgs ?? routeArgs;
+    const lintFlag = flag => lintArgs.includes(`--${flag}`);
+    const lintValue = flag => {
+      const index = lintArgs.indexOf(`--${flag}`);
+      return index < 0 ? lintArgs.find(arg => arg.startsWith(`--${flag}=`))?.slice(flag.length + 3) : lintArgs[index + 1];
+    };
+    const needsDevice = lintFlag('needs-device');
+    const deviceLease = lintFlag('device-lease');
+    const warnings = lintBriefFile(taskDir, {
+      category: needsDevice || deviceLease || savedRoute?.detachedLaunch?.device || lintValue('device') ? 'device' : savedRoute?.category ?? routeArgs[0],
+      needsRes: lintFlag('needs-res'), needsDevice, deviceLease, cwd: lintValue('cwd'), taskDir,
+      name: lintValue('name') ?? path.basename(taskDir), project: lintValue('project'), owner: lintValue('owner'),
+    });
     for (const message of warnings) send({ kind: 'warn', message });
     if (strict && warnings.length) throw Error('brief lint failed (--strict-brief); correct brief.md and retry');
     if (routeArgs.length) {

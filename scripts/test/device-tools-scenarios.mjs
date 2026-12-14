@@ -4,10 +4,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { deviceInvocation } from '../res/device-tools.mjs';
 import { cursorScope } from '../lib/cursor-lane.mjs';
 import { androidLink } from '../res/device-host.mjs';
+import { resQueryPython } from '../lib/worker-launch.mjs';
+import { startResDeviceStatusBroker } from '../lib/res-device-status-broker.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'device-tools-fixture-'));
 const home = path.join(root, 'home with spaces');
@@ -67,7 +71,9 @@ try {
   // Direct Node callers use the same fallback and pinned-override behavior.
   const url = new URL('../res/device-tools.mjs', import.meta.url).href;
   const script = `import { deviceInvocation } from ${JSON.stringify(url)};
-    import { spawnSync } from 'node:child_process';
+    import { execFile, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
     const args = JSON.parse(process.argv[1]);
     for (const shell of [false, true]) {
       const [exe, argv] = shell
@@ -92,6 +98,77 @@ try {
   assert.equal(androidLink({ status: 0, stdout: 'List of devices attached\nfixture\toffline\n' }, 'fixture'), 'offline');
   for (const result of [{ status: 1, stdout: '' }, { status: 0, stdout: '' }]) {
     assert.throws(() => androidLink(result, 'fixture'), /adb server unreachable/);
+  }
+  const state = fs.realpathSync(root), scratch = path.join(state, 'query'), trace = path.join(state, 'trace');
+  fs.mkdirSync(scratch);
+  fs.writeFileSync(path.join(state, 'resources.tsv'), [
+    's21\tdevice\topen\tfixture-android\tAndroid fixture',
+    'iphone11\tdevice\topen\tfixture-ios\tiOS fixture',
+    'iphone8\tdevice\tnever\tfixture-never\tProtected fixture',
+  ].join('\n') + '\n');
+  fs.writeFileSync(pinned, `#!/bin/sh
+[ "$BROKER_TEST_HOST" = 1 ] && [ "$*" = devices ] || exit 7
+printf 'adb\n' >> "$BROKER_TEST_TRACE"
+printf 'List of devices attached\nfixture-android\tdevice\n'
+`, { mode: 0o700 });
+  fs.writeFileSync(path.join(bin, 'idevice_id'), `#!/bin/sh
+[ "$BROKER_TEST_HOST" = 1 ] && [ "$*" = -l ] || exit 7
+printf 'usbmux\n' >> "$BROKER_TEST_TRACE"
+printf '%s\n' fixture-ios
+`, { mode: 0o700 });
+  fs.writeFileSync(path.join(bin, 'xcrun'), '#!/bin/sh\nexit 7\n', { mode: 0o700 });
+  const res = fileURLToPath(new URL('../res/res', import.meta.url));
+  const queryPython = resQueryPython();
+  const host = { PATH: `${bin}${path.delimiter}${process.env.PATH}`, RES_ADB: pinned };
+  const probeEnv = { BROKER_TEST_HOST: '1', BROKER_TEST_TRACE: trace };
+  const saved = Object.fromEntries(Object.keys(host).map(key => [key, process.env[key]]));
+  Object.assign(process.env, host);
+  let broker;
+  try {
+    assert.equal(startResDeviceStatusBroker(state, { writableRoots: [state] }), undefined);
+    assert.equal(startResDeviceStatusBroker(state, { writableRoots: [path.dirname(res)] }), undefined);
+    broker = startResDeviceStatusBroker(state, { queryPython, writableRoots: [scratch], probeEnv });
+    assert.ok(!fs.existsSync(trace), 'opening a broker does not probe devices');
+    const route = 'node /kit/scripts/route.mjs build-run --impact throwaway --needs-device --name fixture-task';
+    const worker = { ...process.env, RES_DIR: state, RES_QUERY_SCRATCH: scratch, RES_QUERY_PYTHON: queryPython,
+      RES_DEVICE_STATUS_BROKER: broker.directory, RES_DEVICE_ROUTE_COMMAND: route };
+    const sb = `(version 1) (allow default) (deny network*) (deny file-write* (subpath ${JSON.stringify(broker.directory)}))`;
+    const run = async (args, overrides) => {
+      const command = process.platform === 'darwin' ? ['/usr/bin/sandbox-exec', ['-p', sb, res, ...args]] : [res, args];
+      try {
+        return { code: 0, ...await promisify(execFile)(...command, { env: { ...worker, ...overrides }, timeout: 10_000 }) };
+      } catch (error) { return error; }
+    };
+    for (const args of [['device', 'install', 's21'], ['device', 'dora-lease', 'dora-ios'], ['take', 's21'],
+      ['wait', 'iphone11'], ['return', 's21'], ['device-app', 'claim']]) {
+      const result = await run(args);
+      assert.equal(result.code, 4, result.stderr);
+      assert.match(result.stderr, /DEVICE_ROUTE_REQUIRED/);
+      assert.ok(result.stderr.includes(route));
+    }
+    const unserved = await run(['device', 'status', 's21'], { RES_DEVICE_STATUS_BROKER: '' });
+    assert.equal(unserved.code, 0, unserved.stderr);
+    assert.match(unserved.stdout, /UNVERIFIED \(host device status broker unavailable\)/);
+    const protectedPhone = await run(['device', 'status', 'iphone8']);
+    assert.equal(protectedPhone.code, 0, protectedPhone.stderr);
+    assert.match(protectedPhone.stdout, /not probed/);
+    assert.ok(!fs.existsSync(trace), 'refusals and unserved status did not reach native tools');
+    for (const [args, id] of [[['device', 'status', 's21'], 's21'], [['status', 'iphone11'], 'iphone11']]) {
+      const result = await run(args);
+      assert.equal(result.code, 0, result.stderr);
+      assert.match(result.stdout, new RegExp(`${id}\\s+device\\s+open\\s+connected\\s+FREE`));
+    }
+    assert.equal(fs.readFileSync(trace, 'utf8'), 'adb\nusbmux\n');
+    assert.ok(!fs.existsSync(path.join(state, 'locks')), 'status creates no lease state');
+    broker.close();
+    assert.ok(!fs.existsSync(broker.directory));
+    assert.match((await run(['device', 'status', 's21'])).stdout, /broker unavailable/);
+  } finally {
+    broker?.close();
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
   console.log('PASS device tool precedence, local and remote dispatch, and device route scope');
 } finally {
