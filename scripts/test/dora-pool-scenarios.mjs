@@ -5,7 +5,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { doraPool, startController } from '../res/dora-pool.mjs';
-import { occupiedCount, parseDoraResult } from '../res/dora-common.mjs';
+import { doraDeviceCommand, DoraError, occupiedCount, parseDoraResult } from '../res/dora-common.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dora-pool-test-'));
 const context = { by: 'holder', project: 'fixture', task: 'pool' };
@@ -14,6 +14,39 @@ const cleanup = { release: 'generation absent', packages: 'all absent' };
 const count = n => async () => ({ page: 1, page_size: 100, total: n,
   devices: Array.from({ length: n }, (_, i) => ({ serial: 'FAKE-' + i })) });
 try {
+  const httpTimeout = { code: 'HTTP_ERROR', details: { reason: 'Request timeout; private provider diagnostics' } };
+  const readback = (verb, args, errors) => {
+    const calls = [];
+    const result = doraDeviceCommand(verb, args, {
+      async run(exe, argv, _label, { timeout }) {
+        assert.equal(exe, 'bytedcli');
+        assert.equal(argv[argv.indexOf('--http-retry-count') + 1], '0');
+        calls.push([Number(argv[argv.indexOf('--http-timeout-ms') + 1]), timeout]);
+        const error = errors.shift();
+        if (error instanceof DoraError) throw error;
+        return { code: error ? 1 : 0, output: JSON.stringify(error ? { status: 'error', error } : { status: 'success', data: { verified: true } }) };
+      },
+      async wait(ms) { assert.equal(ms, 500); },
+    });
+    return { result, calls };
+  };
+  for (const error of [httpTimeout, { code: 429 }, { status_code: 503 }, Object.assign(new DoraError('Dora get: timed out'), { code: 'TIMEOUT' })]) {
+    const { result, calls } = readback('get', ['--serial', 'FAKE-1'], [error]);
+    assert.deepEqual(await result, { verified: true });
+    assert.deepEqual(calls, [[10_000, 15_000], [18_000, 23_000]]);
+  }
+  const busy = readback('list', ['--scope', 'occupied'], [{ code: 429 }, { code: 503 }]);
+  await assert.rejects(busy.result, /^Error: Dora list: provider HTTP 503$/);
+  assert.equal(busy.calls.length, 2);
+  for (const [verb, args, error, message] of [
+    ['get', [], { code: 403 }, 'provider HTTP 403'], ['get', [], { code: 'DORA_DEVICE_NOT_FOUND' }, 'command failed'],
+    ['release', [], httpTimeout, 'provider request timed out'], ['occupy', [], { code: 503 }, 'provider HTTP 503'],
+    ['list', ['--scope', 'public'], { code: 503 }, 'provider HTTP 503'],
+  ]) {
+    const { result, calls } = readback(verb, args, [error]);
+    await assert.rejects(result, { message: `Dora ${verb}: ${message}` });
+    assert.equal(calls.length, 1);
+  }
   assert.equal(await occupiedCount(count(10)), 10);
   assert.throws(() => parseDoraResult('occupy', 1, JSON.stringify({ status: 'error', error: { message: 'Over Max Debugging Device Count: current=10, limit=10' } })), error => error.code === 'QUOTA' && error.current === 10 && error.limit === 10);
   await assert.rejects(occupiedCount(async () => ({ page: 1, page_size: 0, total: 0, devices: [] })), /incomplete/);
