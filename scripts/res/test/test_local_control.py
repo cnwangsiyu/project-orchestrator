@@ -9,7 +9,12 @@ import sys
 sys.dont_write_bytecode = True
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import local_control as local
 
 
 class LocalCapacityTests(unittest.TestCase):
@@ -302,6 +307,8 @@ class LocalCapacityTests(unittest.TestCase):
         self.assertNotEqual(result.returncode,0); self.assertIn("fifo",result.stderr)
 
     def test_checkout_collision_and_legacy_holder_compatibility(self):
+        # This case tests holder compatibility, not the five-second sample TTL.
+        (self.root/"machine.conf").write_text("LOCAL_METRICS_TTL_SECONDS=30\n")
         self.take("same")
         args=self.args("other"); args[-1]=str(self.root/"same")
         result=self.cli("take-build",*args)
@@ -460,6 +467,99 @@ class LocalCapacityTests(unittest.TestCase):
         self.assertIn('"by":"qr","cores":1',blocked.stderr)
         self.release("qr")
         self.release("existing")
+
+
+class CpuRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory(); self.addCleanup(temp.cleanup)
+        self.root=Path(temp.name)
+        self.now=0
+        self.delays=[]
+        wall=lambda: 1800000000+self.now
+        clock=SimpleNamespace(monotonic=lambda:self.now,time=wall,time_ns=lambda:int(wall()*1e9),sleep=self.advance)
+        (self.root/"resources.tsv").write_text("heavy-build\tslot\topen\t-\tdynamic-local\n")
+        (self.root/"machine.conf").write_text("# fixture\n")
+        (self.root/"locks").mkdir()
+        (self.root/"host-samples").mkdir()
+        self.host=os.uname().nodename
+        row=dict(at=wall(),host=self.host,ok=True,schema=1,arch="arm64",cores=14,totalGiB=64,load1=1,load5=3,load15=1,
+                 memAvailableGiB=42,pressure=1,freeGiB=100,swapGiB=0,compressorGiB=0,compressedLogicalGiB=0,freeInactiveGiB=28)
+        (self.root/"host-samples/latest.json").write_text(json.dumps(dict(schema=1,hosts={self.host:row})))
+        self.cfg=local.DEFAULTS
+        self.decision=self.stub(patch.object(local,"decision"))
+        self.stub(patch.object(local,"helpers",return_value={"memory_probe":lambda *a,**k:dict(memory="NORMAL")}))
+        self.stub(patch.object(local,"time",clock))
+        self.stub(patch.object(local,"fixture_file",return_value=None))
+        self.stub(patch.object(local,"configuration",return_value=(self.cfg,{})))
+        self.stub(patch.object(local,"process_start",return_value="fixture"))
+        self.stub(patch.object(local,"reap"))
+        self.stub(patch.dict(os.environ,{"RES_PLACEMENT_REQUEST":""}))
+
+    def stub(self,patcher):
+        mocked=patcher.start()
+        self.addCleanup(patcher.stop)
+        return mocked
+
+    def advance(self,delay):
+        self.delays.append(delay)
+        self.now+=delay
+
+    def wait_build(self,budget):
+        args=SimpleNamespace(action="wait-build",resource="",timeout=budget/60,by="fixture",project="fixture",task="cpu",
+                             purpose="fixture",pid=os.getpid(),checkout=str(self.root),profile="medium",cores=None,
+                             mem_gib=None,disk_gib=None,lane="",wrapper=True,need="")
+        local.acquire(self.root,args)
+
+    def test_fresh_shared_host_sample_without_cpu_uses_native_deltas(self):
+        ticks=[(900,0,100,0),(910,0,190,0),(940,0,260,0),(960,0,340,0)]
+        slow=subprocess.TimeoutExpired("/usr/bin/top",8)
+        with patch.object(local,"cpu_ticks",side_effect=ticks),patch.object(local.subprocess,"check_output",side_effect=slow) as top:
+            sample=local.sample_with_refresh(self.root,self.cfg,{})
+        top.assert_not_called()
+        self.assertEqual(sample["cpuIdleFraction"],0.7)
+        self.assertEqual(sample["cpuWindowAt"]-sample["cpuWindowStart"],3)
+        self.assertEqual((sample["sampleSource"],sample["cpuWindowSource"]),("shared","mach"))
+        self.assertEqual([sample[k] for k in ("load5","availableGiB","pressure","freeGiB")],[3,42,1,100])
+
+    def test_slow_top_then_native_recovery_admits_within_wait_budget(self):
+        def slow_top(command,*,timeout,**kwargs):
+            self.assertEqual(command[0],"/usr/bin/top")
+            self.advance(timeout)
+            raise subprocess.TimeoutExpired(command,timeout)
+        unready=ValueError("native CPU counters unavailable")
+        ticks=[unready,unready,(0,0,0,0),(10,0,90,0),(20,0,180,0),(30,0,270,0)]
+        with patch.object(local,"cpu_ticks",side_effect=ticks),patch.object(local.subprocess,"check_output",side_effect=slow_top) as top:
+            self.wait_build(15)
+        self.assertEqual([c.kwargs["timeout"] for c in top.call_args_list],[8,2])
+        self.assertEqual(self.delays,[8,2,0.25,1,1,1])
+        self.decision.assert_called_once()
+        self.assertEqual(self.decision.call_args.args[6:8],("open",True))
+        self.assertTrue((self.root/"locks/heavy-build.d/lease.json").exists())
+        self.assertTrue((self.root/"locks/heavy-lane-1.d/lease.json").exists())
+        self.assertFalse(list((self.root/"local-waiters").glob("*.json")))
+
+    def test_missing_metrics_retry_with_backoff_until_budget_is_exhausted(self):
+        with patch.object(local,"measured",return_value={}) as measured,patch.object(local,"refresh_metrics",side_effect=TimeoutError) as refresh:
+            with self.assertRaisesRegex(local.MetricsUnavailable,r"wait budget exhausted after 3 .*missing or unreadable sample; refresh: probe timed out"):
+                self.wait_build(1)
+        self.assertEqual((measured.call_count,refresh.call_count),(3,3))
+        self.assertEqual(self.delays,[0.25,0.5,0.25])
+        self.decision.assert_called_once()
+        self.assertEqual(self.decision.call_args.args[6:8],("METRICS_UNAVAILABLE",False))
+        self.assertFalse(list((self.root/"locks").glob("*.d")))
+        self.assertFalse(list((self.root/"local-waiters").glob("*.json")))
+
+    def test_slow_top_cannot_overrun_the_positive_wait_budget(self):
+        def timeout(command,*,timeout,**kwargs):
+            self.advance(timeout)
+            raise subprocess.TimeoutExpired(command,timeout)
+        with patch.object(local,"cpu_ticks",side_effect=ValueError("native unavailable")),\
+             patch.object(local.subprocess,"check_output",side_effect=timeout) as top:
+            with self.assertRaisesRegex(local.MetricsUnavailable,r"wait budget exhausted .*top CPU: probe timed out"):
+                self.wait_build(4)
+        self.assertEqual(top.call_args.kwargs["timeout"],4)
+        self.assertEqual(self.delays,[4])
+        self.assertFalse(list((self.root/"locks").glob("*.d")))
 
 
 if __name__=="__main__": unittest.main()

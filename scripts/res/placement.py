@@ -133,11 +133,13 @@ def costs(args):
     return flags
 
 
-def calculate(root, args):
-    macs = [darwin(root, args, host) for host in ("main", "mini2")]
+def calculate(root, args, *, exclude=None, deadline=None):
+    macs = [darwin(root, args, host) for host in ("main", "mini2") if host != exclude]
     pool = "devbox-cn-light" if args.profile == "light" else "devbox-cn"
+    timeout = None if deadline is None else local.probe_remaining(deadline)
     result = subprocess.run([RES, "place-devboxes", pool, args.need, "--project", args.project,
-                             *costs(args)], capture_output=True, text=True, env=dict(os.environ, RES_DIR=str(root)))
+                             *costs(args)], capture_output=True, text=True, env=dict(os.environ, RES_DIR=str(root)),
+                            timeout=timeout)
     if result.returncode:
         # A bad pool cache must close only that pool. Keep its registered hosts
         # visible and let the independent Darwin controllers answer normally.
@@ -214,12 +216,12 @@ def parser():
     return p
 
 
-def local_hint(root, need, profile, project, cores=None, mem_gib=None, disk_gib=None):
+def local_hint(root, need, profile, project, cores=None, mem_gib=None, disk_gib=None, *, deadline=None):
     try:
         args = parser().parse_args(["place", "--need", need, "--profile", profile, "--project", project])
         args.cores, args.mem_gib, args.disk_gib = cores, mem_gib, disk_gib
-        rows = calculate(root, args)
-        row = next((r for r in rows if r["machine"] != "main" and r["reason"] == "open"), None)
+        rows = calculate(root, args, exclude="main", deadline=deadline)
+        row = next((r for r in rows if r["reason"] == "open"), None)
         if row:
             cmd = shlex.join(["res", *row["argv"], "--project", project])
             print("main mini busy; "+row["machine"]+" can take this now: "+cmd+
@@ -228,13 +230,16 @@ def local_hint(root, need, profile, project, cores=None, mem_gib=None, disk_gib=
         pass
 
 
-def reconsider():
+def reconsider(*, deadline=None):
     """Called outside the admission guard, only after an unsuccessful attempt."""
     context = os.environ.get("RES_PLACEMENT_REQUEST")
     if not context: return
     request = argparse.Namespace(**json.loads(context))
     current = os.environ["RES_PLACEMENT_MACHINE"]
-    rows = calculate(mini.root_dir(), request)
+    try:
+        rows = calculate(mini.root_dir(), request, exclude="main" if current=="main" else None, deadline=deadline)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return
     other = next((r for r in rows if r["machine"] != current and r["reason"] == "open"), None)
     if other:
         print("re-place=" + other["machine"], flush=True)

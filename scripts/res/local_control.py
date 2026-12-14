@@ -1,5 +1,6 @@
 """Measured local compute leases. Migration is independent of mini2."""
 import argparse
+import ctypes
 import datetime
 import fcntl
 import getpass
@@ -99,12 +100,55 @@ def fixture_file(root,name):
 
 CPU_MARGIN_CORES = 1
 CPU_SAMPLE_SECONDS = 3
+CPU_PROBE_TIMEOUT_SECONDS = 8
 CPU_STARTUP_SECONDS = 15
 REFRESH_TIMEOUT_SECONDS = 2
 PROBE_ERRORS = (ValueError,OSError,LookupError,AttributeError,subprocess.SubprocessError,RecursionError)
 
 
-def cpu_window(seconds=CPU_SAMPLE_SECONDS, timeout=8):
+def probe_remaining(deadline):
+    seconds=deadline-time.monotonic()
+    if seconds<=0: raise TimeoutError("local probe deadline exceeded")
+    return seconds
+
+
+def cpu_ticks():
+    lib=ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    uint=ctypes.c_uint
+    lib.mach_host_self.restype=uint
+    lib.host_statistics.argtypes=[uint,ctypes.c_int,ctypes.POINTER(uint),ctypes.POINTER(uint)]
+    lib.mach_port_deallocate.argtypes=[uint,uint]
+    task=uint.in_dll(lib,"mach_task_self_").value
+    host=lib.mach_host_self()
+    if not host: raise ValueError("native CPU host unavailable")
+    # HOST_CPU_LOAD_INFO: cumulative user, system, idle and nice ticks.
+    values=(uint*4)(); count=uint(len(values))
+    try:
+        if lib.host_statistics(host,3,values,ctypes.byref(count)) or count.value!=len(values):
+            raise ValueError("native CPU counters unavailable")
+        return tuple(values)
+    finally:
+        lib.mach_port_deallocate(task,host)
+
+
+def native_cpu_window(seconds,deadline):
+    started=time.time()
+    previous=cpu_ticks()
+    idle=1.0
+    for _ in range(seconds):
+        if probe_remaining(deadline)<=1: raise TimeoutError("not enough time for a CPU delta")
+        time.sleep(1)
+        current=cpu_ticks()
+        delta=[new-old for old,new in zip(previous,current)]
+        total=sum(delta)
+        if total<=0 or min(delta)<0: raise ValueError("invalid native CPU delta")
+        idle=min(idle,delta[2]/total)
+        previous=current
+    probe_remaining(deadline)
+    return dict(cpuIdleFraction=idle,cpuWindowAt=time.time(),cpuWindowStart=started,cpuWindowSource="mach")
+
+
+def top_cpu_window(seconds,timeout):
     # Discard Darwin top's cumulative first row; use the following deltas only.
     started=time.time()
     output=subprocess.check_output(["/usr/bin/top","-l",str(seconds+1),"-s","1","-n","0","-stats","pid"],
@@ -113,10 +157,24 @@ def cpu_window(seconds=CPU_SAMPLE_SECONDS, timeout=8):
     idle=[float(v) for v in re.findall(r"(?m)^CPU usage:[^\n]*?([0-9]+(?:\.[0-9]+)?)% idle\b",output)]
     if len(idle)!=seconds+1 or any(not 0<=v<=100 for v in idle) or ended-started<seconds-0.25:
         raise ValueError("invalid CPU idle window")
-    return dict(cpuIdleFraction=min(idle[1:])/100,cpuWindowAt=ended,cpuWindowStart=started)
+    return dict(cpuIdleFraction=min(idle[1:])/100,cpuWindowAt=ended,cpuWindowStart=started,cpuWindowSource="top")
 
 
-def measured(root,parsed):
+def cpu_window(seconds=CPU_SAMPLE_SECONDS,timeout=CPU_PROBE_TIMEOUT_SECONDS):
+    deadline=time.monotonic()+timeout
+    if timeout<=seconds: raise TimeoutError("not enough time for a CPU window")
+    # Native counters avoid top's process-wide scan even with its rows hidden (-n 0).
+    try: return native_cpu_window(seconds,deadline)
+    except PROBE_ERRORS as native_error:
+        try:
+            remaining=probe_remaining(deadline)
+            if remaining<=seconds: raise TimeoutError("not enough time for top CPU window")
+            return top_cpu_window(seconds,remaining)
+        except PROBE_ERRORS as top_error:
+            raise ValueError(f"native CPU: {probe_error(native_error)}; top CPU: {probe_error(top_error)}") from top_error
+
+
+def measured(root,parsed,*,deadline=math.inf):
     fixture=fixture_file(root,"RES_TEST_LOCAL_SAMPLE")
     sample=read(fixture,{}) if fixture else {}
     if not isinstance(sample,dict): raise ValueError("invalid sample object")
@@ -125,23 +183,20 @@ def measured(root,parsed):
     if fixture:
         cpu=dict(cpuIdleFraction=sample.get("cpuIdleFraction"),cpuWindowAt=sample.get("cpuWindowAt",sample.get("at")))
         if "cpuWindowStart" in sample: cpu["cpuWindowStart"]=sample["cpuWindowStart"]
-    else: cpu=cpu_window()
+    else: cpu=cpu_window(timeout=min(CPU_PROBE_TIMEOUT_SECONDS,probe_remaining(deadline)))
     # Use the same observation for memory capacity and the sustained-pressure guard.
     memory=helpers()["memory_probe"](str(root),parsed,sampled=cached,prefer_native=True)
     return {**cached,**cpu,"memoryGuardHigh":memory["memory"]=="HIGH"}
 
 
-def refresh_metrics(root,parsed,cpu=None):
+def refresh_metrics(root,parsed,cpu=None,*,deadline=math.inf):
     if fixture_file(root,"RES_TEST_LOCAL_SAMPLE"):
         fixture=fixture_file(root,"RES_TEST_LOCAL_REFRESH_SAMPLE")
         if not fixture: raise ValueError("fixture refresh unavailable")
         return read(fixture,{})
     # A single deadline across all subprocesses, with no lease guard held.
-    deadline=time.monotonic()+REFRESH_TIMEOUT_SECONDS
-    def remaining():
-        seconds=deadline-time.monotonic()
-        if seconds<=0: raise TimeoutError("local refresh deadline exceeded")
-        return seconds
+    deadline=min(deadline,time.monotonic()+REFRESH_TIMEOUT_SECONDS)
+    def remaining(): return probe_remaining(deadline)
     if cpu is None: cpu=cpu_window(seconds=1,timeout=remaining())
     helper=helpers()
     at=time.time()
@@ -195,15 +250,19 @@ def probe_error(error):
     return str(error)
 
 
-def sample_with_refresh(root,cfg,parsed,problem=None):
+def sample_with_refresh(root,cfg,parsed,problem=None,*,deadline=math.inf):
     if problem is None:
         try:
-            sample=measured(root,parsed)
+            probe_remaining(deadline)
+            sample=measured(root,parsed,deadline=deadline)
+            probe_remaining(deadline)
             problem=metrics_problem(cfg,sample,time.time())
             if problem is None: return sample
         except PROBE_ERRORS as error: problem=probe_error(error)
     try:
-        sample=refresh_metrics(root,parsed)
+        probe_remaining(deadline)
+        sample=refresh_metrics(root,parsed,deadline=deadline)
+        probe_remaining(deadline)
         retry_problem=metrics_problem(cfg,sample,time.time())
         if retry_problem is None: return sample
     except PROBE_ERRORS as error: retry_problem=probe_error(error)
@@ -370,12 +429,36 @@ def acquire(root,args):
     ticket=None
     hinted=False
     deadline=time.monotonic()+args.timeout*60
+    # A zero-time take still gets one bounded measurement and refresh, but no backoff.
+    probe_deadline=deadline if args.timeout else math.inf
     guard_problem=None
+    metrics_error=first_metrics_error=None
+    metrics_attempts=0
+    placed=bool(os.environ.get("RES_PLACEMENT_REQUEST"))
     try:
         while True:
+            if metrics_error is not None:
+                if not args.timeout: raise metrics_error
+                metrics_attempts+=1
+                if first_metrics_error is None: first_metrics_error=str(metrics_error)
+                if placed and metrics_attempts==1 and time.monotonic()<deadline:
+                    from placement import reconsider
+                    reconsider(deadline=min(deadline,time.monotonic()+1))
+                remaining=deadline-time.monotonic()
+                if remaining>0:
+                    if process_start(args.pid)!=born: raise ValueError("holder exited or changed")
+                    time.sleep(min(max(0,deadline-time.monotonic()),0.25*2**min(metrics_attempts-1,3)))
+                if time.monotonic()>=deadline:
+                    detail=str(metrics_error)
+                    if first_metrics_error!=detail: detail=f"{first_metrics_error}; last attempt: {detail}"
+                    raise MetricsUnavailable(f"wait budget exhausted after {metrics_attempts} failed metrics attempt(s): {detail}") from metrics_error
+                metrics_error=guard_problem=None
             cfg,parsed=configuration(root)
             registry(root)
-            sample=sample_with_refresh(root,cfg,parsed,guard_problem)
+            try: sample=sample_with_refresh(root,cfg,parsed,guard_problem,deadline=probe_deadline)
+            except MetricsUnavailable as error:
+                metrics_error=error
+                continue
             profile,cost=cost_for(args,cfg,sample)
             declared=cost
             kind=getattr(args,"sim_boot",None) if getattr(args,"sim_boot",None) is not None else ("warm" if "xcode-ios-sim-compile" in args.need.split(",") else "none")
@@ -388,10 +471,12 @@ def acquire(root,args):
                 now=time.time()
                 try: reason=gate(root,cfg,sample,cost,details,now=now)
                 except MetricsUnavailable as error:
-                    if guard_problem is not None: raise MetricsUnavailable(f"{guard_problem}; refresh: {error}") from error
-                    guard_problem=str(error)
+                    if guard_problem is not None: metrics_error=MetricsUnavailable(f"{guard_problem}; refresh: {error}")
+                    else: guard_problem=str(error)
                     continue
-                guard_problem=None
+                guard_problem=first_metrics_error=None
+                metrics_attempts=0
+                if time.monotonic()>=probe_deadline: raise ValueError("local admission busy: wait budget exhausted")
                 if boot is not None and claims(root): reason="simulator-boot-exclusive"
                 # Publish and price a ticket in the same transaction.
                 if ticket is None:
@@ -460,20 +545,21 @@ def acquire(root,args):
                     else: print("lane="+lane_id)
                     return
                 if time.monotonic()>=deadline:
-                    ticket.unlink(missing_ok=True)
                     raise ValueError("local admission busy: "+reason+cpu_summary(details))
             if not hinted and args.action in ("wait-lane","wait-build"):
                 hinted=True
                 from placement import local_hint
-                local_hint(root,args.need,profile,args.project,args.cores,args.mem_gib,args.disk_gib)
-            if os.environ.get("RES_PLACEMENT_REQUEST"):
+                local_hint(root,args.need,profile,args.project,args.cores,args.mem_gib,args.disk_gib,deadline=deadline)
+            if placed and time.monotonic()<deadline:
                 from placement import reconsider
-                reconsider()
-            time.sleep(1)
+                reconsider(deadline=deadline)
+            time.sleep(min(1,max(0,deadline-time.monotonic())))
+            if time.monotonic()>=deadline:
+                raise ValueError("local admission busy: "+reason+cpu_summary(details))
     except MetricsUnavailable as error:
         decision(root,os.uname().nodename,args.project,args.task,profile_for(args),None,
                  "METRICS_UNAVAILABLE",False,{**evidence({}),"metricsReason":str(error)})
-        if os.environ.get("RES_PLACEMENT_REQUEST"):
+        if placed and not args.timeout:
             from placement import reconsider
             reconsider()
         raise
