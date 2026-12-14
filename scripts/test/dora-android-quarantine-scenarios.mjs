@@ -108,6 +108,59 @@ try {
   assert.equal((await reconcile('old-with-receipt')).status, 'PASS');
   assert(!fs.existsSync(marker));
   assert(fs.existsSync(prior));
+  // T512 build 7: one failed before PM dispatch but still owns a staged path;
+  // the other reached a verified lease but never dispatched any device writes.
+  for (const hasStage of [true, false]) {
+    const owner = { ...context, generation: (hasStage ? 'a' : 'b').repeat(32) };
+    const prev = path.join(dir, `dora-${owner.generation}-receipt.json`);
+    const releaseOnly = beginAndroidQuarantine(root, prev, owner, target, { scoped: true });
+    releaseOnly.recordLease({ providerGeneration: 'original', expiresAt: '2026-12-14T00:00:00.000Z' });
+    if (hasStage) releaseOnly.recordStage(staged);
+    fs.writeFileSync(prev, JSON.stringify({ ...owner, ...target, status: 'UNVERIFIED', kind: 'dora-android', receipt: prev,
+      packages: [], leaseVerified: true, cleanup: { ...cleanup, release: hasStage ? 'generation absent' : 'UNVERIFIED',
+        ...(hasStage && { staging: 'UNVERIFIED' }) } }), { mode: 0o600 });
+    const readOnly = async (suffix, { usage = 1, generation, accountOccupies = false } = {}) => {
+      const calls = [];
+      const result = await reconcileAndroid({ root, dir, context: owner, prior: prev, receipt: path.join(dir, `${suffix}.json`),
+        profile, assertRunning() {}, readOnly: true, runLease: assert.fail,
+        async call(verb, ...args) {
+          calls.push(verb);
+          if (verb === 'get') {
+            assert.deepEqual(args, ['--serial', target.serial]);
+            return { device_info: { device: { ...target, os: 1, device_type: 1, country: profile.country },
+              device_usage_session: { usage, session_id: generation, occupier: 'account' } } };
+          }
+          assert.equal(verb, 'list');
+          assert.deepEqual(args, ['--scope', 'occupied', '--page', '1', '--page-size', '24']);
+          return { page: 1, page_size: 24, total: Number(accountOccupies), devices: accountOccupies ? [
+            { serial: target.serial, sessionUsage: 2, sessionOccupier: 'account' },
+          ] : [] };
+        } });
+      assert.deepEqual(calls, ['get', 'list']);
+      return result;
+    };
+    if (hasStage) {
+      const unresolved = await readOnly('pending-stage');
+      assert.equal(unresolved.status, 'UNVERIFIED');
+      assert.equal(unresolved.cleanup.release, 'generation absent');
+      assert.equal(unresolved.reconciliation.stagesAbsent, false);
+      assert.throws(() => requireNoQuarantine(root, target.serial), /pending cleanup/);
+      releaseOnly.clear(); // Isolate the next fixture; the readback never cleared this marker.
+    } else {
+      const active = await readOnly('original-active', { usage: 2, generation: 'original', accountOccupies: true });
+      assert.equal(active.status, 'UNVERIFIED');
+      assert.equal(active.reconciliation.provider.state, 'original occupation active');
+      assert.throws(() => requireNoQuarantine(root, target.serial), /pending cleanup/);
+      const ambiguous = await readOnly('ambiguous-idle', { accountOccupies: true });
+      assert.equal(ambiguous.status, 'UNVERIFIED');
+      const verified = await readOnly('original-ended');
+      assert.equal(verified.status, 'PASS');
+      assert.equal(verified.cleanup.release, 'generation absent');
+      assert.equal(verified.reconciliation.provider.state, 'idle');
+      assert.equal(verified.quarantineCleared, true);
+      requireNoQuarantine(root, target.serial);
+    }
+  }
   console.log('Dora Android quarantine and same-serial reconciliation scenarios passed');
 } finally {
   if (originalHome === undefined) delete process.env.HOME; else process.env.HOME = originalHome;

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 
 export const epoch = value => Number.isSafeInteger(value) && value > 0 ? value * 1000 : NaN;
 
@@ -63,9 +64,23 @@ export async function checked(exe, args, label, opts) {
 
 export async function dora(verb, ...args) {
   if (verb === 'occupy') { const current = await occupiedCount(); if (current >= 10) throw quotaError(current, 10); }
-  const { code, output } = await command('bytedcli', ['--no-auto-upgrade', '--json', '--http-retry-count', '0',
-    '--http-timeout-ms', '10000', 'dora', 'device', verb, ...args], `Dora ${verb}`);
-  return parseDoraResult(verb, code, output);
+  return doraDeviceCommand(verb, args);
+}
+
+export async function doraDeviceCommand(verb, args, { run = command, wait = delay } = {}) {
+  const readback = verb === 'get' || verb === 'list' && args.some((arg, i) => arg === '--scope' && args[i + 1] === 'occupied');
+  const invoke = async httpTimeout => {
+    const { code, output } = await run('bytedcli', ['--no-auto-upgrade', '--json', '--http-retry-count', '0',
+      '--http-timeout-ms', String(httpTimeout), 'dora', 'device', verb, ...args], `Dora ${verb}`, { timeout: httpTimeout + 5000 });
+    return parseDoraResult(verb, code, output);
+  };
+  try { return await invoke(10_000); }
+  catch (error) {
+    // One bounded retry for transient readback errors only. Never replay a mutation.
+    if (!readback || !(error instanceof DoraError) || !['TIMEOUT', 'PROVIDER_TIMEOUT', 'PROVIDER_TRANSIENT'].includes(error.code)) throw error;
+    await wait(500);
+    return invoke(18_000);
+  }
 }
 
 export function parseDoraResult(verb, code, output) {
@@ -74,8 +89,18 @@ export function parseDoraResult(verb, code, output) {
   need(!envelope?.error?.auth_command, `Dora ${verb}: authentication required`);
   const quota = /Over Max Debugging Device Count[^\d]*(?:current[=: ]+(\d+)[^\d]*limit[=: ]+(\d+))?/i.exec(JSON.stringify(envelope));
   if (quota) throw quotaError(Number(quota[1] ?? 10), Number(quota[2] ?? 10));
-  need(code === 0 && envelope?.status === 'success' && envelope.data && typeof envelope.data === 'object', `Dora ${verb}: command failed`);
-  return envelope.data;
+  if (code === 0 && envelope?.status === 'success' && envelope.data && typeof envelope.data === 'object') return envelope.data;
+  const error = envelope?.error;
+  const status = Number(error?.status_code ?? error?.code);
+  const reason = error?.details?.reason;
+  if ([401, 403].includes(status)) throw new DoraError(`Dora ${verb}: provider HTTP ${status}`);
+  if (status === 408 || error?.code === 'HTTP_ERROR' && typeof reason === 'string' && /timed?\s*out|deadline exceeded/i.test(reason)) {
+    throw Object.assign(new DoraError(`Dora ${verb}: provider request timed out`), { code: 'PROVIDER_TIMEOUT' });
+  }
+  if ([429, 500, 502, 503, 504].includes(status)) {
+    throw Object.assign(new DoraError(`Dora ${verb}: provider HTTP ${status}`), { code: 'PROVIDER_TRANSIENT' });
+  }
+  throw new DoraError(`Dora ${verb}: command failed`);
 }
 
 export function detail(data, serial) {

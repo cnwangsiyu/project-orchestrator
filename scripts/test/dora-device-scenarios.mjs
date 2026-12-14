@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { DoraError, quotaError } from '../res/dora-common.mjs';
 import { androidInstallTimeoutFor, doraCli, runDoraLease } from '../res/dora-device.mjs';
+import { androidTransferTimeoutFor } from '../res/dora-android-transfer.mjs';
 import { leaseProfiles, profiles } from '../res/device-host.mjs';
 import { androidLauncherComponent, androidResolvedComponent } from '../res/device-platform.mjs';
 // T386: TikTok exposes several MAIN/LAUNCHER entries; resolve-activity returns the chooser, query-activities lists the app's own.
@@ -21,6 +22,10 @@ assert.equal(androidLauncherComponent('com.other.app/.Main\n', 'com.zhiliaoapp.m
 assert.equal(androidInstallTimeoutFor(0), 60_000);
 assert.equal(androidInstallTimeoutFor(300 * 2 ** 20), 360_000);
 assert.equal(androidInstallTimeoutFor(5 * 2 ** 30), 20 * 60_000);
+// Build 7 reached the old 815 s ceiling before PM was dispatched.
+assert.equal(androidInstallTimeoutFor(791_014_205), 815_000);
+assert.equal(androidTransferTimeoutFor(791_014_205), 1_079_250);
+assert.equal(androidTransferTimeoutFor(5 * 2 ** 30), 20 * 60_000);
 
 const profile = leaseProfiles['dora-android'];
 const { bundle, activity, marker, tag } = profile.fixture;
@@ -156,7 +161,9 @@ async function scenario(options = {}) {
           assert.equal(command[1], '-Z');
           add('pushPart');
           pushedBytes += fs.statSync(command[2]).size;
-          if (options.pushFails && command[3].endsWith('part.00')) throw new DoraError('push failed');
+          if (options.pushFails && command[3].endsWith('part.00')) {
+            throw Object.assign(new DoraError('private ADB: timed out'), { code: 'TIMEOUT' });
+          }
           return answer('pushed');
         }
         if (shell?.startsWith('if [ ! -e /data/local/tmp/res-dora-apk-')) return answer(stagePresent ? '' : 'absent');
@@ -384,6 +391,7 @@ assert.deepEqual(staged.calls.filter(step => /journal|Stage|pushPart|pmInstall|u
   'journal', 'pmInstall', 'removeStage', 'uninstall',
 ]);
 assert.equal(staged.result.transfers[0].transport, 'parallel-adb-push');
+assert.equal(staged.result.transfers[0].pushTimeoutMs, androidTransferTimeoutFor(16 * 2 ** 20 + 1));
 assert.equal(staged.result.cleanup.staging, 'all absent');
 assert.deepEqual(staged.fixtureReads, ['absent', 'absent', 'present', 'hash', 'present', 'hash', 'present', 'present', 'hash', 'absent']);
 for (const options of [{ pushFails: true }, { stageHashMismatch: true }, { appearedDuringTransfer: true }]) {
@@ -392,6 +400,8 @@ for (const options of [{ pushFails: true }, { stageHashMismatch: true }, { appea
   assert(!rejected.calls.some(step => ['journal', 'pmInstall', 'uninstall'].includes(step)));
   assert.equal(rejected.calls.filter(step => step === 'pushPart').length, 5);
   assert.equal(rejected.result.cleanup.staging, 'all absent');
+  if (options.pushFails) assert.deepEqual(rejected.result.failureDetails,
+    { stage: 'staged-install', phase: 'push', outcome: 'TIMEOUT' });
 }
 const uncertain = await scenario({ ...large, absentAfterInstall: true, installReply: { timeout: true } });
 assert.equal(uncertain.result.status, 'UNVERIFIED');

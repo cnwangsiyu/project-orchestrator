@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { androidStageAbsent, removeAndroidStage, stagedPackageTimeout, transferAndroidApk, usesParallelTransfer } from './dora-android-transfer.mjs';
+import { androidStageAbsent, androidTransferTimeoutFor, removeAndroidStage, stagedPackageTimeout, transferAndroidApk, usesParallelTransfer } from './dora-android-transfer.mjs';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidLaunchFocus, androidScreen, shellQuote, ANDROID_USER_NULL, UNKNOWN } from './device-platform.mjs';
@@ -518,8 +518,8 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         return app;
       };
       const install = async ({ bundle, sha256, artifact, ...metadata }) => {
-        const bytes = artifactBytes(artifact), transferTimeout = androidInstallTimeoutFor(bytes);
-        const parallel = usesParallelTransfer(bytes);
+        const bytes = artifactBytes(artifact), parallel = usesParallelTransfer(bytes);
+        const transferTimeout = parallel ? androidTransferTimeoutFor(bytes) : androidInstallTimeoutFor(bytes);
         const required = 70_000 + transferTimeout + (parallel ? stagedPackageTimeout + 75_000 : 0);
         assertBudget(required);
         need(!ownedInstalls.has(bundle), 'Dora never replaces an installed package');
@@ -535,11 +535,17 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
           need(session.recordStage, 'Dora staged install requires a durable staging journal');
           session.recordStage(staged);
           ownedStages.add(staged);
-          transfer = { bundle, bytes, transport: 'parallel-adb-push', timingsMs: {} };
+          transfer = { bundle, bytes, transport: 'parallel-adb-push', pushTimeoutMs: transferTimeout, timingsMs: {} };
           (receipt.transfers ??= []).push(transfer);
           measure = async (phase, fn) => {
             const start = performance.now();
-            try { return await fn(); } finally { transfer.timingsMs[phase] = Math.round(performance.now() - start); }
+            try { return await fn(); }
+            catch (error) {
+              if (error instanceof DoraError) error.doraEvidence ??= {
+                stage: 'staged-install', phase, outcome: error.code === 'TIMEOUT' ? 'TIMEOUT' : UNKNOWN,
+              };
+              throw error;
+            } finally { transfer.timingsMs[phase] = Math.round(performance.now() - start); }
           };
           await transferAndroidApk({ artifact, bytes, sha256, dir: staged, timeout: transferTimeout, device, checkpoint, timed: measure });
           await checkpoint();

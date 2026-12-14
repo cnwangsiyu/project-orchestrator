@@ -8,6 +8,9 @@ const MiB = 2 ** 20;
 // A 0.2 MiB/s single stream cannot fit the existing 60 s + 1 s/MiB budget
 // above ~15 MiB. Independent sync streams hide the per-packet round trip.
 export const usesParallelTransfer = bytes => bytes >= 16 * MiB;
+// The slowest stream determines completion. Allow ~0.74 MiB/s aggregate
+// through the private tunnel, with a ceiling that still fits a 30-minute lease.
+export const androidTransferTimeoutFor = bytes => Math.min(20 * 60_000, 60_000 + Math.ceil(bytes / MiB) * 1350);
 export const androidStagePattern = /^\/data\/local\/tmp\/res-dora-apk-[a-f0-9]{32}$/;
 export const stagedPackageTimeout = 90_000;
 const maxStreams = 16;

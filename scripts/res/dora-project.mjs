@@ -11,6 +11,7 @@ import { doraDeviceLock, leaseIdentity, matchesLeaseIdentity, withLeaseOwner, wr
 import { checkCandidateVendor, doraModelPattern, runDoraLease } from './dora-device.mjs';
 import { actionOptions, bundlePattern, evidencePath, grant, idPattern, inspectProjectApk, isFixture, projectActions, shaPattern } from './dora-project-actions.mjs';
 import { beginAndroidQuarantine, openAndroidQuarantine, requireNoQuarantine } from './dora-android-quarantine.mjs';
+import { assertSame, snapshot } from './dora-journal.mjs';
 
 import { doraObserveGeneration, doraObserveOptions, doraObserveRecord } from '../lib/device-observe-dora.mjs';
 import { doraAutoRenew } from './dora-official.mjs';
@@ -29,8 +30,8 @@ const boundedModel = model => typeof model === 'string' && model.length >= 2 && 
 const leaseOptions = ['model', 'sdk', 'os', 'task-dir', 'minutes', 'auto-renew-max-minutes', 'approved-card', 'bundle', 'sha256'];
 const allowedOptions = {
   'dora-lease': leaseOptions,
-  'dora-reconcile': ['prior', 'receipt', 'task-dir'],
-  'dora-cleanup': ['prior', 'receipt', 'task-dir'],
+  'dora-reconcile': ['prior', 'receipt', 'task-dir', 'read-only'],
+  'dora-cleanup': ['prior', 'receipt', 'task-dir', 'read-only'],
   'dora-status': [],
   'dora-release': [],
   'dora-renew': ['minutes'],
@@ -322,7 +323,55 @@ export function doraAndroidAppGuard(root, serial, project) {
   };
 }
 
-export async function reconcileAndroid({ root, dir, context, prior, receipt, profile, assertRunning, runLease = runDoraLease, call = dora }) {
+// Provider-only reconciliation is enough for release-only quarantine, but it
+// never uses idle or a different occupation as proof of app or file absence.
+async function readbackAndroidRelease({ root, context, prior, receiptPath, pending, profile, check, call }) {
+  const { serial, model, sdk, generation, providerGeneration, packages, stages = [] } = pending.record;
+  const initial = snapshot(prior), last = JSON.parse(initial.text);
+  need(last.kind === label && last.generation === generation && last.serial === serial && last.model === model && last.sdk === sdk
+    && matchesLeaseIdentity(last, context, root) && last.receipt === prior && last.leaseVerified === true && typeof providerGeneration === 'string'
+    && providerGeneration.length > 0, 'Dora provider-only cleanup needs the exact finalized receipt and journaled lease');
+  const inventory = last.packages;
+  const cleanup = { ...last.cleanup };
+  const appsAbsent = cleanup.packages === 'all absent' && cleanup.packageInstall !== 'UNVERIFIED'
+    && Array.isArray(inventory) && inventory.length === packages.length && packages.every(({ bundle, sha256 }) =>
+      inventory.filter(app => app?.bundle === bundle && app.sha256 === sha256 && app.cleanup === 'ABSENCE_VERIFIED').length === 1);
+  const stagesAbsent = cleanup.staging === 'all absent' || stages.length === 0 && cleanup.staging === undefined;
+  const localClean = cleanup.adb === 'stopped' && cleanup.disconnect === 'disconnected' && cleanup.registration === 'deregistered';
+  const otherUnknown = Object.entries(cleanup).some(([step, value]) => !['release', 'packages', 'staging'].includes(step) && value === 'UNVERIFIED');
+  const evidence = { prior, mode: 'provider-read-only', packages: packages.map(app => app.bundle),
+    appsAbsent, journaledStages: stages.length, stagesAbsent, localClean, otherUnknown };
+  const verifyEvidence = () => { check(); assertSame(prior, initial); };
+  verifyEvidence();
+  let failure;
+  try {
+    const current = detail(await call('get', '--serial', serial), serial);
+    need(current.device.os === 1 && current.device.device_type === 1 && current.device.model === model
+      && current.device.sdk === sdk && current.device.country === profile.country, 'Dora release readback does not match the quarantined Android phone');
+    const occupied = await findOccupied(call, serial);
+    const otherGeneration = current.session.usage === 2 && typeof current.session.session_id === 'string'
+      && current.session.session_id.length > 0 && current.session.session_id !== providerGeneration;
+    const gone = !occupied && (current.session.usage === 1 && current.session.session_id !== providerGeneration || otherGeneration);
+    evidence.provider = { state: gone ? (otherGeneration ? 'different occupation' : 'idle')
+      : matchGeneration(current, occupied, providerGeneration) ? 'original occupation active' : 'unverified', observedAt: new Date().toISOString() };
+    cleanup.release = gone ? 'generation absent' : 'UNVERIFIED';
+    need(gone, 'Dora provider readback did not prove the original occupation ended');
+    need(appsAbsent && stagesAbsent && localClean && !otherUnknown, 'Dora readback cannot verify prior app, staging or other cleanup without device access');
+  } catch (error) {
+    if (!evidence.provider) cleanup.release = 'UNVERIFIED';
+    failure = safeMessage(error);
+  }
+  verifyEvidence();
+  const saved = { status: failure ? 'UNVERIFIED' : 'PASS', kind: label, ...context, serial, model, sdk, generation,
+    leaseVerified: true, cleanup, receipt: receiptPath, ...(failure && { failure }), reconciliation: { ...evidence, verifiedReadback: !failure } };
+  writeJson(receiptPath, saved);
+  if (failure) return saved;
+  verifyEvidence();
+  pending.clear();
+  return { ...saved, quarantineCleared: true };
+}
+
+export async function reconcileAndroid({ root, dir, context, prior, receipt, profile, assertRunning, readOnly = false, runLease = runDoraLease, call = dora }) {
   const pending = openAndroidQuarantine(root, dir, context, prior);
   const receiptPath = evidencePath(dir, receipt);
   need(receiptPath.endsWith('.json') && receiptPath !== prior, 'use a new JSON reconciliation receipt');
@@ -337,6 +386,7 @@ export async function reconcileAndroid({ root, dir, context, prior, receipt, pro
   const check = () => { assertRunning(); pending.check(); };
   const guard = doraAndroidAppGuard(root, serial, context.project);
   for (const { bundle } of packages) await guard(bundle);
+  if (readOnly) return readbackAndroidRelease({ root, context, prior, receiptPath, pending, profile, check, call });
   let recovered = false, resume;
   if (pending.record.providerGeneration) {
     const current = detail(await call('get', '--serial', serial), serial);
@@ -374,10 +424,11 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
   if (['dora-reconcile', 'dora-cleanup'].includes(verb)) {
     const dir = taskDirectory(root, context, { shared: context.project === 'dora-android', supplied: opts['task-dir'] ?? process.env.CODEX_WORKER_TASK_DIR });
     need(opts.prior, 'Dora cleanup needs --prior');
+    need(opts['read-only'] === undefined || opts['read-only'] === 'true', 'Dora provider-only cleanup uses --read-only true');
     opts.receipt ??= path.join(dir, 'dora-cleanup-' + randomUUID() + '.json');
     return withLeaseOwner('Dora reconciliation owner stopped or exited', assertRunning =>
       lock(doraDeviceLock('android', openAndroidQuarantine(root, dir, context, opts.prior).record.serial), assertRunning, () => reconcileAndroid({ root, dir, context, prior: opts.prior,
-        receipt: opts.receipt, profile, assertRunning }), { label: verb }));
+        receipt: opts.receipt, profile, assertRunning, readOnly: opts['read-only'] === 'true' }), { label: verb }));
   }
   if (verb !== 'dora-lease') {
     const generation = verb === 'record' && lease === undefined ? doraObserveGeneration(root, context) : lease;
