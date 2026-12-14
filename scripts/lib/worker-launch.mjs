@@ -91,17 +91,23 @@ export function resWorkerSandbox(mode, { directory, task, name = task, network, 
 // A legacy workspaceWrite reply can represent several filesystem profiles.
 // For a read-only baseline, require the named profile or explicit read-only
 // evidence with the exact root. False means mismatch, null means no proof.
-export function resWorkerSandboxVerified(response, config) {
+export function resWorkerSandboxVerified(response, config, cwd) {
   const profile = response?.activePermissionProfile ?? response?.thread?.activePermissionProfile;
   const sandbox = response?.sandbox ?? response?.thread?.sandbox;
   const name = config.default_permissions;
   const { extends: base, network, filesystem } = config.permissions[name];
   const type = typeof sandbox === 'string' ? sandbox : sandbox?.type;
-  if (type && !['workspaceWrite', 'workspace-write', 'readOnly', 'read-only'].includes(type)) return false;
+  const workspaceWrite = type === 'workspaceWrite' || type === 'workspace-write';
+  if (type && !workspaceWrite && !['readOnly', 'read-only'].includes(type)) return false;
   const roots = sandbox?.writableRoots ?? undefined;
   const expected = Object.keys(filesystem).filter(root => filesystem[root] === 'write');
-  if (roots !== undefined && (!Array.isArray(roots) || roots.length !== expected.length
-    || new Set(roots).size !== expected.length || expected.some(root => !roots.includes(root)))) return false;
+  // The legacy workspaceWrite projection can omit an explicit grant equal to
+  // its implicit cwd. Never infer another root or apply this to read-only.
+  const reportedCwd = response?.cwd ?? response?.thread?.cwd;
+  const implicitCwd = base === ':workspace' && workspaceWrite && reportedCwd === cwd ? cwd : undefined;
+  if (roots !== undefined && (!Array.isArray(roots) || new Set(roots).size !== roots.length
+    || roots.some(root => !expected.includes(root))
+    || expected.some(root => root !== implicitCwd && !roots.includes(root)))) return false;
   if (network && typeof sandbox?.networkAccess === 'boolean' && sandbox.networkAccess !== network.enabled) return false;
   if (profile != null) {
     const id = typeof profile === 'string' ? profile : profile.id;

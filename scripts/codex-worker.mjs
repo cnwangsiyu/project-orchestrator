@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { retryQueueControl } from './lib/queue-control.mjs';
 import { claimResetRedemption, resetApprovalRef, resetCardHelp } from './lib/reset-redemption.mjs';
-import { taskWorkerSandbox, validateTaskContract, assertBriefTuple, assertArtifactContract, contractError, repairLaunch } from './lib/launch-contract.mjs';
+import { taskWorkerSandbox, validateTaskContract, assertBriefTuple, assertArtifactContract, contractError } from './lib/launch-contract.mjs';
 import { accountRegistryPath, configuredPersonalAccounts, readAccountRegistry } from './lib/personal-accounts.mjs';
 import { modelId, newestRelease, policyModel } from './lib/pipeline/common.mjs';
 import { claimCursor, cursorProfile, cursorScope, cursorModelAllowed, needsGitWrite, CURSOR_GIT_WRITE_UNAVAILABLE, CURSOR_EFFORTS } from './lib/cursor-lane.mjs';
@@ -1101,11 +1101,19 @@ const callWithWorkerSandbox = async (method, params, { allowMissingRollout = fal
     if (allowMissingRollout && /no rollout found/i.test(error.message)) return null;
     throw error;
   }
-  if (resWorkerSandboxVerified(response, resSandboxConfig) === null)
+  const cwd = params.cwd ?? opts.cwd ?? (ROUTE_ARGS && routeFlag(ROUTE_ARGS, 'cwd'));
+  const verify = reply => resWorkerSandboxVerified(reply, resSandboxConfig, cwd);
+  let verified = verify(response);
+  if (verified === null) {
     response = await call(method, { ...params, sandbox: opts.sandbox });
-  if (resWorkerSandboxVerified(response, resSandboxConfig) !== true)
-    throw contractError('TASK_DIRECTORY_SANDBOX_UNSUPPORTED', `hub did not confirm the bounded ${opts['needs-res'] ? 'res' : 'task'} permission profile`,
-      repairLaunch({ routeArgs: ROUTE_ARGS, cwd: opts.cwd, taskDir: opts['task-dir'], name: opts.name, project: opts.project, owner: opts.owner }, { sandbox: 'workspace-write' }));
+    verified = verify(response);
+  }
+  if (verified !== true) {
+    const lane = account ?? 'main';
+    throw contractError('TASK_DIRECTORY_SANDBOX_UNSUPPORTED',
+      `hub did not confirm the bounded ${opts['needs-res'] ? 'res' : 'task'} permission profile (${lane} ${method}: ${verified === null ? 'missing evidence' : 'mismatched evidence'}). `
+      + 'No turn was submitted. Have the hub owner check profile support before retrying; keep the requested sandbox.');
+  }
   return response;
 };
 

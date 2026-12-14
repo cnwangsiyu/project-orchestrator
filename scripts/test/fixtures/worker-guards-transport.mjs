@@ -38,9 +38,14 @@ globalThis.WebSocket = class {
       const profile = m.params.config?.default_permissions;
       const permission = m.params.config?.permissions?.[profile];
       if (config.resSandbox === 'danger') result.sandbox = { type: 'dangerFullAccess' };
-      else if (permission && (config.resSandbox === 'verified' || config.resSandbox === 'fallback' && m.params.sandbox)) {
+      else if (permission && (['verified', 'implicit-cwd'].includes(config.resSandbox) || config.resSandbox === 'fallback' && m.params.sandbox)) {
         result.activePermissionProfile = { id: profile, extends: permission.extends };
         result.sandbox = { type: 'workspaceWrite', writableRoots: Object.keys(permission.filesystem) };
+        if (config.resSandbox === 'implicit-cwd') {
+          this.threadCwd = m.params.cwd ?? this.threadCwd;
+          result.cwd = config.reportedCwd ?? this.threadCwd;
+          result.sandbox.writableRoots = config.writableRoots ?? result.sandbox.writableRoots.filter(root => root !== this.threadCwd);
+        }
       }
     }
     if (m.method === 'turn/interrupt' && !config.refuseInterrupt) {

@@ -106,7 +106,7 @@ test('res checks preserve the bounded sandbox through routing and worker configu
     assert.deepEqual(reportConfig.permissions.orchestrator_res.filesystem, { [scratch]: 'write', [taskDir]: 'write' });
     const reportSandbox = { ...sandbox, writableRoots: [taskDir, scratch] };
     assert.equal(resWorkerSandboxVerified({ sandbox: reportSandbox, activePermissionProfile }, reportConfig), true);
-    assert.equal(resWorkerSandboxVerified({ sandbox, activePermissionProfile }, reportConfig), false);
+    assert.equal(resWorkerSandboxVerified({ sandbox, activePermissionProfile, cwd: taskDir }, reportConfig, taskDir), false);
     assert.equal(resWorkerSandboxVerified({ sandbox: { ...reportSandbox, writableRoots: [scratch, scratch] }, activePermissionProfile }, reportConfig), false);
     for (const taskDir of [directory, path.dirname(directory), path.join(directory, 'tasks'), path.join(directory, 'locks'), true, ''])
       assert.throws(() => resWorkerSandbox('read-only', { task: 'task-1', taskDir }));

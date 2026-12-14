@@ -213,7 +213,9 @@ try {
       if (starts.length === 2) assert.equal(starts[1].params.sandbox, 'read-only');
       if (resSandbox === 'unknown' || resSandbox === 'danger') {
         assert.notEqual(r.status, 0);
-        assert.match(r.stderr, /hub did not confirm the bounded res permission profile/);
+        assert.match(r.stderr, /hub did not confirm the bounded res permission profile \(fixture thread\/start:/);
+        assert.match(r.stderr, /keep the requested sandbox/);
+        assert.doesNotMatch(r.stderr, /Fix:/);
         assert.ok(!r.calls.some(c => c.method === 'turn/start'));
         continue;
       }
@@ -231,6 +233,38 @@ try {
       assert.deepEqual(continued.calls.find(c => c.method === 'thread/resume').params.config.permissions.orchestrator_res.filesystem, {
         [scratch]: 'write',
       });
+    }
+  });
+  check('TRAE may omit the explicit task grant when verified workspace cwd already grants it', () => {
+    for (const shape of ['implicit', 'wrong-cwd', 'missing-scratch', 'extra-root', 'different-workspace']) {
+      const f = fixture(`res-implicit-${shape}`);
+      const name = 'fixture-task', taskDir = path.join(f.dir, 'tasks', name);
+      const scratch = path.join(f.dir, 'tmp/needs-res', name);
+      const cwd = shape === 'different-workspace' ? path.join(taskDir, 'worktree') : taskDir;
+      fs.mkdirSync(cwd, { recursive: true });
+      f.env.RES_DIR = f.dir;
+      const routeArgs = ['build-run', '--cwd', cwd, '--task-dir', taskDir, '--name', name, '--needs-res', '--needs-steering', '--sandbox', 'workspace-write'];
+      const r = run(f, 'start', {
+        resSandbox: 'implicit-cwd',
+        ...(shape === 'wrong-cwd' ? { reportedCwd: f.accountHome } : {}),
+        ...(shape === 'missing-scratch' ? { writableRoots: [] } : {}),
+        ...(shape === 'extra-root' ? { writableRoots: [scratch, f.dir] } : {}),
+        ...(shape === 'different-workspace' ? { writableRoots: [scratch] } : {}),
+      }, ['--cwd', cwd, '--sandbox', 'workspace-write', '--name', name, '--task-dir', taskDir, '--needs-res', '--route-args', JSON.stringify(routeArgs)]);
+      const starts = r.calls.filter(call => call.method === 'thread/start');
+      assert.equal(starts.length, 1, r.stderr);
+      assert.deepEqual(starts[0].params.config.permissions.orchestrator_res.filesystem, { [scratch]: 'write', [taskDir]: 'write' });
+      if (shape === 'implicit') {
+        assert.equal(r.status, 0, r.stderr);
+        assert.deepEqual(r.calls.filter(call => ['thread/resume', 'turn/start'].includes(call.method)).map(call => call.method),
+          ['thread/resume', 'turn/start']);
+        assert.equal(r.calls.find(call => call.method === 'turn/start').params.sandboxPolicy, undefined);
+      } else {
+        assert.notEqual(r.status, 0);
+        assert.match(r.stderr, /TASK_DIRECTORY_SANDBOX_UNSUPPORTED.*mismatched evidence/);
+        assert.doesNotMatch(r.stderr, /Fix:/);
+        assert.ok(!r.calls.some(call => call.method === 'turn/start'));
+      }
     }
   });
   check('direct full-access res launch skips the bounded permission profile', () => {
