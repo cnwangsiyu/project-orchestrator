@@ -310,7 +310,7 @@ try {
     assert.equal(f.receipt.permissionGrants, undefined);
     await f.clean();
   }
-  for (const scenario of ['camera', 'camera-zh', 'no-prompt', 'unknown', 'still-out-of-foreground']) {
+  for (const scenario of ['camera', 'camera-zh', 'camera-foreign', 'no-prompt', 'unknown', 'still-out-of-foreground']) {
     const succeeds = ['camera', 'camera-zh'].includes(scenario);
     const grant = scenario === 'camera-zh' ? '允许' : 'Allow';
     const f = fixture();
@@ -328,7 +328,10 @@ try {
       dispatches++;
       inForeground = false;
       if (scenario === 'unknown') before = { text: 'Fixture confidentiality reminder', buttons: ['OK'] };
-      else if (scenario === 'camera-zh') before = { text: '“Fixture”想访问你的相机\n可拍摄照片和视频并应用特效。', buttons: ['不允许', '允许'] };
+      else if (scenario === 'camera-zh' || scenario === 'camera-foreign') {
+        const owner = scenario === 'camera-zh' ? 'Fixture' : 'Fixture Helper';
+        before = { text: `“${owner}”想访问相机。\n可拍摄照片和视频并应用特效。`, buttons: ['不允许', '允许'] };
+      }
       else if (scenario !== 'no-prompt') before = { text: '"Fixture" Would Like to Access the Camera', buttons: ["Don't Allow", 'Allow'] };
     };
     const proof = path.join(dir, scenario + '-url-prompt.json');
@@ -346,7 +349,7 @@ try {
       assert(result.foreground && result.evidence.bundleMatches === 1);
       assert.deepEqual(result.alerts, [{ button: grant }]);
       assert.deepEqual(f.receipt.openUrlPermissionRecovery[0].finalEvidence, { bundleMatches: 1 });
-    } else await assert.rejects(action(), /no approved permission|unrecognized-prompt|not verified in the foreground/);
+    } else await assert.rejects(action(), /no approved permission|unrecognized-prompt|unverified-app-prompt|not verified in the foreground/);
     assert.equal(dispatches, 1);
     assert.equal(grants, Number(succeeds || scenario === 'still-out-of-foreground'));
     assert.equal(fs.existsSync(proof), scenario !== 'no-prompt');

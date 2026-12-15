@@ -74,7 +74,9 @@ export async function iosAlerts(bdc, bundle, name, observe, button, capture, onG
     need(JSON.stringify(before) === JSON.stringify(again), 'Dora iOS alert changed before input');
     await observe(timeout => bdc.acceptAlert(bundle, choice.button, timeout));
     const after = await observe(timeout => bdc.alert(bundle, timeout));
-    need(JSON.stringify(before) !== JSON.stringify(after), 'Dora iOS alert did not change; no repeated tap');
+    need(!after.probe, 'Dora iOS could not verify that the alert cleared after input; no repeated tap');
+    need(before.text.split(/\r?\n/, 1)[0] !== after.text.split(/\r?\n/, 1)[0],
+      'Dora iOS alert did not change; no repeated tap');
     const grant = { button: choice.button, ...(choice.dismissOnly && { dismissal: choice.dismissOnly }) };
     handled.push(grant);
     if (onGrant) onGrant(grant);

@@ -26,12 +26,20 @@ titles = {
     'paste': (('en', '"{app}" Would Like to Paste'), ('zh', '\u201c{app}\u201d\u60f3\u8981\u7c98\u8d34')),
 }
 
-# iOS 18.5 simplifies some Chinese titles from 想要访问… to 想访问你的….
+# Newer Chinese iOS titles also use 想访问… and may end in a fullwidth period (T426, iOS 26.2).
 # Keep an exact display-name slot; neither body text nor button count proves ownership.
 for kind, resource in (('camera', '相机'), ('microphone', '麦克风'), ('local-network', '本地网络')):
-    titles[kind] += tuple(('zh', '“{app}”' + verb + owner + resource)
-                          for verb in ('想访问', '想要访问') for owner in ('', '你的', '您的'))
-titles['local-network'] += (('zh', '允许“{app}”查找本地网络中的设备？'),)
+    titles[kind] += tuple(('zh', '“{app}”' + verb + owner + resource + end)
+                          for verb in ('想访问', '想要访问') for owner in ('', '你的', '您的') for end in ('', '。'))
+for kind, resource in (('camera', 'camera'), ('microphone', 'microphone')):
+    titles[kind] += (('en', '"{app}" would like to access the ' + resource),)
+titles['local-network'] += (
+    ('zh', '允许“{app}”查找本地网络中的设备？'),
+    ('en', 'Allow "{app}" to find devices on local networks?'),
+    ('en', 'Allow "{app}" to find devices on your local network?'),
+    ('en', '"{app}" Would Like to Find Devices on Your Local Network'),
+) + tuple(('zh', '“{app}”' + verb + '查找并连接到本地网络上的设备' + end)
+          for verb in ('想', '想要') for end in ('', '。', '？'))
 
 
 def normalize_title(title):
@@ -70,13 +78,6 @@ extra = {
 
 
 transfer_kinds = ('camera', 'microphone', 'photos', 'local-network', 'notifications', 'tracking')
-transfer_network_titles = (
-    'Allow "{app}" to find devices on local networks?',
-    'Allow "{app}" to find devices on your local network?',
-    '"{app}" Would Like to Find Devices on Your Local Network',
-)
-
-
 borrowed_kinds = transfer_kinds + ('bluetooth', 'motion', 'speech-recognition', 'contacts', 'calendar')
 
 
@@ -86,8 +87,6 @@ def classify_scoped_permission(title, labels, app, body, button, *, borrowed=Fal
     # use the ordinary path's keyword fallback or arbitrary named buttons.
     eligible = borrowed_kinds if borrowed else transfer_kinds
     kind = exact_permission_kind(title, app, eligible)
-    if not kind and any(normalized == template.format(app=app) for template in transfer_network_titles):
-        kind = 'local-network'
     if borrowed and normalized in (f'Allow "{app}" to use your location?', f'Change location access for "{app}"?'):
         kind = 'location'
     result = kind or 'unrecognized', None

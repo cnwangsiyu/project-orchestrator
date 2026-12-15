@@ -63,6 +63,43 @@ assert(tstaff('“TikTok T-Staff”想修改设置', ['不允许', '允许']).bl
 assert(tstaff(`${cameraZh}\nConfirm Payment`, ['不允许', '允许']).blocked);
 assert.equal(ios('', []).none, true);
 
+// Native BDC observation from the T426 camera frame (iPhone 17 / iOS 26.2).
+const fpsBundle = 'com.zhiliaoapp.musically.ep', fpsName = 'TikTok M-Staff';
+const fpsCamera = { text: '“TikTok M-Staff”想访问相机。\n可拍摄照片和视频并应用特效。', buttons: ['不允许', '允许'] };
+const fpsAlert = (observation, owner = fpsName) => parseDoraUi('ios-alert', fpsBundle, owner, JSON.stringify(observation));
+assert.deepEqual(fpsAlert(fpsCamera), { button: '允许' });
+assert(fpsAlert(fpsCamera, 'TikTok T-Staff').blocked);
+assert(fpsAlert({ ...fpsCamera, text: '“Other App”想访问相机。\nTikTok M-Staff' }).blocked);
+assert(fpsAlert({ ...fpsCamera, text: '“TikTok M-Staff”想访问相机。打开设置' }).blocked);
+assert(fpsAlert({ ...fpsCamera, buttons: [...fpsCamera.buttons, '设置'] }).blocked);
+assert(fpsAlert({ ...fpsCamera, buttons: ['允许'] }).blocked);
+assert(ios('"Fixture" Would Like to Change Camera Settings', ["Don’t Allow", 'Allow']).blocked);
+assert.deepEqual(ios('“Fixture”想访问您的麦克风。', ['不允许', '好']), { button: '好' });
+assert.deepEqual(ios('“Fixture”想查找并连接到本地网络上的设备？', ['不允许', '允许']), { button: '允许' });
+assert.deepEqual(ios('Allow “Fixture” to find devices on local networks?', ['Don’t Allow', 'Allow']), { button: 'Allow' });
+assert.deepEqual(ios('“Fixture” would like to access the microphone', ['Don’t Allow', 'Allow']), { button: 'Allow' });
+
+for (const [after, refusal] of [
+  [{ text: '', buttons: [] }, null],
+  [{ ...fpsCamera, text: fpsCamera.text.replace('应用特效', '使用特效') }, /did not change/],
+  [{ text: '', buttons: [], probe: 'unavailable' }, /could not verify that the alert cleared/],
+]) {
+  let observed = fpsCamera, inputs = 0, grants = 0;
+  const transport = {
+    alert: async id => { assert.equal(id, fpsBundle); return observed; },
+    acceptAlert: async (id, button) => {
+      assert.deepEqual([id, button], [fpsBundle, '允许']);
+      inputs++;
+      observed = after;
+    },
+  };
+  const result = iosAlerts(transport, fpsBundle, fpsName, fn => fn(5000), undefined, undefined, () => grants++);
+  if (refusal) await assert.rejects(result, refusal);
+  else assert.deepEqual(await result, [{ button: '允许' }]);
+  assert.equal(inputs, 1);
+  assert.equal(grants, refusal ? 0 : 1);
+}
+
 const controller = 'com.android.permissioncontroller';
 const xml = labels => `<hierarchy><node package="${controller}" class="android.widget.FrameLayout" bounds="[0,0][500,800]">` +
   `<node package="${controller}" class="android.widget.TextView" resource-id="${controller}:id/permission_message" text="Allow Fixture to access this device's location?" bounds="[0,0][500,100]"/>` +

@@ -67,10 +67,15 @@ def main():
         exact_title = policy['exact_permission_kind'](title, name, permission_kinds) == kind
         if kind not in permission_kinds or not (exact_title or normal_prompt or ask_prompt):
             return {'blocked': 'unrecognized-prompt'}
-        if exact_title and kind in ('camera', 'microphone', 'local-network') and len(buttons) != 1:
-            # BDC supplied a system alert. For binary consent, insist on the
-            # intended app's exact title and a recognized grant/deny pair.
-            _, selected = policy['classify_scoped_permission'](title, buttons, name, body, None, pair_only=True)
+        if kind in ('camera', 'microphone', 'local-network'):
+            if not exact_title:
+                return {'blocked': 'unrecognized-prompt'}
+            # Keep the legacy single acknowledgement, but never infer consent
+            # from a keyword, an arbitrary control, or an extra button.
+            if len(buttons) == 1 and buttons[0] in ('OK', '好', '确定'):
+                selected = buttons[0]
+            else:
+                _, selected = policy['classify_scoped_permission'](title, buttons, name, body, None, pair_only=True)
             if not selected or observation.get('button') not in (None, selected):
                 return {'blocked': 'unverified-button'}
             return {'button': selected}
