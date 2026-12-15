@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
@@ -6,8 +8,22 @@ withDeviceFixture(({ bundle, project, task, by, env, res, dir, app, pass, blocke
   setupAndroid();
   update({ locked: false, awake: true, legacyUnlocked: true, splitApk: true, coreVersion: '1.0/1' });
   register('iphone11'); lease('iphone11'); register('iphone8'); lease('iphone8');
+  const afc = path.join(dir, 'bin', 'afcclient');
+  fs.writeFileSync(afc, `#!${process.execPath}\n` + String.raw`
+const fs = require('node:fs');
+if (fs.readFileSync(0, 'utf8') !== 'devinfo --plain\nquit\n' || process.argv[2] !== '-u'
+  || !['FAKEIOS11', 'FAKEIOS8'].includes(process.argv[3])) process.exit(2);
+const { afcFreeBytes, afcMalformed } = JSON.parse(fs.readFileSync(process.env.FIXTURE_STATE));
+if (afcFreeBytes === undefined) process.exit(1);
+console.log('\x1b[33mafc:/\x1b[0m > devinfo --plain\nFSTotalBytes: 68719476736\nFSFreeBytes: ' + afcFreeBytes
+  + (afcMalformed ? '\nFSFreeBytes: 123' : '') + '\nafc:/ > quit');
+`, { mode: 0o700 });
+  const general = { freeBytes: 2**33, totalBytes: 2**36 };
   for (const id of ['s21', 'iphone11', 'iphone8']) {
-    for (const verb of ['info', 'preflight']) assert.deepEqual(pass(verb, id).storage, { freeBytes: 2**33, totalBytes: 2**36 });
+    for (const verb of ['info', 'storage', 'preflight']) {
+      assert.deepEqual(pass(verb, id).storage, id === 's21' ? general : { ...general, installerUsableBytes: 'UNVERIFIED',
+        installerSpaceSource: 'UNVERIFIED', installerSpaceConfidence: 'UNVERIFIED', installerPurgeableBytes: 'UNVERIFIED' });
+    }
     const rows = pass('apps', id, '--by-size').apps;
     assert.deepEqual(rows.find(row => row.bundle === bundle), { project, bundle, sizeBytes: id === 's21' ? 150 : 120 });
     if (id === 'iphone11') assert.deepEqual(rows[0], { project: null, bundle: 'org.example.large', sizeBytes: 1000 });
@@ -25,9 +41,55 @@ withDeviceFixture(({ bundle, project, task, by, env, res, dir, app, pass, blocke
   update({ freeBytes: 0, splitApk: false });
   for (const id of ['iphone11', 's21']) {
     const before = calls().length;
-    const got = blocked('INSUFFICIENT_STORAGE', 'install', id, ...app, '--artifact', id === 's21' ? apk : packageDir);
-    assert.match(got.stderr, /INSUFFICIENT_STORAGE needed=\d+ free=0/);
+    const kind = id === 's21' ? 'INSUFFICIENT_STORAGE' : 'INSTALL_SPACE_INSUFFICIENT';
+    const got = blocked(kind, 'install', id, ...app, '--artifact', id === 's21' ? apk : packageDir);
+    assert.match(got.stderr, new RegExp(`${kind} needed=\\d+ free=0`));
     assert.equal(JSON.parse(got.stdout).details.next, `res device apps ${id} --by-size`);
     assert.ok(!calls().slice(before).some(row => row.args.some(arg => ['install', 'terminate', 'uninstall'].includes(arg))));
   }
+
+  // T425: only 875,520,000 bytes physically free and 33,120,280 deemed
+  // purgeable for this request, despite 34,378,051,584 reported generally.
+  const id = 'iphone11', total = 34_378_051_584, physical = 875_520_000;
+  update({ freeBytes: total, afcFreeBytes: physical });
+  const { storage } = pass('storage', id);
+  assert.equal(storage.freeBytes, total);
+  assert.equal(storage.installerUsableBytes, physical);
+  assert.equal(storage.installerSpaceSource, 'afc:FSFreeBytes');
+  assert.equal(storage.installerPurgeableBytes, 'UNVERIFIED');
+  assert.match(storage.warning, /far below.*purgeable.*reboot or guarded removal/);
+  update({ freeBytes: 48_140_000_000, afcMalformed: true });
+  const after = pass('storage', id).storage;
+  assert.equal(after.freeBytes, 48_140_000_000);
+  assert.equal(after.installerUsableBytes, 'UNVERIFIED', 'general free does not establish installer capacity after cleanup');
+  assert.equal(after.warning, undefined);
+
+  // Scale only the free-block count to fit the tiny test artifact. The guard
+  // must refuse even though the reported general value would allow the install.
+  update({ freeBytes: total, afcFreeBytes: 16, afcMalformed: false });
+  const before = calls().length;
+  const details = JSON.parse(blocked('INSTALL_SPACE_INSUFFICIENT', 'install', id, ...app, '--artifact', packageDir).stdout).details;
+  assert.equal(details.installSpace.storage.installerUsableBytes, 16);
+  assert.equal(details.installSpace.storage.freeBytes, total);
+  assert.ok(details.installSpace.expandedBytes > 0);
+  assert.equal(details.installSpace.marginBytes, 64 * 1024**2);
+  assert.equal(details.installSpace.neededBytes, 2 * details.installSpace.expandedBytes + details.installSpace.marginBytes);
+  assert.ok(!calls().slice(before).some(({ args }) => args.some(arg => ['install', 'terminate', 'uninstall'].includes(arg))));
+  assert.deepEqual(details.inventory.apps.find(row => row.bundle === bundle), { bundle, project, sizeBytes: 120 });
+  assert.deepEqual(details.inventory.apps[0], { bundle: 'org.example.large', project: null, sizeBytes: 1000 });
+
+  // When the read-only estimate is unavailable, type the native refusal
+  // without replaying the install or returning the installer's raw prose.
+  update({ afcFreeBytes: undefined, coreInstallError: 'CoreDeviceError error 3002\n' +
+    'Not enough space for promise <redacted fixture>: 2142007512 bytes needed, 908640280 bytes available ' +
+    '(875520000 free, 33120280 purgable). (IXUserPresentableErrorDomain error 11 (0x0B))' });
+  const attempted = calls().length;
+  const native = blocked('INSTALL_SPACE_INSUFFICIENT', 'install', id, ...app, '--artifact', packageDir);
+  const error = JSON.parse(native.stdout).details;
+  assert.equal(error.installSpace.storage.installerUsableBytes, 'UNVERIFIED');
+  assert.deepEqual(error.installerRefusal, { neededBytes: 2_142_007_512, availableBytes: 908_640_280,
+    freeBytes: physical, purgeableBytes: 33_120_280, source: 'IXUserPresentableErrorDomain:11' });
+  assert.match(error.warning, /far below/);
+  assert.doesNotMatch(native.stdout, /redacted fixture/);
+  assert.equal(calls().slice(attempted).filter(({ args }) => args.includes('install')).length, 1);
 });

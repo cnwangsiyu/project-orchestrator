@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagnose, fields, iosAlertDisplayName, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { iosPermissionFrame } from './res/device-ios-permission-frame.mjs';
+import { installerSpaceGap, iosInstallerRefusal } from './res/device-storage.mjs';
 import { waitForReboot } from './res/device-reboot.mjs';
 import { networkRoutes, netrouteSnapshot, routeBaseline, routeLine, routeRemedy, routeVerdict } from './res/device-netroute.mjs';
 import { androidRuntimeGrants } from './res/device-runtime-grants.mjs';
@@ -48,7 +49,7 @@ const options = {
   ...interactionOptions(wdaOptions),
   'run-test': [...runOptions, 'tap', 'screenshot', ...runChecks],
   'reclaim-run': [...runOptions, 'owner-attests-release'],
-  info: [], apps: ['by-size'], reboot: [], netroute: ['clear'],
+  info: [], storage: [], apps: ['by-size'], reboot: [], netroute: ['clear'],
   'wda-status': [...wdaOptions, 'reuse-only'],
   preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe', 'approved-card', 'offline-ok'],
   wake: ['bundle', 'name', 'out', 'approved-card', 'offline-ok'],
@@ -3092,6 +3093,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         const backupAppSha256 = await withStagedIPA(opts['backup-artifact'], backupSha256, device.hash);
         if (backupAppSha256 !== appSha256) fail('BACKUP_REQUIRED', 'IPA-only backup must contain the exact own test build');
       }
+      const installSpace = await installSpacePreflight(installPath, Boolean(stagedApp));
       await trustPreflight(candidate, 'install');
       const loanDeadline = loan?.loanExpiresAt ? Date.parse(loan.loanExpiresAt) : Infinity;
       if (Math.min(checkLease().deadline, loanDeadline) - Date.now() < 360_000) fail('LEASE_TOO_SHORT', 'reinstall needs six minutes for install and readback');
@@ -3135,8 +3137,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (JSON.stringify(registryRow(opts.bundle)) !== JSON.stringify({ bundle: opts.bundle, ...expected })) fail('TRANSFER_REQUIRED', 'borrowed registry changed before install');
       if (fresh && await device.installed(opts.bundle, { fresh: true })) fail('REMOVE_UNVERIFIED', 'slot no longer absent before install');
       if (!fresh) await unchanged(expected);
-      requireResult(await device.devicectl(['install', 'app', '--device', lease.target, '--timeout', '225', installPath],
-        { timeout: 240_000, operation: true }), 'own-build reinstall');
+      await requireInstallResult(await device.devicectl(['install', 'app', '--device', lease.target, '--timeout', '225', installPath],
+        { timeout: 240_000, operation: true }), 'own-build reinstall', installSpace);
       const actual = await device.installed(opts.bundle, { fresh: true });
       const actualIdentity = actual && installedProofIdentity(actual, await device.signingIdentity(actual));
       const differingFields = ['bundle', 'version', 'team', 'applicationId'].filter(field => actualIdentity?.[field] !== candidate[field]);
@@ -3165,7 +3167,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       logAccountAction(fresh ? 'fresh-container-reinstall' : 'reprove-own-build', opts.bundle, opts['approved-card'], ` source=reapplied-pinned-artifact sha256=${opts.sha256}`);
       const receipt = { device: id, bundle: opts.bundle, version: actual.version, freshContainer: fresh,
         appActions: true, ...(absence && { absence }), installProof: proof, previousIdentity: identity,
-        contentRead: false, metadataRefreshed: true, pendingInstallCleared: !!pending,
+        installSpace, contentRead: false, metadataRefreshed: true, pendingInstallCleared: !!pending,
         dataContainerPreserved: !fresh && identity.container ? actualIdentity.container === identity.container : null };
       if (opts.receipt) writeNew(opts.receipt, json(receipt));
       return receipt;
@@ -3175,9 +3177,57 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   async function storageView() {
     try { return await device.storage(); }
     catch (error) {
-      if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
+      if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;
       return { freeBytes: UNKNOWN, totalBytes: UNKNOWN };
     }
+  }
+
+  async function storageInventory() {
+    const owners = new Map(registryRows().map(row => [row.bundle, row.project]));
+    const apps = (await device.appsBySize()).sort((a, b) => (b.sizeBytes ?? -1) - (a.sizeBytes ?? -1) || a.bundle.localeCompare(b.bundle));
+    return { device: id, sizeBasis: device.ios ? 'static + dynamic' : 'installed APKs',
+      apps: apps.map(row => ({ ...row, sizeBytes: row.sizeBytes ?? UNKNOWN, project: owners.get(row.bundle) ?? null })) };
+  }
+
+  async function insufficientIOSSpace(installSpace, installerRefusal) {
+    const { storage, neededBytes } = installSpace;
+    const free = installerRefusal?.availableBytes ?? (storage.installerUsableBytes === UNKNOWN ? storage.freeBytes : storage.installerUsableBytes);
+    const warning = installerSpaceGap(storage.freeBytes, free) ?? storage.warning;
+    let inventory;
+    try { inventory = await storageInventory(); }
+    catch (error) {
+      if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;
+      inventory = { status: UNKNOWN };
+    }
+    const next = `res device apps ${id} --by-size`;
+    fail('INSTALL_SPACE_INSUFFICIENT', `INSTALL_SPACE_INSUFFICIENT needed=${installerRefusal?.neededBytes ?? neededBytes} free=${free}; ${warning ? warning + ' ' : ''}next: ${next}`,
+      { installSpace, ...(installerRefusal && { installerRefusal }), ...(warning && { warning }), inventory, next });
+  }
+
+  async function installSpacePreflight(file, stagedCoreIPA = false) {
+    const size = await device.installSize(file, { core: stagedCoreIPA });
+    const storage = await storageView();
+    const installSpace = { ...size, storage };
+    if (device.ios) {
+      // If AFC is unavailable, general free can still flag an obvious shortfall;
+      // it cannot clear the installer gate or stand in for the installer estimate.
+      const free = storage.installerUsableBytes === UNKNOWN ? storage.freeBytes : storage.installerUsableBytes;
+      if (Number.isSafeInteger(free) && free < size.neededBytes) await insufficientIOSSpace(installSpace);
+      if (storage.warning) console.error(`res device: ${storage.warning}`);
+      if (storage.installerUsableBytes === UNKNOWN) console.error('res device: iOS installer space UNVERIFIED; native installer will check');
+    } else if (storage.freeBytes === UNKNOWN) console.error('res device: install space UNVERIFIED; native installer will check');
+    else if (storage.freeBytes < size.neededBytes) {
+      const next = `res device apps ${id} --by-size`;
+      fail('INSUFFICIENT_STORAGE', `INSUFFICIENT_STORAGE needed=${size.neededBytes} free=${storage.freeBytes}; next: ${next}`,
+        { needed: size.neededBytes, free: storage.freeBytes, next });
+    }
+    return installSpace;
+  }
+
+  async function requireInstallResult(result, label, installSpace) {
+    const refusal = device.ios && iosInstallerRefusal(result);
+    if (refusal) await insufficientIOSSpace(installSpace, refusal);
+    return requireResult(result, label);
   }
 
   async function testRun(opts, reclaim) {
@@ -3345,11 +3395,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     'reclaim-run': opts => testRun(opts, true),
     apps: async opts => {
       if (!opts['by-size']) fail('USAGE', 'use apps --by-size');
-      const owners = new Map(registryRows().map(row => [row.bundle, row.project]));
-      const apps = (await device.appsBySize()).sort((a, b) => (b.sizeBytes ?? -1) - (a.sizeBytes ?? -1) || a.bundle.localeCompare(b.bundle));
-      return { device: id, sizeBasis: device.ios ? 'static + dynamic' : 'installed APKs',
-        apps: apps.map(row => ({ ...row, sizeBytes: row.sizeBytes ?? UNKNOWN, project: owners.get(row.bundle) ?? null })) };
+      return storageInventory();
     },
+    storage: async () => ({ device: id, storage: await storageView() }),
     info: async () => {
       const radio = radioView(radios.state(), expectedRadios);
       if (radio.observation?.source === 'manual') console.error(`res device: ${radio.observation.message}`);
@@ -4341,15 +4389,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       const finishInstalledReclaim = !previous && !device.ios && replacement?.reclaimFor
         && reclaimArtifactObserved(app, opts.bundle, replacement.reclaim);
-      if (!finishInstalledReclaim) {
-        const needed = await device.neededBytes(installPath);
-        const { freeBytes: free } = await storageView();
-        if (free === UNKNOWN) console.error('res device: install space UNVERIFIED; native installer will check');
-        else if (free < needed) {
-          const next = `res device apps ${id} --by-size`;
-          fail('INSUFFICIENT_STORAGE', `INSUFFICIENT_STORAGE needed=${needed} free=${free}; next: ${next}`, { needed, free, next });
-        }
-      }
+      const installSpace = !finishInstalledReclaim && await installSpacePreflight(installPath, Boolean(stagedApp));
       await trustPreflight(candidate, 'install');
       if (!stagedApp && (replacement?.swap || artifactEquivalence) && await device.hash(installPath) !== sha256) {
         fail('ARTIFACT_MISMATCH', 'artifact changed before install');
@@ -4419,7 +4459,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             : await device.devicectl(['install', 'app', '--device', lease.target, '--timeout', '225', installPath],
               { timeout: 240_000, stagger: true, contention: true, operation: true });
         if (dvt && result.timedOut) return reconcileDvtInstallTimeout(opts, app, candidate, result, progress);
-        const output = requireResult(result, 'in-place install');
+        const output = await requireInstallResult(result, 'in-place install', installSpace);
         if (!device.ios && !/^Success\s*$/m.test(output)) fail('INSTALL_UNVERIFIED', 'ADB returned no install success');
         if (dvt && !/Installation succeed/i.test(output + '\n' + result.stderr.toString())) {
           fail('INSTALL_UNVERIFIED', 'legacy installer returned no installation receipt');
@@ -4438,6 +4478,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const ipaArtifact = device.ios && path.extname(opts.artifact) === '.ipa' ? opts.artifact : undefined;
       const receipt = { device: id, host: profile.host, bundle: actual.bundle, name: actual.name, ...timestamp(),
         ...(ipaArtifact && { artifact: ipaArtifact }),
+        ...(device.ios && { installSpace }),
         ...(artifactEquivalence && { artifactEquivalence }),
         version: actual.version, sha256, ...(permissions && { permissions }), ...(previous && { freshContainer: true, previousVersion: app.version }),
         ...(wipedIdentity && { wipedIdentity }),

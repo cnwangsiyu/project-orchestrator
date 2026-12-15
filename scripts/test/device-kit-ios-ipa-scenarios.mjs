@@ -59,7 +59,7 @@ with zipfile.ZipFile(sys.argv[1], 'w') as z:
   fs.copyFileSync(first.file, duplicate.file);
   blocked('ARTIFACT_MISMATCH', 'install', id, ...input(duplicate), ...transfer);
   update({ freeBytes: 1 });
-  blocked('INSUFFICIENT_STORAGE', 'install', id, ...input(first), ...transfer);
+  blocked('INSTALL_SPACE_INSUFFICIENT', 'install', id, ...input(first), ...transfer);
   noStage();
   assert.equal(installs().length, 0);
   update({ freeBytes: 2 ** 33, coreInstallError: 'CoreDeviceError 7000 connection closed' });
