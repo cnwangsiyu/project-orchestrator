@@ -388,7 +388,25 @@ For an unattended Dora Android smoke run, `run-test` and lease `install` accept 
 
 Individual commands remain available under a live controller. Keep the controller process alive; use its returned Android `generation` (`--lease`) or iOS `session` (`--session`) on later commands, with the same holder/project/task. Outputs must be new absolute paths inside that task directory. Outside a worker, the directory is derived from the registered project/task; `--task-dir /absolute/task` can select the same canonical directory explicitly on `run-test`, `dora-lease`, `dora-pool` and `dora-cleanup`.
 
-Before iOS readiness, a transient HTTP 5xx from `bdc`, `occupy` or `get` can try one different eligible phone after a short backoff, and only after the original is verified released, never occupied, or no occupation was dispatched. An explicit `--serial`, rate limit, unknown cleanup or a post-readiness failure does not trigger failover. The first failure is kept in `*.attempt-1.json`; the terminal receipt links it. Lease receipts record the provider operation, HTTP status, sanitized code/message and request ID when Dora reports them. Unpinned controllers skip busy per-phone locks rather than waiting behind another lease. `dora-pool` starts one admission at a time to pace requests, then keeps up to ten verified sessions live concurrently within the account quota.
+Before iOS readiness, a transient HTTP 5xx from `bdc`, `occupy` or `get`, or an explicit `bdc/get` `Forbidden Device IDC` denial, can try one different eligible phone after a short backoff, and only after the original is verified released, never occupied, or no occupation was dispatched. An explicit `--serial`, rate limit, unknown cleanup or a post-readiness failure does not trigger failover. The first failure is kept in `*.attempt-1.json`; the terminal receipt links it. Lease receipts record the provider operation, HTTP status, sanitized code/message and request ID when Dora reports them. Unpinned controllers skip busy per-phone locks rather than waiting behind another lease. `dora-pool` starts one admission at a time to pace requests, then keeps up to ten verified sessions live concurrently within the account quota.
+
+### Dora iOS IDC selection
+
+`dora-lease dora-ios`, `run-test dora-ios` and `dora-pool --platform ios` accept either `--idc IDC` (only that IDC) or `--prefer-idc IDC` (try it first if eligible, then consider others). Without an explicit preference, the executor prefers IDCs that reached `READY` in the past 24 hours. One-shot smoke runs count once admission passes the same verified BDC and hardware checks. An exact `bdc/get` `Forbidden Device IDC` result excludes that IDC for 24 hours, even with `--idc`, `--prefer-idc` or `--serial`. Other failures do not create an IDC exclusion. The executor learns from its own live admissions; the dated guidance below is not a built-in allowlist. READY and lease/release receipts record `idc` (`null` if Dora did not report a usable label); the cache stores only IDC labels and observation times.
+
+CN public physical iOS, lease-only survey on 2026-12-15 at 07:29–07:36 UTC. `READY` below verifies BDC and device metadata, not app behavior. Inventory did not always agree with exact idle readback.
+
+| IDC | Observed result | Lease guidance |
+| --- | --- | --- |
+| `mobile-beijing-dzs` | iPhone 16 / iOS 18.5: occupy, BDC, READY and release verified. A different iPhone 15 / 18.1 hit an ambiguous occupy HTTP 500; another stopped before occupy. | First choice for comparable iPhone 16 / 18.5 work; start with one lease. Occupy health varies by phone. |
+| `mobile-hangzhou-cangnan` | Prior READY on iPhone 17 / 26.6.1 and 27.0. No current candidate passed exact idle readback. | Alternate when idle, especially for iOS 26/27. Verify a fresh READY before pooling. |
+| `huailai` | Prior BDC HTTP 500 / code `2` (`Forbidden Device IDC`) on iOS 17, 18 and 26 across iPhone 11/12 models. No new exact-idle eligible phone verified for this survey. | Do not target while the provider denial persists. |
+| `shanghai-xinjiangwan` | iOS ≥17 inventory showed iPhone XR only in this window; the kit excludes that model. No occupy/BDC result. | Unproven; resample when a supported model is idle. |
+| `guangzhou-gtl` | Sparse iOS ≥17 inventory; the iPhone 11 / 27.0.1 candidate no longer matched exact idle inventory at admission. No occupy/BDC result. | Unproven; resample. |
+| `shenzhen-deepbay` | Nearly all idle-list rows were below iOS 17. The one observed iOS ≥17 phone failed exact idle readback. | Unproven; resample. |
+| `beijing-fangheng` | All observed idle-list rows were below iOS 17. | Outside the current kit floor in this sample; BDC viability below the floor is unknown. |
+
+The sample does not establish an independent model, OS-version or time-of-day effect. The iOS ≥17 floor limits coverage; no below-floor lease was attempted.
 
 ```sh
 res device dora-lease dora-android --by HOLDER --project PROJECT --task TASK

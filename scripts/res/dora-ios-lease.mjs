@@ -15,8 +15,9 @@ import { checkBdc, idPattern, installTimeoutFor, maxInstallTimeout, runDoraIosLe
 import { cancelEdgeIos, doraAutoRenew, edgeTerminal, officialDora, readEdgeIos, submitEdgeIos } from './dora-official.mjs';
 import { pinnedIpaUrl, preparePinnedIpa, readPinnedIpaReceipt } from './dora-ios-url.mjs';
 import { snapshot } from './dora-journal.mjs';
+import { checkIosIdcOptions, forbiddenIosIdc, iosIdc, iosIdcHistory } from './dora-ios-idc.mjs';
 
-export const leaseUsage = `res device dora-lease dora-ios --minutes 1..240 [--auto-renew-max-minutes N] --by HOLDER --project PROJECT --task TASK --ready /task/ready.json --receipt /task/release.json [--serial SERIAL] [--model MODEL] [--os VERSION]
+export const leaseUsage = `res device dora-lease dora-ios --minutes 1..240 [--auto-renew-max-minutes N] --by HOLDER --project PROJECT --task TASK --ready /task/ready.json --receipt /task/release.json [--serial SERIAL] [--model MODEL] [--os VERSION] [--idc IDC | --prefer-idc IDC]
 res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK [options]
   install --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 [--approved-card LEGACY] [--diagnostic-log /task/BDC.log] [--url INTERNAL_IPA_URL --url-receipt /task/verified.json]
   install --transport edge --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 --url-file /task/ipa-url --url-receipt /task/verified.json
@@ -86,7 +87,7 @@ function launchSettings(opts, url) {
 
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !controllerVerbs.includes(verb) ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'minutes', 'auto-renew-max-minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'dora-verify-url' ? ['task-dir'] : verb === 'install' ? ['diagnostic-log', 'transport', 'url', 'url-file', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only', 'dismiss-apple-verification'] : verb === 'launch' ? [...launchOptions, 'payload-url'] : verb === 'open-url' ? [...launchOptions, 'fallback-url', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'idc', 'prefer-idc', 'minutes', 'auto-renew-max-minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'dora-verify-url' ? ['task-dir'] : verb === 'install' ? ['diagnostic-log', 'transport', 'url', 'url-file', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only', 'dismiss-apple-verification'] : verb === 'launch' ? [...launchOptions, 'payload-url'] : verb === 'open-url' ? [...launchOptions, 'fallback-url', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length;) {
     const flag = args[i++], name = typeof flag === 'string' && flag.startsWith('--') && flag.slice(2);
@@ -112,6 +113,7 @@ function parse(verb, args, client = true) {
   if (opts.serial) need(serialPattern.test(opts.serial), 'invalid Dora serial');
   if (opts.model) need(validModel(opts.model), 'Dora iOS requires a supported iPhone other than iPhone 15 Pro Max');
   if (opts.os) need(versionPattern.test(opts.os), 'Dora iOS requires a supported iOS version');
+  checkIosIdcOptions(opts);
   return opts;
 }
 
@@ -892,7 +894,7 @@ async function serve(io, { root, serial, context, stop, assertRunning, taskDir, 
     fs.chmodSync(endpoint, 0o600);
     assertRunning();
     const ready = { status: 'READY', session, deadline: new Date(io.deadline()).toISOString(),
-      model: io.receipt.model, os: io.receipt.os, receipt: receiptFile, ...context };
+      model: io.receipt.model, os: io.receipt.os, idc: io.receipt.idc, receipt: receiptFile, ...context };
     writeNew(readyFile, json(ready));
     emit(ready);
     timer = setInterval(async () => {
@@ -922,28 +924,34 @@ async function serve(io, { root, serial, context, stop, assertRunning, taskDir, 
   }
 }
 
-async function selectPhones(profile, opts, root, call) {
+async function selectPhones(profile, opts, root, call, history) {
   const localIds = fs.readFileSync(path.join(root, 'resources.tsv'), 'utf8').split(/\r?\n/)
     .map(line => line.split('\t')).filter(row => row[1] === 'device').map(row => row[3]?.toUpperCase());
-  const result = await call('list', '--scope', 'public', '--os', 'ios', '--device-type', 'physical', '--usage', 'idle',
-    '--connect-state', 'online', '--country', profile.country, '--version-min', '17', '--page-size', '100',
-    ...(opts.serial ? ['--keyword', opts.serial] : []));
   const phones = new Map();
-  for (const row of (result.devices ?? []).slice(0, 100)) {
-    if (!serialPattern.test(row?.serial ?? '') || localIds.includes(row.serial.toUpperCase()) || row.type !== 1
-      || row.os !== 2 || row.sessionUsage !== 1 || row.country !== profile.country || !validModel(row.model)
-      || !versionPattern.test(row.version ?? '') || opts.serial && opts.serial !== row.serial
-      || opts.model && opts.model !== row.model || opts.os && opts.os !== row.version) continue;
-    try { requireNoIosQuarantine(root, row.serial); } catch { continue; }
-    phones.set(row.serial, { serial: row.serial, model: row.model, osVersion: row.version });
-    if (phones.size === 12) break;
+  for (let page = 1; page <= 10; page++) {
+    const result = await call('list', '--scope', 'public', '--os', 'ios', '--device-type', 'physical', '--usage', 'idle',
+      '--connect-state', 'online', '--country', profile.country, '--version-min', '17', '--page-size', '100', '--page', String(page),
+      ...(opts.serial ? ['--keyword', opts.serial] : []));
+    for (const row of (result.devices ?? []).slice(0, 100)) {
+      const idc = iosIdc(row?.idc);
+      if (!serialPattern.test(row?.serial ?? '') || localIds.includes(row.serial.toUpperCase()) || row.type !== 1
+        || row.os !== 2 || row.sessionUsage !== 1 || row.country !== profile.country || !validModel(row.model)
+        || !versionPattern.test(row.version ?? '') || opts.serial && opts.serial !== row.serial
+        || opts.model && opts.model !== row.model || opts.os && opts.os !== row.version
+        || opts.idc && opts.idc !== idc || history.denied(idc) || phones.has(row.serial)) continue;
+      try { requireNoIosQuarantine(root, row.serial); } catch { continue; }
+      phones.set(row.serial, { serial: row.serial, model: row.model, osVersion: row.version, idc, readyAt: history.readyAt(idc) });
+    }
+    if (!(result.total > page * 100) || opts.serial && phones.has(opts.serial)) break;
   }
   need(phones.size, 'no eligible idle public Dora iPhone matched');
-  return [...phones.values()];
+  const preferred = opts['prefer-idc'];
+  return [...phones.values()].sort((a, b) => Number(b.idc === preferred) - Number(a.idc === preferred) || b.readyAt - a.readyAt)
+    .map(({ readyAt, ...phone }) => phone);
 }
 
 export async function doraLeaseCli(verb, args, { profile, root, lock, call = dora, checkClient = checkBdc, runLease = runDoraIosLease,
-  operate: oneShot, emit = () => {}, pause = delay }) {
+  operate: oneShot, emit = () => {}, pause = delay, now = Date.now }) {
   if (Object.hasOwn(unsupported, verb)) return { status: 'UNSUPPORTED', reason: unsupported[verb] };
   const opts = parse(verb, args);
   if (verb === 'dora-verify-url') {
@@ -1005,11 +1013,14 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
       recovery = openIosQuarantine(root, context, opts.prior);
       need(serialPattern.test(recovery.state.serial ?? '') && validModel(recovery.state.model) && versionPattern.test(recovery.state.osVersion ?? ''), 'Dora cleanup target is unverified');
     } else checkClient(profile);
-    const targets = recovery ? [recovery.state] : await selectPhones(profile, opts, root, call);
+    const history = iosIdcHistory(root, now), deniedHere = new Set();
+    const canSelect = target => recovery || !deniedHere.has(target.idc) && !history.denied(target.idc);
+    const targets = recovery ? [recovery.state] : await selectPhones(profile, opts, root, call, history);
     let firstAttempt, busy;
     const archive = receiptFile.replace(/\.json$/, '.attempt-1.json');
     const runTarget = (target, canFailover, onLock) => lock(doraDeviceLock('ios', target.serial), running, async () => {
       onLock();
+      if (!canSelect(target)) return { skipped: true };
       let resume;
       if (recovery?.state.providerGeneration) {
         recovery.check();
@@ -1020,7 +1031,7 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
           const foreign = foreignIosOccupation(current, occupied, recovery.state);
           if (foreign) {
             running();
-            return { result: recovery.reconcileReleased(foreign, receiptFile, context) };
+            return { result: recovery.reconcileReleased(foreign, receiptFile, context, iosIdc(current.device.idc) ?? iosIdc(target.idc)) };
           }
           need(current.session.usage === 1 && !occupied, 'cleanup phone is in use by another occupation');
         }
@@ -1045,40 +1056,54 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
           return true;
         }
         if (oneShot) {
+          history.recordReady(io.receipt.idc);
           const { actions } = leaseActions(io, { root, serial: target.serial, context, taskDir: dir, stop, assertRunning });
           try { await oneShot((action, options) => actions[action](options), { device: 'dora-ios', ...context }); }
           catch (error) { io.receipt.failure = safeMessage(error); checkpoint(io.receipt); throw error; }
           return true;
         }
-        const result = await serve(io, { root, serial: target.serial, context, stop, assertRunning, taskDir: dir, readyFile, receiptFile, checkpoint, autoRenew, emit });
+        const result = await serve(io, { root, serial: target.serial, context, stop, assertRunning, taskDir: dir, readyFile, receiptFile, checkpoint, autoRenew,
+          emit: ready => { history.recordReady(ready.idc); emit(ready); } });
         releaseClient = result.releaseClient;
         return result.clean;
       };
       try {
-        const receipt = await runLease({ profile, ...target, seconds, operate, resume, recordLease: stop.recordLease }, { call, assertRunning });
+        const admitIdc = idc => {
+          if (!canSelect({ idc })) throw Object.assign(new DoraError('selected Dora iPhone IDC is temporarily unavailable'), { code: 'IDC_UNAVAILABLE' });
+        };
+        const receipt = await runLease({ profile, ...target, seconds, operate, resume, recordLease: stop.recordLease, admitIdc }, { call, assertRunning });
+        if (!recovery && forbiddenIosIdc(receipt.admissionFailure) && iosIdc(receipt.idc)) {
+          deniedHere.add(receipt.idc);
+          history.recordForbidden(receipt.idc);
+        }
         const uncertain = Object.values(receipt.cleanup).includes(unknown) || !!recovery && (receipt.status !== 'PASS'
           || receipt.installs?.length !== recovery.state.installs.length);
         if (uncertain) stop.mark();
         const released = ['generation absent', 'never occupied'].includes(receipt.cleanup.release)
           || receipt.outcomes?.occupy === 'NOT_DISPATCHED' && receipt.cleanup.release === undefined;
-        const retry = canFailover && receipt.status === 'FAILED' && receipt.admissionFailure && !uncertain && released;
+        const retry = (receipt.admissionFailure || receipt.admissionSkip === 'IDC_UNAVAILABLE')
+          && receipt.status === 'FAILED' && !uncertain && released && canFailover();
         const destination = retry ? archive : receiptFile;
         const result = { ...receipt, ...(firstAttempt && { previousAttempt: archive }) };
         writeNew(destination, json({ ...result, ...context, client: profile.bdc.version }));
         if (retry) stop.archiveReleased(archive);
         else stop.finish(uncertain);
-        if (releaseClient) reply(releaseClient, { status: result.status, receipt: receiptFile, cleanup: result.cleanup });
+        if (releaseClient) reply(releaseClient, { status: result.status, idc: result.idc, receipt: receiptFile, cleanup: result.cleanup });
         return { result, retry };
       } finally { releaseClient?.destroySoon(); }
     }, { immediate: !recovery && !opts.serial, label: 'dora-lease' });
 
+    let considered = 0;
     for (const [index, target] of targets.entries()) {
       running();
+      if (!canSelect(target)) continue;
+      if (++considered > 12) break;
       let entered = false;
-      const canFailover = !recovery && !opts.serial && !firstAttempt && index + 1 < targets.length;
-      if (canFailover) taskOutput(root, context, archive, '.json', dir);
+      const canFailover = () => !recovery && !opts.serial && !firstAttempt && considered < 12 && targets.slice(index + 1).some(canSelect);
+      if (canFailover()) taskOutput(root, context, archive, '.json', dir);
       try {
-        const { result, retry } = await runTarget(target, canFailover, () => { entered = true; });
+        const { result, retry, skipped } = await runTarget(target, canFailover, () => { entered = true; });
+        if (skipped) continue;
         if (!retry) return result;
         firstAttempt = result;
         await pause(randomInt(750, 1501));
@@ -1089,7 +1114,10 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
         busy = error;
       }
     }
-    if (!firstAttempt) throw busy;
+    if (!firstAttempt) {
+      if (busy) throw busy;
+      need(false, 'no eligible idle public Dora iPhone matched');
+    }
     const result = { ...firstAttempt, previousAttempt: archive };
     writeNew(receiptFile, json({ ...result, ...context, client: profile.bdc.version }));
     return result;

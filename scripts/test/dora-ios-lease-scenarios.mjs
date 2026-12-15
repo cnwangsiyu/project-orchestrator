@@ -14,6 +14,7 @@ import { classifyInstallReply, privateBdc, runDoraIosLease } from '../res/dora-i
 import { verifyApp } from '../res/dora-ios-app.mjs';
 import { urlFetchMs } from '../res/dora-ios-url.mjs';
 import { parseDoraResult } from '../res/dora-common.mjs';
+import { iosIdcHistory, iosIdcTtlMs } from '../res/dora-ios-idc.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dora-ios-lease-test-')));
 const context = { project: 'fixture-project', task: 'fixture-task', by: 'fixture-holder' };
@@ -717,7 +718,7 @@ with zipfile.ZipFile(filename, 'w') as z:
   const profile = { scope: 'card-scoped', kind: 'dora-ios', platform: 'ios', minOsMajor: 17, screenshot: 'bdc-screenshot', host: os.hostname(), maxLeaseSec: 1200, country: 'CN', bdc: { version: 'fake' } };
   const startedAt = Math.floor(Date.now() / 1000) * 1000;
   let clock = startedAt, occupied = false, generation = 'fixture-generation', expiry, releaseUnverified = false, foreign = false;
-  const durations = [], hits = [], row = { serial, model, version: osVersion, os: 2, device_type: 1, country: 'CN' };
+  const durations = [], hits = [], row = { serial, model, version: osVersion, os: 2, device_type: 1, country: 'CN', idc: 'fixture-live' };
   const call = async (verb, ...argv) => {
     hits.push(verb);
     const session = { usage: occupied ? 2 : 1, occupier: occupied ? (foreign ? 'other-owner' : 'fixture-owner') : undefined,
@@ -816,6 +817,107 @@ with zipfile.ZipFile(filename, 'w') as z:
     } else assert.equal(iosQuarantines(root).length, 0);
   }
 
+  // Learn only a BDC denial, skip the denied IDC in the same failover, and
+  // prefer real READY evidence across independent controller calls.
+  {
+    const denied = 'fixture-denied', healthy = 'fixture-healthy', unseen = 'fixture-unseen';
+    const phones = ['DORA-IDC-01', 'DORA-IDC-02', 'DORA-IDC-03', 'DORA-IDC-04']
+      .map((serial, i) => ({ ...row, serial, idc: [denied, denied, healthy, unseen][i], type: 1, sessionUsage: 1 }));
+    const active = new Set();
+    const attempts = [];
+    const history = iosIdcHistory(root, () => clock);
+    let refuse = true, hideIdc = false, moveBeforeOccupy = false, ambiguousRelease = false;
+    clock = startedAt;
+    const deps = { ...config, now: () => clock, pause: async () => {},
+      async call(verb, ...params) {
+        const option = name => params[params.indexOf('--' + name) + 1];
+        const target = phones.find(row => row.serial === option('serial'));
+        if (verb === 'list') {
+          if (params.includes('occupied')) return { total: active.size, page: 1, page_size: 24, devices:
+            [...active].map(serial => ({ serial, sessionUsage: 2, sessionOccupier: 'fixture-owner' })) };
+          if (params.includes('--keyword')) return { devices: phones.filter(row => row.serial === option('keyword')).map(visible) };
+          return option('page') === '2' ? { total: 101, devices: [phones[2]] }
+            : { total: 101, devices: [phones[0], phones[1], phones[3]].map(visible) };
+        }
+        if (verb === 'get') return { device_info: { device: { ...target, idc: moveBeforeOccupy ? unseen : target.idc },
+          device_state: { state: 2 }, device_usage_session: { usage: active.has(target.serial) ? 2 : 1,
+            session_id: active.has(target.serial) ? 'fixture-generation' : undefined,
+            occupier: active.has(target.serial) ? 'fixture-owner' : undefined, to_release_at: clock / 1000 + 600 } } };
+        if (verb === 'occupy') { attempts.push(target.serial); active.add(target.serial); return { session_id: 'fixture-generation' }; }
+        if (verb === 'bdc') {
+          if (refuse && target.idc === denied) makeHttpError('bdc', 500, 'Forbidden Device IDC');
+          return { address: 'fixture.example.test:9999' };
+        }
+        if (verb === 'release') { if (!ambiguousRelease) active.delete(target.serial); return {}; }
+        assert.fail(`unexpected provider verb ${verb}`);
+      },
+    };
+    function visible(row) { return hideIdc && row.idc === denied ? { ...row, idc: undefined } : row; }
+    const run = (opts = [], operate = async () => {}) => doraLeaseCli('dora-lease', [...args, '--minutes', '10', ...opts], { ...deps, operate });
+    const initial = await run(['--prefer-idc', denied]);
+    assert.equal(initial.status, 'PASS');
+    assert.equal(initial.idc, unseen);
+    assert.deepEqual(attempts.splice(0), [phones[0].serial, phones[3].serial]);
+    const first = JSON.parse(fs.readFileSync(initial.previousAttempt));
+    assert.equal(first.idc, denied);
+    assert.equal(first.providerErrors[0].message, 'Forbidden Device IDC');
+    assert.equal(first.cleanup.release, 'generation absent');
+    assert(history.denied(denied));
+    assert.equal(history.readyAt(unseen), clock);
+    assert.equal(history.readyAt(denied), 0);
+    assert.equal(initial.outcomes.bdc, 'VERIFIED');
+    const learned = await run(['--prefer-idc', denied]);
+    assert.equal(learned.idc, unseen);
+    assert.deepEqual(attempts.splice(0), [phones[3].serial]);
+    clock += 1000;
+    assert.equal((await run(['--idc', healthy])).idc, healthy); // Beyond the first provider page.
+    assert.deepEqual(attempts.splice(0), [phones[2].serial]);
+    assert.equal((await run()).idc, healthy);
+    assert.deepEqual(attempts.splice(0), [phones[2].serial]);
+    assert.equal((await run(['--prefer-idc', unseen])).idc, unseen);
+    assert.deepEqual(attempts.splice(0), [phones[3].serial]);
+    await assert.rejects(run(['--idc', denied]), /no eligible/);
+    await assert.rejects(run(['--serial', phones[0].serial]), /no eligible/);
+    await assert.rejects(run(['--idc', '../escape']), /invalid Dora iOS/);
+    await assert.rejects(run(['--idc', healthy, '--prefer-idc', unseen]), /use either/);
+    assert.deepEqual(attempts, []);
+    hideIdc = true;
+    const concealed = await run(['--serial', phones[0].serial]);
+    assert.equal(concealed.outcomes.occupy, 'NOT_DISPATCHED');
+    assert.match(concealed.failure, /IDC is temporarily unavailable/);
+    assert.deepEqual(attempts, []);
+    assert.equal(concealed.admissionSkip, 'IDC_UNAVAILABLE');
+    hideIdc = false;
+    moveBeforeOccupy = true;
+    const moved = await run(['--idc', healthy]);
+    assert.equal(moved.outcomes.occupy, 'NOT_DISPATCHED');
+    assert.match(moved.failure, /IDC changed/);
+    assert.deepEqual(attempts, []);
+    moveBeforeOccupy = false;
+    clock = startedAt + iosIdcTtlMs - 1;
+    assert(history.denied(denied));
+    assert(history.readyAt(healthy));
+    // Fresh in-flight READY cannot clear the denial; at 24 h the denial expires.
+    history.recordReady(denied);
+    assert(history.denied(denied));
+    clock++;
+    assert(!history.denied(denied));
+    assert.equal(history.readyAt(healthy), startedAt + 1000);
+    clock += 1000;
+    assert.equal(history.readyAt(healthy), 0);
+    refuse = false;
+    assert.equal((await run(['--idc', denied])).idc, denied);
+    assert.deepEqual(attempts.splice(0), [phones[0].serial]);
+    refuse = true; ambiguousRelease = true;
+    const uncertain = await run(['--prefer-idc', denied]);
+    assert.equal(uncertain.status, 'UNVERIFIED');
+    assert.deepEqual(attempts, [phones[0].serial]); // Never fail over on ambiguous cleanup.
+    assert(history.denied(denied));
+    assert.equal(iosQuarantines(root).length, 1);
+    fs.unlinkSync(iosQuarantines(root)[0]);
+    clock = startedAt;
+  }
+
   // A shared idle snapshot must not funnel ten controllers onto one lock.
   const locked = new Set();
   let unblock;
@@ -846,7 +948,9 @@ with zipfile.ZipFile(filename, 'w') as z:
   fs.mkdirSync(process.env.TMPDIR);
   const run = doraLeaseCli('dora-lease', start, config);
   for (let i = 0; i < 100 && !fs.existsSync(readyFile); i++) await pause(25);
-  const { session, deadline } = JSON.parse(fs.readFileSync(readyFile));
+  const { session, deadline, idc: readyIdc } = JSON.parse(fs.readFileSync(readyFile));
+  assert.equal(readyIdc, row.idc);
+  assert(iosIdcHistory(root).readyAt(row.idc));
   const sessionArgs = ['--session', session];
   const send = (verb, opts = [], who = args) => doraLeaseCli(verb, [...sessionArgs, ...who, ...opts], config);
   assert.equal((await send('release', [], ['--by', 'other', ...args.slice(2)])).status, 'FAILED');
@@ -870,6 +974,7 @@ with zipfile.ZipFile(filename, 'w') as z:
   assert.equal((await run).status, 'PASS');
   assert.equal(iosQuarantines(root).length, 0);
   assert.equal(JSON.parse(fs.readFileSync(receiptFile)).installs[0].cleanup, 'uninstalled; absence verified');
+  assert.equal(JSON.parse(fs.readFileSync(receiptFile)).idc, row.idc);
   await assert.rejects(send('release'), /no live private/);
 
   if (originalTemp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = originalTemp;

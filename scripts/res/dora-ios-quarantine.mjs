@@ -98,7 +98,7 @@ export function openIosQuarantine(root, context, prior) {
   const check = () => { assertSame(file, initial); assertSame(journal, saved); };
   return {
     state, check, mark: check,
-    reconcileReleased(occupation, receiptFile, context) {
+    reconcileReleased(occupation, receiptFile, context, idc) {
       const original = snapshot(prior), receipt = JSON.parse(original.text);
       need(receipt.kind === state.kind && receipt.serial === state.serial && receipt.model === state.model
         && receipt.os === state.osVersion && receipt.project === state.project && receipt.task === state.task
@@ -115,7 +115,7 @@ export function openIosQuarantine(root, context, prior) {
         'prior Dora iOS receipt does not verify absence of each journaled app');
         return { bundle: app.bundle, inputSha256: app.inputSha256, cleanup: observed.cleanup };
       });
-      const result = { ...context, status: 'PASS', kind: state.kind, model: state.model, os: state.osVersion,
+      const result = { ...context, status: 'PASS', kind: state.kind, model: state.model, os: state.osVersion, idc,
         cleanup: { ...receipt.cleanup, release: 'generation absent' }, installs,
         reconciliation: { prior, priorGeneration: state.providerGeneration, foreignOccupation: occupation } };
       check(); assertSame(prior, original);

@@ -15,6 +15,7 @@ import { doraIosUsage } from './dora-ios-usage.mjs';
 import { isAppleProductType, parseBdcMetadata } from './bdc-metadata.mjs';
 import { foregroundIs, guardDoraIosApp, inventoryContains, verifyApp } from './dora-ios-app.mjs';
 import { pinnedIpaUrl } from './dora-ios-url.mjs';
+import { forbiddenIosIdc, iosIdc } from './dora-ios-idc.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 export const serialPattern = /^[A-Za-z0-9-]{4,80}$/;
@@ -548,11 +549,11 @@ export function privateBdc(profile) {
   };
 }
 
-export async function runDoraIosLease({ profile, serial, model, osVersion, seconds, screenshot, recovery, reconcile, operate, resume, recordLease }, {
+export async function runDoraIosLease({ profile, serial, model, osVersion, idc, seconds, screenshot, recovery, reconcile, operate, resume, recordLease, admitIdc = () => {} }, {
   call: providerCall = dora, startBdc = privateBdc, assertRunning = () => {}, now = Date.now, pause = delay, guard = () => {},
 } = {}) {
-  const receipt = { status: 'FAILED', kind: profile.kind, serial, model, os: osVersion, leaseVerified: false,
-    timingsMs: {}, outcomes: { occupy: 'NOT_DISPATCHED', connect: 'NOT_DISPATCHED', metadata: 'NOT_DISPATCHED', screenshot: 'NOT_DISPATCHED' }, cleanup: {} };
+  const receipt = { status: 'FAILED', kind: profile.kind, serial, model, os: osVersion, idc: iosIdc(idc), leaseVerified: false,
+    timingsMs: {}, outcomes: { occupy: 'NOT_DISPATCHED', bdc: 'NOT_DISPATCHED', connect: 'NOT_DISPATCHED', metadata: 'NOT_DISPATCHED', screenshot: 'NOT_DISPATCHED' }, cleanup: {} };
   const { timingsMs, outcomes, cleanup } = receipt;
   let issued = false, sessionId, leaseOwner, deadline, requestedDeadline, registered = false, bdc, completed = false, operationCleanup;
   if (reconcile) receipt.reconciliation = { card: recovery.card, bundle: recovery.bundle, prior: reconcile };
@@ -573,6 +574,7 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
   const get = async () => detail(await call('get', '--serial', serial), serial);
   const matching = (observed, allowOffline = false) => (observed.online || allowOffline) && observed.device.os === 2 && observed.device.device_type === 1
     && observed.device.country === profile.country && observed.device.model === model && observed.device.version === osVersion;
+  const matchingIdc = device => !idc || iosIdc(device.idc) === idc;
   const owned = (observed, row) => matchGeneration(observed, row, sessionId) && observed.session.occupier === leaseOwner;
   const renew = async (duration, totalCap) => {
     const before = deadline;
@@ -605,12 +607,16 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
     return deadline;
   };
   const withinLease = () => need(registered && now() + 5000 < deadline, 'Dora iOS registration is absent or expiring');
-  const gate = async (cleaningUp = false, allowOffline = false) => {
+  const gate = async (cleaningUp = false, allowOffline = false, checkIdc = false) => {
     if (!cleaningUp) assertRunning();
     withinLease();
     const observed = await get(), row = await findOccupied(call, serial);
     need(owned(observed, row) && matching(observed, allowOffline)
       && epoch(observed.session.to_release_at) >= deadline, 'Dora iOS lease identity, occupancy or device changed');
+    if (checkIdc) {
+      need(iosIdc(observed.device.idc) === receipt.idc, 'selected Dora iPhone IDC changed before BDC');
+      admitIdc(receipt.idc);
+    }
     withinLease();
     if (!cleaningUp) assertRunning();
     return observed.online;
@@ -648,10 +654,13 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
         '--connect-state', 'online', '--country', profile.country, '--version-min', '17', '--keyword', serial);
       const rows = listing.devices?.filter(row => row.serial === serial) ?? [];
       need(rows.length === 1 && rows[0].type === 1 && rows[0].os === 2 && rows[0].sessionUsage === 1
-        && rows[0].country === profile.country && rows[0].model === model && rows[0].version === osVersion,
+        && rows[0].country === profile.country && rows[0].model === model && rows[0].version === osVersion && matchingIdc(rows[0]),
       'selected device is not a matching idle public Dora iPhone');
       const observed = await get();
-      need(matching(observed) && observed.session.usage === 1 && !(await findOccupied(call, serial)), 'selected Dora iPhone is not idle');
+      need(matching(observed) && matchingIdc(observed.device) && observed.session.usage === 1 && !(await findOccupied(call, serial)),
+        'selected Dora iPhone is not idle or its IDC changed');
+      receipt.idc = iosIdc(observed.device.idc);
+      admitIdc(receipt.idc);
     });
     assertRunning();
     leaseStarted = now();
@@ -696,9 +705,15 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
       leaseOwner = observed.session.occupier;
       registered = true; receipt.leaseVerified = true; outcomes.occupy = 'VERIFIED';
       recordLease?.({ providerGeneration: sessionId, expiresAt: new Date(deadline).toISOString() });
+      need(resume || matchingIdc(observed.device), 'selected Dora iPhone IDC changed during occupation');
+      receipt.idc = iosIdc(observed.device.idc);
     });
     let target;
-    await timed('endpoint', async () => { await gate(); target = address(await call('bdc', '--serial', serial)); });
+    await timed('endpoint', async () => {
+      await gate(false, false, !resume); outcomes.bdc = unknown;
+      target = address(await call('bdc', '--serial', serial));
+      outcomes.bdc = 'VERIFIED';
+    });
     await timed('connect', async () => {
       await gate(); bdc = startBdc(profile); outcomes.connect = unknown;
       await bdc.connect(target, serial, budget(operate ? 20_000 : 8000));
@@ -777,7 +792,8 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
     completed = true;
   } catch (error) {
     receipt.failure = safeMessage(error);
-    if (!operationStarted && error.code === 'PROVIDER_TRANSIENT' && error.provider?.httpStatus >= 500) {
+    if (!operationStarted && error.code === 'IDC_UNAVAILABLE') receipt.admissionSkip = error.code;
+    if (!operationStarted && (forbiddenIosIdc(error.provider) || error.code === 'PROVIDER_TRANSIENT' && error.provider?.httpStatus >= 500)) {
       receipt.admissionFailure = error.provider;
     }
     if (error.code === 'QUOTA') receipt.quota = { current: error.current, limit: error.limit };

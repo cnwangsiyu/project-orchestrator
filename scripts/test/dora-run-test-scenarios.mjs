@@ -24,12 +24,14 @@ try {
   assert.deepEqual(tapOptions('text:Start'), { 'element-text': 'Start' });
   assert.throws(() => tapOptions('12'), /--tap/);
   const simulate = async (args, failureAt, id = 'dora-android') => {
-    const trace = [], received = [];
+    const trace = [], received = [], selectors = [];
     const result = await doraRunTest(id, args, { dir, root: dir, inspect: async () => metadata,
       leaseCli: async (verb, leaseArgs, { operate }) => {
         assert.equal(verb, 'dora-lease');
         assert(!leaseArgs.includes('--approved-card'));
         assert(!leaseArgs.includes('--sha256'));
+        const idc = leaseArgs.indexOf('--idc');
+        if (idc >= 0) selectors.push(...leaseArgs.slice(idc, idc + 2));
         trace.push('occupy');
         let status = 'PASS', failure;
         try {
@@ -43,9 +45,9 @@ try {
           }, {});
         } catch (error) { status = 'FAILED'; failure = error.message; }
         finally { trace.push('uninstall', 'release', 'readback'); }
-        return { status, failure, cleanup: { packages: 'all absent', release: 'generation absent' } };
+        return { status, failure, ...(id === 'dora-ios' && { idc: 'fixture' }), cleanup: { packages: 'all absent', release: 'generation absent' } };
       } });
-    return { trace, result, received };
+    return { trace, result, received, selectors };
   };
   const success = await simulate([...base, '--approved-card', 'obsolete-card', '--tap', '5,6',
     '--screenshot', path.join(dir, 's.png'), '--record', '5']);
@@ -69,7 +71,10 @@ try {
   await assert.rejects(simulate([...base, ...reference.slice(2)]), /coverage requires/);
   await assert.rejects(simulate([...base, ...reference.slice(0, -1), 'bad-sha']), /coverage requires/);
   await assert.rejects(simulate([...base.slice(0, -1), '/fixture.ipa', ...reference], undefined, 'dora-ios'), /Android only/);
-  const ios = await simulate([...base.slice(0, -1), '/fixture.ipa'], undefined, 'dora-ios');
+  const ios = await simulate([...base.slice(0, -1), '/fixture.ipa', '--idc', 'fixture'], undefined, 'dora-ios');
+  assert.deepEqual(ios.selectors, ['--idc', 'fixture']);
+  assert.equal(ios.result.idc, 'fixture');
+  await assert.rejects(simulate([...base, '--prefer-idc', 'fixture']), /iOS only/);
   assert.deepEqual(ios.trace, ['occupy', 'install', 'launch', 'get-current-app', 'uninstall', 'release', 'readback']);
   const unsupported = await simulate([...base, '--record', '5'], undefined, 'dora-ios');
   assert.equal(unsupported.result.status, 'UNSUPPORTED');

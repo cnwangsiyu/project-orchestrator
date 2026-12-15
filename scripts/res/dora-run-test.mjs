@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { checkIosIdcOptions } from './dora-ios-idc.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -54,7 +55,7 @@ export function tapOptions(value) {
 
 export async function doraRunTest(id, args, deps) {
   const { root, inspect = artifactMetadata } = deps;
-  const names = ['by', 'project', 'task', 'artifact', 'bundle', 'sha256', 'name', 'model', 'os', 'sdk',
+  const names = ['by', 'project', 'task', 'artifact', 'bundle', 'sha256', 'name', 'model', 'os', 'sdk', 'idc', 'prefer-idc',
     'minutes', 'task-dir', 'tap', 'screenshot', 'record', 'record-out', 'approved-card', 'coverage-reference', 'coverage-reference-sha'];
   const opts = {};
   for (let i = 0; i < args.length; i += 2) {
@@ -65,6 +66,7 @@ export async function doraRunTest(id, args, deps) {
   }
   const platform = id === 'dora-android' ? 'android' : 'ios';
   need(platform === 'android' || opts.sdk === undefined, '--sdk is Android only; use --os for iOS');
+  checkIosIdcOptions(opts, platform);
   const coverageReference = coverageReferenceOptions(opts);
   need(platform === 'android' || !coverageReference, 'coverage references are Dora Android only');
   const context = doraIdentity(opts);
@@ -80,7 +82,8 @@ export async function doraRunTest(id, args, deps) {
   const capture = opts.record && evidencePath(dir, opts['record-out'] ?? path.join(dir, `dora-${randomUUID()}.mp4`));
   const leaseArgs = Object.entries({ ...context, 'task-dir': dir, minutes: opts.minutes ?? '30', model: opts.model,
     ...(platform === 'android' ? { sdk: opts.sdk, os: opts.os } : { os: opts.os }),
-    ...(platform === 'ios' ? { ready: path.join(dir, `dora-${randomUUID()}-ready.json`), receipt: path.join(dir, `dora-${randomUUID()}-receipt.json`) } : {}),
+    ...(platform === 'ios' ? { idc: opts.idc, 'prefer-idc': opts['prefer-idc'],
+      ready: path.join(dir, `dora-${randomUUID()}-ready.json`), receipt: path.join(dir, `dora-${randomUUID()}-receipt.json`) } : {}),
   }).filter(([, value]) => value !== undefined).flatMap(([name, value]) => ['--' + name, value]);
   let step = 'lease';
   const actions = [];

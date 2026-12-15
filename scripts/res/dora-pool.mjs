@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { checkIosIdcOptions } from './dora-ios-idc.mjs';
 import { sameProject } from '../lib/project-aliases.mjs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -70,13 +71,14 @@ export async function doraPool(args, deps) {
   const opts = {};
   for (let i = 0; i < args.length; i++) {
     const name = args[i]?.slice(2);
-    need(args[i]?.startsWith('--') && ['by', 'project', 'task', 'count', 'task-dir', 'platform', 'minutes', 'model', 'os', 'sdk', 'release-all'].includes(name)
+    need(args[i]?.startsWith('--') && ['by', 'project', 'task', 'count', 'task-dir', 'platform', 'minutes', 'model', 'os', 'sdk', 'idc', 'prefer-idc', 'release-all'].includes(name)
       && !Object.hasOwn(opts, name), 'invalid Dora pool option');
     opts[name] = name === 'release-all' ? true : args[++i];
     need(opts[name] === true || typeof opts[name] === 'string' && opts[name].length && !/[\x00-\x1f]/.test(opts[name]), 'invalid Dora pool option value');
   }
   const context = doraIdentity(opts), dir = deps.dir ?? taskDirectory(deps.root, context, { supplied: opts['task-dir'] ?? process.env.CODEX_WORKER_TASK_DIR });
   if (opts['release-all']) {
+    need(opts.idc === undefined && opts['prefer-idc'] === undefined, 'Dora IDC selectors require iOS pool acquisition');
     const sessions = [];
     for (const name of fs.readdirSync(dir).filter(name => /^dora-pool-[a-f0-9-]+\.json$/.test(name))) {
       const file = path.join(dir, name), stat = fs.lstatSync(file);
@@ -92,6 +94,7 @@ export async function doraPool(args, deps) {
   need(['android', 'ios'].includes(opts.platform) && /^(?:[1-9]|10)$/.test(opts.count ?? ''), 'dora-pool requires --count 1..10 --platform android|ios');
   need(/^(?:[1-9]\d?|1\d\d|2[0-3]\d|240)$/.test(opts.minutes ?? '30'), 'Dora pool duration must be 1..240 minutes');
   need(opts.platform === 'android' || opts.sdk === undefined, '--sdk is Android only');
+  checkIosIdcOptions(opts, opts.platform);
   const current = await occupiedCount(deps.call);
   if (current + Number(opts.count) > 10) return { status: 'QUOTA', current, limit: 10, requested: Number(opts.count) };
   const id = 'dora-' + opts.platform, sessions = [], controllers = [];
@@ -109,7 +112,8 @@ export async function doraPool(args, deps) {
       for (let index = 0; index < Number(opts.count); index++) {
         running();
         const values = { ...context, 'task-dir': dir, minutes: opts.minutes ?? '30', model: opts.model, os: opts.os,
-          ...(opts.platform === 'android' ? { sdk: opts.sdk } : { ready: path.join(dir, `dora-pool-ready-${randomUUID()}.json`),
+          ...(opts.platform === 'android' ? { sdk: opts.sdk } : { idc: opts.idc, 'prefer-idc': opts['prefer-idc'],
+            ready: path.join(dir, `dora-pool-ready-${randomUUID()}.json`),
             receipt: path.join(dir, `dora-pool-receipt-${randomUUID()}.json`) }) };
         const args = Object.entries(values).filter(([, value]) => value !== undefined).flatMap(([name, value]) => ['--' + name, value]);
         const controller = (deps.start ?? startController)(id, args, ready => { sessions.push({ ...ready, device: id }); save(); });

@@ -4762,7 +4762,7 @@ async function main() {
     console.log(leaseUsage);
     console.log(doraProjectUsage);
     console.log(doraRunTestUsage);
-    console.log('res device dora-pool --count 1..10 --platform android|ios [--minutes 1..240] | --release-all');
+    console.log('res device dora-pool --count 1..10 --platform android|ios [--minutes 1..240] [--idc IDC | --prefer-idc IDC (iOS only)] | --release-all');
     console.log('res device dora-cleanup dora-android|dora-ios --prior /task/prior-receipt.json --by HOLDER --project PROJECT --task TASK');
     return;
   }
