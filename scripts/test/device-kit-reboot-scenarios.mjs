@@ -26,7 +26,10 @@ withDeviceFixture(({ lease, update, pass, blocked, calls }) => {
   const legacy = JSON.parse(blocked('READINESS_UNVERIFIED', 'reboot', 'iphone8').stdout).details;
   assert.equal(legacy.restarted, true); assert.equal(legacy.lock.locked, 'UNVERIFIED');
   update({ rebootLocked: false, legacyUnlocked: true });
-  assert.equal(pass('reboot', 'iphone8').ready, true);
+  const unlocked = JSON.parse(blocked('READINESS_UNVERIFIED', 'reboot', 'iphone8').stdout).details;
+  assert.equal(unlocked.lock.locked, false);
+  assert.equal(unlocked.lock.unlockedSinceBoot, 'UNVERIFIED');
+  assert.ok(!calls().some(r => r.tool === 'xcrun' && r.args[0] === 'devicectl' && r.args.includes('FAKEIOS8')));
   assert.deepEqual(calls().filter(r => r.tool === 'xcrun' && r.args.includes('reboot')).map(r => r.args),
     [['devicectl', 'device', 'reboot', '--device', 'FAKEIOS11', '--timeout', '30']]);
   assert.ok(calls().filter(r => r.tool === 'pymobiledevice3').every(r => r.args.join(' ') === 'diagnostics restart --udid FAKEIOS8'));

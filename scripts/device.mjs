@@ -1959,6 +1959,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   async function iosDvtFrame(opts, app, pid, wake) {
     if (opts.dvt || wake) {
       if (app && !pid) fail('APP_NOT_RUNNING', 'DVT capture requires one owned app process');
+      if (device.legacy) {
+        if (app) checkLaunchOnlyClaim(app);
+        const { state: screen, bytes, capture: evidence } = await legacyScreen();
+        // An unreadably dark frame may trigger only the existing no-terminate
+        // reactivation; never write it or trust it as unlock evidence.
+        const dark = evidence?.image === 'black' && screen.unlockEvidence.nativeBefore === false
+          && screen.unlockEvidence.nativeAfter === false;
+        if (screen.locked !== false && !dark) fail('SCREEN_LOCKED', 'DVT capture requires a verified unlocked device', { screen });
+        return { png: bytes, evidence };
+      }
       const screen = await device.screen();
       if (screen.locked !== false || screen.unlockedSinceBoot !== true) {
         fail('SCREEN_LOCKED', 'DVT capture requires a verified unlocked device', { screen });
@@ -2342,7 +2352,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       console: opts.out && path.resolve(opts.out) };
   }
 
-  async function launch(opts, app, core = !device.legacy, wake = false) {
+  async function launch(opts, app, wake = false) {
+    const core = !device.legacy;
     if (opts['payload-url']) {
       if (opts.url) fail('USAGE', 'use only one launch URL');
       opts = { ...opts, url: opts['payload-url'] };
@@ -2411,7 +2422,6 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const boundedConsole = opts.out && !wake && result.timedOut;
     const rejected = !boundedConsole && (result.code !== 0 || result.timedOut);
     if (rejected || /^(?:Error:|Exception occurred|Status: timeout)/m.test(result.stdout.toString())) {
-      if (wake && device.legacy && diagnose(result) === 'TOOL_UNAVAILABLE') return null;
       explainLaunch(result, id, opts.manual);
     }
     if (boundedConsole && ['VERIFY_APP', 'LOCKED', 'SIGNATURE_OR_VERSION', 'COREDEVICE_10002'].includes(diagnose(result))) explainLaunch(result, id, opts.manual);
@@ -2443,9 +2453,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (pids.length !== 1 || pids[0] !== wake.pid) {
       fail('APP_NOT_RUNNING', 'owned app process changed before reactivation', { expectedPid: wake.pid, pids });
     }
-    if (!await launch({ ...opts, expectedCapturePid: wake.pid }, app, !device.legacy, true)) {
-      fail('WAKE_UNVERIFIED', 'reactivation unavailable; capture cancelled');
-    }
+    await launch({ ...opts, expectedCapturePid: wake.pid }, app, true);
     await delay(1250); // Let the display settle, as in the standalone iOS wake path.
     wake.method = 'reactivate';
   }
@@ -2648,18 +2656,59 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     });
   }
 
+  function reportLegacyLock(state, details) {
+    if (state.locked === true) human(`请点亮并解锁 ${id}，停在主屏幕。`, details);
+  }
+
+  async function legacyScreen() {
+    const before = await device.screen();
+    const basis = (locked, reason, visual, after) => ({ ...(after ?? before), locked,
+      unlockState: locked === true ? 'LOCKED' : locked === false ? 'UNLOCKED' : 'UNVERIFIED',
+      unlockEvidence: { reason, visual, nativeBefore: before.locked, nativeAfter: after?.locked,
+        ...(before.nativeLock.reason && { nativeBeforeReason: before.nativeLock.reason }) } });
+    if (before.locked === true) return { state: basis(true, 'LOCKDOWN_LOCKED') };
+
+    const frame = await device.screenshot(false, { timeout: 10_000, retry: false, outputLimit: permissionFrameLimit });
+    const bytes = frame.code === 0 && !frame.timedOut ? frame.stdout : undefined;
+    let capture;
+    if (bytes) {
+      try { capture = screenCapture(bytes, true); }
+      catch (error) { if (error.kind !== 'UNVERIFIED_CAPTURE') throw error; }
+    }
+    let visual = frame.timedOut ? 'DVT_CAPTURE_TIMEOUT' : !bytes ? 'DVT_CAPTURE_FAILED'
+      : capture?.image === 'black' ? 'BLACK_FRAME' : 'UNREADABLE_FRAME';
+    if (capture?.image === 'visible') {
+      const request = JSON.stringify({ mode: 'classic-lock', image: bytes.toString('base64') });
+      const read = await invoke('xcrun', ['swift', path.join(here, 'res/device-ocr.swift')],
+        { timeout: 10_000, outputLimit: 1024, onInput: input => input.end(request) });
+      const value = read.stdout.toString().trim();
+      visual = read.timedOut ? 'VISION_TIMEOUT' : read.code !== 0 ? 'VISION_FAILED'
+        : ['LOCK_UI', 'STATUS_BAR_CLOCK', 'INCONCLUSIVE'].includes(value) ? value : 'VISION_UNRECOGNIZED_RESULT';
+    }
+    const after = await device.screen();
+    const classify = () => {
+      if (after.locked === true) return basis(true, 'LOCKDOWN_LOCKED', visual, after);
+      if (visual === 'LOCK_UI') return after.locked === false || before.locked === false
+        ? basis(UNKNOWN, 'LOCKDOWN_FRAME_CONFLICT', visual, after) : basis(true, 'DVT_LOCK_UI', visual, after);
+      if (before.locked !== false || after.locked !== false) return basis(UNKNOWN, 'LOCKDOWN_NOT_VERIFIED', visual, after);
+      if (visual !== 'STATUS_BAR_CLOCK') return basis(UNKNOWN, visual, visual, after);
+      return { ...basis(false, 'LOCKDOWN_AND_DVT_AGREE', visual, after), screen: 'on' };
+    };
+    return { state: classify(), bytes, capture };
+  }
+
+  function legacyUnlockRequired(state, details) {
+    reportLegacyLock(state, details);
+    if (state.locked !== false) fail('UNLOCK_UNVERIFIED', `legacy iOS unlock evidence: ${state.unlockEvidence.reason}`, details);
+  }
+
   async function checkIosPermissionFrame(opts, state, app, bytes) {
-    if (!device.legacy || !app || state.locked === true) return;
+    if (!app || !bytes || state.locked === true || state.unlockEvidence?.visual === 'LOCK_UI') return;
     const { bundle, name, version } = app;
     const claim = ownPermissionClaim(app);
     if (!claim) return;
     let alert;
     try {
-      if (!bytes) {
-        const frame = await device.screenshot(false, { timeout: 10_000, retry: false });
-        if (frame.code !== 0 || frame.timedOut || screenCapture(frame.stdout, true).image !== 'visible') return;
-        bytes = frame.stdout;
-      }
       alert = await recognizeIosPermissionFrame(app, bytes);
       if (!alert || !await device.hasUniqueIOSDisplayName(bundle, name, version)) return;
     } catch (error) {
@@ -2668,7 +2717,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     checkLease();
     const after = await device.screen();
-    if (after.locked === true) human(`请点亮并解锁 ${id}，停在主屏幕。`, { screen: after });
+    if (after.locked === true) human(`请点亮并解锁 ${id}，停在主屏幕。`, { screen: { ...after, unlockState: 'LOCKED' } });
     if (JSON.stringify(ownPermissionClaim(app)) !== JSON.stringify(claim)) {
       fail('OWNER_UNVERIFIED', 'permission app registration changed during screen readback');
     }
@@ -2701,39 +2750,53 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return { ...state, ...(opts.out && { capture: await shot(opts.out, false) }) };
     }
     const app = guardedApp ?? await owned(opts, 'wake');
-    let state = await device.screen();
-    if (state.locked === true) human(`请点亮并解锁 ${id}，停在主屏幕。`, state);
-    if (unlock) await checkIosPermissionFrame(opts, state, app);
+    const before = device.legacy ? await legacyScreen() : { state: await device.screen() };
+    if (device.legacy) {
+      reportLegacyLock(before.state, before.state);
+      if (before.state.unlockEvidence.visual === 'LOCK_UI') legacyUnlockRequired(before.state, before.state);
+      if (unlock || opts.wake) await checkIosPermissionFrame(opts, before.state, app, before.capture?.image === 'visible' && before.bytes);
+      if (unlock && before.state.locked === false) return { ...before.state, ...legacyCapture(opts, before) };
+    } else if (before.state.locked === true) human(`请点亮并解锁 ${id}，停在主屏幕。`, before.state);
     await trustPreflight(app, 'wake', opts);
-    let launched, captureResult, bytes;
-    for (const method of profile.wake) {
-      checkWakeHelperClaim(app);
-      const core = method === 'coredevice';
-      try { launched = await launch(opts, app, core, true); }
-      catch (error) {
-        if (!(device.legacy && !core && error.kind === 'TOOL_UNAVAILABLE')) throw error;
-        continue;
-      }
-      if (!launched) continue;
-      await delay(1250);
-      const frame = await device.screenshot(false);
-      requireResult(frame, 'screenshot');
-      bytes = frame.stdout;
-      captureResult = screenCapture(bytes, true);
-      if (captureResult.image !== 'black') break;
+    checkWakeHelperClaim(app);
+    const launched = await launch(opts, app, true);
+    await delay(1250);
+    if (device.legacy) {
+      const after = await legacyScreen();
+      const { state, bytes, capture } = after;
+      if (capture?.image === 'visible' && (unlock || opts.wake)) await checkIosPermissionFrame(opts, state, app, bytes);
+      const result = { ...launched, ...state, ...legacyCapture(opts, after), foreground: UNKNOWN };
+      reportLegacyLock(state, result);
+      if (state.unlockEvidence.visual === 'LOCK_UI') legacyUnlockRequired(state, result);
+      if (capture?.image === 'black') fail('BLACK_CAPTURE', 'owned app launched via DVT but the frame is all black', result);
+      if (capture?.image !== 'visible') fail('WAKE_UNVERIFIED', `DVT screen evidence: ${state.unlockEvidence.visual}`, result);
+      if (unlock) legacyUnlockRequired(state, result);
+      return result;
     }
-    if (!launched || !captureResult) fail('WAKE_UNVERIFIED', 'launch or screen capture unavailable');
-    state = await device.screen();
-    if (captureResult.image === 'visible' && (unlock || opts.wake)) await checkIosPermissionFrame(opts, state, app, bytes);
-    if (opts.out) {
-      writeNew(opts.out, bytes);
-      captureResult = { ...captureResult, out: path.resolve(opts.out) };
-    }
-    const result = { ...launched, ...state, capture: captureResult, foreground: UNKNOWN };
+    const frame = await device.screenshot(false);
+    requireResult(frame, 'screenshot');
+    const state = await device.screen();
+    const capture = screenCapture(frame.stdout, true);
+    if (opts.out) writeNew(opts.out, frame.stdout);
+    const result = { ...launched, ...state, capture: { ...capture, ...(opts.out && { out: path.resolve(opts.out) }) }, foreground: UNKNOWN };
     if (state.locked === true) human(`请点亮并解锁 ${id}，停在主屏幕。`, result);
-    if (captureResult.image === 'black') fail('BLACK_CAPTURE', 'owned app launched but image is all black; inspect display and prompt evidence', result);
-    if (captureResult.image !== 'visible') fail('WAKE_UNVERIFIED', 'screen pixels could not be verified', result);
+    if (capture.image === 'black') fail('BLACK_CAPTURE', 'owned app launched but image is all black; inspect display and prompt evidence', result);
+    if (capture.image !== 'visible') fail('WAKE_UNVERIFIED', 'screen pixels could not be verified', result);
     if (unlock && state.locked !== false) fail('UNLOCK_UNVERIFIED', 'visible pixels and app PID do not prove keyguard state', result);
+    return result;
+  }
+
+  function legacyCapture(opts, { bytes, capture }) {
+    if (!capture) return {};
+    if (opts.out) writeNew(opts.out, bytes);
+    return { capture: { ...capture, ...(opts.out && { out: path.resolve(opts.out) }) } };
+  }
+
+  async function legacyScreenState(opts, requireUnlock = false) {
+    if (opts.out) outputAvailable(opts.out);
+    const read = await legacyScreen();
+    const result = { ...read.state, ...legacyCapture(opts, read) };
+    if (requireUnlock) legacyUnlockRequired(read.state, result);
     return result;
   }
 
@@ -3427,17 +3490,21 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           view.ownership = { verified: true, bundle: app.bundle, version: app.version };
           if (!opts.wake) await trustPreflight(app, 'preflight');
         }
-        view.screen = await device.screen();
         view.volume = profile.volume;
         if (opts.thermal) {
           view.thermal = await device.thermal();
           if (view.thermal.ready !== true) fail('THERMAL_GATE', 'thermal gate exceeded or unverified');
         }
-        if (device.ios) await checkIosPermissionFrame(opts, view.screen, app);
         if (opts.wake) view.screen = await wake(opts, false, wakeApp);
+        else if (device.legacy) {
+          const { state, bytes, capture } = await legacyScreen();
+          view.screen = state;
+          await checkIosPermissionFrame(opts, state, app, capture?.image === 'visible' && bytes);
+        } else view.screen = await device.screen();
         if (opts.bundle && evidence.fields?.foregroundBundle === opts.bundle && evidence.fields.foregroundActive === true) {
           view.foreground = opts.bundle;
         }
+        if (device.legacy) legacyUnlockRequired(view.screen, { screen: view.screen });
         if (view.screen.locked === true) human(`请点亮并解锁 ${id}，停在主屏幕。`);
         view.ready = view.screen.locked === false || view.foreground === opts.bundle && !!opts.bundle ? true : UNKNOWN;
         if (view.ready !== true) fail('UNLOCK_UNVERIFIED', 'finish the wake step and verify foreground before running dependent steps');
@@ -3446,8 +3513,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail(error.kind ?? 'PREFLIGHT_FAILED', error.message, { ...view, ...error.details, ready: false });
       }
     },
-    'screen-state': async opts => ({ ...(await device.screen()), ...(opts.out && { capture: await shot(opts.out) }) }),
+    'screen-state': async opts => device.legacy ? legacyScreenState(opts)
+      : ({ ...(await device.screen()), ...(opts.out && { capture: await shot(opts.out) }) }),
     'ensure-unlocked': async opts => {
+      if (device.legacy) return opts.bundle || opts.name ? wake(opts, true) : legacyScreenState(opts, true);
       const state = await device.screen();
       if (state.locked === false && (state.screen === 'on' || device.ios && !opts.bundle)) return state;
       return wake(opts, true);
@@ -3506,16 +3575,17 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (opts.dvt) return { ...await iosDvtScreenshot(opts, app, pid, wake), ...(wake && { wake }) };
       if (opts['no-input']) {
         if (!pid) fail('APP_NOT_RUNNING', 'zero-input capture requires one owned app process');
-        const screen = await device.screen();
-        if (screen.locked !== false || screen.unlockedSinceBoot !== true) {
+        const legacy = device.legacy && await legacyScreen();
+        const screen = legacy ? legacy.state : await device.screen();
+        if (screen.locked !== false || !legacy && screen.unlockedSinceBoot !== true) {
           fail('SCREEN_LOCKED', 'zero-input capture requires an unlocked device', { screen });
         }
-        const capture = await shot(opts.out, false);
+        const capture = !legacy && await shot(opts.out, false);
         checkLease();
         checkLaunchOnlyClaim(app);
         const pids = await screenshotPids(app);
         if (pids.length !== 1 || pids[0] !== pid) fail('APP_NOT_RUNNING', 'owned app process changed during zero-input capture');
-        return { ...capture, source: 'dvt', noInput: true, pids, foreground: UNKNOWN,
+        return { ...(legacy ? legacyCapture(opts, legacy).capture : capture), source: 'dvt', noInput: true, pids, foreground: UNKNOWN,
           foregroundSource: device.legacy ? 'dvt-process' : 'coredevice-process', screen };
       }
       if (device.ios) return { ...await iosScreenshot(opts, app, pid, wake), ...(wake && { wake }) };

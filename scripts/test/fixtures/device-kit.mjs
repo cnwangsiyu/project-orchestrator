@@ -155,6 +155,11 @@ else if (tool === 'idevice_id') {
   out(['FAKEIOS8', 'FAKEIOS11'].filter(id => id !== absent).join('\n'));
 }
 else if (tool === 'ideviceinfo' && args.includes('com.apple.disk_usage')) out('TotalDataAvailable: ' + (s.freeBytes ?? 2**33) + '\nTotalDataCapacity: ' + 2**36);
+else if (tool === 'ideviceinfo' && after('-k') === 'PasswordProtected') {
+  if (!args.includes('-s') || after('-u') !== 'FAKEIOS8') error('unexpected legacy Lockdown query');
+  if (s.legacyLockUnavailable) error('Lockdown read unavailable');
+  out(s.legacyLockValue ?? (s.legacyUnlocked ? 'false' : ''));
+}
 else if (tool === 'ideviceinfo') out(after('-u') === 'FAKEIOS8' ? '16.7.10' : '18.5');
 else if (tool === 'iproxy') {
   const http = require('node:http');
@@ -251,6 +256,11 @@ else if (tool === 'xcrun') {
   if (args[0] === 'swift') {
     const request = JSON.parse(fs.readFileSync(0, 'utf8'));
     if (!request.image) error('invalid OCR request');
+    if (request.mode === 'classic-lock') {
+      if (s.legacyVisionUnavailable) error('fixture Vision unavailable');
+      out(s.legacyFrameClass ?? 'STATUS_BAR_CLOCK');
+      process.exit(0);
+    }
     if (request.mode === 'permission-lines') {
       if (s.permissionOcrUnavailable) error('fixture permission OCR unavailable');
       json(s.permissionLines ?? []);
@@ -271,7 +281,7 @@ else if (tool === 'xcrun') {
       if (after('--device') !== 'FAKEIOS11') error('unexpected CoreDevice reboot target');
       s.rebootDetach = 'FAKEIOS11'; save();
     } else if (args[3] === 'lockState') {
-      if (legacy && !s.legacyUnlocked) error('unsupported device');
+      if (legacy) error('CoreDevice lock state is unsupported on iOS 16');
       json({ result: { passcodeRequired: !!s.rebootLocked, unlockedSinceBoot: !s.rebootLocked } });
     } else if (args[3] === 'apps') {
       if (s.coreAppsError) error('CoreDevice app inventory timed out');

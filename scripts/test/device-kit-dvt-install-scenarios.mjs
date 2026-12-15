@@ -51,6 +51,9 @@ withDeviceFixture(({ dir, env, lease, register, update, app, packageDir, sha256,
   const longerThanOldBudget = command('install', 'iphone8', ...installing);
   assert.equal(longerThanOldBudget.status, 0, longerThanOldBudget.stderr + longerThanOldBudget.stdout);
   assert.equal(JSON.parse(longerThanOldBudget.stdout).version, '2.0/2');
+  assert.ok(calls().some(({ tool, args }) => tool === 'pymobiledevice3'
+    && args.join(' ') === `apps install --udid FAKEIOS8 ${ipa}`));
+  assert.ok(!calls().some(({ tool, args }) => tool === 'xcrun' && args[0] === 'devicectl'));
 
   const timeoutFlow = [[10, 'Upload complete.\nStage: VerifyingApplication\n'], [500, 'install \u2501\u2501 40%\r']];
   for (const [version, inventory, expected] of [

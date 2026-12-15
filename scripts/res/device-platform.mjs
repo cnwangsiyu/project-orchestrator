@@ -1113,14 +1113,19 @@ export function platform(profile, target, invoke, cache) {
   async function screen(options) {
     if (!ios) return androidScreen(await shell(['dumpsys', 'power'], 'Android power state', { timeout: 2500 }),
       await shell(['dumpsys', 'window', 'policy'], 'Android keyguard state', { timeout: 2500 }), options);
-    try {
-      const readback = await coreInfo('lockState');
-      return { locked: typeof readback.passcodeRequired === 'boolean' ? readback.passcodeRequired : UNKNOWN,
-        unlockedSinceBoot: readback.unlockedSinceBoot ?? UNKNOWN, screen: UNKNOWN };
-    } catch (error) {
-      if (!legacy || !['TOOL_UNAVAILABLE', 'COMMAND_FAILED'].includes(error.kind)) throw error;
-      return { locked: UNKNOWN, screen: UNKNOWN };
+    if (legacy) {
+      // Query just the current lock bit, without auto-pairing or a full Lockdown dump.
+      const source = 'lockdown:PasswordProtected';
+      const read = await invoke('ideviceinfo', ['-u', target, '-s', '-k', 'PasswordProtected'], { timeout: 3000, outputLimit: 1024 });
+      const value = read.stdout.toString().trim();
+      const reason = read.timedOut ? 'LOCKDOWN_TIMEOUT' : read.code !== 0 ? 'LOCKDOWN_READ_FAILED'
+        : !value ? 'LOCKDOWN_VALUE_MISSING' : !/^(true|false)$/.test(value) ? 'LOCKDOWN_VALUE_INVALID' : undefined;
+      return { locked: reason ? UNKNOWN : value === 'true', unlockedSinceBoot: UNKNOWN, screen: UNKNOWN,
+        nativeLock: { source, ...(reason && { reason }) } };
     }
+    const readback = await coreInfo('lockState');
+    return { locked: typeof readback.passcodeRequired === 'boolean' ? readback.passcodeRequired : UNKNOWN,
+      unlockedSinceBoot: readback.unlockedSinceBoot ?? UNKNOWN, screen: UNKNOWN };
   }
 
   async function volume(set) {

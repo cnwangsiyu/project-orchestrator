@@ -31,12 +31,49 @@ withDeviceFixture(({
   register('iphone8');
   assert.equal(pass('info', 'iphone8').observed, '16.7.10');
   const legacyImage = path.join(dir, 'legacy.png');
-  update({ legacyBlack: true });
+  const legacyStart = calls().length;
+  const noCore = () => assert.ok(calls().slice(legacyStart).every(({ tool, args }) => tool !== 'xcrun' || args[0] !== 'devicectl'));
+  update({ legacyBlack: true, legacyUnlocked: true });
+  assert.equal(receipt(blocked('UNLOCK_UNVERIFIED', 'preflight', 'iphone8')).screen.unlockEvidence.reason, 'BLACK_FRAME');
+  const legacyLaunches = () => calls().slice(legacyStart).filter(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'launch');
+  assert.equal(legacyLaunches().length, 0, 'preflight must be passive');
+  blocked('BLACK_CAPTURE', 'wake', 'iphone8', ...app);
+  assert.equal(legacyLaunches().length, 1, 'a black frame must not send another launch');
+  update({ legacyLaunchError: 'Could not find command' });
+  blocked('COMMAND_FAILED', 'wake', 'iphone8', ...app);
+  assert.equal(legacyLaunches().length, 2);
+  update({ legacyLaunchError: null, wakeOnLaunch: true });
   const woken = pass('wake', 'iphone8', ...app, '--out', legacyImage);
   assert.equal(woken.capture.image, 'visible');
-  assert.equal(woken.locked, 'UNVERIFIED');
-  assert.ok(calls().some(row => row.tool === 'pymobiledevice3' && row.args[2] === 'launch'));
-  assert.ok(calls().some(row => row.tool === 'xcrun' && row.args[3] === 'launch' && row.args.includes('FAKEIOS8')));
+  assert.deepEqual(woken.pids, [120]);
+  assert.equal(woken.foreground, 'UNVERIFIED');
+  assert.equal(legacyLaunches().length, 3);
+  assert.ok(legacyLaunches().every(({ args }) => args.includes('--no-kill-existing')));
+  assert.equal(pass('preflight', 'iphone8').screen.unlockState, 'UNLOCKED');
+  const unlockedRead = pass('screen-state', 'iphone8');
+  assert.equal(unlockedRead.unlockState, 'UNLOCKED');
+  assert.equal(unlockedRead.unlockEvidence.reason, 'LOCKDOWN_AND_DVT_AGREE');
+  assert.equal(unlockedRead.unlockedSinceBoot, 'UNVERIFIED');
+  assert.equal(pass('ensure-unlocked', 'iphone8').locked, false);
+  for (const [state, reason, visual] of [
+    [{ legacyLockValue: '' }, 'LOCKDOWN_NOT_VERIFIED', 'STATUS_BAR_CLOCK'],
+    [{ legacyLockValue: 'not-a-boolean' }, 'LOCKDOWN_NOT_VERIFIED', 'STATUS_BAR_CLOCK'],
+    [{ legacyLockUnavailable: true }, 'LOCKDOWN_NOT_VERIFIED', 'STATUS_BAR_CLOCK'],
+    [{ legacyFrameClass: 'LOCK_UI' }, 'LOCKDOWN_FRAME_CONFLICT', 'LOCK_UI'],
+    [{ legacyFrameClass: 'INCONCLUSIVE' }, 'INCONCLUSIVE', 'INCONCLUSIVE'],
+    [{ legacyVisionUnavailable: true }, 'VISION_FAILED', 'VISION_FAILED'],
+  ]) {
+    update({ legacyLockValue: null, legacyLockUnavailable: false, legacyFrameClass: null, legacyVisionUnavailable: false, ...state });
+    const screen = receipt(blocked('UNLOCK_UNVERIFIED', 'preflight', 'iphone8')).screen;
+    assert.equal(screen.unlockEvidence.reason, reason);
+    assert.equal(screen.unlockEvidence.visual, visual);
+  }
+  update({ legacyLockValue: 'true', legacyVisionUnavailable: false });
+  assert.equal(pass('screen-state', 'iphone8').unlockState, 'LOCKED');
+  blocked('NEEDS_HUMAN', 'wake', 'iphone8', ...app);
+  assert.equal(legacyLaunches().length, 3, 'a locked device must not launch');
+  noCore();
+  update({ legacyLockValue: null, legacyUnlocked: false, wakeOnLaunch: false });
   const permissionLines = [
     { text: `“${label}” would like to`, x: 0.49, y: 0.29, height: 0.04 },
     { text: 'find and connect to devices', x: 0.50, y: 0.35, height: 0.04 },
@@ -69,10 +106,10 @@ withDeviceFixture(({
     update({ permissionLines, permissionExtraApps: null, permissionOcrUnavailable: false, legacyBlack: false, ...state });
     blocked('UNLOCK_UNVERIFIED', 'preflight', 'iphone8', ...app);
   }
-  update({ legacyBlack: false, permissionLines, legacyUnlocked: true, rebootLocked: true });
+  update({ legacyBlack: false, permissionLines, legacyLockValue: 'true' });
   const lockedAlert = blocked('NEEDS_HUMAN', 'preflight', 'iphone8', ...app);
   assert.equal(receipt(lockedAlert).alert, undefined, 'native lock state wins over pixels');
-  update({ permissionLines: null, legacyUnlocked: false, rebootLocked: false });
+  update({ permissionLines: null, legacyLockValue: null });
   assert.equal(pass('volume', 'iphone8').value, 'UNVERIFIED');
   assert.match(blocked('NEEDS_HUMAN', 'volume', 'iphone8', '--set', '0').stderr, /^needs human: /);
   const stderr = path.join(dir, 'legacy-stderr.log');

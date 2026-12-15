@@ -6,7 +6,7 @@ import ImageIO
 do {
     let input = FileHandle.standardInput.readDataToEndOfFile()
     guard let request = try JSONSerialization.jsonObject(with: input) as? [String: String],
-          let encoded = request["image"], request["text"] != nil || request["mode"] == "permission-lines",
+          let encoded = request["image"], request["text"] != nil || ["permission-lines", "classic-lock"].contains(request["mode"] ?? ""),
           let bytes = Data(base64Encoded: encoded), bytes.count <= 4 * 1024 * 1024,
           let source = CGImageSourceCreateWithData(bytes as CFData, nil),
           let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { exit(1) }
@@ -24,6 +24,27 @@ do {
         }
         guard rows.count <= 32 else { exit(1) }
         FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: rows))
+        exit(0)
+    }
+    if request["mode"] == "classic-lock" {
+        // On this classic layout an app/Home has a small centred status-bar clock;
+        // the lock screen instead has a large clock below it. Emit only the class.
+        try VNImageRequestHandler(cgImage: image).perform([recognition])
+        var lockUI = false
+        var statusClock = false
+        for row in recognition.results ?? [] {
+            guard let candidate = row.topCandidates(1).first, candidate.confidence >= 0.5 else { continue }
+            let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let box = row.boundingBox
+            let y = 1 - box.midY
+            let centred = abs(box.midX - 0.5) <= 0.18
+            let clock = text.range(of: #"^[0-9]{1,2}\s*[:：]\s*[0-9]{2}(\s*(am|pm))?$"#, options: .regularExpression) != nil
+            lockUI = lockUI || (centred && clock && (0.08...0.46).contains(y) && box.height >= 0.04)
+                || (centred && ["enter passcode", "press home to unlock", "iphone unavailable", "security lockout",
+                    "输入密码", "按下主屏幕按钮以解锁", "iphone 不可用", "安全锁定"].contains(text))
+            statusClock = statusClock || (centred && clock && y <= 0.045 && box.height < 0.033)
+        }
+        print(lockUI ? "LOCK_UI" : statusClock ? "STATUS_BAR_CLOCK" : "INCONCLUSIVE")
         exit(0)
     }
     guard let text = request["text"] else { exit(1) }
