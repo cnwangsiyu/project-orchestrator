@@ -353,6 +353,7 @@ else if (tool === 'xcrun') {
         s.wdaForegroundPid = s.iosPID;
       }
       if (s.wdaResetAfterLaunch) s.wdaResetStatus = true;
+      if (s.wdaNonJsonAfterLaunch) s.wdaNonJsonRoute = s.wdaNonJsonAfterLaunch;
       if (s.wdaStatusTimeoutAfterLaunch) s.wdaStatusHangs = 2;
       if (s.wdaCalibrationHangAfterLaunch) s.wdaCalibrationHang = true;
       save();

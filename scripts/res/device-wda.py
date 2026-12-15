@@ -415,10 +415,10 @@ class TestTap(BoundWda):
 
     def binding(self, bundle, managed_dvt=False):
         conf = self.call('/appium/settings')
-        if (conf.get('defaultActiveApplication') not in (('auto',) if managed_dvt else (bundle, 'auto'))
-                or conf.get('autoClickAlertSelector') != ''
-                or conf.get('defaultAlertAction') != ''):
-            raise TapRefused('IOS_TAP_UNAVAILABLE')
+        if conf.get('defaultActiveApplication') not in (('auto',) if managed_dvt else (bundle, 'auto')):
+            raise TapRefused('IOS_TAP_UNAVAILABLE', reasonCode='WDA_ACTIVE_APPLICATION_MISMATCH')
+        if conf.get('autoClickAlertSelector') != '' or conf.get('defaultAlertAction') != '':
+            raise TapRefused('IOS_TAP_UNAVAILABLE', reasonCode='WDA_ALERT_AUTOMATION_UNSAFE')
         return conf['defaultActiveApplication']
 
     def buttons(self):
@@ -721,9 +721,12 @@ class SystemAlert(TestTap):
             self.add_source_evidence(readback, source_tree)
         raise TapRefused('FOREGROUND_MISMATCH', **evidence)
 
-    def sample_alert(self, req):
+    def alert_binding(self, req):
         scoped = any(req.get(flag) for flag in ('transferPermission', 'borrowedPermission', 'ownDvtPermission'))
-        active_application = self.binding('auto' if scoped else req['bundle'], bool(req.get('runnerMarker')))
+        return self.binding('auto' if scoped else req['bundle'], bool(req.get('runnerMarker')))
+
+    def sample_alert(self, req):
+        active_application = self.alert_binding(req)
         alert = self.call('/alert/text', no_alert_ok=True)
         tree = None
         if alert is no_alert:
@@ -857,6 +860,7 @@ class SystemAlert(TestTap):
 
 def run_alert(target, session, request, width, height):
     status = 'IOS_TAP_UNAVAILABLE'
+    stage = 'foreground-readback' if request.get('foregroundOnly') else 'alert-readback'
     try:
         marker = request.get('runnerMarker')
         # Modern launch checks already calibrated this bound session before the
@@ -866,7 +870,7 @@ def run_alert(target, session, request, width, height):
         with usb_wda(SystemAlert, target, session, width, height, calibrate=calibrate, runner=request['runnerBundle'],
                      runner_marker=marker, tool_lookup=request.get('toolLookup')) as client:
             if request.get('foregroundOnly'):
-                active_application = client.binding(request['bundle'], bool(marker))
+                active_application = client.alert_binding(request)
                 client.check_foreground(request, allow_overlay=True, active_application=active_application)
                 return dict(status='FOREGROUND_READY')
             first = client.sample_alert(request)
@@ -886,11 +890,13 @@ def run_alert(target, session, request, width, height):
             client.call('/element/' + first['handle'] + '/click', {})
             return dict(status='HANDLED', **receipt)
     except TapRefused as exc:
+        if exc.result['status'] == 'IOS_TAP_UNAVAILABLE':
+            return dict(exc.result, stage=stage)
         return exc.result
     except WdaUnavailable as exc:
-        return dict(status='WDA_UNAVAILABLE', reason=str(exc))
+        return readback_failure(exc, stage)
     except wda_errors + (ET.ParseError,) as exc:
-        return dict(status=status, lastReadback=readback_failure(exc, 'alert-readback'))
+        return dict(status=status, lastReadback=readback_failure(exc, stage))
 
 
 def observe_bound(target, session, request, width, height):

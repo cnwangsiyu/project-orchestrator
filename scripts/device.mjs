@@ -1444,7 +1444,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const unverified = mode === 'observe' ? ({ tree: 'UI_DUMP_UNAVAILABLE', status: 'WDA_UNAVAILABLE' }[request.op] ?? 'UNVERIFIED_CAPTURE')
         : mode === 'interaction' ? 'INTERACTION_UNVERIFIED' : mode === 'tap' ? 'TAP_UNVERIFIED' : 'ALERT_UNVERIFIED';
       if (result.code !== 0 || result.timedOut) {
-        fail(unverified, 'WDA did not return a verified result; do not retry blindly');
+        fail(unverified, 'WDA did not return a verified result; do not retry blindly', mode === 'alert' && !request.proof
+          ? { reasonCode: result.timedOut ? 'WDA_HELPER_TIMEOUT' : 'WDA_HELPER_FAILED' } : undefined);
       }
       let view;
       try { view = JSON.parse(result.stdout); }
@@ -1681,8 +1682,19 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         const refuseForeground = view => fail('FOREGROUND_MISMATCH', 'launched iOS app is not verified in the foreground', {
           handled, ...iosForegroundEvidence(view),
         });
-        const refuseReadback = (probe, phase) => fail('IOS_TAP_UNAVAILABLE', `could not verify the bound iOS ${phase} readback`,
-          { probeStatus: probe.status, ...(probe.lastReadback && { lastReadback: probe.lastReadback }), handled });
+        const refuseReadback = (probe, phase) => {
+          const lastReadback = probe.lastReadback ?? { stage: `${phase}-readback`, reasonCode: probe.reasonCode ?? probe.status };
+          fail('IOS_TAP_UNAVAILABLE', `could not verify the bound iOS ${phase} readback`, { probeStatus: probe.status, lastReadback, handled });
+        };
+        const read = async (request, phase, budget) => {
+          try { return await wda('alert', request, budget); }
+          catch (error) {
+            // Only read calls can enter the launch fallback. An uncertain
+            // click result must never be reclassified as observation-only.
+            if (!launchReadback || handled.length || !['ALERT_UNVERIFIED', 'IOS_TAP_UNAVAILABLE', 'WDA_UNAVAILABLE'].includes(error.kind)) throw error;
+            refuseReadback({ status: error.kind, reasonCode: error.details?.reasonCode }, phase);
+          }
+        };
         if (launchReadback) {
           let mismatch;
           const expired = () => {
@@ -1692,7 +1704,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           for (;;) {
             const remaining = Math.ceil(launchReadback.deadline - performance.now());
             if (remaining <= 0) expired();
-            const probe = await wda('alert', { ...base, foregroundOnly: true }, remaining);
+            const probe = await read({ ...base, foregroundOnly: true }, 'foreground', remaining);
             if (probe.status === 'FOREGROUND_SETTLE_TIMEOUT') expired();
             if (probe.status === 'FOREGROUND_READY') break;
             if (probe.status !== 'FOREGROUND_MISMATCH') refuseReadback(probe, 'foreground');
@@ -1703,8 +1715,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           }
         }
         for (let unreadable = 0; ;) {
-          const probe = await wda('alert', { ...base, screenshot: !!paths && handled.length < alertLimit,
-            openInTargetVerified: false });
+          const probe = await read({ ...base, screenshot: !!paths && handled.length < alertLimit,
+            openInTargetVerified: false }, 'alert');
           // A transient WDA read error gets one fresh probe before refusal.
           if (probe.status === 'IOS_TAP_UNAVAILABLE' && unreadable++ < 1) { await delay(1000); continue; }
           if (probe.status === 'CLEAR') return iosForegroundEvidence(probe);
@@ -2478,6 +2490,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (pinnedAlertLaunch && (!opts['approved-card'] || protectedIdentity(opts.bundle, opts.name, context.project))) {
       fail('PROTECTED_APP', 'iPhone 8 alert launch requires a card-pinned owned test app');
     }
+    const launchClaim = id === 'iphone11' && registryRow(opts.bundle);
     let grant;
     const app = await owned(opts, pinnedAlertLaunch ? 'alert' : action, undefined, decision => { grant = decision?.scope.alerts; });
     if (pinnedAlertLaunch) app.dvtAlertGrant = grant;
@@ -2498,7 +2511,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (runnerBackend || profile.wda && (runners.length || wdaOptions.some(name => opts[name])) || opts['auto-alerts']) {
         const backend = await iosWda(opts, app.bundle, runners, !!app.borrowedAlertProof);
         const preflight = await backend('tap', { bundle: app.borrowedAlertProof ? 'auto' : app.bundle, checkBinding: true });
-        if (preflight.status !== 'PASS') fail('IOS_TAP_UNAVAILABLE', 'invalid WDA session settings');
+        if (preflight.status !== 'PASS') fail('IOS_TAP_UNAVAILABLE', 'invalid WDA session settings', {
+          probeStatus: preflight.status, reasonCode: preflight.reasonCode ?? preflight.status, stage: preflight.stage ?? 'bound-readback',
+        });
         wdaPrelaunchReadiness = preflight.readiness;
         wda = backend;
       }
@@ -2509,6 +2524,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     if ((readOnly || borrowed && opts['auto-alerts']) && !wda) fail('WDA_UNAVAILABLE', alertsUnavailable);
     checkLease();
+    const alertClaim = app.launchOnlyClaim ?? app.borrowedSlot ?? app.ownLaunchClaim ?? launchClaim;
     const retryLaunchedAtMs = freshReadback ? Date.now() : undefined;
     const launched = await launch(opts, app);
     if (!wda) return { ...launched, alertsUnavailable };
@@ -2525,11 +2541,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     } catch (error) {
       error.details = { ...error.details, pids: launched.pids, wdaPrelaunchReadiness };
       const readback = error.details?.lastReadback;
-      if (error.kind !== 'IOS_TAP_UNAVAILABLE' || alerts.handled.length || readback?.stage !== 'alert-readback'
-        || readback.reasonCode === 'WDA_CALIBRATION_TIMEOUT'
-        || !['ENDPOINT_TIMEOUT', 'ENDPOINT_UNREACHABLE', 'SESSION_STALE'].includes(readback.lastReadback?.reasonCode ?? readback.reasonCode)) throw error;
+      if (error.kind !== 'IOS_TAP_UNAVAILABLE' || alerts.handled.length || !readback) throw error;
+      const fallback = failure => {
+        if (id !== 'iphone11') throw failure;
+        return readIosLaunchAlertFrame(app, alertClaim, launched.pids[0], failure.details);
+      };
+      if (readback.reasonCode === 'WDA_CALIBRATION_TIMEOUT'
+        || !['ENDPOINT_TIMEOUT', 'ENDPOINT_UNREACHABLE', 'SESSION_STALE'].includes(readback.lastReadback?.reasonCode ?? readback.reasonCode)) {
+        return fallback(error);
+      }
       // Recover only the readback; the guarded app launch has already happened.
       alertRecovery = { lastReadback: readback };
+      let rebound = false;
       try {
         if (!pinnedDvt && readback.reasonCode === 'WDA_RUNNER_STATUS_TIMEOUT') {
           // A busy runner may still own the bound session. Read its process
@@ -2541,17 +2564,87 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           alertRecovery.strategy = pids.length ? 'reuse-bound-session' : 'rebind-absent-runner';
         }
         if (alertRecovery.strategy !== 'reuse-bound-session') wda = await wda.rebind(opts, app.bundle);
+        rebound = true;
         // A same-session retry creates a fresh USB forward but does not write
         // settings, renew the deadline, or replace the XCTest runner.
         alerts = iosAlerts(alertOpts, app, launched.pids[0], wda, launchReadback);
         foregroundEvidence = await alerts.drain();
       } catch (retryError) {
         retryError.details = { ...retryError.details, pids: launched.pids, alertRecovery, wdaPrelaunchReadiness };
+        if (retryError === error || !alerts.handled.length && (
+          retryError.kind === 'IOS_TAP_UNAVAILABLE' && retryError.details.lastReadback
+          || !rebound && ['WDA_UNAVAILABLE', 'WDA_SESSION_UNAVAILABLE', 'WDA_START_FAILED', 'IOS_TAP_UNAVAILABLE'].includes(retryError.kind))) {
+          return fallback(retryError);
+        }
         throw retryError;
       }
     }
     return { ...launched, foreground: true, ...foregroundEvidence, alerts: alerts.handled, wdaPrelaunchReadiness,
       ...(readOnly && { alertReadback: 'CLEAR' }), ...(alertRecovery && { alertRecovery }) };
+  }
+
+  const permissionFrameLimit = 4 * 1024 * 1024;
+
+  async function recognizeIosPermissionFrame(app, bytes) {
+    if (bytes.length > permissionFrameLimit) return;
+    const request = JSON.stringify({ mode: 'permission-lines', image: bytes.toString('base64') });
+    const read = await invoke('xcrun', ['swift', path.join(here, 'res/device-ocr.swift')],
+      { timeout: 10_000, outputLimit: 32_000, onInput: input => input.end(request) });
+    if (read.code !== 0 || read.timedOut) return;
+    return iosPermissionFrame(JSON.parse(read.stdout), iosAlertDisplayName(app.name, app.version));
+  }
+
+  async function readIosLaunchAlertFrame(app, claim, pid, wdaFailure) {
+    const source = 'dvt-frame-ocr';
+    const details = { ...wdaFailure, foreground: UNKNOWN, noInput: true };
+    const verifyClaim = () => {
+      checkLease();
+      if (!claim || JSON.stringify(registryRow(app.bundle)) !== JSON.stringify(claim)) {
+        fail('OWNER_UNVERIFIED', 'app registration changed or is missing during alert observation', details);
+      }
+    };
+    const verifyPid = async () => {
+      const pids = await screenshotPids(app);
+      if (pids.length !== 1 || pids[0] !== pid) fail('APP_NOT_RUNNING', 'launched app process changed during alert observation', details);
+    };
+    const unlocked = async () => {
+      const screen = await device.screen();
+      return screen.locked === false && screen.unlockedSinceBoot === true;
+    };
+    let alert, observation = 'DVT_READ_FAILED';
+    verifyClaim();
+    try {
+      if (!await unlocked()) observation = 'SCREEN_NOT_VERIFIED_UNLOCKED';
+      else {
+        await verifyPid();
+        verifyClaim();
+        const frame = await device.screenshot(false, { directDvt: true, retry: false, timeout: 10_000, outputLimit: permissionFrameLimit });
+        if (frame.code === 0 && !frame.timedOut && screenCapture(frame.stdout, true).image === 'visible') {
+          observation = 'NO_VERIFIED_OWN_APP_PROMPT';
+          alert = await recognizeIosPermissionFrame(app, frame.stdout);
+          if (alert && !await device.hasUniqueIOSDisplayName(app.bundle, app.name, app.version)) {
+            alert = undefined;
+            observation = 'APP_DISPLAY_NAME_UNVERIFIED';
+          }
+          if (!await unlocked()) {
+            alert = undefined;
+            observation = 'SCREEN_NOT_VERIFIED_UNLOCKED';
+          }
+          await verifyPid();
+        }
+      }
+    } catch (error) {
+      if (/^(?:LEASE|CANCELLED|PREEMPTED|OWNER_UNVERIFIED|APP_NOT_RUNNING)/.test(error.kind ?? '')) throw error;
+      alert = undefined;
+      observation = 'DVT_READ_FAILED';
+    }
+    verifyClaim();
+    if (alert) fail('OWN_APP_ALERT_PENDING', 'DVT observed a matching permission prompt; no alert input was sent', {
+      ...details, alertReadback: 'OWN_APP_ALERT_PENDING', alert: { bundle: app.bundle, ...alert, source },
+    });
+    fail('ALERT_READBACK_UNVERIFIED', 'WDA alert readback failed and DVT did not verify an own-app prompt; do not assume the screen is clear', {
+      ...details, alertReadback: UNKNOWN, alertObservation: { source, reasonCode: observation },
+    });
   }
 
   async function checkIosPermissionFrame(opts, state, app, bytes) {
@@ -2566,12 +2659,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (frame.code !== 0 || frame.timedOut || screenCapture(frame.stdout, true).image !== 'visible') return;
         bytes = frame.stdout;
       }
-      if (bytes.length > 4 * 1024 * 1024) return;
-      const request = JSON.stringify({ mode: 'permission-lines', image: bytes.toString('base64') });
-      const read = await invoke('xcrun', ['swift', path.join(here, 'res/device-ocr.swift')],
-        { timeout: 10_000, outputLimit: 32_000, onInput: input => input.end(request) });
-      if (read.code !== 0 || read.timedOut) return;
-      alert = iosPermissionFrame(JSON.parse(read.stdout), iosAlertDisplayName(name, version));
+      alert = await recognizeIosPermissionFrame(app, bytes);
       if (!alert || !await device.hasUniqueIOSDisplayName(bundle, name, version)) return;
     } catch (error) {
       if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;

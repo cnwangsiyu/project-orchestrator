@@ -22,6 +22,64 @@ function withWdaFixture(run, options) {
   }, options);
 }
 
+// T422 SMOKE-RECORD: the verified .ep IPA and warm WDA passed setup and
+// launch dispatched, but the diagnostic only retained IOS_TAP_UNAVAILABLE.
+// Simulate a bad WDA response after dispatch; the live endpoint cause is unknown.
+withWdaFixture(({ lease, register, update, blocked, calls, registryPath, app, bundle, label, read }) => {
+  const id = 'iphone11', runner = 'org.example.shared.wda', version = '48.1.0/481000';
+  lease(id);
+  register(id, 'lynx-view', version);
+  const registry = JSON.parse(fs.readFileSync(registryPath));
+  registry.devices[id][runner] = { project: 'shared', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
+  fs.writeFileSync(registryPath, JSON.stringify(registry));
+  update({ coreVersion: version, wdaBundle: runner, wdaTap: true, wdaRunnerPid: 201, iosPID: 200 });
+  const permissionLines = [
+    { text: `“${label}” would like to`, x: 0.49, y: 0.29, height: 0.04 },
+    { text: 'find and connect to devices', x: 0.50, y: 0.35, height: 0.04 },
+    { text: 'on your local network', x: 0.49, y: 0.41, height: 0.05 },
+    { text: 'App-provided body stays private', x: 0.50, y: 0.47, height: 0.04 },
+    { text: 'Don’t Allow', x: 0.26, y: 0.63, height: 0.04 },
+    { text: 'Allow', x: 0.74, y: 0.63, height: 0.04 },
+  ];
+  const wrongTitle = [{ ...permissionLines[0], text: '“Another App” would like to' }, ...permissionLines.slice(1)];
+  for (const [kind, flag, phase, route, state, capture] of [
+    ['OWN_APP_ALERT_PENDING', '--auto-alerts', 'alert', '/alert/text', {}, true],
+    ['ALERT_READBACK_UNVERIFIED', '--check-alerts-only', 'foreground', '/wda/apps/list', { permissionLines: wrongTitle }, true],
+    ['APP_NOT_RUNNING', '--check-alerts-only', 'alert', '/alert/text', { dvtPidAfterCapture: 202 }, true],
+    ['ALERT_READBACK_UNVERIFIED', '--auto-alerts', 'alert', '/alert/text', { rebootLocked: true }, false],
+  ]) {
+    update({ wdaNonJsonRoute: undefined, wdaNonJsonAfterLaunch: route, permissionLines, dvtPidAfterCapture: undefined,
+      rebootLocked: false, ...state });
+    const start = calls().length;
+    const { stdout } = blocked(kind, 'launch', id, ...app, '--wda-session', 'FWDA', flag);
+    const { details } = JSON.parse(stdout);
+    assert.equal(details.lastReadback.stage, `${phase}-readback`);
+    assert.equal(details.lastReadback.reasonCode, 'WDA_INVALID_RESPONSE');
+    assert.ok(Number.isFinite(details.wdaPrelaunchReadiness.calibrationMs));
+    assert.deepEqual(details.pids, [200]);
+    assert.equal(details.foreground, 'UNVERIFIED');
+    assert.equal(details.noInput, true);
+    if (kind === 'OWN_APP_ALERT_PENDING') {
+      assert.equal(details.alertReadback, kind);
+      assert.equal(details.alert.bundle, bundle);
+      assert.equal(details.alert.kind, 'local-network');
+      assert.equal(details.alert.source, 'dvt-frame-ocr');
+    } else {
+      assert.equal(details.alert, undefined);
+      if (kind === 'ALERT_READBACK_UNVERIFIED') assert.equal(details.alertReadback, 'UNVERIFIED');
+    }
+    assert.doesNotMatch(stdout, /App-provided body|Another App/);
+    const trace = calls().slice(start);
+    assert.equal(trace.filter(({ tool, args }) => tool === 'xcrun' && args[3] === 'launch').length, 1);
+    assert.ok(!trace.some(({ tool, args }) => tool === 'wda' && args[0] === 'POST'
+      || tool === 'xcrun' && args[3] === 'terminate' || args.includes('xcuitest')));
+    const shots = trace.filter(({ tool, args }) => tool === 'pymobiledevice3' && args.includes('screenshot'));
+    assert.equal(shots.length, capture ? 1 : 0);
+    if (capture) assert.ok(shots[0].args.includes('--userspace'));
+    assert.equal(read().wdaRunnerPid, 201);
+  }
+}, { project: 'lynx-view', bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok M-Staff' });
+
 function transportArgs(calls) {
   const start = calls.find(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'xcuitest');
   assert.ok(start, 'expected an XCTest startup');
