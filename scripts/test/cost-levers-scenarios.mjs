@@ -6,7 +6,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import { mock } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { workerContextPolicy } from '../lib/worker-context-policy.mjs';
 import { sizeLimits } from '../lib/worker-thread-size.mjs';
@@ -41,7 +43,7 @@ try {
     const result = spawnSync(process.execPath, [path.join(scripts, 'wait-done.mjs'), file], { encoding: 'utf8' });
     assert.equal(result.status, 17); assert.match(result.stdout, /exit=17/);
   });
-  await check('completion wait wakes on creation, empty-file completion and atomic rename', async () => {
+  await check('completion wait wakes on atomic rename after startup', async () => {
     for (const empty of [false, true]) {
       const file = path.join(tmp, `atomic-${empty}.exit`);
       if (empty) fs.writeFileSync(file, '');
@@ -51,8 +53,43 @@ try {
       assert.equal(await waiting, 0); assert.equal((await exit)[0], 0);
     }
   });
-  await check('completion wait times out, cancels and rejects invalid/symlink files', async () => {
+  await check('completion wait handles creation followed by a late write', async () => {
+    const file = path.join(tmp, 'late-write.exit');
+    const waiting = waitDone(file, { timeoutMs: 2000 });
+    fs.writeFileSync(file, '');
+    await setImmediate();
+    fs.writeFileSync(file, '23\n');
+    assert.equal(await waiting, 23);
+  });
+  await check('completion wait still detects publication when the directory watch misses it', async () => {
+    const watch = mock.method(fs, 'watch', () => Object.assign(new EventEmitter(), { close() {} }));
+    try {
+      const file = path.join(tmp, 'missed-rename.exit');
+      fs.writeFileSync(`${file}.tmp`, '0\n');
+      const waiting = waitDone(file, { timeoutMs: 4000, signal: AbortSignal.timeout(3000) });
+      assert.equal(watch.mock.calls[0].arguments[0], tmp);
+      fs.renameSync(`${file}.tmp`, file);
+      assert.equal(await waiting, 0);
+
+      const nearDeadline = path.join(tmp, 'before-deadline.exit');
+      fs.writeFileSync(`${nearDeadline}.tmp`, '42\n');
+      const finalCheck = waitDone(nearDeadline, { timeoutMs: 30 });
+      fs.renameSync(`${nearDeadline}.tmp`, nearDeadline);
+      assert.equal(await finalCheck, 42);
+    } finally { watch.mock.restore(); }
+  });
+  await check('completion wait falls back when the parent directory is not ready', async () => {
+    const dir = path.join(tmp, 'late-parent');
+    const file = path.join(dir, 'done.exit');
+    const waiting = waitDone(file, { timeoutMs: 30 });
+    fs.mkdirSync(dir);
+    fs.writeFileSync(file, '0\n');
+    assert.equal(await waiting, 0);
+  });
+  await check('completion wait times out only on a missing file, cancels and rejects invalid/symlink files', async () => {
     await assert.rejects(waitDone(path.join(tmp, 'absent.exit'), { timeoutMs: 20 }), e => e.exitCode === 124);
+    const empty = path.join(tmp, 'empty.exit'); fs.writeFileSync(empty, '');
+    await assert.rejects(waitDone(empty, { timeoutMs: 20 }), /exit file is empty at completion deadline/);
     const abort = new AbortController(), waiting = waitDone(path.join(tmp, 'cancel.exit'), { signal: abort.signal });
     abort.abort(); await assert.rejects(waiting, e => e.exitCode === 130);
     const bad = path.join(tmp, 'bad.exit'); fs.writeFileSync(bad, 'nope');

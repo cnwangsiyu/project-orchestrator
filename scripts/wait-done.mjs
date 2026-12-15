@@ -7,16 +7,18 @@ import { fileURLToPath } from 'node:url';
 export function waitDone(file, { timeoutMs = 3600000, signal } = {}) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw Error('timeout must be positive');
   file = path.resolve(file);
+  const basename = path.basename(file);
   return new Promise((resolve, reject) => {
-    let watcher, timer, settled = false;
+    let watcher, timer, poll, settled = false;
     const finish = (error, code) => {
       if (settled) return;
       settled = true;
-      watcher?.close(); clearTimeout(timer); signal?.removeEventListener('abort', abort);
+      watcher?.close(); clearTimeout(timer); clearInterval(poll); signal?.removeEventListener('abort', abort);
       error ? reject(error) : resolve(code);
     };
     const abort = () => finish(Object.assign(Error('completion wait cancelled'), { exitCode: 130 }));
-    const check = () => {
+    const check = (atDeadline = false) => {
+      if (settled) return;
       let fd;
       try {
         fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
@@ -24,22 +26,29 @@ export function waitDone(file, { timeoutMs = 3600000, signal } = {}) {
         if (!stat.isFile() || stat.size > 32) throw Error('exit file must be a small regular file');
         const text = fs.readFileSync(fd, 'utf8').trim();
         // Empty files can occur before the wrapper publishes its result.
-        if (!text) return;
+        if (!text) {
+          if (atDeadline) throw Error('exit file is empty at completion deadline');
+          return;
+        }
         if (!/^\d{1,3}$/.test(text) || Number(text) > 255) throw Error('invalid exit code');
         finish(null, Number(text));
-      } catch (error) { if (error.code !== 'ENOENT') finish(error); }
-      finally { if (fd !== undefined) fs.closeSync(fd); }
+      } catch (error) {
+        if (error.code !== 'ENOENT') finish(error);
+        else if (atDeadline) finish(Object.assign(Error('completion wait timed out'), { exitCode: 124 }));
+      } finally { if (fd !== undefined) fs.closeSync(fd); }
     };
     if (signal?.aborted) { abort(); return; }
     signal?.addEventListener('abort', abort, { once: true });
+    // Directory notifications are best effort: they can be missed, or the parent may not exist yet.
     try {
       watcher = fs.watch(path.dirname(file), (_, name) => {
-        if (!name || String(name) === path.basename(file)) check();
+        if (!name || String(name) === basename) check();
       });
-      watcher.on('error', error => finish(error));
-      timer = setTimeout(() => finish(Object.assign(Error('completion wait timed out'), { exitCode: 124 })), timeoutMs);
-      check();
-    } catch (error) { finish(error); }
+      watcher.on('error', () => { watcher?.close(); watcher = undefined; });
+    } catch { /* periodic checks do not require a watcher */ }
+    poll = setInterval(check, 1000);
+    timer = setTimeout(() => check(true), timeoutMs);
+    check();
   });
 }
 
