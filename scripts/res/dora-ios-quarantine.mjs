@@ -49,6 +49,14 @@ export function beginIosQuarantine(root, target, receipt, context) {
       save();
     },
     finish(uncertain) { check(); if (!uncertain) clearJournalMarker(marker, initial); },
+    archiveReleased(archive) {
+      check();
+      need(state.installs.length === 0, 'Dora admission failover cannot archive an install journal');
+      writeNew(archive + '.installs.json', JSON.stringify({ ...state, receipt: archive }, null, 2) + '\n');
+      clearJournalMarker(marker, initial);
+      assertSame(journal, saved);
+      fs.unlinkSync(journal);
+    },
   };
 }
 

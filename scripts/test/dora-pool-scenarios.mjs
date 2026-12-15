@@ -54,6 +54,7 @@ try {
   const quota = await doraPool([...identity, '--count', '3', '--platform', 'android'], { dir, call: count(8), start: assert.fail });
   assert.deepEqual(quota, { status: 'QUOTA', current: 8, limit: 10, requested: 3 });
   for (const platform of ['android', 'ios']) {
+    const requested = platform === 'ios' ? 10 : 3;
     const active = new Map(), releases = [], stops = [];
     const deps = { dir, call: count(0), start(id, args, publish) {
       const index = active.size, handle = String(index).repeat(32);
@@ -69,13 +70,15 @@ try {
       active.get(handle)({ status: 'PASS', cleanup });
       return { status: 'PASS', cleanup };
     }, emit(row) {
-      assert.equal(row.sessions.length, 3);
+      assert.equal(row.sessions.length, requested);
+      assert.equal(active.size, requested);
+      assert.deepEqual(releases, []);
       void doraPool([...identity, '--release-all'], deps).then(result => assert.equal(result.status, 'PASS'));
     } };
-    const result = await doraPool([...identity, '--count', '3', '--platform', platform, '--minutes', '240'], deps);
+    const result = await doraPool([...identity, '--count', String(requested), '--platform', platform, '--minutes', '240'], deps);
     assert.equal(result.status, 'PASS');
-    assert.equal(releases.length, 3);
-    assert.equal(new Set(releases).size, 3);
+    assert.equal(releases.length, requested);
+    assert.equal(new Set(releases).size, requested);
     fs.unlinkSync(result.manifest);
   }
   fs.writeFileSync(path.join(dir, 'dora-pool-aaaa.json'), JSON.stringify({ ...context, task: 'other', sessions: [{ generation: 'foreign' }] }));

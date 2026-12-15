@@ -83,24 +83,53 @@ export async function doraDeviceCommand(verb, args, { run = command, wait = dela
   }
 }
 
+const providerOperations = new Set(['bdc', 'occupy', 'get']);
+const providerCode = value => {
+  const text = typeof value === 'number' || typeof value === 'string' ? String(value) : '';
+  return /^(?:\d{1,10}|[A-Z][A-Z0-9_]{0,63}|[A-Za-z]+(?:[._-][A-Za-z0-9]+){1,4})$/.test(text) && text.length <= 64 ? text : undefined;
+};
+const providerMessage = value => {
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  // Keep short diagnostic prose only, not URLs, credentials or serialized objects.
+  const text = value.trim();
+  if (text.length > 240 || !/^[\p{L}\p{N} _.,:;()!?-]+$/u.test(text)
+    || /password|passwd|secret|token|cookie|bearer|authorization|credential|api.?key|session|ticket|签名|口令|密钥|令牌/i.test(text)
+    || /\b[\w-]{24,}\b|\b(?:\d{1,3}\.){3}\d{1,3}\b/.test(text)) return '[redacted provider message]';
+  return text;
+};
+function providerFailure(verb, error, status) {
+  if (!providerOperations.has(verb)) return undefined;
+  let response = error?.details?.response;
+  if (typeof response === 'string' && response.length <= 16_384) {
+    try { response = JSON.parse(response); } catch { response = undefined; }
+  }
+  const body = response?.error ?? response?.ResponseMetadata?.Error ?? response;
+  const request = error?.request_id ?? response?.request_id ?? response?.requestId ?? response?.log_id
+    ?? response?.ResponseMetadata?.RequestId ?? body?.request_id;
+  const requestId = typeof request === 'string' && /^[A-Za-z0-9_-]{4,80}$/.test(request) ? request : undefined;
+  return { operation: verb, httpStatus: status >= 400 && status < 600 ? status : undefined,
+    code: providerCode(body?.code ?? body?.Code ?? body?.status_code) ?? providerCode(error?.code),
+    message: providerMessage(body?.message ?? body?.Message ?? body?.status_message ?? body?.msg ?? error?.message), requestId };
+}
+
 export function parseDoraResult(verb, code, output) {
   let envelope;
   try { envelope = JSON.parse(output); } catch { throw new DoraError(`Dora ${verb}: no structured result`); }
-  need(!envelope?.error?.auth_command, `Dora ${verb}: authentication required`);
-  const quota = /Over Max Debugging Device Count[^\d]*(?:current[=: ]+(\d+)[^\d]*limit[=: ]+(\d+))?/i.exec(JSON.stringify(envelope));
-  if (quota) throw quotaError(Number(quota[1] ?? 10), Number(quota[2] ?? 10));
-  if (code === 0 && envelope?.status === 'success' && envelope.data && typeof envelope.data === 'object') return envelope.data;
   const error = envelope?.error;
   const status = Number(error?.status_code ?? error?.code);
+  const provider = providerFailure(verb, error, status);
+  const reject = (message, code) => Object.assign(new DoraError(`Dora ${verb}: ${message}`), { code, provider });
+  if (error?.auth_command) throw reject('authentication required');
+  const quota = /Over Max Debugging Device Count[^\d]*(?:current[=: ]+(\d+)[^\d]*limit[=: ]+(\d+))?/i.exec(JSON.stringify(envelope));
+  if (quota) throw Object.assign(quotaError(Number(quota[1] ?? 10), Number(quota[2] ?? 10)), { provider });
+  if (code === 0 && envelope?.status === 'success' && envelope.data && typeof envelope.data === 'object') return envelope.data;
   const reason = error?.details?.reason;
-  if ([401, 403].includes(status)) throw new DoraError(`Dora ${verb}: provider HTTP ${status}`);
   if (status === 408 || error?.code === 'HTTP_ERROR' && typeof reason === 'string' && /timed?\s*out|deadline exceeded/i.test(reason)) {
-    throw Object.assign(new DoraError(`Dora ${verb}: provider request timed out`), { code: 'PROVIDER_TIMEOUT' });
+    throw reject('provider request timed out', 'PROVIDER_TIMEOUT');
   }
-  if ([429, 500, 502, 503, 504].includes(status)) {
-    throw Object.assign(new DoraError(`Dora ${verb}: provider HTTP ${status}`), { code: 'PROVIDER_TRANSIENT' });
-  }
-  throw new DoraError(`Dora ${verb}: command failed`);
+  if ([429, 500, 502, 503, 504].includes(status)) throw reject(`provider HTTP ${status}`, 'PROVIDER_TRANSIENT');
+  if (status >= 400 && status < 600) throw reject(`provider HTTP ${status}`);
+  throw reject('command failed');
 }
 
 export function detail(data, serial) {

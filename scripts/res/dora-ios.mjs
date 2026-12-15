@@ -7,7 +7,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { command, dora, detail, findOccupied, matchGeneration, settleOccupy, need, safeMessage, epoch } from './dora-common.mjs';
+import { command, dora, detail, findOccupied, matchGeneration, settleOccupy, DoraError, need, safeMessage, epoch } from './dora-common.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
 import { requireNoIosQuarantine } from './dora-ios-quarantine.mjs';
 import { doraDeviceLock, readDoraGrant } from './dora-lease-common.mjs';
@@ -549,7 +549,7 @@ export function privateBdc(profile) {
 }
 
 export async function runDoraIosLease({ profile, serial, model, osVersion, seconds, screenshot, recovery, reconcile, operate, resume, recordLease }, {
-  call = dora, startBdc = privateBdc, assertRunning = () => {}, now = Date.now, pause = delay, guard = () => {},
+  call: providerCall = dora, startBdc = privateBdc, assertRunning = () => {}, now = Date.now, pause = delay, guard = () => {},
 } = {}) {
   const receipt = { status: 'FAILED', kind: profile.kind, serial, model, os: osVersion, leaseVerified: false,
     timingsMs: {}, outcomes: { occupy: 'NOT_DISPATCHED', connect: 'NOT_DISPATCHED', metadata: 'NOT_DISPATCHED', screenshot: 'NOT_DISPATCHED' }, cleanup: {} };
@@ -560,7 +560,16 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
     const start = performance.now();
     try { return await action(); } finally { timingsMs[name] = Math.round(performance.now() - start); }
   };
-  let leaseStarted;
+  let leaseStarted, operationStarted = false;
+  const call = async (...args) => {
+    try { return await providerCall(...args); }
+    catch (error) {
+      if (error instanceof DoraError && error.provider && (receipt.providerErrors?.length ?? 0) < 16) {
+        (receipt.providerErrors ??= []).push(error.provider);
+      }
+      throw error;
+    }
+  };
   const get = async () => detail(await call('get', '--serial', serial), serial);
   const matching = (observed, allowOffline = false) => (observed.online || allowOffline) && observed.device.os === 2 && observed.device.device_type === 1
     && observed.device.country === profile.country && observed.device.model === model && observed.device.version === osVersion;
@@ -658,8 +667,18 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
       catch (error) {
         try {
           const observed = await settleOccupy(call, serial, attemptedAt, seconds, now);
-          if (observed.neverOccupied) { issued = false; cleanup.release = 'never occupied'; }
-          else {
+          if (observed.neverOccupied) {
+            // Verify detail as well as account inventory after a lost 5xx. A
+            // provider-declared conflict can independently prove a foreign lease.
+            if (error.provider?.httpStatus >= 500) {
+              const current = await get();
+              const conflict = error.provider.message === 'Device Occupied By Other' && current.session.usage === 2
+                && typeof current.session.occupier === 'string' && current.session.occupier.trim();
+              need(matching(current, true) && (current.session.usage === 1 || conflict && !(await findOccupied(call, serial))),
+                'Dora occupy failure did not verify the selected phone is unowned by this request');
+            }
+            issued = false; cleanup.release = 'never occupied';
+          } else {
             sessionId = observed.sessionId;
             leaseOwner = observed.occupier;
             recordLease?.({ providerGeneration: sessionId, expiresAt: new Date(observed.expiresAt).toISOString() });
@@ -720,6 +739,7 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
       if (recovery || operate) need(versionVerified, 'BDC did not verify the leased iOS version');
     });
     if (operate) {
+      operationStarted = true;
       completed = await operate({ bdc, phone, gate, tapLease, rebootOnline: () => gate(false, true), rebootSupported: profile.reboot === 'bdc-reboot', budget, renew, receipt, providerGeneration: sessionId, now, deadline: () => deadline,
         setCleanup: callback => { operationCleanup = callback; } });
       return receipt;
@@ -757,6 +777,9 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, secon
     completed = true;
   } catch (error) {
     receipt.failure = safeMessage(error);
+    if (!operationStarted && error.code === 'PROVIDER_TRANSIENT' && error.provider?.httpStatus >= 500) {
+      receipt.admissionFailure = error.provider;
+    }
     if (error.code === 'QUOTA') receipt.quota = { current: error.current, limit: error.limit };
   } finally {
     if (operationCleanup) {

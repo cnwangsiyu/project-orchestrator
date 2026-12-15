@@ -387,6 +387,8 @@ For an unattended Dora Android smoke run, `run-test` and lease `install` accept 
 
 Individual commands remain available under a live controller. Keep the controller process alive; use its returned Android `generation` (`--lease`) or iOS `session` (`--session`) on later commands, with the same holder/project/task. Outputs must be new absolute paths inside that task directory. Outside a worker, the directory is derived from the registered project/task; `--task-dir /absolute/task` can select the same canonical directory explicitly on `run-test`, `dora-lease`, `dora-pool` and `dora-cleanup`.
 
+Before iOS readiness, a transient HTTP 5xx from `bdc`, `occupy` or `get` can try one different eligible phone after a short backoff, and only after the original is verified released, never occupied, or no occupation was dispatched. An explicit `--serial`, rate limit, unknown cleanup or a post-readiness failure does not trigger failover. The first failure is kept in `*.attempt-1.json`; the terminal receipt links it. Lease receipts record the provider operation, HTTP status, sanitized code/message and request ID when Dora reports them. Unpinned controllers skip busy per-phone locks rather than waiting behind another lease. `dora-pool` starts one admission at a time to pace requests, then keeps up to ten verified sessions live concurrently within the account quota.
+
 ```sh
 res device dora-lease dora-android --by HOLDER --project PROJECT --task TASK
 res device install dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK --bundle PACKAGE --artifact /absolute/build.apk --sha256 SHA256

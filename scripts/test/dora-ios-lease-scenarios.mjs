@@ -13,6 +13,7 @@ import { approveInstall, doraLeaseCli, leaseActions, routesDoraIos } from '../re
 import { classifyInstallReply, privateBdc, runDoraIosLease } from '../res/dora-ios.mjs';
 import { verifyApp } from '../res/dora-ios-app.mjs';
 import { urlFetchMs } from '../res/dora-ios-url.mjs';
+import { parseDoraResult } from '../res/dora-common.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dora-ios-lease-test-')));
 const context = { project: 'fixture-project', task: 'fixture-task', by: 'fixture-holder' };
@@ -752,6 +753,91 @@ with zipfile.ZipFile(filename, 'w') as z:
   const help = spawnSync(process.execPath, [cli, '--help'], { encoding: 'utf8' });
   assert.match(help.stdout, /dora-lease dora-ios/);
   const args = ['--by', by, '--project', project, '--task', task];
+  const makeHttpError = (operation, status = 500, message = 'Remote BDC allocation failed') => parseDoraResult(operation, 1, JSON.stringify({
+    status: 'error', error: { code: status, status_code: status, request_id: 'fixture-request-123', details: { response: {
+      status_code: 171, message, private_field: 'not copied',
+    } } },
+  }));
+  assert.throws(() => makeHttpError('get', 503, 'Cookie: fixture-private-value'), error => {
+    assert.deepEqual(error.provider, { operation: 'get', httpStatus: 503, code: '171', message: '[redacted provider message]', requestId: 'fixture-request-123' });
+    assert(!JSON.stringify(error).includes('fixture-private-value'));
+    return true;
+  });
+  for (const mode of ['bdc', 'occupy', 'conflict', 'get', 'repeat', 'uncertain', 'pinned', 'rate-limit']) {
+    const attempts = [], first = serial, alternate = 'FAKE-IOS-002';
+    const receipt = path.join(dir, `admission-${mode}.json`), active = new Set();
+    const failAt = mode === 'conflict' ? 'occupy' : ['bdc', 'occupy', 'get'].includes(mode) ? mode : 'bdc';
+    let pauseCount = 0, peerOccupied = false;
+    clock = startedAt;
+    const result = await doraLeaseCli('dora-lease', [...args, '--minutes', '10', '--receipt', receipt,
+      ...(mode === 'pinned' ? ['--serial', first] : [])], { ...config, operate: async () => {},
+      pause: async ms => { assert(ms >= 750 && ms <= 1500); pauseCount++; },
+      async call(verb, ...params) {
+        const target = params[params.indexOf('--serial') + 1];
+        if (verb === 'list') {
+          if (params.includes('occupied')) return { total: active.size, page: 1, page_size: 24, devices:
+            [...active].map(serial => ({ serial, sessionUsage: 2, sessionOccupier: 'fixture-owner' })) };
+          return { devices: [first, alternate].map(serial => ({ ...row, serial, type: 1, sessionUsage: 1 })) };
+        }
+        if (verb === failAt && (target === first || mode === 'repeat')) {
+          if (mode === 'conflict') {
+            peerOccupied = true;
+            makeHttpError(verb, 500, 'Device Occupied By Other');
+          }
+          makeHttpError(verb, mode === 'rate-limit' ? 429 : 500);
+        }
+        if (verb === 'get') return { device_info: { device: { ...row, serial: target }, device_state: { state: 2 }, device_usage_session: {
+          usage: active.has(target) || peerOccupied && target === first ? 2 : 1,
+          session_id: active.has(target) ? 'fixture-generation' : undefined,
+          occupier: active.has(target) ? 'fixture-owner' : peerOccupied && target === first ? 'fixture-peer' : undefined,
+          to_release_at: clock / 1000 + 600,
+        } } };
+        if (verb === 'occupy') { active.add(target); return { session_id: 'fixture-generation' }; }
+        if (verb === 'bdc') return { address: 'fixture.example.test:9999' };
+        if (verb === 'release') { assert(active.has(target)); if (mode !== 'uncertain') active.delete(target); return {}; }
+        assert.fail(`unexpected provider verb ${verb}`);
+      }, runLease: (lease, controls) => { attempts.push(lease.serial); return config.runLease(lease, controls); },
+    });
+    const succeeded = ['bdc', 'occupy', 'conflict', 'get'].includes(mode);
+    const failover = succeeded || mode === 'repeat';
+    assert.deepEqual(attempts, failover ? [first, alternate] : [first], mode);
+    assert.equal(pauseCount, Number(failover), mode);
+    assert.equal(result.status, succeeded ? 'PASS' : mode === 'uncertain' ? 'UNVERIFIED' : 'FAILED', mode);
+    const failureFile = failover ? result.previousAttempt : receipt;
+    const failed = JSON.parse(fs.readFileSync(failureFile));
+    assert.equal(failed.providerErrors[0].operation, failAt);
+    assert.equal(failed.providerErrors[0].requestId, 'fixture-request-123');
+    assert.equal(failed.providerErrors[0].message, mode === 'conflict' ? 'Device Occupied By Other' : 'Remote BDC allocation failed');
+    assert(!JSON.stringify(failed).includes('not copied'));
+    if (mode === 'uncertain') {
+      // Leave the fixture's retained quarantine on an otherwise unused serial.
+      assert.equal(iosQuarantines(root).length, 1);
+      fs.unlinkSync(iosQuarantines(root)[0]);
+    } else assert.equal(iosQuarantines(root).length, 0);
+  }
+
+  // A shared idle snapshot must not funnel ten controllers onto one lock.
+  const locked = new Set();
+  let unblock;
+  const allLeased = new Promise(resolve => { unblock = resolve; });
+  const candidates = Array.from({ length: 10 }, (_, i) => ({ ...row, serial: `FAKE-POOL-${i}`, type: 1, sessionUsage: 1 }));
+  const ten = Array.from({ length: 10 }, () => doraLeaseCli('dora-lease', [...args, '--minutes', '10'], {
+    ...config, call: async () => ({ devices: candidates }),
+    async lock(key, check, callback, opts) {
+      assert.equal(opts.immediate, true);
+      check();
+      if (locked.has(key)) throw Object.assign(new Error('busy'), { kind: 'DEVICE_BUSY' });
+      locked.add(key);
+      try { return await callback(); } finally { locked.delete(key); }
+    },
+    async runLease() {
+      if (locked.size === 10) unblock();
+      await allLeased;
+      return { status: 'PASS', cleanup: { release: 'generation absent' } };
+    },
+  }));
+  assert((await Promise.all(ten)).every(receipt => receipt.status === 'PASS'));
+  assert.equal(locked.size, 0);
   const receiptFile = path.join(dir, 'release.json'), readyFile = path.join(dir, 'ready.json');
   const start = ['--minutes', '10', '--ready', readyFile, '--receipt', receiptFile, ...args];
   // A long task scratch directory must not make the BSD socket path unusable.
