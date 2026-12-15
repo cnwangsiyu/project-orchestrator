@@ -11,7 +11,7 @@ import { dora, DoraError, need, safeMessage, detail, findOccupied, matchGenerati
 import { beginIosQuarantine, requireNoIosQuarantine, openIosQuarantine, foreignIosOccupation } from './dora-ios-quarantine.mjs';
 import { doraDeviceLock, leaseIdentity, matchesLeaseIdentity, readDoraGrant, withLeaseOwner, writeNew } from './dora-lease-common.mjs';
 import { bundlePattern, guardDoraIosApp } from './dora-ios-app.mjs';
-import { checkBdc, idPattern, installTimeoutFor, maxInstallTimeout, runDoraIosLease, safeOutput, serialPattern, versionPattern, viewportTimeout } from './dora-ios.mjs';
+import { checkBdc, edgeReadbackMs, edgeTimeoutFor, idPattern, installTimeoutFor, maxInstallTimeout, runDoraIosLease, safeOutput, serialPattern, versionPattern, viewportTimeout } from './dora-ios.mjs';
 import { cancelEdgeIos, doraAutoRenew, edgeTerminal, officialDora, readEdgeIos, submitEdgeIos } from './dora-official.mjs';
 import { pinnedIpaUrl, preparePinnedIpa, readPinnedIpaReceipt } from './dora-ios-url.mjs';
 import { snapshot } from './dora-journal.mjs';
@@ -332,19 +332,24 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
         const field = grant.dismissal ? 'alertDismissals' : 'permissionGrants';
         (receipt[field] ??= []).push({ bundle: app.bundle, at: new Date(now()).toISOString(), ...grant });
       }, allowDismiss);
+  const observeEdge = async app => {
+    const { status, evidence } = await readEdge(serial, app.edge);
+    app.edgeStatus = status;
+    Object.assign(app.edgeEvidence ??= {}, evidence);
+    return status;
+  };
   receipt.installs = [];
   setCleanup(async () => {
     for (const app of Array.from(installed.values()).reverse()) {
       app.cleanup = unknown;
       try {
         if (app.edge) {
-          let status = await readEdge(serial, app.edge);
+          let status = await observeEdge(app);
           if (!edgeTerminal(status) && io.providerGeneration === app.edge.providerGeneration) {
             await gate(true); stop.check();
             try { await cancelEdge(app.edge.taskId); } catch { /* Read back; never resend. */ }
-            status = await readEdge(serial, app.edge);
+            status = await observeEdge(app);
           }
-          app.edgeStatus = status;
           if (!edgeTerminal(status)) continue;
         }
         if (!await observe(timeout => bdc.contains(app.bundle, timeout), true)) {
@@ -434,8 +439,9 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
         }
         urlVerification = readPinnedIpaReceipt(urlReceipt, { url, artifact, sha256 }, now());
       }
-      const installBudget = edge ? 220_000 : debugLog ? maxInstallTimeout : installTimeoutFor(urlVerification?.bytes
-        ?? fs.statSync(artifact, { throwIfNoEntry: false })?.size);
+      const edgeTimeoutSeconds = edge ? edgeTimeoutFor(urlVerification.bytes) : 0;
+      const installBudget = edge ? edgeTimeoutSeconds * 1000 + edgeReadbackMs : debugLog ? maxInstallTimeout
+        : installTimeoutFor(urlVerification?.bytes ?? fs.statSync(artifact, { throwIfNoEntry: false })?.size);
       timeFor(installBudget + 90_000, 180_000);
       await authorize(root, context.project, opts);
       await guardApp({ bundle });
@@ -461,15 +467,18 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
           installed.set(bundle, record); receipt.installs.push(record);
           try {
             if (edge) {
-              const end = now() + installBudget;
-              record.edge = { ...record.edge, taskId: await submitEdge(serial, url) };
+              record.edgeEvidence = { requestedTimeoutSeconds: edgeTimeoutSeconds, pollBudgetMs: installBudget, observedPhaseAtMs: {} };
+              record.edge = { ...record.edge, taskId: await submitEdge(serial, url, edgeTimeoutSeconds) };
               stop.recordEdgeTask(bundle, record.edge);
+              const started = now(), end = started + installBudget;
               do {
                 await gate();
-                record.edgeStatus = await readEdge(serial, record.edge);
-                if (edgeTerminal(record.edgeStatus)) break;
-                await pause(2000);
+                const status = await observeEdge(record);
+                record.edgeEvidence.observedPhaseAtMs[status] ??= now() - started;
+                if (edgeTerminal(status)) break;
+                await pause(5000);
               } while (now() + 24_000 < end);
+              if (!edgeTerminal(record.edgeStatus)) record.edgeEvidence.pollDeadlineReached = true;
               need(record.edgeStatus === 'succeeded', 'Dora Edge install did not reach succeeded; do not resend');
               record.outcome = 'CONFIRMED';
             } else {
@@ -477,8 +486,10 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
               record.outcome = result.outcome; record.evidence = result.evidence;
             }
           } catch (error) {
-            record.evidence = error.code === 'TIMEOUT' && error.evidence
-              ? error.evidence : { categories: [error.code === 'TIMEOUT' ? 'timeout' : 'transport-error'] };
+            if (!edge || !edgeTerminal(record.edgeStatus) && !record.edgeEvidence?.pollDeadlineReached) {
+              record.evidence = error.code === 'TIMEOUT' && error.evidence
+                ? error.evidence : { categories: [error.code === 'TIMEOUT' ? 'timeout' : 'transport-error'] };
+            }
             throw error;
           }
         });
@@ -974,7 +985,7 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
       const socket = net.createConnection(endpoint);
       let output = '';
       socket.setEncoding('utf8');
-      socket.setTimeout(opts['diagnostic-log'] ? maxInstallTimeout + 180_000 : 16 * 60_000, () => socket.destroy());
+      socket.setTimeout(verb === 'install' ? maxInstallTimeout + edgeReadbackMs + 180_000 : 16 * 60_000, () => socket.destroy());
       socket.on('connect', () => socket.write(JSON.stringify({ action: verb, args: send }) + '\n'));
       socket.on('data', chunk => { output += chunk; if (output.length > 128_000) socket.destroy(); });
       socket.on('error', () => {});

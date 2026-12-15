@@ -21,9 +21,10 @@ export async function officialDora(args, timeout, input, run = command) {
 export const edgeTerminal = status => ['succeeded', 'failed', 'timeout', 'canceled'].includes(status);
 export const validEdgeTaskId = value => typeof value === 'string' && /^[A-Za-z0-9._:-]{1,120}$/.test(value);
 
-export async function submitEdgeIos(serial, url, call = officialDora) {
+export async function submitEdgeIos(serial, url, timeoutSeconds, call = officialDora) {
+  need(Number.isSafeInteger(timeoutSeconds) && timeoutSeconds > 0, 'Dora Edge requires a bounded task timeout');
   const result = await call(['app', 'deploy', '--transport', 'edge', '--serial', serial,
-    '--url-file', '-', '--resign', 'true', '--timeout-seconds', '180', '--no-wait'], 15_000, url);
+    '--url-file', '-', '--resign', 'true', '--timeout-seconds', String(timeoutSeconds), '--no-wait'], 15_000, url);
   need(result.serial === serial && result.transport === 'edge' && validEdgeTaskId(result.task_id),
     'Dora Edge submit did not identify its task; do not resend');
   return result.task_id;
@@ -35,7 +36,26 @@ export async function readEdgeIos(serial, { taskId, providerGeneration }, call =
   need(task.id === taskId && task.device_serial === serial && task.session_id === providerGeneration && task.resign === true,
     'Dora Edge task is not verified on the original device generation');
   need(edgeTerminal(task.status) || ['accepted', 'download', 'push', 'install'].includes(task.status), 'Dora Edge task status is unverified');
-  return task.status;
+  // Provider failure_message can contain commands, routes and file paths.
+  // Keep only fixed classifications and numeric timing, never raw text.
+  const evidence = {};
+  if (Number.isSafeInteger(task.timeout_seconds) && task.timeout_seconds > 0) evidence.providerTimeoutSeconds = task.timeout_seconds;
+  if (edgeTerminal(task.status)) {
+    if (Number.isSafeInteger(task.created_at) && Number.isSafeInteger(task.finished_at) && task.finished_at >= task.created_at) {
+      evidence.providerElapsedSeconds = task.finished_at - task.created_at;
+      if (Number.isSafeInteger(task.deadline_at) && task.deadline_at > task.created_at) {
+        evidence.providerDeadlineReached = task.finished_at >= task.deadline_at;
+      }
+    }
+    if (task.status !== 'succeeded') {
+      if (['download', 'push', 'install'].includes(task.failure_stage)) evidence.failureStage = task.failure_stage;
+      if (['DOWNLOAD_FAILED', 'PUSH_FAILED', 'INSTALL_FAILED', 'TIMEOUT'].includes(task.failure_code)) evidence.failureCode = task.failure_code;
+      if (typeof task.failure_message === 'string' && /\[bdc\] resign begin\b/.test(task.failure_message.slice(0, 4096))) {
+        evidence.resignStarted = true;
+      }
+    }
+  }
+  return { status: task.status, evidence };
 }
 
 export async function cancelEdgeIos(taskId, call = officialDora) {

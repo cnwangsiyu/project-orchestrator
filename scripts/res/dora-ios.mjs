@@ -30,6 +30,10 @@ export const viewportTimeout = 5_000;
 // per MiB (a 633 MB TikTok build gets ~8.5 min), capped at 20 minutes.
 export const installTimeoutFor = bytes => Math.min(maxInstallTimeout,
   installTimeout + Math.ceil((Number.isFinite(bytes) && bytes > 0 ? bytes : 0) / 2 ** 20) * 600);
+// Size-scale the provider deadline, then leave a separate window for the
+// guarded poll to observe its terminal status before attempting cleanup.
+export const edgeTimeoutFor = bytes => Math.max(180, Math.ceil(installTimeoutFor(bytes) / 1000));
+export const edgeReadbackMs = 40_000;
 
 function address(data) {
   const value = data.address;
