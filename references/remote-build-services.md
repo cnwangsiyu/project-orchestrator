@@ -74,6 +74,14 @@ Company remote build services count as company CI.
   an MR. The `iOS:4.1` image has no Xcode of its own; the public pool documentation lists Xcode up to 26.0.
 - No ready config exists for the three projects' demo apps. See skills `bits-package-validation` and
   `tiktok-ios-appstore-package` for the supported SDK/host packaging paths.
+- For a read-only **legacy workflow job ID** (not a pipeline job-run ID), use
+  `node scripts/bits-job.mjs get <jobId> [--fields id,status,artifacts]` from the kit. Do not run
+  `bytedcli legacy job get` or `bytedcli bits client workflow job get` directly in a worker: a CLI output
+  projection can still expose credential fields. The helper uses the installed CLI and projects the JSON locally.
+  It emits only recognized IDs, status, timestamps, branch/commit, durations, artifact names and URLs, and
+  error codes or fixed summaries; it never prints raw error text or raw CLI output on failure. Artifact URLs
+  omit user info, query and fragment and may no longer work as download links. `--fields` narrows the
+  top-level allowlist (e.g. use `jobId` when the response calls the field `jobId`); unknown fields are ignored.
 
 ## RemoteX (Android)
 

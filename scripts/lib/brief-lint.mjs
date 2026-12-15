@@ -36,6 +36,10 @@ export function deviceRouteWarning(text, context = {}) {
 export function lintBrief(text, context = {}) {
   const { category } = context;
   const warnings = [];
+  const rawBitsJobGet = /\bbytedcli(?:[ \t]+[^\s`|;&]+)*?[ \t]+(?:bits|legacy|\.\.\.)(?:[ \t]+[\w-]+)*?[ \t]+job[ \t]+get\b/i;
+  if (rawBitsJobGet.test(text.replace(/\\\r?\n/g, ' '))) {
+    warnings.push('BITS job lookup: use node scripts/bits-job.mjs get <jobId> [--fields a,b,c] instead of raw bytedcli output');
+  }
   // Drop negated directions before inferring that an execution is in scope.
   const instructions = text.split('\n').filter(line => !/^\s*(?:[-*]\s*)?(?:do not|never|no)\s+(?:run|execute|tests?|suites?|fixtures?)\b/i.test(line)).join('\n');
   const list = [...(instructions.match(suitePath) ?? []), ...(instructions.match(bareSuite) ?? [])];

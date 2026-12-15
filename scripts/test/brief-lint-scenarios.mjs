@@ -16,6 +16,19 @@ assert.match(direct[2], /local commits/);
 assert.match(lintBrief('Gate: route-scenarios.mjs, queue-decision-scenarios.mjs. Local commits only.')[0], /suite entry/);
 assert.deepEqual(lintBrief('Do not run node scripts/test/a-scenarios.mjs. Do not commit; no push.'), []);
 assert.deepEqual(lintBrief('No push. Commit on the task branch. Run npm test. Stop only owned PIDs.'), []);
+for (const cmd of [
+  'bytedcli legacy job get 123',
+  'bytedcli --json --site cn bits client workflow job get --job-id 123',
+  'bytedcli --json bits client workflow \\\n  job get --job-id 123',
+  'bytedcli ... job get',
+]) {
+  const warnings = lintBrief(`Read with \`${cmd}\`. Local commits only.`);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /scripts\/bits-job\.mjs get <jobId>/);
+}
+for (const cmd of ['node scripts/bits-job.mjs get 123', 'bytedcli bits job-run 123', 'bytedcli forge job get 123']) {
+  assert.deepEqual(lintBrief(`Read with \`${cmd}\`. Local commits only.`), []);
+}
 assert.match(lintBrief('Do not commit; no push.', { category: 'device' })[0], /lease/);
 assert.match(lintBrief('Use the shared device. Do not commit; no push. Hold a lease and return it.')[0], /yield/);
 const bounded = { needsRes: true, cwd: '/test workspace', taskDir: '/tasks/R-fixture', name: 'R-fixture' };
