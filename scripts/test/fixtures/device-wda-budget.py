@@ -9,7 +9,7 @@ wda = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wda)
 
 
-def scenario(listener_after=0, failures=0, bootstrap=False, verify_fails=False):
+def scenario(listener_after=0, resets=0, reply_after=0, bootstrap=False, verify_fails=False):
     clock = [0.0]
     probes, requests = [], []
     proxy = Mock(pid=123)
@@ -29,11 +29,15 @@ def scenario(listener_after=0, failures=0, bootstrap=False, verify_fails=False):
                 advance(4)
                 raise ConnectionResetError(54, 'peer reset')
 
-        def call(self, route):
-            assert route == '/window/size'
-            requests.append(clock[0])
-            if len(requests) <= failures:
-                advance(4)
+            advance(0.009)
+
+        def request(self, route, *, bound, max_bytes, timeout):
+            assert route == '/session/fixture/window/size'
+            requests.append((clock[0], timeout))
+            if len(requests) <= resets:
+                raise ConnectionResetError(54, 'peer reset')
+            advance(min(reply_after, timeout))
+            if reply_after > timeout:
                 raise socket.timeout('slow window size')
             return {'width': 320, 'height': 568}
 
@@ -52,25 +56,35 @@ def scenario(listener_after=0, failures=0, bootstrap=False, verify_fails=False):
     return result, probes, requests, clock[0]
 
 
-# Nearly all of listener startup's budget is used. Two four-second HTTP
-# timeouts must still leave time for a third successful calibration request.
-result, probes, requests, elapsed = scenario(listener_after=11, failures=2)
+# A quick runner identity can be followed by slow app-backed geometry.
+# Listener startup does not consume geometry's independent 12s budget.
+result, probes, requests, elapsed = scenario(listener_after=11, reply_after=9)
 assert result['status'] == 'PASS', result
-assert len(probes) == 12 and len(requests) == 3
-assert requests[0] > 2 and requests[-1] - requests[0] > 8
-assert elapsed > 10
+assert len(probes) == 12 and len(requests) == 1
+assert requests[0][0] > 2 and requests[0][1] == 12 and elapsed > 11
+
+result, probes, requests, elapsed = scenario(resets=2, reply_after=9)
+assert result['status'] == 'PASS', result
+assert [round(timeout, 2) for _, timeout in requests] == [12, 11.75, 11.5]
+assert elapsed < 10
+
+result, probes, requests, elapsed = scenario(resets=3)
+assert result['reasonCode'] == 'WDA_CALIBRATION_UNREACHABLE', result
+assert result['stage'] == 'display-calibration'
+assert result['lastReadback']['osErrno'] == 54
+assert len(requests) == 3 and elapsed < 1
 
 result, probes, requests, elapsed = scenario(listener_after=12)
 assert result['reason'] == 'WDA USB endpoint unavailable', result
 assert not requests and len(probes) == 12
 
-result, probes, requests, elapsed = scenario(failures=100)
+result, probes, requests, elapsed = scenario(reply_after=100)
 assert result['reasonCode'] == 'WDA_CALIBRATION_TIMEOUT', result
 assert result['reason'] == 'WDA display calibration timed out'
-assert result['stage'] == 'tap-readback'
-assert result['lastReadback']['stage'] == 'display-calibration'
+assert result['stage'] == 'display-calibration'
 assert result['lastReadback']['reasonCode'] == 'ENDPOINT_TIMEOUT'
-assert len(probes) == 1 and len(requests) == 3 and 12 <= elapsed < 13
+assert result['lastReadback']['calibrationAttemptsMs'] == [12000]
+assert len(probes) == 1 and len(requests) == 1 and 12 <= elapsed < 12.1
 
 result, probes, requests, elapsed = scenario(verify_fails=True)
 assert result['reasonCode'] == 'WDA_RUNNER_STATUS_UNREACHABLE', result

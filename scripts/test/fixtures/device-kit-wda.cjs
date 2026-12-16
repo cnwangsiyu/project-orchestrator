@@ -74,6 +74,11 @@ module.exports = ({ port, bundle, s }) => {
     else if (route === '/wda/alert/buttons') { if (s.wdaNoButtonsEndpoint) response.statusCode = 404; else value = scene?.reportedButtons ?? scene?.buttons ?? [];
     } else if (route === '/window/size') {
       if (state.wdaCalibrationHang) return;
+      if (state.wdaCalibrationResets > 0) {
+        update({ wdaCalibrationResets: state.wdaCalibrationResets - 1,
+          ...(state.wdaCalibrationResets === 1 && { wdaRunnerPid: 0 }) });
+        return response.destroy();
+      }
       value = { width: s.wdaWidth ?? (s.wdaDvt ? 375 : 414), height: s.wdaHeight ?? (s.wdaDvt ? 667 : 896) };
     } else if (route === '/appium/settings' && state.wdaStaleSession) {
       response.statusCode = 404; value = { error: 'invalid session id' };

@@ -173,7 +173,7 @@ withWdaFixture(({ dir, lease, register, update, pass, blocked, blockedAfterForeg
   assert.ok(launchAt > 0);
   assert.equal(loadTrace.filter(({ tool, args }) => tool === 'xcrun' && args[3] === 'launch').length, 1);
   assert.equal(loadTrace.filter(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'xcuitest').length, 1);
-  assert.ok(loadTrace.slice(0, launchAt).some(({ tool, args }) => tool === 'wda' && args[1] === '/window/size'));
+  assert.equal(loadTrace.slice(0, launchAt).filter(({ tool, args }) => tool === 'wda' && args[1] === '/window/size').length, 1);
   const postLaunchReads = loadTrace.slice(launchAt + 1).filter(({ tool }) => tool === 'wda').map(({ args }) => args[1]);
   assert.deepEqual(postLaunchReads, ['/status', '/appium/settings', '/wda/apps/list', '/wda/locked',
     '/status', '/appium/settings', '/alert/text', '/wda/apps/list', '/wda/locked']);
@@ -182,14 +182,21 @@ withWdaFixture(({ dir, lease, register, update, pass, blocked, blockedAfterForeg
 
   const timeoutStart = calls().length;
   update({ wdaRunnerPid: 201, wdaCalibrationHangAfterLaunch: false });
-  const calibrationTimeout = JSON.parse(blocked('WDA_UNAVAILABLE', 'wda-status', id, '--wda-session', 'FWDA').stdout);
+  // T430: the first point tap reached a live runner, then /window/size
+  // stopped responding. No Profile input or runner replacement was justified.
+  const point = ['tap', id, '--bundle', bundle, '--x', '373', '--y', '833', '--no-auto-alerts'];
+  const calibrationTimeout = JSON.parse(blocked('WDA_UNAVAILABLE', ...point, '--wda-session', 'FWDA').stdout);
   assert.equal(calibrationTimeout.details.reasonCode, 'WDA_CALIBRATION_TIMEOUT');
+  assert.equal(calibrationTimeout.details.stage, 'display-calibration');
   assert.equal(calibrationTimeout.details.lastReadback.stage, 'display-calibration');
   assert.equal(calibrationTimeout.details.lastReadback.reasonCode, 'ENDPOINT_TIMEOUT');
+  assert.equal(calibrationTimeout.details.runnerProcessCount, 1);
   assert.equal(calibrationTimeout.details.recovery, undefined);
   assert.equal(read().wdaRunnerPid, 201, 'a warm runner stays live after a calibration timeout');
-  assert.ok(!calls().slice(timeoutStart).some(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'xcuitest'
-    || tool === 'xcrun' && args[3] === 'terminate'));
+  const timeoutTrace = calls().slice(timeoutStart);
+  assert.equal(timeoutTrace.filter(({ tool, args }) => tool === 'wda' && args[1] === '/window/size').length, 1);
+  assert.ok(!timeoutTrace.some(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'xcuitest'
+    || tool === 'xcrun' && args[3] === 'terminate' || tool === 'wda' && args[0] === 'POST'));
 
   // T505 panel pilot: status answered in 8 ms but display calibration
   // timed out. Standalone screenshot binding doesn't need display geometry.
@@ -203,7 +210,27 @@ withWdaFixture(({ dir, lease, register, update, pass, blocked, blockedAfterForeg
   assert.equal(shotReads.filter(({ args }) => args[1] === '/wda/apps/list').length, 2);
   assert.equal(read().wdaRunnerPid, 201);
 
-  update({ wdaRunnerPid: 0, wdaObservation: false, wdaCalibrationHang: false, wdaAlert: 'Unrecognized alert', wdaAlertAt: 0 });
+  update({ wdaCalibrationHang: false });
+  const passiveStart = calls().length;
+  const passive = pass('wda-status', id, '--reuse-only', '--calibrate', '--wda-session', 'FWDA');
+  assert.ok(Number.isFinite(passive.readiness.calibrationMs));
+  assert.deepEqual(calls().slice(passiveStart).filter(({ tool }) => tool === 'wda').map(({ args }) => args),
+    [['GET', '/status'], ['GET', '/appium/settings'], ['GET', '/window/size']]);
+
+  const restartStart = calls().length;
+  update({ wdaCalibrationResets: 3 });
+  const tapRecovered = pass(...point, '--wda-session', 'FWDA');
+  assert.equal(tapRecovered.tapped, true);
+  assert.equal(tapRecovered.recovery.attempts, 1);
+  assert.equal(tapRecovered.recovery.cause, 'WDA_CALIBRATION_UNREACHABLE');
+  assert.equal(tapRecovered.recovery.stage, 'display-calibration');
+  const restartTrace = calls().slice(restartStart);
+  assert.equal(restartTrace.filter(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'xcuitest').length, 1);
+  assert.equal(restartTrace.filter(({ tool, args }) => tool === 'wda' && args[1] === '/wda/tap').length, 1);
+  assert.ok(!restartTrace.some(({ tool, args }) => tool === 'xcrun' && args[3] === 'terminate'));
+  assert.equal(read().wdaRunnerPid, 0);
+
+  update({ wdaRunnerPid: 0, wdaObservation: false, wdaAlert: 'Unrecognized alert', wdaAlertAt: 0 });
   const blockedStart = calls().length;
   blocked('ALERT_PRESENT', 'launch', id, '--bundle', bundle, '--check-alerts-only');
   assert.ok(!calls().slice(blockedStart).some(({ tool, args }) => tool === 'wda' && /tap|click/.test(args[1])));
@@ -280,7 +307,10 @@ withWdaFixture(({ dir, lease, register, update, pass, blocked, blockedAfterForeg
     || tool === 'xcrun' && args[3] === 'terminate' || tool === 'wda' && args[0] === 'POST'));
   update({ wdaStatusHang: undefined, wdaRunnerPid: 201, wdaWidth: 320 });
   const uncalibrated = JSON.parse(blocked('WDA_UNAVAILABLE', 'wda-status', id).stdout);
-  assert.equal(uncalibrated.details.stage, 'bound-readback');
+  assert.equal(uncalibrated.details.stage, 'display-calibration');
+  assert.equal(uncalibrated.details.reasonCode, 'WDA_VIEWPORT_MISMATCH');
+  assert.equal(uncalibrated.details.recovery, undefined);
+  assert.equal(read().wdaRunnerPid, 201);
   assert.match(uncalibrated.details.reason, /display differs/);
   update({ wdaWidth: undefined, wdaRunnerPid: 0 });
   assert.equal(pass('tap', id, '--bundle', bundle, '--x', '20', '--y', '40', '--no-auto-alerts').tapped, true);
@@ -289,8 +319,18 @@ withWdaFixture(({ dir, lease, register, update, pass, blocked, blockedAfterForeg
   const failure = blocked('WDA_START_FAILED', 'wda-status', id);
   assert.match(failure.stderr, /tunnel unavailable/);
   assert.equal(JSON.parse(failure.stdout).details.stage, 'xctest');
+  assert.equal(JSON.parse(failure.stdout).details.storageCause, 'UNVERIFIED');
   assert.equal(read().wdaRunnerPid, 0);
-  update({ wdaStartDiagnostic: undefined });
+  const diskStart = calls().length;
+  update({ wdaStartDiagnostic: 'NSPOSIXErrorDomain Code=28 (No space left on device)', freeBytes: 1439207424 });
+  const disk = JSON.parse(blocked('WDA_START_FAILED', 'wda-status', id).stdout).details;
+  assert.equal(disk.stage, 'xctest');
+  assert.equal(disk.reasonCode, 'XCTEST_NO_SPACE');
+  assert.equal(disk.storageCause, 'NO_SPACE_REPORTED');
+  assert.equal(disk.storage.freeBytes, 1439207424);
+  assert.equal(disk.runnerProcessCount, 0);
+  assert.equal(calls().slice(diskStart).filter(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'xcuitest').length, 1);
+  update({ wdaStartDiagnostic: undefined, freeBytes: undefined });
   update({ wdaCreated: false, wdaSessionRejected: true });
   const rejected = blocked('WDA_SESSION_UNAVAILABLE', 'wda-status', id);
   assert.equal(JSON.parse(rejected.stdout).details.stage, 'session');
