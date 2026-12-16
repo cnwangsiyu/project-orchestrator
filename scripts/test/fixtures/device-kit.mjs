@@ -112,6 +112,13 @@ const error = text => { console.error(text); process.exit(1); };
 const json = value => out(JSON.stringify(value));
 const png = Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001080200000000000000', 'hex');
 const after = flag => args[args.indexOf(flag) + 1];
+const waitForRelease = (file, finish) => {
+  const poll = setInterval(() => {
+    if (!fs.existsSync(file)) return;
+    clearInterval(poll);
+    finish();
+  }, 50);
+};
 const logOutput = fallback => {
   if (s.logStartFile) fs.writeFileSync(s.logStartFile, String(Date.now()));
   if (s.logPidFile) fs.writeFileSync(s.logPidFile, String(process.pid));
@@ -122,13 +129,8 @@ const logOutput = fallback => {
   } else out(fallback);
   if (s.logStderr) console.error(s.logStderr);
   const finish = () => { if (s.logEndFile) fs.writeFileSync(s.logEndFile, String(Date.now())); };
-  if (s.logReleaseFile) {
-    const poll = setInterval(() => {
-      if (!fs.existsSync(s.logReleaseFile)) return;
-      clearInterval(poll);
-      finish();
-    }, 50);
-  } else if (s.logHoldMs) setTimeout(finish, s.logHoldMs);
+  if (s.logReleaseFile) waitForRelease(s.logReleaseFile, finish);
+  else if (s.logHoldMs) setTimeout(finish, s.logHoldMs);
   else finish();
 };
 fs.appendFileSync(process.env.FIXTURE_TRACE, JSON.stringify({ tool, args, at: Date.now() }) + '\n');
@@ -540,17 +542,23 @@ else if (tool === 'xcrun') {
   }
   else if (action === 'install') {
     if (s.installStartFile) fs.writeFileSync(s.installStartFile, String(Date.now()));
-    if (s.installHoldMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.installHoldMs);
-    if (s.installPolicy) error('INSTALL_FAILED_VERIFICATION_FAILURE: AirWatch');
-    if (args[3] === '-R') {
-      if (bundle !== 'com.ss.android.ugc.trill' || args.slice(4, -1).join(' ') !== '--user 0'
-        || s.androidPresent || s.androidWorkProfile || s.androidKeptData) error('not a fresh Trill install');
-    } else if (args[3] !== '-r' || !['', '-g --user 0'].includes(args.slice(4, -1).join(' '))) error('must use only in-place install');
-    s.androidPresent = true; s.androidAPK = fs.readFileSync(args.at(-1), 'utf8');
-    delete s.androidCode;
-    if (s.slowInstallReadback) { s.androidHashUnavailable = true; s.pullDelay = 10_000; }
-    if (s.lockRegistryOnInstall) fs.mkdirSync(path.join(process.env.RES_DIR, 'device-apps.json.lock'));
-    save(); out('Success');
+    const finish = () => {
+      if (s.installPolicy) error('INSTALL_FAILED_VERIFICATION_FAILURE: AirWatch');
+      if (args[3] === '-R') {
+        if (bundle !== 'com.ss.android.ugc.trill' || args.slice(4, -1).join(' ') !== '--user 0'
+          || s.androidPresent || s.androidWorkProfile || s.androidKeptData) error('not a fresh Trill install');
+      } else if (args[3] !== '-r' || !['', '-g --user 0'].includes(args.slice(4, -1).join(' '))) error('must use only in-place install');
+      s.androidPresent = true; s.androidAPK = fs.readFileSync(args.at(-1), 'utf8');
+      delete s.androidCode;
+      if (s.slowInstallReadback) { s.androidHashUnavailable = true; s.pullDelay = 10_000; }
+      if (s.lockRegistryOnInstall) fs.mkdirSync(path.join(process.env.RES_DIR, 'device-apps.json.lock'));
+      save(); out('Success');
+    };
+    if (s.installReleaseFile) waitForRelease(s.installReleaseFile, finish);
+    else {
+      if (s.installHoldMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.installHoldMs);
+      finish();
+    }
   } else if (action === 'uninstall') {
     if (bundle !== 'com.ss.android.ugc.trill' || args.slice(3).join(' ') !== '--user 0 ' + bundle || !s.androidPresent) error('unexpected Android uninstall');
     s.androidPresent = false; s.androidPID = 0; save(); out('Success');
