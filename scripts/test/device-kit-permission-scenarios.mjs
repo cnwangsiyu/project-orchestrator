@@ -17,7 +17,8 @@ withDeviceFixture(({ setupAndroid, androidDumps: dumps, bundle, label, update, p
   });
   update(permission());
   const granted = pass('launch', id, '--bundle', bundle);
-  assert.deepEqual(granted.alerts, [{ kind: 'runtime-permission', button: 'Allow all the time' }]);
+  assert.deepEqual(granted.alerts, [{ kind: 'runtime-permission', button: 'Allow all the time',
+    alertText: `Allow ${label} to use location?` }]);
   const before = calls().filter(isInput).length;
   update(permission('Other app'));
   const mismatch = JSON.parse(blocked('ALERT_PRESENT', 'alert', id, '--bundle', bundle, '--button', 'Allow all the time').stdout);
@@ -28,6 +29,19 @@ withDeviceFixture(({ setupAndroid, androidDumps: dumps, bundle, label, update, p
   assert.deepEqual(stopped.details.buttons, ['Continue with test', 'Cancel']);
   update({ permissionPoint: '60,20' });
   assert.equal(pass('alert', id, '--bundle', bundle, '--button', 'Continue with test').alerts[0].button, 'Continue with test');
+  for (const [title, expected] of [['Privacy options', 'Continue'], ['Confirm subscription', null],
+    ['Erase test data?', null], ['Enter your verification code', null]]) {
+    const modal = permission(label, ['Continue', 'Agree']);
+    update({ permissionXml: modal.permissionXml.replaceAll(controller, bundle)
+      .replace(`<node package="${bundle}">`, `<node package="${bundle}" class="android.app.Dialog">`)
+      .replace(`Allow ${label} to use location?`, title), permissionPoint: '60,20' });
+    const inputs = calls().filter(isInput).length;
+    if (expected) assert.deepEqual(pass('alert', id, '--bundle', bundle, '--accept').alerts,
+      [{ kind: 'test-prompt', button: expected, alertText: title }]);
+    else blocked('ALERT_PRESENT', 'alert', id, '--bundle', bundle, '--accept');
+    assert.equal(calls().filter(isInput).length, inputs + Number(!!expected));
+  }
+  update({ permissionXml: null, permissionPoint: null });
   const optedOut = pass('install', id, ...packageArgs(), '--no-auto-alerts');
   assert.equal(optedOut.permissions, undefined);
   assert.ok(!calls().findLast(row => row.tool === 'adb' && row.args[2] === 'install').args.includes('-g'));

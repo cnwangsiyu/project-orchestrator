@@ -647,6 +647,22 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   };
   const ios = profile.platform === 'ios';
   const cache = installedCache(id, lease, checkLease, ios);
+  const launchFile = path.join(root, 'locks', `.device-kit-${id}-last-launch.json`);
+  const launchIdentity = app => [app.bundle, app.name, app.version, app.url ?? null];
+  const recordIosLaunch = value => {
+    checkLease();
+    const temp = launchFile + '.' + randomUUID();
+    try {
+      writeNew(temp, json({ lease: lease.generation, ...value }));
+      fs.renameSync(temp, launchFile);
+    } finally { fs.rmSync(temp, { force: true }); }
+  };
+  const recentIosLaunch = app => {
+    const saved = readInstalledCache(launchFile);
+    if (saved?.lease === lease.generation && Number.isInteger(saved.pid) && saved.pid > 0
+      && Number.isSafeInteger(saved.launchedAtMs) && saved.launchedAtMs >= lease.startedAtMs
+      && saved.launchedAtMs <= Date.now() && JSON.stringify(saved.app) === JSON.stringify(launchIdentity(app))) return saved;
+  };
   const device = platform(profile, lease.target, invoke, ios ? undefined : cache);
   const routes = networkRoutes(device, lease.target);
   const routeSnapshot = netrouteSnapshot(root, id, lease.generation);
@@ -1763,9 +1779,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const paths = out && Array.from({ length: alertLimit }, (_, index) => out + '.alert-' + (index + 1) + '.png');
     if (paths) paths.forEach(taskOutputAvailable);
     const scoped = !!(app.alertTransfer || app.borrowedAlertProof || app.ownDvtPermissionClaim);
-    const name = app.alertName ?? (scoped ? iosAlertDisplayName(app.name, app.version) : app.name);
-    const base = { bundle: app.bundle, name, pid, button: opts.button, dismiss, verifyForeground: !!launchReadback,
-      ...(launchReadback && { launchedAtMs: launchReadback.launchedAtMs }),
+    const testClaim = !app.alertTransfer && !dismiss && ownPermissionClaim(app);
+    const lastLaunch = testClaim && recentIosLaunch(app);
+    const testPrompt = !!lastLaunch && (pid === undefined || lastLaunch.pid === pid);
+    const name = app.alertName ?? (scoped || testPrompt ? iosAlertDisplayName(app.name, app.version) : app.name);
+    const base = { bundle: app.bundle, name, pid: testPrompt ? lastLaunch.pid : pid, button: opts.button, dismiss,
+      verifyForeground: !!launchReadback, ...(testPrompt && { testPrompt, ...(id === 'iphone11' && { springboardEndpoint: true }),
+        launchedAtMs: lastLaunch.launchedAtMs }),
+      ...(launchReadback && !testPrompt && { launchedAtMs: launchReadback.launchedAtMs }),
       ...(app.alertTransfer && { transferPermission: true }),
       ...(app.ownDvtPermissionClaim && { ownDvtPermission: true }),
       ...(app.borrowedAlertProof && { borrowedPermission: true }),
@@ -1773,7 +1794,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       ...(pinnedDvt && !scoped && { grant: app.dvtAlertGrant ?? false }),
       ...(opts['check-alerts-only'] && { checkOnly: true }) };
     const verifyUniqueName = async () => {
-      try { return await device.hasUniqueIOSDisplayName(app.bundle, app.name, scoped ? app.version : undefined); }
+      try { return await device.hasUniqueIOSDisplayName(app.bundle, app.name, scoped || testPrompt ? app.version : undefined); }
       catch (error) {
         if (/^(?:LEASE|CANCELLED)/.test(error.kind ?? '')) throw error;
         return false;
@@ -1838,7 +1859,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           if (probe.status !== 'READY' || !provenancePattern.test(probe.proof) || !textLine(probe.button) || !textLine(probe.kind)) {
             refuseReadback(probe, 'alert');
           }
-          if ((probe.kind === 'open-in' || scoped) && !await verifyUniqueName()) {
+          if ((probe.kind === 'open-in' || scoped || testPrompt) && !await verifyUniqueName()) {
             refuse({ ...probe, reason: 'alert app display name not verified as unique by installed-app inventory' });
           }
           if (app.alertTransfer) verifyAlertClaim(app);
@@ -1846,6 +1867,19 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             fail('OWNER_UNVERIFIED', 'permission app registration changed before input');
           }
           if (app.borrowedAlertProof) await checkBorrowedAlertClaim(app);
+          const checkTestLaunch = async () => {
+            if (!testPrompt) return;
+            checkLease();
+            const current = recentIosLaunch(app);
+            const installed = await device.installed(app.bundle, { fresh: true });
+            const pids = installed && await device.pids(app.bundle, installed);
+            if (current?.launchedAtMs !== lastLaunch.launchedAtMs || current?.pid !== lastLaunch.pid
+              || JSON.stringify(ownPermissionClaim(app)) !== JSON.stringify(testClaim)
+              || !installed || JSON.stringify(launchIdentity(installed)) !== JSON.stringify(launchIdentity(app))
+              || pids.length !== 1 || pids[0] !== lastLaunch.pid) {
+              refuse({ ...probe, reason: 'last launched owned test app or its live PID changed' });
+            }
+          };
           const screenshot = paths?.[handled.length];
           if (screenshot) {
             const png = typeof probe.png === 'string' && Buffer.from(probe.png, 'base64');
@@ -1859,11 +1893,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             ...(app.alertTransfer && { ...app.alertTransfer, title: masked(probe.alertTitle) }),
             ...(app.borrowedAlertProof && { permissionScope: 'borrowed-test-build', title: masked(probe.alertTitle) }),
             ...(app.ownDvtPermissionClaim && { permissionScope: 'own-test-app', title: masked(probe.alertTitle) }),
+            ...(testPrompt && probe.testPrompt && { permissionScope: 'own-test-app', title: masked(probe.alertTitle),
+              alertText: masked(probe.alertText ?? '') }),
             ...(screenshot && { screenshot }) };
           const detail = ' alert=' + JSON.stringify(entry);
           logAccountAction('alert', app.bundle, cardId, detail + ' result=PENDING');
           let status = UNKNOWN;
           try {
+            await checkTestLaunch();
             const click = await wda('alert', { ...base, proof: probe.proof,
               openInTargetVerified: probe.kind === 'open-in' && await verifyUniqueName() });
             if (click.status === 'ALERT_PRESENT') {
@@ -2327,17 +2364,34 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   async function drainAndroid(opts, app, handled, observation, once = false) {
     const sample = async () => device.launchForeground(app.bundle, { wait: false });
     observation ??= await sample();
-    const selection = { name: app.name, button: opts.button, dismiss: opts.dismiss,
+    const row = registryRow(app.bundle);
+    const testPrompt = !opts.dismiss && !app.alertTransfer && !protectedIdentity(app.bundle, app.name)
+      && row?.project === context.project && !row.replacement && !row.reclaim;
+    const selection = { name: app.name, button: opts.button, dismiss: opts.dismiss, testPrompt,
       ...(app.alertTransfer && { transferPermission: true }) };
-    let previous;
+    let previous, lastRuntime = false;
     for (;;) {
       const { mCurrentFocus: owner, topFocusedDisplayId } = observation.focus;
-      if (owner?.dialog !== 'RUNTIME_PERMISSION' || owner.user !== 0 || !owner.window?.id || topFocusedDisplayId > 0) return observation;
-      const read = () => device.approvedUi(owner.packageName, 'permission-controls', selection);
-      const view = await read();
-      const targetVisible = ({ focus }) => [focus.mFocusedApp, focus.topResumedActivity].some(record =>
-        record?.user === 0 && record.packageName === app.bundle);
-      const details = { alertText: masked(view.text ?? ''), buttons: (view.buttons ?? []).map(masked), handled };
+      const runtime = owner?.dialog === 'RUNTIME_PERMISSION';
+      const ownModal = testPrompt && observation.foreground === true && owner?.packageName === app.bundle && !owner.window?.starting;
+      const systemModal = testPrompt && owner?.dialog === 'APP_UPDATED';
+      if ((!runtime && !ownModal && !systemModal) || owner.user !== 0 || !owner.window?.id || topFocusedDisplayId > 0) {
+        if (previous && !lastRuntime) fail('ALERT_UNVERIFIED', 'owned Android prompt clearance could not be verified', { handled });
+        return observation;
+      }
+      const read = () => device.approvedUi(owner.packageName, runtime ? 'permission-controls' : 'test-prompt', selection);
+      let view;
+      try { view = await read(); }
+      catch (error) {
+        if (ownModal && !previous && error.kind === 'UI_DUMP_UNAVAILABLE' && !once) return observation;
+        throw error;
+      }
+      if (systemModal && !previous && view.blocked === 'unverified-prompt-owner') return observation;
+      if (view.none && (!runtime || !previous)) return observation;
+      const targetVisible = ({ focus, foreground }) => runtime || systemModal ? [focus.mFocusedApp, focus.topResumedActivity].some(record =>
+        record?.user === 0 && record.packageName === app.bundle) : foreground === true;
+      const details = { alertText: masked(view.text ?? ''), buttons: (view.buttons ?? []).map(masked), handled,
+        ...(view.blocked && { reasonCode: view.blocked }) };
       const identity = JSON.stringify(view);
       if (!targetVisible(observation) || !view.point || identity === previous || handled.length >= alertLimit || once && handled.length) {
         fail('ALERT_PRESENT', 'Android permission prompt remains', details);
@@ -2347,7 +2401,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const currentSample = await sample(), current = currentSample.focus.mCurrentFocus;
       if (!targetVisible(currentSample) || current?.window?.id !== owner.window.id || current?.packageName !== owner.packageName || current?.user !== 0
         || JSON.stringify(await read()) !== identity) fail('ALERT_PRESENT', 'permission prompt changed before input', details);
-      const entry = { kind: 'runtime-permission', button: view.button,
+      const entry = { kind: view.kind ?? 'runtime-permission', button: masked(view.button),
+        ...(testPrompt && { alertText: details.alertText }),
         ...(app.alertTransfer && { ...app.alertTransfer, title: masked(view.text) }) };
       const detail = ' alert=' + JSON.stringify(entry);
       if (app.alertTransfer) {
@@ -2356,6 +2411,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       let status = UNKNOWN;
       try {
+        if (testPrompt && JSON.stringify(registryRow(app.bundle)) !== JSON.stringify(row)) {
+          fail('OWNER_UNVERIFIED', 'Android test app registration changed before prompt input');
+        }
         await approvedUiInput(['tap', ...view.point], 'permission');
         handled.push(entry);
         status = 'HANDLED';
@@ -2364,6 +2422,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       if (!app.alertTransfer) logAccountAction('alert', app.bundle, undefined, ` button=${JSON.stringify(masked(view.button))}`);
       previous = identity;
+      lastRuntime = runtime;
       await delay(250);
       observation = await sample();
     }
@@ -2533,6 +2592,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const dvtUrl = opts['dvt-url-argument'];
     const captureStarted = performance.now();
     const expectedPid = opts.expectedCapturePid;
+    // Invalidate the previous proof before dispatch, including an uncertain launch.
+    recordIosLaunch();
+    const launchedAtMs = Date.now();
     let result;
     if (core) {
       result = await device.devicectl(['process', 'launch', '--device', lease.target,
@@ -2567,6 +2629,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       return { bundle: opts.bundle, installedVersion: app.version, pids, foreground: UNKNOWN, dispatch: 'dvt-launch-argument' };
     }
+    if (pids.length === 1) recordIosLaunch({ app: launchIdentity(app), pid: pids[0], launchedAtMs });
     return { bundle: opts.bundle, installedVersion: app.version, pids, foreground: UNKNOWN, console: opts.out && !wake ? path.resolve(opts.out) : undefined,
       ...(coldStart && { coldStart }), ...(app.ownLaunchProof && { ownBuild: { source: 'installed-test-pin', sha256: app.ownLaunchProof.sha256 },
         ...(opts.out && !wake && { consoleSeconds: consoleTimeout / 1000,
@@ -4363,10 +4426,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         });
       }
       const scoped = transfer || !!(app.borrowedAlertProof || app.ownDvtPermissionClaim);
-      const wda = await iosWda(opts, app.bundle, runners, scoped);
-      const pids = scoped ? [] : await wdaPids(app);
+      const wda = await iosWda(opts, app.bundle, runners, scoped, { deferCalibration: id === 'iphone11' });
+      const pids = scoped && !app.ownDvtPermissionClaim ? [] : await wdaPids(app);
       if (!scoped && pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
-      const alerts = iosAlerts(opts, app, pids[0], wda);
+      // Legacy exact-permission handling can work with SpringBoard alone even
+      // after the test process exits. Only the expanded path needs a live PID.
+      const alerts = iosAlerts(opts, app, pids.length === 1 ? pids[0] : null, wda);
       await alerts.drain(true);
       if (scoped && !alerts.handled.length) fail('ALERT_NOT_FOUND', 'no matching system permission alert was handled');
       return { bundle: app.bundle, alerts: alerts.handled, approvedCard: opts['approved-card'] };

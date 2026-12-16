@@ -1202,7 +1202,9 @@ export function platform(profile, target, invoke, cache) {
   function androidUiDump(bundle, timeout, mode = 'debug-dialog', selection = null, source = '', activity = '') {
     const extra = mode === 'owned-tree' ? fs.readFileSync(new URL('./device-interaction.py', import.meta.url), 'utf8') : '';
     const fallback = source === 'activity-view' ? fs.readFileSync(new URL('./device-activity-tree.py', import.meta.url), 'utf8') : '';
-    const parser = extra + '\n' + fallback + '\n' + fs.readFileSync(new URL('./device-debug-dialog.py', import.meta.url), 'utf8');
+    const prompts = ['permission-controls', 'test-prompt'].includes(mode)
+      ? fs.readFileSync(new URL('./device-wda-alerts.py', import.meta.url), 'utf8') : '';
+    const parser = [extra, fallback, prompts, fs.readFileSync(new URL('./device-debug-dialog.py', import.meta.url), 'utf8')].join('\n');
     // Keep native output in the pipe; return only the scoped parser's result.
     const args = [target, bundle, parser, mode, JSON.stringify(selection), source, activity];
     if (source === 'activity-view') {

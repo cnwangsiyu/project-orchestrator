@@ -122,6 +122,45 @@ def blocked_kind(text):
     return next((kind for kind, pattern in never if re.search(pattern, text, re.IGNORECASE)), None)
 
 
+# Check the entire modal before choosing a control, even for an explicit label.
+forbidden_prompt = (
+    ('payment', r'\b(?:pay(?:ment)?|purchas(?:e|ing)|buy|checkout|subscri(?:be|ption)|billing)\b|付款|支付|购买|订阅|扣款'),
+    ('destructive', r'\b(?:delet(?:e|ion)|erase|reset|uninstall|sign[ -]?out|log[ -]?out|remove (?:your |this )?account)\b|删除|抹掉|擦除|重置|卸载|退出登录|退出帳號|移除帐[号户]|注销'),
+    ('credential-entry', r'\b(?:enter|type|input|provide|verify|confirm)\b[^\n.!?]{0,80}\b(?:password|passcode|pin|verification code|security code|one[- ]time code|credentials?)\b|\b(?:password|passcode|verification code|security code)\b\s*[:：]|(?:输入|輸入|填写|验证|確認).{0,24}(?:密码|密碼|口令|验证码|驗證碼|凭据)|\bsign[ -]?in\b[^\n.!?]{0,50}\b(?:apple (?:id|account)|your account)\b|登录.{0,20}(?:Apple\s*(?:ID|帐[号户]|账户)|帐[号户]|账户)'),
+    ('host-debug', r'\bErrCode\b|Sandbox-AG Control|Are you sure you want to ignore it\?'),
+    ('protected-system', r'trust this computer|configuration profile|信任此电脑|描述文件'),
+)
+
+
+def test_prompt_block(title, body, labels):
+    text = '\n'.join((title, *body, *labels))
+    return next((kind for kind, pattern in forbidden_prompt if re.search(pattern, text, re.I)), None)
+
+
+def promo_prompt(title, body):
+    return bool(re.search(r'\b(?:updat(?:e[ds]?|ing)|upgrade|rating|rate (?:this|us)|promotion|new version|special offer)\b|更新|升级|评分|好评|促销',
+                          '\n'.join((title, *body)), re.I))
+
+
+def test_prompt_button(title, body, labels, requested=None):
+    if test_prompt_block(title, body, labels):
+        return None
+    defer = ('稍后', 'Not Now', '关闭', 'Close')
+    proceed = ('允许', 'Allow', '好', 'OK', '继续', 'Continue', '同意', 'Agree', '知道了', '稍后', 'Not Now', 'Close')
+    for choice in defer if promo_prompt(title, body) else proceed:
+        matches = [label for label in labels if label.strip().casefold() == choice.casefold()]
+        if matches:
+            return matches[0] if len(matches) == 1 and requested in (None, matches[0]) else None
+    return None
+
+
+def foreign_permission_title(title, app):
+    # An explicit requester in a system permission title still must be ours.
+    match = re.match(r'^(?:Allow )?"([^"\n]+)"\s*(?:would like|wants? to|to\b|想|要)|^允许"([^"\n]+)"',
+                     normalize_title(title), re.I)
+    return bool(match and (match[1] or match[2]) != app)
+
+
 def classify_alert(title, labels, app, dismiss=False, body=(), button=None):
     blocked = blocked_kind('\n'.join((title, *body, *labels)))
     if blocked:

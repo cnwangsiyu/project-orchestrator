@@ -85,7 +85,8 @@ withDeviceFixture(({
   const retryTrace = calls().slice(retryStart);
   assert.equal(retryTrace.filter(isAndroidStart).length, 1);
   assert.equal(retryTrace.filter(isAndroidForeground).length, 2);
-  assert.ok(!retryTrace.some(isScreencap) && !retryTrace.some(isUiDump));
+  assert.ok(!retryTrace.some(isScreencap));
+  assert.equal(retryTrace.filter(isUiDump).length, 1, 'inspect for an owned modal only after foreground settles');
 
   update({ androidForegroundUser: 10, androidForegroundReadsLeft: 1 });
   const crossUserLaunch = fastForegroundCommand('launch', 's21', ...app);
@@ -175,7 +176,8 @@ withDeviceFixture(({
   assert.equal(updatedDetails.focus.topResumedActivity.activity, '.FixtureActivity');
   assert.match(updated.stderr, /mCurrentFocus=android: App updated.*mFocusedApp=.*topResumedActivity=/);
   assert.match(fs.readFileSync(consolePath, 'utf8'), /Status: ok/);
-  assert.ok(!calls().slice(systemStart).some(isUiDump));
+  assert.equal(calls().slice(systemStart).filter(isUiDump).length, 1, 'unowned update hierarchy is observed but never tapped');
+  assert.ok(!calls().slice(systemStart).some(isInput));
 
   update({ androidLaunch: { stdout: 'Error: activity start denied', code: 1 } });
   const deniedByDialog = assertFailureShot(blocked('SYSTEM_DIALOG', 'launch', 's21', ...app));

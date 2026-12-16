@@ -2,6 +2,8 @@
 
 import json
 import re
+from pathlib import Path
+from runpy import run_path
 import sys
 import xml.etree.ElementTree as ET
 
@@ -208,10 +210,53 @@ def transfer_permission_controls(nodes, package, selection, message, result):
     return result
 
 
+def test_modal(root, package, selection, *, controller=False):
+    if len(root) != 1 or root[0].get('package') != package:
+        return {'blocked': 'unverified-prompt-owner'}
+    nodes = list(root[0].iter('node'))
+    panels = {'parentPanel', 'alertDialog', 'dialog', 'dialog_container'}
+    candidates = [n for n in nodes if n.get('visible-to-user') != 'false'
+                  and (n.get('resource-id', '').rsplit('/', 1)[-1] in panels or n.get('class', '').endswith('Dialog'))]
+    nested = {child for candidate in candidates for child in candidate.iter('node') if child is not candidate}
+    outer = [n for n in candidates if n not in nested]
+    if len(outer) > 1:
+        return {'blocked': 'ambiguous-modal'}
+    if not controller and not outer:
+        return {'none': True}
+    if outer:
+        nodes = list(outer[0].iter('node'))
+    if any(n.get('package') not in ('', None, package) for n in nodes):
+        return {'blocked': 'unverified-prompt-owner'}
+    if any(editable(n) for n in nodes):
+        return {'blocked': 'editable-prompt'}
+    controls = [n for n in nodes if n.get('enabled') == n.get('clickable') == 'true' and bounds(n)
+                and n.get('class', '').endswith('Button') and n.get('visible-to-user') != 'false']
+    labels = [n.get('text') or n.get('content-desc', '') for n in controls]
+    lines = list(dict.fromkeys(n.get('text') for n in nodes if n not in controls and n.get('text')
+                               and n.get('visible-to-user') != 'false'))
+    if not lines or sum(map(len, lines)) > 4000:
+        return {'blocked': 'unverified-prompt-text'}
+    title, *body = lines
+    policy = (globals() if 'test_prompt_block' in globals()
+              else run_path(str(Path(__file__).with_name('device-wda-alerts.py'))))
+    blocked = policy['test_prompt_block'](title, body, labels)
+    if blocked:
+        return {'blocked': blocked}
+    if controller and policy['foreign_permission_title'](title, selection['name']):
+        return {'blocked': 'unverified-prompt-owner'}
+    result = dict(kind='test-prompt', text='\n'.join(lines), buttons=labels)
+    button = policy['test_prompt_button'](title, body, labels, selection.get('button'))
+    if not button:
+        return dict(result, blocked='unverified-prompt-control')
+    x1, y1, x2, y2 = bounds(controls[labels.index(button)])
+    return dict(result, button=button, point=[(x1+x2)//2, (y1+y2)//2])
+
+
 def permission_controls(root, package, selection):
     message = permission_message(root, package)
+    fallback = selection.get('testPrompt') and not selection.get('dismiss') and not selection.get('transferPermission')
     if not message:
-        return {}
+        return test_modal(root, package, selection, controller=True) if fallback else {}
     nodes = list(root[0].iter('node'))
     choices = [(n.get('text') or n.get('content-desc'), bounds(n)) for n in nodes
                if n.get('enabled') == 'true' and n.get('clickable') == 'true' and bounds(n)]
@@ -219,11 +264,17 @@ def permission_controls(root, package, selection):
     result = dict(text=message, buttons=buttons)
     if selection.get('transferPermission'):
         return transfer_permission_controls(nodes, package, selection, message, result)
+    if fallback:
+        policy = (globals() if 'test_prompt_block' in globals()
+              else run_path(str(Path(__file__).with_name('device-wda-alerts.py'))))
+        if blocked := policy['test_prompt_block'](message, (), buttons):
+            return {'blocked': blocked}
     # The permission controller, not the app, supplies this interpolated title.
     name = re.escape(selection['name'])
     if not re.search(r'^(?:(?:Allow|Choose whether to allow)\s+[“"]?' + name + r'[”"]?\s+to\b'
                      r'|(?:是否)?允许[“"]?' + name + r'[”"]?)', message, re.I):
-        return result
+        named = re.match(r'^(?:(?:Allow|Choose whether to allow)\s+.+?\s+to\b|(?:是否)?允许[“"])', message, re.I)
+        return test_modal(root, package, selection, controller=True) if fallback and not named else result
     if re.search(r'passcode|password|payment|purchase|erase|install.{0,40}profile|software update|trust this computer|apple id|密码|付款|支付|抹掉|描述文件|软件更新', message + ' ' + ' '.join(buttons), re.I):
         return result
     precise = [n for n in nodes if n.get('resource-id', '').endswith(':id/permission_location_accuracy_radio_fine')
@@ -244,7 +295,7 @@ def permission_controls(root, package, selection):
                 button, box = matches[0]
                 break
         else:
-            return result
+            return test_modal(root, package, selection, controller=True) if fallback else result
     x1, y1, x2, y2 = box
     return dict(result, button=button, point=[(x1+x2)//2, (y1+y2)//2])
 
@@ -449,6 +500,8 @@ if __name__ == '__main__':
             print(json.dumps(view))
         elif mode == 'post-install':
             print(post_install_marker(root, package))
+        elif mode == 'test-prompt':
+            print(json.dumps(test_modal(root, package, json.loads(sys.argv[3]))))
         elif mode == 'permission-controls':
             print(json.dumps(permission_controls(root, package, json.loads(sys.argv[3]))))
         elif mode == 'runtime-permission':

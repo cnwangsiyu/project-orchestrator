@@ -442,9 +442,15 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
   checkBdc(pinned);
   const client = privateBdc(pinned);
   await client.connect('fixture.example.test:9999', serial, 4000);
-  fs.writeFileSync(treeReply, JSON.stringify({ result: JSON.stringify({ type: 'Alert', children: [{ type: 'Button', label: 'Allow', frame: '{{10, 20}, {30, 40}}' }] }) }));
+  fs.writeFileSync(treeReply, JSON.stringify({ result: { type: 'XCUIElementTypeApplication' } }));
   fs.writeFileSync(alertReply, JSON.stringify({ result: '' }));
   assert.deepEqual(await client.alert(trial.bundle, 4000), { text: '', buttons: [] });
+  fs.writeFileSync(treeReply, JSON.stringify({ result: { type: 'XCUIElementTypeApplication', children: [{ type: 'Alert', children: [
+    { type: 'StaticText', label: 'Privacy options' }, { type: 'Button', label: 'Agree', frame: '{{10, 20}, {30, 40}}' },
+  ] }] } }));
+  assert.deepEqual(await client.alert(trial.bundle, 4000), { text: 'Privacy options', buttons: ['Agree'],
+    controls: { Agree: ['25', '40'] }, editable: false, appModal: true });
+  fs.writeFileSync(treeReply, JSON.stringify({ result: JSON.stringify({ type: 'Alert', children: [{ type: 'Button', label: 'Allow', frame: '{{10, 20}, {30, 40}}' }] }) }));
   fs.writeFileSync(alertExit, 'fixture');
   assert.deepEqual(await client.alert(trial.bundle, 4000), { text: '', buttons: [], probe: 'unavailable' });
   fs.unlinkSync(alertExit); fs.writeFileSync(alertReply, JSON.stringify({ code: 201 }));
