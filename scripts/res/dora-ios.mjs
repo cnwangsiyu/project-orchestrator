@@ -24,15 +24,23 @@ export const idPattern = /^[A-Za-z0-9._-]{1,120}$/;
 const writeNew = (file, data) => fs.writeFileSync(file, data, { flag: 'wx', mode: 0o600 });
 const unknown = 'UNVERIFIED';
 export const installTimeout = 122_000;
-export const maxInstallTimeout = 20 * 60_000;
+export const maxInstallTimeout = 25 * 60_000;
 export const viewportTimeout = 5_000;
-// Upload plus server-side re-sign scales with the IPA: 122 s base plus 0.6 s
-// per MiB (a 633 MB TikTok build gets ~8.5 min), capped at 20 minutes.
-export const installTimeoutFor = bytes => Math.min(maxInstallTimeout,
-  installTimeout + Math.ceil((Number.isFinite(bytes) && bytes > 0 ? bytes : 0) / 2 ** 20) * 600);
-// Size-scale the provider deadline, then leave a separate window for the
-// guarded poll to observe its terminal status before attempting cleanup.
-export const edgeTimeoutFor = bytes => Math.max(180, Math.ceil(installTimeoutFor(bytes) / 1000));
+export const largeIpaBytes = 512 * 2 ** 20;
+// Small-sample nearest-rank envelopes in ms/MiB: Edge (332 s at 949 MiB),
+// BDC URL (256.067 s at 949 MiB), and local upload (484.412 s censored at 604 MiB).
+// An Edge task stuck in accepted does not measure transfer latency; a local
+// upload watchdog provides only a lower bound until a completed run is observed.
+const installRate = { edge: 350, 'bdc-url': 270, 'bdc-local': 805 };
+export function installTimeoutFor(bytes, transport = 'bdc-local') {
+  const mib = Math.ceil((Number.isFinite(bytes) && bytes > 0 ? bytes : 0) / 2 ** 20);
+  const estimate = bytes >= largeIpaBytes || transport === 'bdc-url'
+    ? Math.max(installTimeout, 60_000 + mib * installRate[transport] * 1.45)
+    : installTimeout + mib * 600;
+  return Math.min(maxInstallTimeout, Math.ceil(estimate / 1000) * 1000);
+}
+// Leave a separate window for reading the terminal provider state.
+export const edgeTimeoutFor = bytes => Math.max(180, installTimeoutFor(bytes, 'edge') / 1000);
 export const edgeReadbackMs = 40_000;
 
 function address(data) {

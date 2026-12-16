@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { beginIosQuarantine, iosQuarantines } from '../res/dora-ios-quarantine.mjs';
+import { beginIosQuarantine, iosQuarantines, openIosQuarantine } from '../res/dora-ios-quarantine.mjs';
 import { approveInstall, doraLeaseCli, leaseActions, routesDoraIos } from '../res/dora-ios-lease.mjs';
 import { classifyInstallReply, privateBdc, runDoraIosLease } from '../res/dora-ios.mjs';
 import { verifyApp } from '../res/dora-ios-app.mjs';
@@ -525,7 +525,7 @@ try {
     const f = fixture();
     const installStaged = f.bdc.installStaged;
     f.bdc.installStaged = (ipa, timeout, debug, remote) => {
-      assert.deepEqual([timeout, debug, remote], [1_200_000, debugLog, url]);
+      assert.deepEqual([timeout, debug, remote], [1_500_000, debugLog, url]);
       f.trace.push('remote-install-args');
       return installStaged(ipa);
     };
@@ -963,7 +963,17 @@ with zipfile.ZipFile(filename, 'w') as z:
   assert.equal(Date.parse(renew.deadline), startedAt + profile.maxLeaseSec * 1000);
   assert.deepEqual(durations, [600, profile.maxLeaseSec - 60]);
   const installArgs = ['--bundle', bundle, '--sha256', sha256, '--approved-card', id, '--artifact', ipa];
-  assert.equal((await send('install', installArgs)).status, 'PASS');
+  const guardedUrl = 'https://voffline.byted.org/build/1000001/Fixture.ipa';
+  const urlFile = path.join(dir, 'guarded-url'), proofFile = path.join(dir, 'guarded-proof.json');
+  fs.writeFileSync(urlFile, guardedUrl, { mode: 0o600 });
+  fs.writeFileSync(proofFile, JSON.stringify({ version: 1, artifact: ipa, sha256, bytes: 1024,
+    urlSha256: createHash('sha256').update(guardedUrl).digest('hex'), elapsedMs: 0,
+    startedAt: new Date(clock).toISOString(), finishedAt: new Date(clock).toISOString() }), { mode: 0o600 });
+  const urlArgs = [...installArgs, '--url-file', urlFile];
+  await assert.rejects(send('install', [...urlArgs, '--transport', 'bdc-url']), /requires --url-file and --url-receipt/);
+  const guardedInstall = await send('install', [...urlArgs, '--url-receipt', proofFile]);
+  assert.equal(guardedInstall.status, 'PASS');
+  assert.equal(guardedInstall.install.transport, 'dora-url-resign');
   assert.equal(iosQuarantines(root).length, 1);
   const launchArgs = ['--bundle', bundle, '--approved-card', id, '--env', 'WEBVIEW_STDOUT_LOG=1'];
   await assert.rejects(send('launch', [...launchArgs, '--env', 'WEBVIEW_STDOUT_LOG=1']), /once each/);
@@ -1105,6 +1115,21 @@ with zipfile.ZipFile(filename, 'w') as z:
     observedAt: edgeReconciled.reconciliation.foreignOccupation.observedAt });
   assert(Number.isFinite(Date.parse(edgeReconciled.reconciliation.foreignOccupation.observedAt)));
   assert.equal(iosQuarantines(root).length, 0);
+
+  const fallbackReceipt = path.join(dir, 'fallback-release.json');
+  const journal = beginIosQuarantine(root, { serial, model, osVersion }, fallbackReceipt, context);
+  journal.recordLease({ providerGeneration });
+  journal.recordInstall(oldApp);
+  journal.recordEdgeTask(bundle, edge);
+  const timedOut = { ...oldApp, edge, edgeStatus: 'timeout', cleanup: 'absence verified' };
+  const { edge: _pendingEdge, ...fallbackApp } = oldApp;
+  const fallback = { ...fallbackApp, transport: 'dora-url-resign', previousAttempt: timedOut };
+  assert.throws(() => journal.recordFallback(fallback, { ...timedOut, cleanup: 'UNVERIFIED' }), /requires a settled Edge timeout/);
+  assert.throws(() => journal.recordFallback(fallback, { ...timedOut, edge: { ...edge, taskId: 'different' } }), /requires a settled Edge timeout/);
+  journal.recordFallback(fallback, timedOut);
+  assert.deepEqual(openIosQuarantine(root, context, fallbackReceipt).state.installs, [fallback]);
+  assert.throws(() => journal.recordFallback(fallback, timedOut), /requires a settled Edge timeout/);
+  journal.finish(false);
 
   let durationSeen;
   const long = await doraLeaseCli('dora-lease', [...args, '--minutes', '240'], {
