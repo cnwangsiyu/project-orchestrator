@@ -3102,15 +3102,32 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (lines[0] !== 'Users:' || users.some(user => !user) || !users.includes('0') || new Set(users).size !== users.length) {
       fail('APP_PROFILE_UNVERIFIED', 'Android user inventory could not be verified');
     }
-    const installed = [];
-    for (const user of users) {
-      const list = await androidPackageQuery(['cmd', 'package', 'list', 'packages', '--user', user,
-        ...(includeUninstalled ? ['-u'] : []), bundle], 'Android package inventory');
-      const packages = list.split(/\r?\n/).filter(Boolean);
-      if (packages.some(line => !/^package:[\w.]+$/.test(line))) fail('APP_PROFILE_UNVERIFIED', 'Android package inventory could not be verified');
-      if (packages.includes('package:' + bundle)) installed.push(user);
+    const readback = [];
+    for (const user of ['0', ...users.filter(user => user !== '0')]) {
+      const args = ['cmd', 'package', 'list', 'packages', '--user', user, ...(includeUninstalled ? ['-u'] : []), bundle];
+      const result = await device.shellResult(args, { diagnosticCommand: ['adb', 'shell', ...args].join(' ') });
+      const stdout = result.stdout.toString().trim(), stderr = result.stderr.toString().trim();
+      const entry = { user: Number(user) };
+      if (androidCommandRejected(result) || result.truncated || stderr) {
+        const [message, ...stack] = (stdout || stderr).split(/\r?\n/);
+        const denied = /^(?:Error: )?(?:java\.lang\.)?SecurityException: Shell does not have permission to access user ([0-9]+)$/.exec(message);
+        // Android can report this denial despite exit 0. Do not interpret timeouts,
+        // mixed output, a different user, or another SecurityException as policy.
+        if (user !== '0' && [0, 1].includes(result.code) && !result.timedOut && !result.truncated
+          && !(stdout && stderr) && denied?.[1] === user && stack.every(line =>
+            /^(?:at[ \t]+)?[\w.$]+(?:\([\w.$]+:\d+\)|:\d+(?:[ \t]+[\w.$]+:\d+)*)$/.test(line.trim()))) {
+          readback.push({ ...entry, status: 'UNVERIFIED_BY_POLICY' });
+          continue;
+        }
+        fail(diagnose(result), 'Android package inventory failed', { ...result.failureDetails(), ...entry, packageUsers: readback });
+      }
+      const packages = stdout.split(/\r?\n/).filter(Boolean);
+      if (packages.some(line => !/^package:[\w.]+$/.test(line))) {
+        fail('APP_PROFILE_UNVERIFIED', 'Android package inventory could not be verified', { ...entry, packageUsers: readback });
+      }
+      readback.push({ ...entry, status: packages.includes('package:' + bundle) ? 'PRESENT' : 'ABSENT' });
     }
-    return installed;
+    return readback;
   }
 
   const removalForbidden = bundle => id === 's21' || profile.forbiddenActions?.includes('uninstall') || /^com\.apple\./i.test(bundle);
@@ -3137,13 +3154,17 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   async function removeVerified(registration, app, { preserveLoan = false, card, s21Fresh = false } = {}) {
     const { bundle, ...row } = registration;
+    let packageUsers;
     if (s21Fresh) {
       if (!s21FreshSlot(bundle) || preserveLoan || row.project !== context.project || row.task !== context.task
         || row.s21FreshInstall?.cardId !== card || app.split || row.s21FreshInstall?.sha256 !== app.sha256) {
         fail('UNINSTALL_FORBIDDEN', 'S21 removal requires this task’s matching card-pinned test install');
       }
-      const users = await androidPackageUsers(bundle);
-      if (users.length !== 1 || users[0] !== '0') fail('APP_PROFILE_UNVERIFIED', 'S21 removal requires installation in user 0 only');
+      const before = await androidPackageUsers(bundle);
+      if (before[0].status !== 'PRESENT' || before.slice(1).some(user => user.status === 'PRESENT')) {
+        fail('APP_PROFILE_UNVERIFIED', 'S21 removal requires installation in user 0 and no verified presence in another user', { packageUsers: { before } });
+      }
+      packageUsers = { before };
       requireS21Pin(await readS21Card(bundle, card), app.sha256);
     } else if (removalForbidden(bundle)) fail('UNINSTALL_FORBIDDEN', 'uninstall forbidden for this device or bundle');
     checkLease();
@@ -3152,9 +3173,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const result = await device.uninstall(bundle);
     const output = requireResult(result, 'uninstall');
     if (s21Fresh && !/^Success\s*$/m.test(output)) fail('REMOVE_UNVERIFIED', 'ADB returned no uninstall success');
-    if (s21Fresh ? (await androidPackageUsers(bundle)).length : await device.installed(bundle, { fresh: true })) {
-      fail('REMOVE_UNVERIFIED', 'app still installed after uninstall');
-    }
+    if (s21Fresh) {
+      packageUsers.after = await androidPackageUsers(bundle);
+      if (packageUsers.after[0].status !== 'ABSENT') {
+        fail('REMOVE_UNVERIFIED', 'app still installed in user 0 after uninstall', { packageUsers });
+      }
+    } else if (await device.installed(bundle, { fresh: true })) fail('REMOVE_UNVERIFIED', 'app still installed after uninstall');
     cache.drop(bundle);
     if (preserveLoan && row.reclaim) {
       await updateDeviceApp(bundle, row, current => { current.reclaim.removedBorrower = true; });
@@ -3165,7 +3189,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     logAccountAction('uninstall', bundle, card, ` previous-project=${row.project} absent=true`);
     return { device: id, bundle, removed: true, absent: true, registry: preserveLoan ? (row.reclaim ? 'prepared-reclaim' : 'prepared-replacement') : 'cleared',
       previous: { project: row.project, name: app.name, version: app.version, ...(s21Fresh && { sha256: app.sha256 }) },
-      ...(card && { approvedCard: card }) };
+      ...(packageUsers && { androidUser: 0, packageUsers }), ...(card && { approvedCard: card }) };
   }
 
   async function installS21FreshApk(opts, candidate, registration, installOptions) {
@@ -3178,12 +3202,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('ARTIFACT_MISMATCH', 'staged APK differs from the pinned input');
       }
       requireS21Pin(await readS21Card(opts.bundle, opts['approved-card']), sha256);
-      if ((await androidPackageUsers(opts.bundle, true)).length
-        || JSON.stringify(registryRow(opts.bundle)) !== JSON.stringify(registration)) {
-        fail('APP_GUARD_REFUSED', 'empty S21 slot or registration changed before install');
+      const before = await androidPackageUsers(opts.bundle, true);
+      if (before.some(user => user.status === 'PRESENT') || JSON.stringify(registryRow(opts.bundle)) !== JSON.stringify(registration)) {
+        fail('APP_GUARD_REFUSED', 'empty S21 slot or registration changed before install', { packageUsers: { before } });
       }
       // -R forbids replacement in Package Manager even if a package appears after the readback.
-      return await device.adb(['install', '-R', '--user', '0', staged], installOptions);
+      const result = await device.adb(['install', '-R', '--user', '0', staged], installOptions);
+      return { result, packageUsers: { before } };
     } finally {
       fs.rmSync(scratch, { recursive: true, force: true });
     }
@@ -4570,7 +4595,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             || registration.replacement || registration.reclaim || registration.s21FreshInstall)) {
             fail('TRANSFER_REQUIRED', 'S21 fresh APK install requires an empty, unencumbered same-project slot');
           }
-          if ((await androidPackageUsers(opts.bundle, true)).length) fail('APP_ALREADY_INSTALLED', 'S21 fresh APK install never replaces an existing package');
+          const before = await androidPackageUsers(opts.bundle, true);
+          if (before.some(user => user.status === 'PRESENT')) {
+            fail('APP_ALREADY_INSTALLED', 'S21 fresh APK install never replaces an existing package', { packageUsers: { before } });
+          }
         }
       }
       if (opts['fresh-container'] && !freshCard && registration && protectedIdentity(opts.bundle, registration.name, registration.project)) {
@@ -4658,6 +4686,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (!stagedApp && (replacement?.swap || artifactEquivalence) && await device.hash(installPath) !== sha256) {
         fail('ARTIFACT_MISMATCH', 'artifact changed before install');
       }
+      let packageUsers;
       const dvt = device.ios && device.legacy;
       const cleanupMs = dvt ? dvtInstallReconcileMs : 30_000;
       if (checkLease().deadline - Date.now() < 240_000 + cleanupMs) {
@@ -4717,8 +4746,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
         const progress = dvt && dvtInstallProgress(path.basename(opts.artifact));
         const installOptions = { timeout: 240_000, operation: true };
-        const result = freshApk ? await installS21FreshApk(opts, candidate, registration, installOptions)
-          : !device.ios ? await device.adb(['install', '-r', ...(pregrant ? ['-g', '--user', '0'] : []), opts.artifact], installOptions)
+        let result;
+        if (freshApk) ({ result, packageUsers } = await installS21FreshApk(opts, candidate, registration, installOptions));
+        else result = !device.ios ? await device.adb(['install', '-r', ...(pregrant ? ['-g', '--user', '0'] : []), opts.artifact], installOptions)
           : dvt ? await invoke('pymobiledevice3', ['apps', 'install', '--udid', lease.target, opts.artifact],
             { timeout: dvtBudget || 240_000, progress: progress || undefined, operation: true,
               env: { TTY_COMPATIBLE: '1', TTY_INTERACTIVE: '1', PYTHONUNBUFFERED: '1', COLUMNS: '360', NO_COLOR: '1' } })
@@ -4751,6 +4781,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         ...(restoreWaiver && { restoreWaiver }),
         ...(stale && { replacedStaleRow: { project: stale.project, name: stale.name, version: stale.version } }), signers: candidate.signers ?? [], observedAt: new Date().toISOString(),
         ...(!device.ios && { inspection: actual.inspection }),
+        ...(packageUsers && { androidUser: 0, packageUsers }),
         ...(opts['approved-card'] && { approvedCard: opts['approved-card'] }) };
       const recipient = replacement?.reclaimFor ?? replacement?.restoreFor ?? context.project;
       const recipientTask = replacement?.restoreFor ? replacement.loan.task : context.task;

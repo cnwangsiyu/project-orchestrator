@@ -639,12 +639,18 @@ else if (tool === 'xcrun') {
   else if (words[0] === 'stat' && words.at(-1).endsWith('.apk') && (words[2] !== '%s' || s.androidApkSize === undefined)) out(words.slice(3).map(() => 75).join('\n'));
   else if ((words[0] === 'pm' && words[1] === 'list' && words[2] === 'packages') ||
       (words[0] === 'cmd' && words[1] === 'package' && words[2] === 'list' && words[3] === 'packages')) {
-    const user = words[words.indexOf('--user') + 1];
-    if (user === '0' && (s.androidPresent || words.includes('-u') && s.androidKeptData) || user === '10' && s.androidWorkProfile) out('package:' + bundle);
-    else if (user !== '0' && user !== '10') error('unexpected package user');
+    const user = words[words.indexOf('--user') + 1], workUser = String(s.androidWorkUser ?? 10);
+    const override = s.packageListResponses?.[user];
+    if (override) {
+      if (override.stdout) out(override.stdout);
+      if (override.stderr) console.error(override.stderr);
+      process.exit(override.code ?? 0);
+    }
+    if (user === '0' && (s.androidPresent || words.includes('-u') && s.androidKeptData) || user === workUser && s.androidWorkProfile) out('package:' + bundle);
+    else if (user !== '0' && user !== workUser) error('unexpected package user');
   }
   else if (words[0] === 'pm' && words[1] === 'list' && words[2] === 'users') {
-    out('Users:\n\tUserInfo{0:Owner:13} running\n\tUserInfo{10:Work profile:30} running');
+    out('Users:\n\tUserInfo{0:Owner:13} running\n\tUserInfo{' + (s.androidWorkUser ?? 10) + ':Work profile:30} running');
   }
   else if (words[0] === 'cmd' && words[1] === 'package' && words[2] === 'resolve-activity') {
     if (words[words.indexOf('--user') + 1] !== '0') error('unexpected resolve user');
