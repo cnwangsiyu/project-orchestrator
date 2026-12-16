@@ -404,11 +404,13 @@ if(verb==='get-sys-log'){
     const mode=fs.readFileSync(${JSON.stringify(syslogMode)},'utf8');
     fs.writeFileSync(file,'');
     const first='Dec 12 00:42:29 fixture Fixture[7] <Notice>: first relay record';
-    if(mode==='exit')process.exit(1);
+    if(mode==='exit'){fs.writeSync(2,'rpc error: code = Unimplemented desc = invalid service\\n');process.exit(1);}
     if(mode==='partial')fs.appendFileSync(file,'fixture BDC banner\\n'+first);
     if(mode==='live'||mode==='drop'){
       setTimeout(()=>fs.appendFileSync(file,first+'\\n'),150);
-      if(mode==='live')setTimeout(()=>fs.appendFileSync(file,'Dec 12 00:42:30 fixture Fixture[7] <Notice>: startup record\\n'),400);
+      if(mode==='live')setTimeout(()=>fs.appendFileSync(file,'Dec 12 00:42:30 fixture Fixture(Core)[71] <Notice>: wrong PID\\n'+
+        'Dec 12 00:42:30 fixture Other[7] <Notice>: wrong executable\\n'+
+        'Dec 12 00:42:30 fixture Fixture[7] <Notice>: startup record\\n'),400);
       if(mode==='drop')setTimeout(()=>{
         fs.appendFileSync(file,'Dec 12 00:42:30 fixture Fixture[7] <Notice>: https://user:fixture-value@example.test/path\\n'+
           'Dec 12 00:42:31 fixture Fixture[7] <Notice>: incomplete tail');
@@ -528,8 +530,28 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
     const capture = client.startLogs(logApp, 1, 4000, { readyMs: 500 });
     assert.equal(await capture.ready, null, mode);
     assert.equal(capture.startWindow(), false, mode);
+    if (mode === 'exit') {
+      assert.equal(capture.diagnostics.rpc, 'Unimplemented');
+      assert.equal(capture.diagnostics.category, 'service-open-failed');
+    }
     await capture.close();
   }
+  fs.writeFileSync(syslogMode, 'empty');
+  const quietArmed = client.startLogs(logApp, 1, 4000, { readyMs: 500, armQuiet: true });
+  try {
+    assert.equal(quietArmed.startWindow(), false);
+    assert(Number.isFinite(Date.parse((await quietArmed.ready).armedAt)));
+    assert.equal(quietArmed.diagnostics.readiness, 'quiet-armed');
+    assert.equal(quietArmed.startWindow(), true);
+    assert.equal(await quietArmed.finish(7), '');
+  } finally { await quietArmed.close(); }
+  fs.writeFileSync(syslogMode, 'live');
+  const scoped = client.startLogs(logApp, 1, 4000);
+  try {
+    assert(Number.isFinite(Date.parse(await scoped.ready)));
+    assert(scoped.startWindow());
+    assert.equal(await scoped.finish(7), 'Dec 12 00:42:30 fixture Fixture[7] <Notice>: startup record\n');
+  } finally { await scoped.close(); }
   for (const mode of ['live', 'drop']) {
     fs.writeFileSync(syslogMode, mode);
     const capture = client.startLogs(logApp, 1, 4500);
@@ -537,7 +559,7 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
       assert.equal(capture.startWindow(), false); // Process spawn is not readiness.
       assert(Number.isFinite(Date.parse(await capture.ready)), mode);
       assert.equal(capture.startWindow(), true, mode);
-      if (mode === 'live') assert.match(await capture.finish(), /first relay record\n[^\n]+startup record\n/);
+      if (mode === 'live') assert.match(await capture.finish(), /first relay record\n(?:[^\n]+\n){2}[^\n]+startup record\n/);
       else {
         await assert.rejects(capture.finish(), /did not complete the capture window/);
         const partial = await capture.readPartial();

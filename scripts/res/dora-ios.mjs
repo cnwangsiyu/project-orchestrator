@@ -196,6 +196,31 @@ function diagnosticSink(file) {
   };
 }
 
+const syslogHeader = /^(?:[A-Z][a-z]{2} +\d{1,2} +\d\d:\d\d:\d\d|\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d)(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)? +(.+?)\[([1-9]\d{0,9})\] +<[^>\r\n]+>:/;
+
+function syslogPid(line, executable) {
+  const match = syslogHeader.exec(line);
+  if (!match) return;
+  // Provider headers are HOST EXECUTABLE[(sender)][PID], or omit HOST.
+  const names = match[1].replace(/\([^()]*\)$/, '');
+  if (names === executable || names.slice(names.indexOf(' ') + 1) === executable) return Number(match[2]);
+}
+
+export function scopedIosSyslog(text, executable, pid) {
+  return text.slice(0, text.lastIndexOf('\n') + 1).split('\n')
+    .filter(line => syslogPid(line, executable) === pid).map(line => line + '\n').join('');
+}
+
+function bdcCommandEvidence(result, command) {
+  const text = [result.stderr, result.output].map(value => value?.toString().slice(-8192) ?? '').join('\n');
+  const rpc = /\bcode\s*=\s*(Unavailable|DeadlineExceeded|Unimplemented|PermissionDenied|FailedPrecondition|NotFound|Internal|Unknown)\b/i.exec(text)?.[1];
+  const category = /invalid service|start.{0,24}service.{0,16}fail/i.test(text) ? 'service-open-failed'
+    : /device.{0,24}(?:locked|not connected|not found)/i.test(text) ? 'device-unavailable'
+      : /launch.{0,30}(?:failed|denied)|FBSOpenApplicationServiceErrorDomain/i.test(text) ? 'launch-rejected'
+        : /unknown (?:flag|command)/i.test(text) ? 'unsupported-command' : undefined;
+  return { command, exit: result.code, ...(rpc && { rpc }), ...(category && { category }) };
+}
+
 export function privateBdc(profile) {
   const scratch = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'res-dora-bdc-'));
   fs.chmodSync(scratch, 0o700);
@@ -205,7 +230,7 @@ export function privateBdc(profile) {
   let attempted = false, selected, endpoint;
   const alertEvidence = [];
   const run = async (args, timeout, checkPayload = true) => {
-    const result = await command(profile.bdc.path, args, 'private BDC', { env, timeout });
+    const result = await command(profile.bdc.path, args, 'private BDC', { env, timeout, captureStderr: true });
     if (['get-sysalert-text', 'get-element-tree'].includes(args[0]) && alertEvidence.length < 30) {
       const lines = result.output.toString().trim().split(/\r?\n/).filter(Boolean);
       let value; try { value = JSON.parse(result.output); } catch { /* Text shape is retained without content. */ }
@@ -216,8 +241,13 @@ export function privateBdc(profile) {
         ...(Number.isInteger(value?.code) && { providerCode: value.code }),
         noAlertText: /no (?:system )?alert|alert.*not (?:found|exist)/i.test(result.output.toString()) });
     }
-    need(result.code === 0, 'private BDC command failed');
-    if (checkPayload) payload(result.output); // Metadata also checks envelopes among extra lines.
+    try {
+      need(result.code === 0, 'private BDC command failed');
+      if (checkPayload) payload(result.output); // Metadata also checks envelopes among extra lines.
+    } catch (error) {
+      error.bdcEvidence = bdcCommandEvidence(result, args[0]);
+      throw error;
+    }
     return result.output;
   };
   const flags = timeout => ['--udid', selected, '--companion', endpoint, '--timeout', String(Math.max(1, Math.floor(timeout / 1000)))];
@@ -232,17 +262,19 @@ export function privateBdc(profile) {
     need(!stat || stat.isFile() && stat.size <= logLimit, 'BDC did not produce bounded app-filtered logs');
     return stat;
   }
-  function hasRelayRecord(file, size) {
-    if (!size) return false;
-    const head = Buffer.alloc(Math.min(size, 64 * 1024));
+  function readLog(file, size, offset = 0) {
+    const bytes = Buffer.alloc(Math.max(0, size - offset));
     const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-    try {
-      const read = fs.readSync(fd, head);
-      // BDC 1.0.0.44 opens the file before any record is received. Require a
-      // complete syslog line, not a file, banner, diagnostic or partial write.
-      const end = head.subarray(0, read).lastIndexOf(0x0a);
-      return end >= 0 && /^[A-Z][a-z]{2} +\d{1,2} \d\d:\d\d:\d\d(?:\.\d+)? +[^\r\n]+\[\d+\]/m.test(head.toString('utf8', 0, end));
-    } finally { fs.closeSync(fd); }
+    try { return bytes.subarray(0, fs.readSync(fd, bytes, 0, bytes.length, offset)); }
+    finally { fs.closeSync(fd); }
+  }
+  function hasRelayRecord(file, size, executable) {
+    if (!size) return false;
+    const offset = Math.max(0, size - 64 * 1024);
+    const tail = readLog(file, size, offset);
+    const start = offset ? tail.indexOf(0x0a) + 1 : 0;
+    const end = tail.lastIndexOf(0x0a);
+    return end >= start && tail.toString('utf8', start, end).split('\n').some(line => syslogPid(line, executable));
   }
   async function viewport(bundle, timeout) {
     const tree = iosElementTree(payload(await run(['get-element-tree', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout)));
@@ -342,7 +374,7 @@ export function privateBdc(profile) {
         throw error;
       } finally { debug?.close(); }
     },
-    async processExists(bundle, timeout) {
+    async process(bundle, timeout) {
       let observed = payload(await run(['check-process', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout));
       if (observed && typeof observed === 'object' && Object.keys(observed).length === 1 && Object.hasOwn(observed, 'result'))
         observed = observed.result;
@@ -353,8 +385,9 @@ export function privateBdc(profile) {
       if (observed === true || observed === 'true') return true;
       const pid = typeof observed === 'string' && /^[1-9]\d{0,9}$/.test(observed) ? Number(observed) : observed;
       need(Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff, 'BDC process state is unverified');
-      return true;
+      return pid;
     },
+    async processExists(bundle, timeout) { return Boolean(await this.process(bundle, timeout)); },
     async terminate(bundle, timeout) {
       await run(['terminate', '--bundleId', bundle, ...flags(timeout)], timeout);
     },
@@ -377,42 +410,65 @@ export function privateBdc(profile) {
         throw error;
       } finally { await stream.close(); }
     },
-    startLogs(app, seconds, timeout, { assertRunning = () => {}, readyMs = 20_000, clock = Date.now, liveRequired = true } = {}) {
+    startLogs(app, seconds, timeout, { assertRunning = () => {}, readyMs = 40_000, armQuiet = false, clock = Date.now, liveRequired = true } = {}) {
       const file = path.join(scratch, randomUUID() + '.log');
       const args = syslogArgs(app, file, timeout);
       const controller = new AbortController();
       const deadline = performance.now() + timeout - 1000; // BDC rounds down to whole seconds.
-      const readyDeadline = performance.now() + readyMs;
-      let exited = false, cutoff, windowTimer, windowEnded = false, monitor, captureStartAt, resolveReady;
+      const started = performance.now();
+      const readyDeadline = started + readyMs;
+      let exited = false, cutoff, windowTimer, windowEnded = false, monitor, readiness, resolveReady, cursor = 0;
+      const diagnostics = { readiness: 'waiting', fileOpened: false, fileBytes: 0, readyBudgetMs: readyMs };
       const ready = new Promise(resolve => { resolveReady = resolve; });
       const active = () => !exited && !controller.signal.aborted && performance.now() < (cutoff ?? deadline);
       const done = command(profile.bdc.path, args, 'private BDC syslog', {
-        env, timeout, signal: controller.signal, onExit: () => { exited = true; },
-      }).then(result => !liveRequired && result.code === 0, error => windowEnded && error.code === 'ABORTED').finally(() => {
+        env, timeout, captureStderr: true, signal: controller.signal, onExit: () => { exited = true; },
+        onOutput: (_channel, chunk) => { diagnostics.outputBytes = (diagnostics.outputBytes ?? 0) + chunk.length; },
+      }).then(result => {
+        diagnostics.completion = 'exited';
+        Object.assign(diagnostics, bdcCommandEvidence(result, 'get-sys-log'));
+        return !liveRequired && result.code === 0;
+      }, error => {
+        diagnostics.completion ??= windowEnded ? 'window-complete' : error.code === 'TIMEOUT' ? 'watchdog' : 'aborted';
+        return windowEnded && error.code === 'ABORTED';
+      }).finally(() => {
         exited = true;
         clearInterval(monitor);
         clearTimeout(windowTimer);
+        if (!readiness && diagnostics.readiness === 'waiting') diagnostics.readiness = 'exited-before-ready';
         resolveReady(null);
       });
       monitor = setInterval(() => {
         try {
           assertRunning();
           const stat = logStat(file);
-          if (liveRequired && captureStartAt === undefined) {
-            if (!active() || performance.now() >= readyDeadline) controller.abort();
-            else if (hasRelayRecord(file, stat?.size)) {
-              captureStartAt = new Date(clock()).toISOString();
-              resolveReady(captureStartAt);
-            }
+          diagnostics.fileOpened ||= !!stat;
+          diagnostics.fileBytes = stat?.size ?? 0;
+          if (!liveRequired || readiness) return;
+          const elapsed = performance.now() - started;
+          const record = hasRelayRecord(file, stat?.size, app.executable);
+          if (!active() || performance.now() >= readyDeadline) {
+            diagnostics.readiness = stat?.size ? 'no-app-record' : stat ? 'empty-file' : 'no-file';
+            controller.abort();
+          } else if (record || armQuiet && stat && elapsed >= Math.min(8000, readyMs / 2)) {
+            // BDC has no subscribe ACK, and a stopped app cannot emit a record.
+            // Arming is not readiness proof; the caller must verify the PID and
+            // require post-dispatch records before reporting capture success.
+            const at = new Date(clock()).toISOString();
+            diagnostics.readiness = record ? 'app-record' : 'quiet-armed';
+            diagnostics.readyElapsedMs = Math.round(elapsed);
+            readiness = record ? at : { armedAt: at };
+            resolveReady(readiness);
           }
-        } catch { controller.abort(); }
+        } catch { diagnostics.completion = 'capture-fence-or-file'; controller.abort(); }
       }, 50);
       const startWindow = () => {
-        if ((liveRequired && !captureStartAt) || !active()) return false;
+        if ((liveRequired && !readiness) || !active()) return false;
         if (cutoff === undefined) {
           const window = seconds * 1000;
           const end = performance.now() + window;
           if (end >= deadline) return false;
+          if (liveRequired) cursor = logStat(file)?.size ?? 0;
           cutoff = end;
           windowTimer = setTimeout(() => {
             if (exited || controller.signal.aborted) return;
@@ -422,19 +478,29 @@ export function privateBdc(profile) {
         }
         return true;
       };
+      const scoped = (size, pid) => {
+        if (size <= cursor) return '';
+        const bytes = readLog(file, size, cursor ? cursor - 1 : 0);
+        const start = cursor ? bytes.indexOf(0x0a) + 1 : 0;
+        if (cursor && !start) return '';
+        return maskLogText(scopedIosSyslog(bytes.toString('utf8', start), app.executable, pid)).text;
+      };
       if (!liveRequired) startWindow();
       return {
-        ready, startWindow,
-        async finish() {
-          need(await done && logStat(file), 'BDC syslog stream did not complete the capture window');
-          return maskLogText(fs.readFileSync(file, 'utf8')).text;
+        ready, startWindow, diagnostics,
+        async finish(pid) {
+          const completed = await done;
+          const stat = logStat(file);
+          need(completed && stat, 'BDC syslog stream did not complete the capture window');
+          return pid === undefined ? maskLogText(fs.readFileSync(file, 'utf8')).text : scoped(stat.size, pid);
         },
-        async readPartial() {
+        async readPartial(pid) {
           controller.abort();
           await done;
           try {
             const stat = logStat(file);
-            if (!stat?.size || (liveRequired && !captureStartAt && !hasRelayRecord(file, stat.size))) return undefined;
+            if (!stat?.size || (liveRequired && !readiness && !hasRelayRecord(file, stat.size, app.executable))) return undefined;
+            if (pid !== undefined) return scoped(stat.size, pid);
             // The child is reaped. Never publish a truncated final record;
             // a partial line may also have split a redaction pattern.
             const bytes = fs.readFileSync(file);
