@@ -916,7 +916,7 @@ export function platform(profile, target, invoke, cache) {
   const shell = async (args, label = 'adb shell', options) => requireResult(
     await shellResult(args, options), label);
   const devicectl = (args, options) => invoke('xcrun', ['devicectl', 'device', ...args], options);
-  const coreInfo = async (kind, more = [], screenshotPid = false) => {
+  const coreInfo = async (kind, more = [], screenshotPid = false, bounded = false) => {
     const args = ['info', kind, '--device', target, '--quiet', '--json-output', '-', ...more];
     let result;
     if (screenshotPid) {
@@ -932,7 +932,8 @@ export function platform(profile, target, invoke, cache) {
       result = await read();
       if (result.timedOut || result.code !== 0 && diagnose(result) === 'TRANSPORT') result = await read();
     } else {
-      result = await devicectl(args, { retry: true });
+      result = bounded ? await devicectl([...args, '--timeout', '5'], { timeout: 7000 })
+        : await devicectl(args, { retry: true });
     }
     const output = requireResult(result, `CoreDevice ${kind}`);
     const parsed = JSON.parse(output).result;
@@ -1004,7 +1005,7 @@ export function platform(profile, target, invoke, cache) {
       source: deviceSha256 ? 'device-sha256' : cached ? 'fingerprint' : 'unverified', inspection };
   }
 
-  async function installed(bundle, { fresh = false, allowMissingVersion = false, reconcile = false, includeSystemApp = false,
+  async function installed(bundle, { fresh = false, allowMissingVersion = false, reconcile = false, includeSystemApp = false, bounded = false,
     knownApks = [], requireSigners = true, includeInspection = false, targetedIOS = false } = {}) {
     if (fresh && ios) cache?.drop(bundle);
     if (!ios) {
@@ -1074,7 +1075,7 @@ export function platform(profile, target, invoke, cache) {
       return app ? appMetadata(bundle, app.CFBundleDisplayName || app.CFBundleName,
         app.CFBundleShortVersionString, app.CFBundleVersion, app.Path, allowMissingVersion) : null;
     }
-    const { apps } = await coreInfo('apps', [...(includeSystemApp ? ['--include-all-apps'] : []), '--filter', `bundleIdentifier == "${bundle}"`]);
+    const { apps } = await coreInfo('apps', [...(includeSystemApp ? ['--include-all-apps'] : []), '--filter', `bundleIdentifier == "${bundle}"`], false, bounded);
     if (!Array.isArray(apps) || apps.some(app => typeof app?.bundleIdentifier !== 'string')) throw Error('unknown CoreDevice app inventory shape');
     const matches = apps.filter(app => app.bundleIdentifier === bundle);
     if (matches.length > 1) throw Error('ambiguous installed app');
@@ -1083,7 +1084,7 @@ export function platform(profile, target, invoke, cache) {
       ...(typeof app.isDeveloperApp === 'boolean' && { developerSigned: app.isDeveloperApp }) } : null;
   }
 
-  async function pids(bundle, app, includeServices = false, { screenshot = false } = {}) {
+  async function pids(bundle, app, includeServices = false, { screenshot = false, bounded = false } = {}) {
     if (!ios) {
       if (includeServices) {
         const output = await shell(['ps', '-A', '-o', 'PID,NAME'], 'Android app process inventory');
@@ -1101,7 +1102,7 @@ export function platform(profile, target, invoke, cache) {
       return Number(text) ? [Number(text)] : [];
     }
     if (!app?.url) throw Error('installed CoreDevice app URL missing');
-    const { runningProcesses } = await coreInfo('processes', [], screenshot);
+    const { runningProcesses } = await coreInfo('processes', [], screenshot, bounded);
     if (!Array.isArray(runningProcesses)) throw Error('unknown CoreDevice process inventory shape');
     const normalize = value => decodeURI(value.replace(/^file:\/\//, '').replace(/^\/private\/var\//, '/var/')).replace(/\/$/, '');
     const directory = normalize(app.url);
@@ -1163,7 +1164,7 @@ export function platform(profile, target, invoke, cache) {
       return { locked: reason ? UNKNOWN : value === 'true', unlockedSinceBoot: UNKNOWN, screen: UNKNOWN,
         nativeLock: { source, ...(reason && { reason }) } };
     }
-    const readback = await coreInfo('lockState');
+    const readback = await coreInfo('lockState', [], false, options?.bounded);
     return { locked: typeof readback.passcodeRequired === 'boolean' ? readback.passcodeRequired : UNKNOWN,
       unlockedSinceBoot: readback.unlockedSinceBoot ?? UNKNOWN, screen: UNKNOWN };
   }
@@ -1444,6 +1445,15 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5" "$6"
       ? JSON.parse(await execute('python3', ['-B', '-c', plistInfo, file, ...(identity ? ['identity'] : [])], 'iOS package metadata'))
       : apkMetadata(await execute('sh', ['-c', inspectApk, 'inspect-apk', file], 'APK metadata', { timeout: apkInspectionMs(fs.statSync(file).size) })),
     hash: file => artifactDigest(file, invoke, ios ? undefined : apkInspectionMs(fs.statSync(file).size)),
+    backboardPid: async () => {
+      const { runningProcesses } = await coreInfo('processes', [], false, true);
+      const pids = runningProcesses.filter(row => /^(?:file:\/\/)?\/usr\/libexec\/backboardd$/.test(row.executable))
+        .map(row => row.processIdentifier);
+      if (pids.length !== 1 || !Number.isSafeInteger(pids[0]) || pids[0] < 1) throw Error('unverified BackBoard PID');
+      return pids[0];
+    },
+    interfaceOrientation: async () => execute('pymobiledevice3', ['springboard', 'orientation', '--udid', target, '--no-mobdev2'],
+      'SpringBoard interface orientation', { timeout: 5000, outputLimit: 4096 }),
     displayPixels: () => execute('sh', ['-c', screenshotDvt, 'screenshot', target, '--geometry', '--no-mobdev2', '--userspace'],
       'iOS display dimensions', { deviceTool: 'pymobiledevice3', timeout: 10_000, outputLimit: 4096 }).then(JSON.parse),
     screenshot: (operation = true, options) => ios ? invoke('sh', ['-c', screenshotDvt, 'screenshot', target,

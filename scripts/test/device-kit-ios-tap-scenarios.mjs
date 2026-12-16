@@ -149,20 +149,25 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   assert.equal(textPosts(), beforePrivateField);
 });
 
-// T430: every settings read/write hangs while the never-idle feed is
-// foreground. Keep one prelaunch session and send no settings after launch.
-withDeviceFixture(({ lease, register, update, command, blocked, calls, registryPath, bundle, read, plan, dir }) => {
+// T430: every WDA route except the coordinate POST hangs on the never-idle
+// feed. Launch and dry calibration must work without any foreground WDA calls.
+withDeviceFixture(({ lease, register, update, commandFrom, blocked, calls, registryPath, bundle, read, dir }) => {
   const id = 'iphone11', runner = 'org.example.shared.wda';
   lease(id); register(id, 'lynx-view', '48.1.0/481000');
   const registry = JSON.parse(fs.readFileSync(registryPath));
   registry.devices[id][runner] = { project: 'shared', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
   fs.writeFileSync(registryPath, JSON.stringify(registry));
   const off = { waitForIdleTimeout: 0, animationCoolOffTimeout: 0 };
-  update({ coreVersion: '48.1.0/481000', wdaBundle: runner, wdaTap: true, wdaNeverIdle: true, iosPID: 0, wdaRunnerPid: 0 });
+  update({ coreVersion: '48.1.0/481000', wdaBundle: runner, wdaTap: true, wdaNeverIdle: true, nativeFocusFixture: true, iosPID: 0, wdaRunnerPid: 0 });
   const launch = ['launch', '--bundle', bundle, '--no-auto-alerts', '--wda-idle-free'];
   const probe = ['wda-status', '--calibrate', '--bundle', bundle];
   const point = ['tap', '--bundle', bundle, '--x', '373', '--y', '833', '--no-auto-alerts'];
-  const capture = ['screenshot', '--bundle', bundle, '--dvt', '--no-input', '--out', path.join(dir, 'never-idle.png')];
+  const taskDir = path.join(dir, 'code/.claude-data/orchestrator/lynx-view/tasks/test-kit');
+  const evidence = path.join(taskDir, 'results', 't430');
+  fs.mkdirSync(evidence, { recursive: true });
+  const plan = path.join(evidence, 'probe-plan.json');
+  const destination = path.join(evidence, 'never-idle.png');
+  const capture = ['screenshot', '--bundle', bundle, '--dvt', '--no-input', '--out', destination];
   const stop = ['terminate', '--bundle', bundle];
   const write = (...steps) => fs.writeFileSync(plan, JSON.stringify(steps));
   const run = ['run', id, '--plan', plan];
@@ -184,8 +189,11 @@ withDeviceFixture(({ lease, register, update, command, blocked, calls, registryP
     assert.deepEqual(posts[1].body.settings, { defaultActiveApplication: 'auto', autoClickAlertSelector: '', defaultAlertAction: '', ...off });
     assert.deepEqual(setup.at(-1).args, ['GET', '/appium/settings']);
     const foreground = trace.slice(launchAt + 1).filter(({ tool }) => tool === 'wda');
-    assert.ok(!foreground.some(({ args }) => ['/appium/settings', '/session', '/window/size', '/wda/screen', '/source'].includes(args[1])));
-    const points = foreground.filter(({ args }) => args[0] === 'POST' && args[1] === '/wda/tap');
+    assert.deepEqual(foreground.map(({ args }) => args), Array.from({ length: pointCount }, () => ['POST', '/wda/tap']));
+    const armedAt = trace.findIndex(({ tool, args }) => tool === 'native-focus' && args[0] === 'StartActivity');
+    assert.ok(armedAt >= 0 && armedAt < launchAt);
+    assert.ok(trace.some(({ tool, args }) => tool === 'native-focus' && args[0] === 'closed'));
+    const points = foreground;
     assert.equal(points.length, pointCount);
     if (pointCount) assert.deepEqual(points[0].body, { x: 373, y: 833 });
     assert.equal(trace.filter(({ tool, args }) => tool === 'pymobiledevice3' && args.includes('xcuitest')).length, 1);
@@ -197,7 +205,7 @@ withDeviceFixture(({ lease, register, update, command, blocked, calls, registryP
   blocked('USAGE', ...run);
   write(launch, capture, probe, point, stop);
   const from = calls().length;
-  const result = command(...run);
+  const result = commandFrom(path.join(dir, 'bin'), ...run);
   const receipt = JSON.parse(result.stdout);
   assert.equal(result.status, 0, JSON.stringify({ status: receipt.status, action: receipt.details?.action,
     reasonCode: receipt.details?.evidence?.reasonCode, stage: receipt.details?.evidence?.stage,
@@ -211,6 +219,8 @@ withDeviceFixture(({ lease, register, update, command, blocked, calls, registryP
   const [started, shot, dry, tapped, stopped] = completed.map(({ result }) => result);
   assert.equal(started.wdaPrelaunchReadiness.idleFree, true);
   assert.equal(shot.source, 'dvt');
+  assert.equal(shot.out, fs.realpathSync(destination));
+  assert.equal(started.alertReadback, 'UNVERIFIED');
   assert.equal(dry.tapped, false);
   assert.equal(tapped.tapped, true);
   assert.equal(tapped.pid, started.pids[0]);
@@ -219,6 +229,30 @@ withDeviceFixture(({ lease, register, update, command, blocked, calls, registryP
   assert.deepEqual(dry.readiness.nativePixels, [828, 1792]);
   assert.deepEqual(dry.readiness.viewport, [414, 896]);
   assert.equal(dry.readiness.rotation, 'upright-portrait');
+  assert.equal(dry.readiness.foregroundSource, 'lockdown-backboard-input-focus');
+  assert.equal(dry.readiness.orientationSource, 'lockdown-springboard');
+
+  write(launch, probe, stop);
+  update({ nativeFocusMode: 'redacted' });
+  const dryStart = calls().length;
+  const noTap = commandFrom(path.join(dir, 'bin'), ...run);
+  assert.equal(noTap.status, 0, noTap.stdout || noTap.stderr);
+  assert.equal(JSON.parse(noTap.stdout).completed[1].result.tapped, false);
+  checkTrace(dryStart, 0);
+  update({ nativeFocusMode: undefined, iosPID: 200 });
+
+  const recovery = path.join(evidence, 'recovery.png');
+  const snap = ['screenshot', id, ...capture.slice(1, -1), recovery];
+  const outsideCwd = path.join(dir, 'bin');
+  assert.equal(JSON.parse(commandFrom(outsideCwd, ...snap).stdout).status, 'EVIDENCE_PATH');
+  const recovered = commandFrom(outsideCwd, ...snap, '--task-dir', taskDir);
+  assert.equal(recovered.status, 0, recovered.stdout || recovered.stderr);
+  assert.equal(JSON.parse(recovered.stdout).out, fs.realpathSync(recovery));
+  assert.equal(JSON.parse(commandFrom(outsideCwd, ...snap, '--task-dir', taskDir).stdout).status, 'EVIDENCE_PATH');
+  fs.symlinkSync(dir, path.join(evidence, 'escape'));
+  const escaped = [...snap.slice(0, -1), path.join(evidence, 'escape', 'out.png'), '--task-dir', taskDir];
+  assert.equal(JSON.parse(commandFrom(outsideCwd, ...escaped).stdout).status, 'EVIDENCE_PATH');
+  assert.equal(fs.existsSync(path.join(dir, 'out.png')), false);
 
   write(launch, point);
   for (const [state, kind, reason, count = 0] of [
@@ -227,20 +261,28 @@ withDeviceFixture(({ lease, register, update, command, blocked, calls, registryP
     [{ wdaIgnoreIdleSettings: true }, 'WDA_SESSION_UNAVAILABLE', 'WDA_IDLE_SETTINGS_UNVERIFIED'],
     [{ dvtTruncated: true }, 'WDA_UNAVAILABLE', 'WDA_NATIVE_DISPLAY_UNVERIFIED'],
     [{ dvtPixels: { width: 1792, height: 828 } }, 'WDA_UNAVAILABLE', 'WDA_VIEWPORT_MISMATCH'],
-    [{ wdaRotateAt: 2 }, 'WDA_UNAVAILABLE', 'WDA_VIEWPORT_MISMATCH'],
-    [{ wdaLocked: true }, 'FOREGROUND_MISMATCH', 'FOREGROUND_MISMATCH'],
-    [{ wdaSwitchAt: 2 }, 'FOREGROUND_MISMATCH', 'FOREGROUND_MISMATCH'],
-    [{ wdaWrongSessionAfterLaunch: true }, 'WDA_UNAVAILABLE', 'SESSION_STALE'],
+    [{ nativeOrientation: '2' }, 'WDA_UNAVAILABLE', 'WDA_VIEWPORT_MISMATCH'],
+    [{ nativeOrientation: 'Unknown' }, 'WDA_UNAVAILABLE', 'IOS_NATIVE_ORIENTATION_UNVERIFIED'],
+    [{ nativeLockUnknown: true }, 'FOREGROUND_MISMATCH', 'IOS_NATIVE_LOCK_UNVERIFIED'],
+    [{ rebootLocked: true }, 'FOREGROUND_MISMATCH', 'SCREEN_LOCKED'],
+    [{ nativeFocusMode: 'lost-on-display', nativeDisplayRead: false }, 'FOREGROUND_MISMATCH', 'IOS_NATIVE_FOREGROUND_CHANGED'],
+    [{ nativeFocusMode: 'different-bundle' }, 'FOREGROUND_MISMATCH', 'IOS_NATIVE_FOREGROUND_MISMATCH'],
+    [{ nativeFocusMode: 'disconnected' }, 'FOREGROUND_MISMATCH', 'IOS_NATIVE_FOREGROUND_UNVERIFIED'],
+    [{ nativeFocusMode: 'refused' }, 'FOREGROUND_MISMATCH', 'IOS_NATIVE_FOREGROUND_UNVERIFIED'],
+    [{ wdaWrongSessionAfterLaunch: true }, 'TAP_UNVERIFIED', 'SESSION_STALE', 1],
     [{ wdaPointReset: true }, 'TAP_UNVERIFIED', 'ENDPOINT_UNREACHABLE', 1],
   ]) {
     update({ iosPID: 0, wdaRunnerPid: 0, ...state });
     const start = calls().length;
     const { details } = JSON.parse(blocked(kind, ...run).stdout);
     assert.equal(details.evidence?.reasonCode ?? details.evidence?.lastReadback?.reasonCode, reason);
-    if (count) assert.equal(details.evidence.lastReadback.stage, 'tap-dispatch');
+    if (count) {
+      assert.equal(details.evidence.lastReadback.stage, 'tap-dispatch');
+      assert.equal(details.evidence.tapped, 'UNVERIFIED');
+    } else assert.equal(details.evidence?.tapped, false, reason);
     checkTrace(start, count);
     update(Object.fromEntries(Object.keys(state).map(key => [key, undefined])));
   }
-}, { project: 'lynx-view', bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok M-Staff' });
+}, { project: 'lynx-view', nativeFocus: true, bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok M-Staff' });
 
 console.log('device-kit ios-tap scenarios passed');

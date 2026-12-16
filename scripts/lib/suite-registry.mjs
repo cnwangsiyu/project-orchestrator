@@ -39,6 +39,8 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // This serial device-tool fixture takes 287–290s even in focused runs.
       // Leave headroom for shared Mini2 without extending its individual checks.
       ...(f === 'device-kit-ios-scenarios.mjs' ? { timeout: 420_000 } : {}),
+      // The native-focus matrix cold-starts and cleans up a dedicated runner per case.
+      ...(f === 'device-kit-ios-tap-scenarios.mjs' ? { timeout: 480_000 } : {}),
       // The additional recorder permission probes hit the 300s Mini2 watchdog.
       // Keep the serial proof and refusal checks and their individual deadlines.
       ...(f === 'device-kit-ios-borrower-replacement-scenarios.mjs' ? { timeout: 420_000 } : {}),

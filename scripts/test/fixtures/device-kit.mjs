@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 // Each suite gets private state, native-tool stubs, registries, leases and evidence.
 // Keep measured delays real; the foreground clock remains opt-in per command.
-export function withDeviceFixture(run, { removals = [], bundle = 'com.example.device.fixture', label = 'Device Fixture', project = 'fixture', foregroundClock = false, toolTimeoutMs = 2500 } = {}) {
+export function withDeviceFixture(run, { removals = [], bundle = 'com.example.device.fixture', label = 'Device Fixture', project = 'fixture', foregroundClock = false, toolTimeoutMs = 2500, nativeFocus = false } = {}) {
   const res = fileURLToPath(new URL('../../res/res', import.meta.url));
   const rulesOwner = '9850afbb-edd7-492b-b885-913ccbf40020';
   const androidDumps = JSON.parse(fs.readFileSync(new URL('./android-launch-dumps.json', import.meta.url)));
@@ -38,16 +38,18 @@ export function withDeviceFixture(run, { removals = [], bundle = 'com.example.de
     const value = { by, project, task, pid: process.pid, start: short(), host: os.hostname(), until: '', ...extra };
     fs.writeFileSync(path.join(hold, 'info'), Object.entries(value).map(([key, content]) => `${key}\t${content}\n`).join(''));
   };
-  const commandWithEnv = (commandEnv, verb, id, ...args) => spawnSync(res, ['device', verb, id, ...context, ...args], {
-    cwd: dir, env: commandEnv, encoding: 'utf8', timeout: ['run-test', 'reclaim-run'].includes(verb) ? 180_000 : 90_000,
+  const commandWith = (cwd, commandEnv, verb, id, ...args) => spawnSync(res, ['device', verb, id, ...context, ...args], {
+    cwd, env: commandEnv, encoding: 'utf8', timeout: ['run-test', 'reclaim-run'].includes(verb) ? 180_000 : 90_000,
   });
-  const command = (...args) => commandWithEnv(env, ...args);
+  const commandWithEnv = (commandEnv, ...args) => commandWith(dir, commandEnv, ...args);
+  const commandFrom = (cwd, ...args) => commandWith(cwd, env, ...args);
+  const command = (...args) => commandFrom(dir, ...args);
   const foregroundClockFile = fileURLToPath(new URL('./device-kit-foreground-clock.cjs', import.meta.url));
   if (foregroundClock) {
     env.NODE_OPTIONS = '--require ' + JSON.stringify(foregroundClockFile);
     env.FIXTURE_FOREGROUND_TOOL_TIMEOUT_MS = String(toolTimeoutMs);
   }
-  const fastForegroundCommand = (...args) => commandWithEnv({ ...env,
+  const fastForegroundCommand = (...args) => commandWith(dir, { ...env,
     NODE_OPTIONS: [env.NODE_OPTIONS, '--require', JSON.stringify(foregroundClockFile)].filter(Boolean).join(' '),
   }, ...args);
   function pass(verb, id, ...args) {
@@ -78,6 +80,11 @@ export function withDeviceFixture(run, { removals = [], bundle = 'com.example.de
   try {
     fs.mkdirSync(bin);
     fs.mkdirSync(runtime);
+    if (nativeFocus) {
+      env.PYTHONPATH = path.join(dir, 'pmd');
+      fs.mkdirSync(env.PYTHONPATH);
+      fs.symlinkSync(fileURLToPath(new URL('./device-kit-ios-focus.py', import.meta.url)), path.join(env.PYTHONPATH, 'pymobiledevice3.py'));
+    }
     // Allow individual runtime binaries, not their host directories. The Darwin
     // system Python is an Xcode shim; prefer a direct interpreter if installed.
     fs.symlinkSync(process.execPath, path.join(runtime, 'node'));
@@ -288,7 +295,7 @@ else if (tool === 'xcrun') {
       s.rebootDetach = 'FAKEIOS11'; save();
     } else if (args[3] === 'lockState') {
       if (legacy) error('CoreDevice lock state is unsupported on iOS 16');
-      json({ result: { passcodeRequired: !!s.rebootLocked, unlockedSinceBoot: !s.rebootLocked } });
+      json({ result: s.nativeLockUnknown ? {} : { passcodeRequired: !!s.rebootLocked, unlockedSinceBoot: !s.rebootLocked } });
     } else if (args[3] === 'apps') {
       if (s.coreAppsError) error('CoreDevice app inventory timed out');
       if (s.dropRead) { s.dropRead = false; save(); error('CoreDeviceError 7000 connection closed'); }
@@ -309,6 +316,7 @@ else if (tool === 'xcrun') {
       ] } });
     } else if (args[3] === 'processes') {
       json({ result: { runningProcesses: [
+        ...(s.nativeFocusFixture ? [{ processIdentifier: 99, executable: 'file:///usr/libexec/backboardd' }] : []),
         ...(s.iosPID ? [{ processIdentifier: s.iosPID, executable: (s.coreAppURL ?? appURL) + 'Fixture' }] : []),
         ...(s.iosExtensionPid ? [{ processIdentifier: s.iosExtensionPid,
           executable: (s.coreAppURL ?? appURL) + 'PlugIns/Fixture.appex/Fixture' }] : []),
@@ -377,7 +385,10 @@ else if (tool === 'xcrun') {
     } else error('unexpected xcrun call');
   }
 } else if (tool === 'pymobiledevice3') {
-  if (args[0] === 'diagnostics' && args[1] === 'restart') {
+  if (args[0] === 'springboard' && args[1] === 'orientation') {
+    if (after('--udid') !== 'FAKEIOS11' || !args.includes('--no-mobdev2')) error('unscoped native orientation');
+    out(s.nativeOrientation ?? '1');
+  } else if (args[0] === 'diagnostics' && args[1] === 'restart') {
     if (after('--udid') !== 'FAKEIOS8') error('unexpected diagnostics restart target');
     s.rebootDetach = 'FAKEIOS8'; save();
   } else if (args[2] === 'xcuitest') {
@@ -469,6 +480,7 @@ else if (tool === 'xcrun') {
     save();
     const shot = () => {
       const frame = Buffer.from(png);
+      if (s.nativeFocusMode === 'lost-on-display') { s.nativeDisplayRead = true; save(); }
       const size = s.dvtPixels ?? (after('--udid') === 'FAKEIOS11' ? { width: 828, height: 1792 } : undefined);
       if (size) {
         frame.writeUInt32BE(size.width, 16);
@@ -888,7 +900,7 @@ else if (tool === 'xcrun') {
       blocked, blockedAfterForegroundWait, register, packageDir, plist, sha256, appPin, approval,
       readOnlyUrl, cards, card, appendCards, addCard, isAndroidStart, isAndroidForeground, wakeKey,
       dismissKeyguard, androidCapture, isScreencap, isUiDump, isInput, assertFailureShot, apk, digest,
-      packageArgs, plan, registryPath, setupAndroid, setupAndroidAccount
+      packageArgs, plan, registryPath, commandFrom, setupAndroid, setupAndroidAccount
     });
     if (result && typeof result.then === 'function') {
       deferredCleanup = true;

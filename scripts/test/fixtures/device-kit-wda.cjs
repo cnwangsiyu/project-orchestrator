@@ -31,9 +31,8 @@ module.exports = ({ port, bundle, s }) => {
     const state = JSON.parse(fs.readFileSync(fixtureState, 'utf8'));
     const idleSettings = state.wdaIdleSettings ?? defaultIdleSettings;
     const busy = state.wdaNeverIdle && state.iosPID > 0;
-    if (busy && (['/appium/settings', '/session', '/window/size'].includes(route) ||
-      ['/rotation', '/wda/tap'].includes(route) && (!state.wdaIdleFreeCapabilities ||
-        Object.keys(defaultIdleSettings).some(key => idleSettings[key] !== 0)))) return;
+    if (busy && (request.method !== 'POST' || route !== '/wda/tap' || !state.wdaIdleFreeCapabilities ||
+        Object.keys(defaultIdleSettings).some(key => idleSettings[key] !== 0))) return;
     const scene = state.wdaSystemAlerts?.[0];
     const message = scene?.message ?? 'Fixture purpose';
     const alertTag = scene?.sheet ? 'XCUIElementTypeSheet' : 'XCUIElementTypeAlert';

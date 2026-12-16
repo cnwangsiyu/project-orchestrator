@@ -8,6 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagnose, fields, iosAlertDisplayName, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
+import { iosFocusObserver } from './res/device-ios-focus.mjs';
 import { iosPermissionFrame } from './res/device-ios-permission-frame.mjs';
 import { installerSpaceGap, iosInstallerRefusal } from './res/device-storage.mjs';
 import { waitForReboot } from './res/device-reboot.mjs';
@@ -79,7 +80,7 @@ const options = {
   terminate: ['bundle', 'name', 'approved-card', 'unattended-proof', 'replace-approved-by', 'reclaim-for'],
   'anr-trace': ['bundle', 'name', 'approved-card', 'since-receipt', 'out'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep', 'process', 'task-dir'],
-  screenshot: ['bundle', 'name', 'out', 'approved-card', 'no-input', 'wake', 'dvt', 'wda', ...wdaOptions],
+  screenshot: ['bundle', 'name', 'out', 'approved-card', 'no-input', 'wake', 'dvt', 'wda', 'task-dir', ...wdaOptions],
   screenrecord: ['bundle', 'name', 'out', 'approved-card', 'seconds'],
   ...observabilityOptions,
   'safe-state': ['snapshot', 'restore', 'preset', 'observe', 'receipt', 'wda-session', 'wda-bundle', 'wda-name', 'manual-readback', 'reason'],
@@ -516,8 +517,7 @@ function taskOutputAvailable(file) {
 
 // A worktree cwd is not a task evidence root. Worker launches carry the
 // root; standalone callers must declare it. Never write through an alias.
-function uiTaskDirectory(opts, task) {
-  const workerRoot = process.env.CODEX_WORKER_TASK_DIR;
+function uiTaskDirectory(opts, task, workerRoot = process.env.CODEX_WORKER_TASK_DIR) {
   const requested = opts['task-dir'];
   if (!workerRoot && !requested) fail('USAGE', 'UI evidence requires --task-dir or the worker task directory');
   try {
@@ -547,6 +547,13 @@ function uiOutput(file, dir) {
     outputAvailable(destination);
     return destination;
   } catch { fail('EVIDENCE_PATH', 'use a new output inside the caller task directory'); }
+}
+
+function planEvidenceDirectory(plan, task) {
+  for (let dir = path.dirname(fs.realpathSync(plan)); dir !== path.dirname(dir); dir = path.dirname(dir)) {
+    if (path.basename(dir) !== task || path.basename(path.dirname(dir)) !== 'tasks') continue;
+    try { return uiTaskDirectory({ 'task-dir': dir }, task, null); } catch { return undefined; }
+  }
 }
 
 function explainLaunch(result, id, manual) {
@@ -1422,11 +1429,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     } catch (error) {
       if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;
       fail('WDA_UNAVAILABLE', 'could not verify native display dimensions', {
-        reasonCode: 'WDA_NATIVE_DISPLAY_UNVERIFIED', stage: 'display-calibration', source: 'dvt-display',
+        reasonCode: 'WDA_NATIVE_DISPLAY_UNVERIFIED', stage: 'display-calibration', source: 'dvt-display', tapped: false,
       });
     }
   }
-  let closeRunner, runnerBackend, reusableSession, preparedIdleFree;
+  let closeRunner, runnerBackend, reusableSession, preparedIdleFree, focusObserver;
+  async function finishIdleFreePlan() {
+    try { await focusObserver?.close(); }
+    finally { focusObserver = undefined; await releaseIosWda(); }
+  }
   async function releaseIosWda() {
     const close = closeRunner;
     closeRunner = runnerBackend = reusableSession = preparedIdleFree = undefined;
@@ -1485,15 +1496,31 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   function wdaHelper({ wda, source, toolLookup }, session, details = {}, runnerMarker) {
     const alerts = fs.readFileSync(path.join(here, 'res/device-wda-alerts.py'), 'utf8');
-    return async (mode, request, readBudgetMs) => {
+    return async (mode, request, readBudgetMs, permitDispatch) => {
       const extra = ['interaction', 'observe'].includes(mode) ? fs.readFileSync(path.join(here, 'res/device-interaction.py'), 'utf8') : '';
-      const timeout = readBudgetMs ?? (mode === 'observe' ? (request.calibrate ? 30_000 : 20_000)
+      const timeout = readBudgetMs ?? (request.preparedIdleFree ? 10_000 : mode === 'observe' ? (request.calibrate ? 30_000 : 20_000)
         : mode === 'tap' && request.kind === 'text' ? 90_000 : 55_000);
+      const dispatchReady = 'WDA_DISPATCH_READY\n';
+      let input, waiting = '', dispatchGateError;
+      const gate = permitDispatch && {
+        onInput: stream => { input = stream; },
+        onStdout: chunk => {
+          if (!input) return;
+          waiting += chunk.toString();
+          if (waiting.length < dispatchReady.length) return;
+          let allowed = false;
+          try { allowed = waiting.startsWith(dispatchReady) && permitDispatch(); }
+          catch (error) { dispatchGateError = error; }
+          input.end(allowed ? 'GO\n' : undefined);
+          input = undefined;
+        },
+      };
       const result = await invoke('python3', ['-B', '-c', extra + '\n' + alerts + '\n' + source,
         lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, runnerMarker, pinnedDvt, toolLookup, ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode],
-      { timeout, operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
+      { ...gate, timeout, operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
+      if (dispatchGateError) throw dispatchGateError;
       if (readBudgetMs !== undefined && result.timedOut) return { status: 'FOREGROUND_SETTLE_TIMEOUT' };
-      const nativeProbe = mode === 'tap' && request.readOnly && (request.nativeDisplay || request.preparedIdleFree);
+      const nativeProbe = mode === 'tap' && request.readOnly && request.nativeDisplay;
       const unverified = mode === 'observe' ? ({ tree: 'UI_DUMP_UNAVAILABLE', status: 'WDA_UNAVAILABLE' }[request.op] ?? 'UNVERIFIED_CAPTURE')
         : mode === 'interaction' ? 'INTERACTION_UNVERIFIED' : nativeProbe ? 'WDA_UNAVAILABLE'
           : mode === 'tap' ? 'TAP_UNVERIFIED' : 'ALERT_UNVERIFIED';
@@ -1504,18 +1531,21 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           : mode === 'alert' && !request.proof ? { reasonCode } : undefined);
       }
       let view;
-      try { view = JSON.parse(result.stdout); }
-      catch { fail(mode === 'observe' ? unverified : 'IOS_TAP_UNAVAILABLE', 'invalid WDA helper response', { reasonCode: 'WDA_INVALID_RESPONSE', ...details }); }
+      try {
+        const stdout = result.stdout.toString();
+        view = JSON.parse(permitDispatch && stdout.startsWith(dispatchReady) ? stdout.slice(dispatchReady.length) : stdout);
+      }
+      catch { fail(mode === 'observe' || request.preparedIdleFree ? unverified : 'IOS_TAP_UNAVAILABLE', 'invalid WDA helper response', { reasonCode: 'WDA_INVALID_RESPONSE', ...details }); }
       if (!view || typeof view !== 'object' || Array.isArray(view) || mode !== 'radio' && typeof view.status !== 'string') {
-        fail(mode === 'observe' ? unverified : 'IOS_TAP_UNAVAILABLE', 'invalid WDA helper result', { reasonCode: 'WDA_INVALID_RESPONSE', ...details });
+        fail(mode === 'observe' || request.preparedIdleFree ? unverified : 'IOS_TAP_UNAVAILABLE', 'invalid WDA helper result', { reasonCode: 'WDA_INVALID_RESPONSE', ...details });
       }
       if (view.status === 'WDA_UNAVAILABLE') fail('WDA_UNAVAILABLE', view.reason, { ...view, ...details });
       return view;
     };
   }
 
-  async function wdaPids(app) {
-    try { return await device.pids(app.bundle, app); }
+  async function wdaPids(app, bounded = false) {
+    try { return await device.pids(app.bundle, app, false, { bounded }); }
     catch (error) {
       if (!pinnedDvt || error.kind !== 'COMMAND_FAILED') throw error;
       fail('IOS_WDA_DVT_PREREQUISITE', 'DVT PID readback failed; check USB trust, Developer Mode and the pinned classic DDI');
@@ -1527,10 +1557,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (runnerBackend) return runnerBackend;
     const selected = await selectIosRunner(opts, targetBundle, registered);
     const { wda, source, runner, toolLookup } = selected;
-    const verifyRegistration = async () => {
+    const verifyRegistration = async (bounded = false) => {
       checkLease();
       const current = registeredRunners().find(row => row.bundle === runner.bundle);
-      const installed = await device.installed(runner.bundle, { fresh: true });
+      const installed = await device.installed(runner.bundle, { fresh: true, bounded });
       if (!current || JSON.stringify(current) !== JSON.stringify(runner) || !installed
         || installed.name !== runner.name || installed.version !== runner.version || installed.url !== wda.url) {
         fail('OWNER_UNVERIFIED', 'runner registration or installation changed');
@@ -1674,8 +1704,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     runnerBackend = wdaHelper(selected, session, { recovery, nextCommand }, runnerMarker);
     runnerBackend.recovery = recovery;
     runnerBackend.bindingReadiness = bindingReadiness;
-    runnerBackend.readRunnerProcess = async () => {
-      const currentPids = await wdaPids(await verifyRegistration());
+    runnerBackend.readRunnerProcess = async (bounded = false) => {
+      const currentPids = await wdaPids(await verifyRegistration(bounded), bounded);
       return { bundle: wda.bundle, boundPid: boundRunnerPid, pids: currentPids, observedAt: new Date().toISOString() };
     };
     runnerBackend.rebind = async (options, bundle) => {
@@ -1866,10 +1896,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const app = await owned(pinnedDvt ? { ...opts, uiSelector } : opts, kind === 'type' ? 'text' : 'tap', undefined,
       decision => { grant = decision?.scope.alerts; });
     if (pinnedDvt) app.dvtAlertGrant = grant;
-    const pids = await wdaPids(app);
+    const pids = preparedIdleFree ? [preparedIdleFree.pid] : await wdaPids(app);
     if (pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
     const nativePoint = kind === 'point' && !!nativeDisplayScale;
-    const wda = preparedIdleFree ? await idleFreeBackend(app.bundle, pids[0])
+    const wda = preparedIdleFree ? (mode, request) => preparedTap(app, request)
       : await iosWda(opts, app.bundle, undefined, false, { deferCalibration: nativePoint });
     const alerts = (pinnedDvt ? opts['auto-alerts'] : !opts['no-auto-alerts']) && iosAlerts(opts, app, pids[0], wda);
     const cardId = opts['approved-card'];
@@ -1879,7 +1909,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     let tapped = false, resolution, point, readiness;
     try {
       for (;;) {
-        const nativeDisplay = nativePoint ? await readNativeDisplay() : undefined;
+        const nativeDisplay = nativePoint && !preparedIdleFree ? await readNativeDisplay() : undefined;
         const view = await wda('tap', { bundle: app.bundle, name: app.name, pid: pids[0], kind, value, nativeDisplay, readOnly: tapped });
         tapped ||= view.tapped === true;
         resolution ??= view.resolution; point ??= view.point; readiness ??= view.readiness;
@@ -1894,6 +1924,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail(view.status, 'iOS tap stopped: ' + view.status, {
           ...(view.reasonCode && { reasonCode: view.reasonCode }), ...(view.stage && { stage: view.stage }),
           ...(view.lastReadback && { lastReadback: view.lastReadback }),
+          ...(view.tapped !== undefined && preparedIdleFree && { tapped: view.tapped }),
           ...iosForegroundEvidence(view),
           ...(view.status === 'UI_TARGET_UNRESOLVED' && { nextCommand: `res device tap ${id} --bundle ${app.bundle} --x X --y Y --by ${context.by} --project ${context.project} --task ${context.task}` }),
           ...(view.status === 'ALERT_PRESENT' && { alertKind: view.alertKind, alertTitle: masked(view.alertTitle), alertText: masked(view.alertText ?? view.alertTitle), buttons: view.buttons ?? [] }),
@@ -1905,8 +1936,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         ...(kind === 'type' ? { textSent: true } : { target: masked(uiSelector) }), approvedCard: cardId,
         ...(alerts && { alerts: alerts.handled }) };
     } catch (error) {
-      outcome = (error.kind ?? UNKNOWN) + (tapped ? '_AFTER_TAP' : '');
-      fail(error.kind ?? UNKNOWN, error.message, { ...error.details, tapped: tapped || (error.kind === 'TAP_UNVERIFIED' ? UNKNOWN : false) });
+      const inputState = tapped || (error.details?.tapped ?? (error.kind === 'TAP_UNVERIFIED' ? UNKNOWN : false));
+      outcome = (error.kind ?? UNKNOWN) + (inputState === true ? '_AFTER_TAP' : '');
+      fail(error.kind ?? UNKNOWN, error.message, { ...error.details, tapped: inputState });
     } finally {
       // Retain the outcome even if the lease vanished during dispatch.
       logAccountAction('tap', app.bundle, cardId, detail + ' result=' + outcome, false);
@@ -2059,6 +2091,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return { png: result.stdout, evidence: screenCapture(result.stdout, ios) };
   }
 
+  function dvtOutput(opts) {
+    const dir = opts['task-dir'] ? uiTaskDirectory(opts, context.task) : opts.planEvidenceDirectory;
+    if (dir) return uiOutput(opts.out, dir);
+    taskOutputAvailable(opts.out);
+    return opts.out;
+  }
+
   async function iosDvtScreenshot(opts, app, pid, wake) {
     let { png, evidence } = await iosDvtFrame(opts, app, pid, wake);
     // DVT can prove visibility and a stable app PID, not foreground ownership.
@@ -2068,7 +2107,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     requireVisibleIOSCapture(evidence, 'dvt', opts.wake);
     if (opts.dvt || wake) await verifyCapturePid(app, pid, 'DVT');
-    (opts.dvt ? taskOutputAvailable : outputAvailable)(opts.out);
+    if (opts.dvt) opts.out = dvtOutput(opts);
+    else outputAvailable(opts.out);
     writeNew(opts.out, png);
     return { ...evidence, source: 'dvt', ...(opts.dvt && { noInput: wake?.method !== 'reactivate', foreground: UNKNOWN,
       ...(app && { pids: [pid] }) }), out: path.resolve(opts.out) };
@@ -2541,72 +2581,142 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     wake.method = 'reactivate';
   }
 
-  async function idleFreeBackend(bundle, pid) {
+  const focusSource = 'lockdown-backboard-input-focus';
+  async function preparedRead(read, kind, reasonCode, stage) {
+    try { return await read(); }
+    catch (error) {
+      if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;
+      const timeout = /timeout/i.test(error.kind ?? '') || error.details?.timedOut === true;
+      fail(kind, 'could not verify native ' + stage, { reasonCode, stage, cause: timeout ? 'TIMEOUT' : 'READ_FAILED', tapped: false });
+    }
+  }
+
+  function preparedFocusMatches(row) {
+    return row?.pid === preparedIdleFree.pid && (row.bundle === null || row.bundle === preparedIdleFree.bundle);
+  }
+
+  async function preparedGuard(app, { calibrate = false, stage = 'foreground-readback' } = {}) {
+    const started = performance.now();
     const prepared = preparedIdleFree;
-    if (!prepared || prepared.bundle !== bundle || prepared.pid !== pid) {
-      fail('FOREGROUND_MISMATCH', 'the verified idle-free launch no longer owns this app process', {
-        reasonCode: 'WDA_PRELAUNCH_APP_CHANGED', stage: 'foreground-readback', tapped: false,
+    const focus = focusObserver.current();
+    const refuseFocus = reasonCode => fail('FOREGROUND_MISMATCH', 'native input focus does not prove the owned foreground app', {
+      reasonCode, stage, source: focusSource, tapped: false,
+    });
+    if (app.bundle !== prepared.bundle) refuseFocus('WDA_PRELAUNCH_APP_CHANGED');
+    if (!preparedFocusMatches(focus)) refuseFocus(focus?.pid ? 'IOS_NATIVE_FOREGROUND_MISMATCH' : 'IOS_NATIVE_FOREGROUND_UNVERIFIED');
+    const pids = await preparedRead(() => wdaPids(app, true), 'FOREGROUND_MISMATCH', 'IOS_NATIVE_APP_PID_UNVERIFIED', stage);
+    if (pids.length !== 1 || pids[0] !== prepared.pid) refuseFocus('WDA_PRELAUNCH_APP_CHANGED');
+    const { pids: runners, boundPid } = await preparedRead(() => prepared.backend.readRunnerProcess(true),
+      'WDA_SESSION_UNAVAILABLE', 'WDA_PRELAUNCH_RUNNER_UNVERIFIED', 'runner-identity');
+    if (!boundPid || runners.length !== 1 || runners[0] !== boundPid) {
+      fail('WDA_SESSION_UNAVAILABLE', 'the prelaunch runner changed; no rebind attempted', {
+        reasonCode: 'WDA_PRELAUNCH_RUNNER_CHANGED', stage: 'runner-identity', runnerProcessCount: runners.length, tapped: false,
       });
     }
-    const { pids, boundPid } = await prepared.backend.readRunnerProcess();
-    if (!boundPid || pids.length !== 1 || pids[0] !== boundPid) {
-      fail('WDA_SESSION_UNAVAILABLE', 'the prelaunch WDA runner is no longer the verified process; no rebind attempted', {
-        reasonCode: 'WDA_PRELAUNCH_RUNNER_CHANGED', stage: 'runner-identity', runnerProcessCount: pids.length, tapped: false,
+    const backboardPid = await preparedRead(device.backboardPid, 'FOREGROUND_MISMATCH', 'IOS_NATIVE_FOREGROUND_UNVERIFIED', stage);
+    if (backboardPid !== prepared.backboardPid) refuseFocus('IOS_NATIVE_FOREGROUND_UNVERIFIED');
+    let viewportEvidence;
+    if (calibrate) {
+      const { pixels, scale, captureMs } = await readNativeDisplay();
+      const viewport = profile.wda.viewport;
+      if (!Array.isArray(pixels) || pixels.length !== 2 || !viewport.every((size, i) => pixels[i] === size * scale)) {
+        fail('WDA_UNAVAILABLE', 'native display dimensions differ from the calibrated viewport', {
+          reasonCode: 'WDA_VIEWPORT_MISMATCH', stage: 'display-calibration', tapped: false,
+        });
+      }
+      const orientation = await preparedRead(device.interfaceOrientation, 'WDA_UNAVAILABLE',
+        'IOS_NATIVE_ORIENTATION_UNVERIFIED', 'display-calibration');
+      if (orientation !== '1') fail('WDA_UNAVAILABLE', 'native orientation does not prove upright portrait', {
+        reasonCode: /^[2-4]$/.test(orientation) ? 'WDA_VIEWPORT_MISMATCH' : 'IOS_NATIVE_ORIENTATION_UNVERIFIED',
+        stage: 'display-calibration', tapped: false,
+      });
+      viewportEvidence = { calibrationMs: Math.round(performance.now() - started), calibrationSource: 'dvt-display', viewport,
+        nativePixels: pixels, displayScale: scale, nativeCaptureMs: captureMs, rotation: 'upright-portrait', orientationSource: 'lockdown-springboard' };
+    }
+    const screen = await preparedRead(() => device.screen({ bounded: true }), 'FOREGROUND_MISMATCH', 'IOS_NATIVE_LOCK_UNVERIFIED', stage);
+    if (screen.locked !== false || screen.unlockedSinceBoot !== true) {
+      fail('FOREGROUND_MISMATCH', 'native readback does not prove the device is unlocked', {
+        reasonCode: screen.locked === true ? 'SCREEN_LOCKED' : 'IOS_NATIVE_LOCK_UNVERIFIED', stage, tapped: false,
       });
     }
-    return (mode, request) => prepared.backend(mode, { ...request, preparedIdleFree: true });
+    const current = focusObserver.current();
+    if (!preparedFocusMatches(current) || current.revision !== focus.revision) refuseFocus('IOS_NATIVE_FOREGROUND_CHANGED');
+    checkLease();
+    return { foregroundSource: focusSource, lockSource: 'coredevice', pid: prepared.pid, focusRevision: focus.revision, ...viewportEvidence };
+  }
+
+  async function preparedTap(app, { kind, value }) {
+    if (kind !== 'point') fail('USAGE', 'prepared taps require exact coordinates');
+    const readiness = await preparedGuard(app, { calibrate: true });
+    let permitted = false, view;
+    try {
+      view = await preparedIdleFree.backend('tap', { value, preparedIdleFree: true, dispatchBy: Date.now() + 5000 }, undefined, () => {
+        checkLease();
+        const focus = focusObserver.current();
+        return permitted = preparedFocusMatches(focus) && focus.revision === readiness.focusRevision;
+      });
+    } catch (error) {
+      error.details = { ...error.details, stage: permitted ? 'tap-dispatch' : 'tap-pre-dispatch', tapped: permitted ? UNKNOWN : false };
+      throw error;
+    }
+    if (view.status !== 'PASS') return view;
+    try { await preparedGuard(app, { stage: 'post-tap-readback' }); }
+    catch (error) {
+      error.details = { ...error.details, tapped: true, stage: 'post-tap-readback' };
+      throw error;
+    }
+    return { ...view, readiness };
   }
 
   async function launchIdleFree(opts, app) {
     if (app.borrowedSlot || app.launchOnlyClaim) fail('PROTECTED_APP', 'idle-free launch requires an owned app');
     const requireStopped = async () => {
-      if ((await wdaPids(app)).length) fail('WDA_SESSION_UNAVAILABLE', 'stop the owned target before preparing the idle-free session', {
+      if ((await wdaPids(app, true)).length) fail('WDA_SESSION_UNAVAILABLE', 'stop the owned target before preparing the idle-free session', {
         reasonCode: 'WDA_IDLE_FREE_APP_RUNNING', stage: 'prelaunch-settings', tapped: false,
       });
     };
     await requireStopped();
     const backend = await iosWda(opts, app.bundle, undefined, false, { deferCalibration: true, idleFree: true });
     await requireStopped();
-    const { pids, boundPid } = await backend.readRunnerProcess();
+    const { pids, boundPid } = await backend.readRunnerProcess(true);
     if (!boundPid || pids.length !== 1 || pids[0] !== boundPid) {
       fail('WDA_SESSION_UNAVAILABLE', 'could not verify the newly prepared WDA runner', {
         reasonCode: 'WDA_PRELAUNCH_RUNNER_CHANGED', stage: 'runner-identity', runnerProcessCount: pids.length, tapped: false,
       });
     }
     const wdaPrelaunchReadiness = { ...backend.bindingReadiness, idleFree: true };
+    const backboardPid = await preparedRead(device.backboardPid, 'FOREGROUND_MISMATCH', 'IOS_NATIVE_FOREGROUND_UNVERIFIED', 'foreground-subscribe');
+    focusObserver = iosFocusObserver(native, lease.target, backboardPid);
+    if (!await focusObserver.arm()) fail('FOREGROUND_MISMATCH', 'could not arm the native input-focus observer; app not launched', {
+      reasonCode: 'IOS_NATIVE_FOREGROUND_UNVERIFIED', stage: 'foreground-subscribe', tapped: false,
+    });
     const launched = await launch(opts, app);
     if (launched.pids.length !== 1) fail('LAUNCH_UNVERIFIED', 'expected one owned app PID', { pids: launched.pids, wdaPrelaunchReadiness });
     const [pid] = launched.pids;
-    preparedIdleFree = { bundle: app.bundle, pid, backend };
-    const request = { bundle: app.bundle, pid, name: app.name, kind: 'point', readOnly: true };
-    const deadline = performance.now() + 20_000;
+    preparedIdleFree = { bundle: app.bundle, pid, backend, backboardPid };
     try {
-      for (;;) {
-        const bound = await idleFreeBackend(app.bundle, pid);
-        const view = await bound('tap', request);
-        if (view.status === 'PASS') break;
-        const front = view.foregroundReadback;
-        if (view.status === 'FOREGROUND_MISMATCH' && front?.frontmost?.kind === 'springboard'
-          && front.locked === false && front.alert?.present === false && performance.now() < deadline) {
-          await delay(500);
-          continue;
-        }
-        fail(view.status, 'idle-free launch foreground check refused; no input sent', {
-          reasonCode: view.reasonCode ?? view.status, stage: 'foreground-readback', ...iosForegroundEvidence(view),
-        });
-      }
+      if (!await focusObserver.waitFor(preparedFocusMatches)) fail('FOREGROUND_MISMATCH', 'no native input-focus event proved the launched app', {
+        reasonCode: focusObserver.current()?.pid ? 'IOS_NATIVE_FOREGROUND_MISMATCH' : 'IOS_NATIVE_FOREGROUND_UNVERIFIED',
+        stage: 'foreground-readback', source: focusSource,
+      });
+      await preparedGuard(app);
     } catch (error) {
       error.details = { ...error.details, wdaPrelaunchReadiness, pids: launched.pids, tapped: false };
       throw error;
     }
-    return { ...launched, foreground: true, alertReadback: 'CLEAR', wdaPrelaunchReadiness };
+    return { ...launched, foreground: true, foregroundSource: focusSource, alertReadback: UNKNOWN, wdaPrelaunchReadiness };
   }
 
   async function launchTest(opts, action) {
     if (opts['wda-idle-free']) {
-      const app = await owned(opts, action);
-      await trustPreflight(app, action, opts);
-      return launchIdleFree(opts, app);
+      try {
+        const app = await owned(opts, action);
+        await trustPreflight(app, action, opts);
+        return await launchIdleFree(opts, app);
+      } catch (error) {
+        error.details = { ...error.details, tapped: false };
+        throw error;
+      }
     }
     const initial = device.ios && id === 'iphone11' && registryRow(opts.bundle);
     const proof = initial?.replacement?.launchOnly ? initial.replacement.installedProof : initial?.installProof;
@@ -3608,10 +3718,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           fail('USAGE', '--bundle requires managed --calibrate on a device with native display calibration');
         }
         const app = await owned(opts, 'screenshot');
+        if (preparedIdleFree) {
+          const readiness = await preparedGuard(app, { calibrate: true });
+          return { status: 'PASS', bundle: app.bundle, pid: preparedIdleFree.pid, foreground: true, tapped: false, readiness };
+        }
         const pids = await wdaPids(app);
         if (pids.length !== 1) fail('FOREGROUND_MISMATCH', 'calibration requires a unique process for the registered app');
-        const backend = preparedIdleFree ? await idleFreeBackend(app.bundle, pids[0])
-          : await iosWda(opts, app.bundle, undefined, false, { deferCalibration: true });
+        const backend = await iosWda(opts, app.bundle, undefined, false, { deferCalibration: true });
         const view = await backend('tap', { bundle: app.bundle, name: app.name, pid: pids[0], kind: 'point',
           readOnly: true, nativeDisplay: await readNativeDisplay() });
         if (view.status !== 'PASS') fail(view.status, 'foreground calibration refused; no input sent', {
@@ -3830,7 +3943,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('USAGE', '--wake screenshot requires a scoped iOS app and conflicts with --no-input');
       }
       const approvedAndroid = !device.ios && (!!opts['approved-card'] || isAccountHost(opts.bundle, opts.name));
-      (opts.dvt || approvedAndroid ? taskOutputAvailable : outputAvailable)(opts.out);
+      if (opts['task-dir'] && (!opts.dvt || !opts['no-input'])) fail('USAGE', '--task-dir requires --dvt --no-input');
+      if (opts.dvt) opts.out = dvtOutput(opts);
+      else (approvedAndroid ? taskOutputAvailable : outputAvailable)(opts.out);
       const scoped = opts.bundle || opts.name || opts['approved-card'];
       const app = scoped ? await owned(opts, 'screenshot') : undefined;
       let pid;
@@ -5150,7 +5265,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     return result;
   }]));
-  return { ...guarded, finishIdleFreePlan: releaseIosWda };
+  return { ...guarded, finishIdleFreePlan };
 }
 
 function stateValue(field, value) {
@@ -5373,7 +5488,7 @@ async function operate(verb, id, opts, profile, context, leased) {
     const scopedFlags = ['bundle', 'name', 'approved-card'];
     const allowed = {
       tap: [...scopedFlags, 'x', 'y', 'target', 'no-auto-alerts', 'out'],
-      screenshot: [...scopedFlags, 'dvt', 'out', 'no-input'],
+      screenshot: [...scopedFlags, 'dvt', 'out', 'no-input', 'task-dir'],
       'wda-status': ['bundle', 'calibrate'],
       terminate: scopedFlags,
     };
@@ -5387,6 +5502,12 @@ async function operate(verb, id, opts, profile, context, leased) {
     if (!profile.wda?.nativeDisplayScale || first !== 'launch' || !launchOpts?.['wda-idle-free'] || !launchOpts['no-auto-alerts']
       || !Object.keys(launchOpts).every(flag => launchFlags.includes(flag)) || !stepsValid) {
       fail('USAGE', '--wda-idle-free requires an iPhone 11 run plan: cold launch with --no-auto-alerts first, then same-app calibration, passive DVT screenshots or coordinate taps with --no-auto-alerts, optionally ending in terminate');
+    }
+  }
+  if (plan?.some(([action, params]) => action === 'screenshot' && params.dvt && params['no-input'] && !params['task-dir'])) {
+    const dir = planEvidenceDirectory(opts.plan, context.task);
+    if (dir) for (const [action, params] of plan) {
+      if (action === 'screenshot' && params.dvt && params['no-input'] && !params['task-dir']) params.planEvidenceDirectory = dir;
     }
   }
   const manualOnly = (plan ?? [[verb, opts]]).every(([action, params]) => action === 'safe-state' && params['manual-readback']);

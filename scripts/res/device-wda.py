@@ -545,12 +545,8 @@ class TestTap(BoundWda):
             pass
         return result
 
-    def guard(self, bundle, pid, name, managed_dvt=False, *, prepared=False):
-        # Prepared only by the current guarded launch plan on its own runner.
-        # Its bound settings were verified before app launch. All foreground
-        # requests still require the original session in their response.
-        if not prepared:
-            self.binding(bundle, managed_dvt)
+    def guard(self, bundle, pid, name, managed_dvt=False):
+        self.binding(bundle, managed_dvt)
         on_screen = self.call('/wda/apps/list')
         locked = self.call('/wda/locked')
         alert = self.call('/alert/text', no_alert_ok=True)
@@ -562,9 +558,7 @@ class TestTap(BoundWda):
                 bundle, on_screen, locked, dict(present=True, kind=summary['alertKind'], buttons=labels), None))
         if (not isinstance(front, dict) or front.get('bundleId') != bundle
                 or type(front.get('pid')) is not int or front['pid'] != pid or locked is not False):
-            evidence = (self.foreground_evidence(bundle, on_screen, locked, dict(present=False), None)
-                        if prepared else self.mismatch_evidence(bundle, on_screen, locked))
-            raise TapRefused('FOREGROUND_MISMATCH', **evidence)
+            raise TapRefused('FOREGROUND_MISMATCH', **self.mismatch_evidence(bundle, on_screen, locked))
         if managed_dvt:
             selected = self.call('/wda/activeAppInfo')
             if (not isinstance(selected, dict) or selected.get('bundleId') != bundle
@@ -625,7 +619,34 @@ class TestTap(BoundWda):
 wda_errors = (OSError, http.client.HTTPException, ReadbackError, ValueError, KeyError, TypeError, AttributeError)
 
 
+def dispatch_prepared_point(target, session, request, width, height):
+    stage = 'tap-pre-dispatch'
+    try:
+        x, y = map(int, request['value'].split(','))
+        if not session or not (0 <= x < width and 0 <= y < height):
+            return dict(status='UI_TARGET_UNRESOLVED', reasonCode='WDA_PRELAUNCH_POINT_REQUIRED', stage=stage, tapped=False)
+        point = dict(x=x, y=y)
+        # The controller supplied fresh native proof. Connecting the USB
+        # forward must not probe /status or any XCTest readback for this path.
+        with usb_wda(BoundWda, target, session, width, height, bootstrap=True, tool_lookup=request.get('toolLookup')) as client:
+            print('WDA_DISPATCH_READY', flush=True)
+            if sys.stdin.readline(4) != 'GO\n':
+                return dict(status='FOREGROUND_MISMATCH', reasonCode='IOS_NATIVE_FOREGROUND_CHANGED', stage=stage, tapped=False)
+            if type(request.get('dispatchBy')) is not int or time.time() * 1000 >= request['dispatchBy']:
+                return dict(status='FOREGROUND_MISMATCH', reasonCode='IOS_NATIVE_PROOF_EXPIRED', stage=stage, tapped=False)
+            stage = 'tap-dispatch'
+            client.request(client.session + coordinate_tap_route, point, bound=True, max_bytes=16384, timeout=4)
+        return dict(status='PASS', tapped=True, point=point, resolution='coordinates')
+    except wda_errors as exc:
+        failure = readback_failure(exc, stage)
+        if stage != 'tap-dispatch':
+            return dict(failure, status='IOS_TAP_UNAVAILABLE', tapped=False)
+        return dict(status='TAP_UNVERIFIED', reasonCode=failure['reasonCode'], stage=stage, lastReadback=failure)
+
+
 def run_tap(target, session, request, width, height):
+    if request.get('preparedIdleFree') is True:
+        return dispatch_prepared_point(target, session, request, width, height)
     marker = request.get('runnerMarker')
     if request.get('checkBinding') is True:
         verify_idle_free = request.get('verifyIdleFree') is True
@@ -658,14 +679,11 @@ def run_tap(target, session, request, width, height):
     phase = 'foreground-readback'
     resolution = 'coordinates' if kind == 'point' else 'accessibility'
     native_display = request.get('nativeDisplay')
-    prepared = request.get('preparedIdleFree') is True
-    if prepared and (kind != 'point' or native_display is None and request.get('readOnly') is not True):
-        return dict(status='IOS_TAP_UNAVAILABLE', reasonCode='WDA_PRELAUNCH_POINT_REQUIRED', stage='display-calibration', tapped=False)
     try:
-        with usb_wda(TestTap, target, session, width, height, calibrate=native_display is None and not prepared,
+        with usb_wda(TestTap, target, session, width, height, calibrate=native_display is None,
                      runner=request['runnerBundle'], runner_marker=marker, tool_lookup=request.get('toolLookup')) as client:
             def guard():
-                client.guard(bundle, pid, name, bool(marker), prepared=prepared)
+                client.guard(bundle, pid, name, bool(marker))
 
             guard()
             if native_display is not None:
@@ -738,16 +756,12 @@ def run_tap(target, session, request, width, height):
     except TapRefused as exc:
         result = dict(exc.result, tapped=tapped, resolution=resolution if tapped else None,
                       point=payload if tapped and route == coordinate_tap_route else None)
-        if prepared:
-            result.setdefault('stage', phase)
-            result.setdefault('reasonCode', result['status'])
         return result
     except wda_errors as exc:
         if not tapped and status == 'IOS_TAP_UNAVAILABLE':
             return dict(readback_failure(exc, phase), tapped=False)
         failure = readback_failure(exc, phase)
-        return dict(status=status, tapped=tapped, lastReadback=failure,
-                    **({'stage': failure['stage'], 'reasonCode': failure['reasonCode']} if prepared else {}))
+        return dict(status=status, tapped=tapped, lastReadback=failure)
 
 
 class SystemAlert(TestTap):
