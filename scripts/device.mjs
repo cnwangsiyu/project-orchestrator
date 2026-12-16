@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagnose, fields, iosAlertDisplayName, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { iosFocusObserver } from './res/device-ios-focus.mjs';
-import { iosPermissionFrame } from './res/device-ios-permission-frame.mjs';
+import { iosMStaffLocalNetworkCleared, iosPermissionFrame } from './res/device-ios-permission-frame.mjs';
 import { installerSpaceGap, iosInstallerRefusal } from './res/device-storage.mjs';
 import { waitForReboot } from './res/device-reboot.mjs';
 import { networkRoutes, netrouteSnapshot, routeBaseline, routeLine, routeRemedy, routeVerdict } from './res/device-netroute.mjs';
@@ -1911,9 +1911,24 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             ...(screenshot && { screenshot }) };
           const detail = ' alert=' + JSON.stringify(entry);
           logAccountAction('alert', app.bundle, cardId, detail + ' result=PENDING');
-          let status = UNKNOWN;
+          let status = UNKNOWN, observer, backboardPid, dispatchedAt, after;
+          const systemClearance = testPrompt && id === 'iphone11' && probe.springboardEndpoint === true;
           try {
+            if (systemClearance && app.bundle === 'com.zhiliaoapp.musically.ep' && probe.kind === 'local-network') {
+              // The live native observer must be armed before the focus change;
+              // starting it on timeout would miss the post-dismissal event.
+              try {
+                backboardPid = await device.backboardPid();
+                observer = iosFocusObserver(native, lease.target, backboardPid);
+                if (!await observer.arm()) backboardPid = undefined;
+              } catch (error) {
+                if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;
+                backboardPid = undefined;
+              }
+            }
             await checkTestLaunch();
+            checkLease();
+            dispatchedAt = performance.now();
             const click = await wda('alert', { ...base, proof: probe.proof,
               openInTargetVerified: probe.kind === 'open-in' && await verifyUniqueName() });
             if (click.status === 'ALERT_PRESENT') {
@@ -1925,8 +1940,33 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             status = 'HANDLED';
             handledProofs.add(probe.proof);
             handled.push(entry);
+            if (systemClearance) {
+              try { after = await wda('alert', { ...base, postSystemAlert: true }, 8000); }
+              catch (error) {
+                if (!['ALERT_UNVERIFIED', 'IOS_TAP_UNAVAILABLE', 'WDA_UNAVAILABLE'].includes(error.kind)) throw error;
+                after = { status: error.kind, reasonCode: error.details?.reasonCode };
+              }
+              if (after.status !== 'CLEAR' && after.status !== 'ALERT_PRESENT') {
+                const nativeClearance = backboardPid && await readIosNativeAlertClearance(app, base.pid, observer, backboardPid, dispatchedAt);
+                const wdaReason = after.lastReadback?.reasonCode ?? after.reasonCode ?? after.status;
+                if (!nativeClearance?.foregroundReadback) fail('ALERT_UNVERIFIED', 'could not verify the alert cleared after the click; do not retry blindly', {
+                  handled, clearance: { state: UNKNOWN, wdaReason, nativeReason: nativeClearance?.reasonCode ?? 'NATIVE_OBSERVER_UNAVAILABLE' },
+                });
+                entry.clearance = { state: 'CLEAR', source: 'dvt-frame-and-backboard-focus', pid: base.pid, wdaReason };
+                return nativeClearance;
+              }
+            }
           } finally {
-            logAccountAction('alert', app.bundle, cardId, detail + ' result=' + status, false);
+            try { logAccountAction('alert', app.bundle, cardId, detail + ' result=' + status, false); }
+            finally { await observer?.close(); }
+          }
+          if (systemClearance) {
+            if (after.status === 'CLEAR') {
+              entry.clearance = { state: 'CLEAR', source: 'wda-alert-text' };
+              return iosForegroundEvidence(after);
+            }
+            if (once) fail('ALERT_PRESENT', 'an iOS alert is still visible after the click', { handled });
+            continue; // Verify any next prompt through the existing ownership gates.
           }
           if (once) {
             const after = await wda('alert', base);
@@ -2943,6 +2983,39 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   const permissionFrameLimit = 4 * 1024 * 1024;
+
+  async function readIosNativeAlertClearance(app, pid, observer, backboardPid, dispatchedAt) {
+    const matches = row => row?.pid === pid && (row.bundle === null || row.bundle === app.bundle) && row.readAt >= dispatchedAt;
+    try {
+      if (!await observer.waitFor(matches, 3000)) return { reasonCode: 'NATIVE_FOCUS_UNVERIFIED' };
+      const focus = observer.current();
+      if (!matches(focus)) return { reasonCode: 'NATIVE_FOCUS_UNVERIFIED' };
+      const frame = await device.screenshot(false, { directDvt: true, retry: false, timeout: 6500, outputLimit: permissionFrameLimit });
+      if (frame.code !== 0 || frame.timedOut || screenCapture(frame.stdout, true).image !== 'visible') {
+        return { reasonCode: 'DVT_FRAME_UNVERIFIED' };
+      }
+      const request = JSON.stringify({ mode: 'alert-clearance-lines', image: frame.stdout.toString('base64') });
+      const visual = await invoke('xcrun', ['swift', path.join(here, 'res/device-ocr.swift')],
+        { timeout: 6500, outputLimit: 64_000, onInput: input => input.end(request) });
+      if (visual.code !== 0 || visual.timedOut || !iosMStaffLocalNetworkCleared(JSON.parse(visual.stdout))) {
+        return { reasonCode: 'DVT_CLEAR_SURFACE_UNVERIFIED' };
+      }
+      const [pids, currentBackboard, screen] = await Promise.all([
+        wdaPids(app, true), device.backboardPid(), device.screen({ bounded: true }),
+      ]);
+      const current = observer.current();
+      checkLease();
+      if (pids.length !== 1 || pids[0] !== pid || currentBackboard !== backboardPid
+        || !matches(current) || current.revision !== focus.revision) return { reasonCode: 'NATIVE_FOCUS_CHANGED' };
+      if (screen.locked !== false || screen.unlockedSinceBoot !== true) return { reasonCode: 'NATIVE_UNLOCK_UNVERIFIED' };
+      const frontmost = { bundle: app.bundle, pid, kind: 'target' };
+      return { foregroundReadback: { source: focusSource, frontmost, activeApps: [frontmost], locked: false,
+        alert: { present: false, source: 'dvt-frame-ocr' } } };
+    } catch (error) {
+      if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;
+      return { reasonCode: 'NATIVE_CLEARANCE_READ_FAILED' };
+    }
+  }
 
   async function recognizeIosPermissionFrame(app, bytes) {
     if (bytes.length > permissionFrameLimit) return;

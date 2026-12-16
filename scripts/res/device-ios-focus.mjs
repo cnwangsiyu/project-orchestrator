@@ -54,6 +54,6 @@ export function iosFocusObserver(invoke, target, backboardPid) {
     if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(failure?.kind ?? '')) throw failure;
     return false;
   };
-  return { arm: () => wait(active, 6500), waitFor: match => wait(() => match(current()), 8000), current,
+  return { arm: () => wait(active, 6500), waitFor: (match, ms = 8000) => wait(() => match(current()), ms), current,
     async close() { closing = true; input?.end(); await exit; } };
 }

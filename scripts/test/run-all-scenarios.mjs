@@ -484,7 +484,8 @@ for (const name of ['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenar
 const nativeRegistry = suiteRegistry(root);
 assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-scenarios.mjs').timeout, 420_000);
 assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-android-replacement-scenarios.mjs').timeout, 600_000);
-assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-alert-scenarios.mjs').timeout, undefined);
+assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-alert-scenarios.mjs').timeout, 420_000,
+  'the Round 14 alert replay needs more than the default 300s suite watchdog on Mini2');
 const placementsReport = path.join(tmp, 'placements.json');
 result = run(['--on', 'devbox', '--files', [...formerLocal, 'mini2-scenarios.mjs'].join(','), '--report', placementsReport], {
   SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_PASSES: formerLocal.join(','),

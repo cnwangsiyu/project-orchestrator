@@ -334,6 +334,7 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
   const receipt = pass('alert', ...base, '--accept', '--out', path.join(dir, 'granted'));
   assert.equal(receipt.alerts[0].kind, 'local-network');
   assert.equal(receipt.alerts[0].title, scene.title);
+  assert.deepEqual(receipt.alerts[0].clearance, { state: 'CLEAR', source: 'wda-alert-text' });
   assert.deepEqual(post().map(row => row.body), [{ name: 'Allow' }]);
   assert.ok(calls().slice(before).every(row => row.tool !== 'wda' || !['/source', '/elements', '/window/size'].includes(row.args[1])));
   update({ wdaSystemAlerts: [{ ...scene, title: 'Confirm privacy choices', buttons: ['Agree', 'Continue'] }] });
@@ -345,4 +346,42 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
   blocked('ALERT_PRESENT', 'alert', ...base, '--accept');
   assert.equal(post().at(-1).body.name, 'Not Now');
   assert.equal(post().length, 3); // Sticky readback never clicks twice.
-}, { bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok M-Staff' });
+
+  // Round 14: named action succeeded for PID 9788 but the never-idle app's
+  // WDA read hung. The DVT frame showed the For You and bottom-tab chrome.
+  const pid = 9788;
+  const row = (text, x, y) => ({ text, x, y, height: 0.025 });
+  const clear = [row('For You', 0.77, 0.079), row('Home', 0.10, 0.95), row('Inbox', 0.70, 0.95)];
+  const prepare = fields => update({ iosPID: pid, coreLaunchReadback: pid, nativeFocusFixture: true, nativeFocusMode: 'alert-transition',
+    wdaSystemAlerts: [scene], wdaNamedAlertClicked: false, wdaPostNamedAlert: 'timeout', alertClearanceLines: clear, ...fields });
+  const assertCleared = result => {
+    assert.deepEqual(result.alerts[0].clearance, { state: 'CLEAR', source: 'dvt-frame-and-backboard-focus', pid,
+      wdaReason: result.alerts[0].clearance?.wdaReason });
+    assert.match(result.alerts[0].clearance.wdaReason, /TIMEOUT|UNREACHABLE/);
+  };
+  prepare();
+  pass('launch', ...base, '--no-auto-alerts');
+  const start = calls().length;
+  assertCleared(pass('alert', ...base, '--accept', '--out', path.join(dir, 'granted-r14')));
+  const trace = calls().slice(start);
+  const opened = trace.findIndex(call => call.tool === 'native-focus' && call.args[0] === 'StartActivity');
+  const accepted = trace.findIndex(call => call.tool === 'wda' && call.args[1] === '/alert/accept');
+  const focused = trace.findIndex(call => call.tool === 'native-focus' && call.args.join(' ') === 'focus 9788');
+  assert.ok(opened >= 0 && opened < accepted && accepted < focused);
+  assert.ok(trace.every(call => call.tool !== 'wda' || !['/source', '/elements', '/window/size'].includes(call.args[1])));
+  prepare({ wdaPostNamedAlert: 'error' });
+  const launched = pass('launch', ...base, '--auto-alerts');
+  assertCleared(launched);
+  assert.deepEqual(launched.foregroundReadback.frontmost, { bundle, pid, kind: 'target' });
+  assert.equal(launched.foregroundReadback.alert.present, false);
+  const refused = (fields, reason) => {
+    prepare(fields);
+    const clicks = post().length;
+    const failure = blocked('ALERT_UNVERIFIED', 'alert', ...base, '--accept');
+    assert.equal(JSON.parse(failure.stdout).details.clearance.nativeReason, reason);
+    assert.equal(post().length, clicks + 1);
+  };
+  refused({ alertClearanceLines: [...clear, row('devices on local networks?', 0.50, 0.30)] }, 'DVT_CLEAR_SURFACE_UNVERIFIED');
+  refused({ alertClearanceLines: [] }, 'DVT_CLEAR_SURFACE_UNVERIFIED');
+  refused({ nativeFocusMode: 'different-bundle' }, 'NATIVE_FOCUS_UNVERIFIED');
+}, { bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok M-Staff', nativeFocus: true });
