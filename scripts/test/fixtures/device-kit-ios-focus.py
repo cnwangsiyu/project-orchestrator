@@ -55,7 +55,8 @@ class OsTraceService:
                     bundle = '<private>'
                 if mode == 'different-bundle':
                     bundle = 'com.apple.springboard'
-                if mode == 'wrong-pid' or mode == 'lost-on-display' and state.get('nativeDisplayRead'):
+                if (mode == 'wrong-pid' or mode == 'lost-on-display' and state.get('nativeDisplayRead')
+                        or mode == 'alert-transition' and not state.get('wdaNamedAlertClicked')):
                     bundle, pid = 'com.apple.springboard', 150
                 message = 'Setting foreground application to: ' + f'{bundle} ({pid})'
                 if self.last != message:

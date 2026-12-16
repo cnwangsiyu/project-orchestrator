@@ -126,6 +126,8 @@ module.exports = ({ port, bundle, s }) => {
     else if (route === '/wda/activeAppInfo' && s.wdaDvt) value = s.wdaSelectedApp ?? { bundleId: bundle, pid: appPid };
     else if (route === '/wda/locked') value = s.wdaLocked ?? false;
     else if (route === '/alert/text') {
+      if (state.wdaNamedAlertClicked && state.wdaPostNamedAlert === 'timeout') return;
+      if (state.wdaNamedAlertClicked && state.wdaPostNamedAlert === 'error') return response.destroy();
       if (scene && !scene.sourceOnly) value = [scene.title, message].filter(Boolean).join('\n');
       else if (s.wdaAlert && guard >= (s.wdaAlertAt ?? 1)) value = s.wdaAlert;
       else {
@@ -134,7 +136,7 @@ module.exports = ({ port, bundle, s }) => {
       }
     } else if (route === '/alert/accept' && scene && request.method === 'POST') {
       if (!scene.buttons.includes(body?.name)) { response.statusCode = 400; value = { error: 'invalid argument' }; }
-      else if (!scene.sticky) update({ wdaSystemAlerts: state.wdaSystemAlerts.slice(1) });
+      else if (!scene.sticky) update({ wdaSystemAlerts: state.wdaSystemAlerts.slice(1), wdaNamedAlertClicked: true });
     } else if (state.interactionXml && !scene && route === '/source') value = state.interactionXml;
     else if (state.interactionXml && route === '/actions') {
       if (state.afterSwipeXml) update({ interactionXml: state.afterSwipeXml });

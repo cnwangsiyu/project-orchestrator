@@ -7,6 +7,19 @@ const titles = {
 };
 const tidy = text => text.replace(/[“”]/g, '"').replace(/’/g, "'").replace(/\s+/g, ' ').trim();
 
+// Round 14's visual proof is deliberately tied to the known M-Staff surface.
+// A readable frame with no recognized prompt is not, on its own, proof of clearance.
+export function iosMStaffLocalNetworkCleared(rows) {
+  if (!Array.isArray(rows) || rows.length > 96 || !rows.every(row => row && typeof row.text === 'string'
+    && [row.x, row.y, row.height].every(value => Number.isFinite(value) && value >= 0 && value <= 1))) return false;
+  const rowsWithText = rows.map(row => ({ ...row, text: tidy(row.text).toLowerCase() }));
+  const panel = rowsWithText.filter(row => row.x >= 0.15 && row.x <= 0.85 && row.y >= 0.18 && row.y <= 0.83);
+  if (panel.some(({ text }) => /local networks?|allow .?tiktok m-staff|(?:^|\s)(?:don't allow|allow|cancel|ok|not now)(?:$|\s)/.test(text))) return false;
+  const top = rowsWithText.filter(row => row.y >= 0.045 && row.y <= 0.16).map(row => row.text).join(' ');
+  const tabs = rowsWithText.filter(row => row.y >= 0.89 && row.y <= 0.98).map(row => row.text).join(' ');
+  return /\bfor you\b/.test(top) && /\bhome\b/.test(tabs) && /\b(?:inbox|profile)\b/.test(tabs);
+}
+
 // Advisory only: pixels don't identify SpringBoard or prove native lock state.
 // Match the exact owner's standard title and a single deny/grant row. Never
 // export surrounding text or coordinates, and never use this result for input.

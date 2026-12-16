@@ -1038,6 +1038,16 @@ def run_alert(target, session, request, width, height):
                 active_application = client.alert_binding(request)
                 client.check_foreground(request, allow_overlay=True, active_application=active_application)
                 return dict(status='FOREGROUND_READY')
+            if request.get('postSystemAlert'):
+                # The named SpringBoard action already succeeded. Read only the
+                # alert endpoint, not a new snapshot of the animating app.
+                text = client.request(client.session + '/alert/text', bound=client.strict_session,
+                                      no_alert_ok=True, timeout=1.5)
+                if text is not no_alert:
+                    return dict(status='ALERT_PRESENT')
+                evidence = client.check_foreground(request, allow_overlay=False, active_application='auto',
+                                                   alert_clear=True) if request.get('verifyForeground') else {}
+                return dict(status='CLEAR', **evidence)
             first = client.sample_alert(request)
             if first.get('status') == 'CLEAR':
                 return first
@@ -1051,7 +1061,8 @@ def run_alert(target, session, request, width, height):
                 if request.get('screenshot'):
                     receipt['png'] = client.call('/screenshot')
                 return dict(status='READY', alertTitle=first['alertTitle'], alertText=first['alertText'],
-                            buttons=first['buttons'], testPrompt=first.get('testPrompt', False), **receipt)
+                            buttons=first['buttons'], testPrompt=first.get('testPrompt', False),
+                            springboardEndpoint=first.get('springboardEndpoint', False), **receipt)
             status = 'ALERT_UNVERIFIED'
             if first.get('springboardEndpoint'):
                 client.call('/alert/accept', {'name': first['button']})
