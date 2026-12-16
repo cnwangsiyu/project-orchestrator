@@ -5,10 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { androidStageAbsent, androidTransferTimeoutFor, removeAndroidStage, stagedPackageTimeout, transferAndroidApk, usesParallelTransfer } from './dora-android-transfer.mjs';
+import { androidStageAbsent, androidTransferTimeoutFor, removeAndroidStage, stagedPackageTimeoutFor, transferAndroidApk, usesParallelTransfer } from './dora-android-transfer.mjs';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { androidLaunchFocus, androidScreen, shellQuote, ANDROID_USER_NULL, UNKNOWN } from './device-platform.mjs';
+import { androidAnrFocus, androidLaunchFocus, androidScreen, shellQuote, ANDROID_USER_NULL, UNKNOWN } from './device-platform.mjs';
 import { doraDeviceLock, readDoraGrant, writeNew } from './dora-lease-common.mjs';
 import { deviceTool } from './device-tools.mjs';
 import { doraUsage } from './dora-usage.mjs';
@@ -385,7 +385,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     receipt.screenBeforeLaunch = await screenState();
     need(unlocked(receipt.screenBeforeLaunch), 'Dora screen is off, locked or unverified; no unlock allowed');
   };
-  const foreground = async (bundle, strictWindow = false, sameWindow) => {
+  const foreground = async (bundle, strictWindow = false, sameWindow, anrNames) => {
     const window = await dump('windowFocus', 'window', 'displays');
     const activity = await dump('resumedActivity', 'activity', 'activities');
     const { foreground: inFront, focus } = androidLaunchFocus(window.output, activity.output, bundle);
@@ -403,6 +403,11 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     // A null window focus may be valid when the fixture is the resumed activity.
     // The shared parser still gives a real foreign or system window priority.
     need(unlocked(receipt.foregroundEvidence.screen), 'Dora foreground keyguard or screen is unverified');
+    if (inFront !== true && anrNames?.length) {
+      const details = await dump('anrWindow', 'window', 'windows');
+      const dialog = details.outcome === 'PASS' && androidAnrFocus(window.output, details.output, anrNames);
+      if (dialog && (!sameWindow || sameWindow === dialog.id)) return { window: dialog.id, anrProcess: dialog.name };
+    }
     need(inFront === true, 'Dora app foreground unverified');
     const current = focus.mCurrentFocus;
     if (strictWindow) need(current?.user === 0 && current.packageName === bundle && current.window?.id
@@ -525,7 +530,8 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       const install = async ({ bundle, sha256, artifact, ...metadata }, recheck) => {
         const bytes = artifactBytes(artifact), parallel = usesParallelTransfer(bytes);
         const transferTimeout = parallel ? androidTransferTimeoutFor(bytes) : androidInstallTimeoutFor(bytes);
-        const required = 70_000 + transferTimeout + (parallel ? stagedPackageTimeout + 75_000 : 0);
+        const packageTimeout = parallel ? stagedPackageTimeoutFor(bytes) : transferTimeout;
+        const required = 70_000 + transferTimeout + (parallel ? packageTimeout + 75_000 : 0);
         assertBudget(required);
         need(!ownedInstalls.has(bundle), 'Dora never replaces an installed package');
         await checkpoint();
@@ -540,7 +546,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
           need(session.recordStage, 'Dora staged install requires a durable staging journal');
           session.recordStage(staged);
           ownedStages.add(staged);
-          transfer = { bundle, bytes, transport: 'parallel-adb-push', pushTimeoutMs: transferTimeout, timingsMs: {} };
+          transfer = { bundle, bytes, transport: 'parallel-adb-push', pushTimeoutMs: transferTimeout, packageTimeoutMs: packageTimeout, timingsMs: {} };
           (receipt.transfers ??= []).push(transfer);
           measure = async (phase, fn) => {
             const start = performance.now();
@@ -557,7 +563,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
           await session.guard(bundle);
           need(await absentForAll(bundle), 'package already present on Dora; no update or uninstall allowed');
           await checkpoint();
-          assertBudget(70_000 + stagedPackageTimeout);
+          assertBudget(70_000 + packageTimeout);
         }
         if (recheck) {
           await recheck();
@@ -569,12 +575,18 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         // the command and receives the result, as with adb install --no-streaming.
         const args = staged ? ['shell', ['pm', 'install', '-g', '--user', '0', `${staged}/app.apk`].map(shellQuote).join(' ')]
           : ['install', '-g', '--user', '0', artifact];
-        const outcome = await measure('packageInstall', () => packageCommand(args, staged ? stagedPackageTimeout : transferTimeout,
+        const outcome = await measure('packageInstall', () => packageCommand(args, packageTimeout,
           () => { ownedInstalls.set(bundle, app); }, true));
         app.installOutcome = outcome;
         // A lost shell reply does not prove the provider-side PM command exited.
         uncertainStagedInstall ||= !!staged && ['TIMEOUT', 'CONFIRM_PENDING_SUSPECTED', 'COMMAND_UNVERIFIED',
           'COMMAND_FAILED', 'UNRECOGNIZED_REPLY'].includes(outcome);
+        if (outcome === 'TIMEOUT' || outcome === 'CONFIRM_PENDING_SUSPECTED') {
+          throw Object.assign(new DoraError(`Dora install: INSTALL_TIMEOUT (${outcome})`), {
+            code: 'INSTALL_TIMEOUT', doraEvidence: { stage: 'install', phase: staged ? 'packageInstall' : 'adbInstall',
+              outcome: 'INSTALL_TIMEOUT', timeoutMs: packageTimeout, packageOutcome: outcome },
+          });
+        }
         need(outcome === 'SUCCESS_LINE', `Dora install: ${outcome}`);
         await measure('installedHash', async () => {
           await checkpoint();
@@ -713,6 +725,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     }
   } catch (error) {
     receipt.failure = safeMessage(error);
+    if (error.code === 'INSTALL_TIMEOUT') receipt.failureCode = error.code;
     if (error.code === 'QUOTA') Object.assign(receipt, { status: 'QUOTA', current: error.current, limit: error.limit });
     if (error instanceof DoraError && error.doraEvidence) receipt.failureDetails = error.doraEvidence;
     if (lastUserInventory) receipt.userInventory = lastUserInventory;

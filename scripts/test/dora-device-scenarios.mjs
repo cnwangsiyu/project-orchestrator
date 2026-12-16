@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { DoraError, quotaError } from '../res/dora-common.mjs';
 import { androidInstallTimeoutFor, doraCli, runDoraLease } from '../res/dora-device.mjs';
-import { androidTransferTimeoutFor } from '../res/dora-android-transfer.mjs';
+import { androidTransferTimeoutFor, stagedPackageTimeoutFor } from '../res/dora-android-transfer.mjs';
 import { leaseProfiles, profiles } from '../res/device-host.mjs';
 import { androidLauncherComponent, androidResolvedComponent } from '../res/device-platform.mjs';
 // T386: TikTok exposes several MAIN/LAUNCHER entries; resolve-activity returns the chooser, query-activities lists the app's own.
@@ -26,6 +26,9 @@ assert.equal(androidInstallTimeoutFor(5 * 2 ** 30), 20 * 60_000);
 assert.equal(androidInstallTimeoutFor(791_014_205), 815_000);
 assert.equal(androidTransferTimeoutFor(791_014_205), 1_079_250);
 assert.equal(androidTransferTimeoutFor(5 * 2 ** 30), 20 * 60_000);
+
+assert.equal(stagedPackageTimeoutFor(709_527_522), 398_500);
+assert.equal(stagedPackageTimeoutFor(2 * 2 ** 30), 600_000);
 
 const profile = leaseProfiles['dora-android'];
 const { bundle, activity, marker, tag } = profile.fixture;
@@ -187,6 +190,7 @@ async function scenario(options = {}) {
         }
         if (shell === `pm install -g --user 0 ${stageDir}/app.apk`) {
           assert(stagePresent);
+          assert.equal(_timeout, stagedPackageTimeoutFor(largeBytes));
           add('pmInstall');
           installed = !options.absentAfterInstall;
           return reply(options.installReply);
@@ -404,6 +408,7 @@ assert.deepEqual(staged.calls.filter(step => /journal|Stage|pushPart|pmInstall|u
 ]);
 assert.equal(staged.result.transfers[0].transport, 'parallel-adb-push');
 assert.equal(staged.result.transfers[0].pushTimeoutMs, androidTransferTimeoutFor(16 * 2 ** 20 + 1));
+assert.equal(staged.result.transfers[0].packageTimeoutMs, stagedPackageTimeoutFor(16 * 2 ** 20 + 1));
 assert.equal(staged.result.cleanup.staging, 'all absent');
 assert.deepEqual(staged.fixtureReads, ['absent', 'absent', 'present', 'hash', 'present', 'hash', 'present', 'present', 'hash', 'absent']);
 for (const options of [{ pushFails: true }, { stageHashMismatch: true }, { appearedDuringTransfer: true }]) {
@@ -417,6 +422,9 @@ for (const options of [{ pushFails: true }, { stageHashMismatch: true }, { appea
 }
 const uncertain = await scenario({ ...large, absentAfterInstall: true, installReply: { timeout: true } });
 assert.equal(uncertain.result.status, 'UNVERIFIED');
+assert.equal(uncertain.result.failureCode, 'INSTALL_TIMEOUT');
+assert.deepEqual(uncertain.result.failureDetails, { stage: 'install', phase: 'packageInstall', outcome: 'INSTALL_TIMEOUT',
+  timeoutMs: stagedPackageTimeoutFor(16 * 2 ** 20 + 1), packageOutcome: 'TIMEOUT' });
 assert.equal(uncertain.result.cleanup.packageInstall, 'UNVERIFIED');
 assert.equal(uncertain.result.cleanup.release, 'generation absent');
 assert(!uncertain.calls.includes('uninstall'));

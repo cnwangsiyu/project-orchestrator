@@ -8,10 +8,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { parseUiSelector, readDoraAndroidMarkerCard } from '../board/card-approval.mjs';
 import { writeNew } from './dora-lease-common.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
-import { androidCommandRejected, androidLauncherComponent, androidProcessIds, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
+import { androidCommandRejected, androidLauncherComponent, androidPackageProcesses, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
 import { ownedUrlScheme } from './device-url.mjs';
 import { command, DoraError, need, safeMessage } from './dora-common.mjs';
-import { readAndroidAnrTrace } from './dora-android-anr.mjs';
+import { readAndroidAnrEvents, readAndroidAnrTrace } from './dora-android-anr.mjs';
 
 export const shaPattern = /^[a-f0-9]{64}$/;
 export const idPattern = /^[A-Za-z0-9._-]{1,120}$/;
@@ -41,6 +41,15 @@ const safeText = value => /^[A-Za-z][A-Za-z0-9 .,'!?_-]{0,63}$/.test(value ?? ''
   && !sensitive.test(value) && !/\d{4}|[a-z0-9_-]{20}/i.test(value)
   && value.split(/\s+/).every(word => !(/[0-9]/.test(word) && /[a-z]/i.test(word)));
 const masked = value => maskLogText(value).text.split(/\r?\n/).map(line => sensitive.test(line) ? '[MASKED LINE]' : line).join('\n');
+
+export function checkDoraAndroidAppUrl(value) {
+  let url;
+  try { url = new URL(value); } catch { /* Refuse below without printing the URL. */ }
+  need(url && ownedUrlScheme(value) && !url.username && !url.password && !sensitive.test(decodeURIComponent(value)),
+    'Dora requires a non-login app URL without account data');
+}
+
+export const androidObservationSeconds = value => /^\d{1,2}$/.test(value ?? '') && Number(value) <= 60;
 
 export function coverageReferenceOptions(opts) {
   const artifact = opts['coverage-reference'], sha256 = opts['coverage-reference-sha'];
@@ -107,12 +116,12 @@ const windowTransportMs = 10_000;
 const splitWindowsTransportMs = 25_000;
 
 export function projectActions({ profile, context, board, dir, stage, approveInstall, ops, readApproval, ui: injectedUi }) {
-  const raw = async (args, timeout, operation = false, beforeDispatch) => {
-    const { code, output, stderr } = await ops.device(args, timeout, { packageReply: true, operation, beforeDispatch });
+  const raw = async (args, timeout, operation = false, beforeDispatch, onDispatch) => {
+    const { code, output, stderr } = await ops.device(args, timeout, { packageReply: true, operation, beforeDispatch, onDispatch });
     return { code, stdout: output, stderr };
   };
-  const shell = (args, timeout, operation, beforeDispatch) =>
-    raw(['shell', args.map(shellQuote).join(' ')], timeout, operation, beforeDispatch);
+  const shell = (args, timeout, operation, beforeDispatch, onDispatch) =>
+    raw(['shell', args.map(shellQuote).join(' ')], timeout, operation, beforeDispatch, onDispatch);
   const ui = injectedUi ?? platform({ platform: 'android' }, 'private', async (exe, args) => {
     const kind = /^'dumpsys' 'window' '(-a|displays|windows)'$/.exec(args[3])?.[1];
     need(exe === 'adb' && args[0] === '-s' && args[1] === 'private' && args[2] === 'shell' && kind,
@@ -168,48 +177,180 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     const result = await probe(`input-${args[0]}`, () => shell(['input', ...args], 8000, true, beforeDispatch));
     need(!androidCommandRejected(result), 'Dora Android input was rejected');
   };
-  const pid = async bundle => {
-    const p = await ops.shell('pidof', '-s', bundle);
-    need(/^[1-9]\d*$/.test(p), 'Dora app PID is unverified');
-    return p;
+  const processes = async bundle => {
+    const output = await ops.shell('ps', '-A', '-o', 'PID,NAME');
+    try {
+      return androidPackageProcesses(output, bundle).sort((a, b) => Number(b.name === bundle) - Number(a.name === bundle));
+    } catch { throw new DoraError('Dora app process inventory is unverified'); }
   };
-  const shot = async (bundle, out, window, native = false) => {
-    window = await ops.foreground(bundle, true, window);
+  const inspectProcesses = async (bundle, run) => {
+    try {
+      run.active = (await processes(bundle)).filter(process => /^[A-Za-z0-9_.:]+$/.test(process.name));
+      for (const process of run.active) run.seen.set(process.pid, process);
+    } catch (error) {
+      run.active = [];
+      run.processFailure = safeMessage(error);
+    }
+  };
+  const windowOf = async (bundle, names, expected) => {
+    const window = await ops.foreground(bundle, true, expected?.window, names);
+    const result = typeof window === 'string' ? { window, foreground: true } : { ...window, foreground: false };
+    need(result.window && (!expected || result.window === expected.window && result.anrProcess === expected.anrProcess),
+      'Dora screenshot focus changed');
+    return result;
+  };
+  const shot = async (bundle, out, window, native = false, anrNames, recheck) => {
+    const current = await windowOf(bundle, anrNames, window && { window, foreground: true });
     const png = native ? await probe('dora-native-screen', () => ops.nativeScreen())
-      : await probe('screencap', () => ops.device(['exec-out', 'screencap', '-p'], 15_000, { operation: true }));
-    await ops.foreground(bundle, true, window);
+      : await probe('screencap', () => ops.device(['exec-out', 'screencap', '-p'], 15_000, { operation: true, beforeDispatch: recheck }));
+    await windowOf(bundle, anrNames, current);
     const capture = capturePng(png);
     await ops.checkpoint();
+    await recheck?.();
     writeNew(out, png);
-    return { out, ...capture };
+    return { out, ...capture, ...(current.anrProcess && { anrProcess: current.anrProcess }) };
   };
   const runs = new Map();
-  const captureLogs = async (bundle, run, out, tag) => {
+  const captureLogs = async (bundle, run, out, tag, timeout = 120_000, recheck) => {
     need(tag === undefined || /^[A-Za-z0-9_.-]{1,80}$/.test(tag), 'invalid exact Dora logcat tag');
-    const process = await pid(bundle);
-    need(run?.pid === process, 'Dora logs require a launch in this lease and an unchanged app PID');
-    const output = await ops.device(['logcat', '-d', `--pid=${process}`, '-T', run.since, '-v', 'threadtime',
-      ...(tag ? [`${tag}:V`, '*:S'] : ['*:V'])], 120_000, { operation: true });
-    need(await pid(bundle) === process, 'Dora app PID changed during log capture');
-    const lines = output.toString().split(/\r?\n/).filter(line => /^\d\d-\d\d\s+\d\d:\d\d:\d\d\.\d+\s+(\d+)\s+\d+\s+[VDIWEFA]\s/.exec(line)?.[1] === process);
+    const process = run?.active.find(candidate => candidate.pid === run.pid);
+    const owned = async () => process && (await processes(bundle)).some(candidate => equal(candidate, process));
+    need(await owned(), 'Dora logs require a launch in this lease and a currently verified app PID');
+    const output = await ops.device(['logcat', '-d', `--pid=${process.pid}`, '-T', run.since, '-v', 'threadtime',
+      ...(tag ? [`${tag}:V`, '*:S'] : ['*:V'])], timeout, { operation: true, beforeDispatch: recheck });
+    need(await owned(), 'Dora app PID changed during log capture');
+    const lines = output.toString().split(/\r?\n/).filter(line => /^\d\d-\d\d\s+\d\d:\d\d:\d\d\.\d+\s+(\d+)\s+\d+\s+[VDIWEFA]\s/.exec(line)?.[1] === process.pid);
     await ops.checkpoint();
+    await recheck?.();
     writeNew(out, masked(lines.join('\n')) + '\n');
-    return { out, pid: process, lines: lines.length, source: 'PID-filtered Android run-window logcat' };
+    return { out, pid: process.pid, lines: lines.length, source: 'PID-filtered Android run-window logcat' };
   };
-  const captureAnr = async (bundle, run, out) => {
-    const body = await readAndroidAnrTrace(ops.device, bundle, run);
+  const captureAnr = async (bundle, run, out, process = run?.seen.get(run.pid), timeout, recheck) => {
+    const body = await readAndroidAnrTrace(ops.device, process?.name ?? bundle, { ...run, pid: process?.pid }, timeout);
     await ops.checkpoint();
+    await recheck?.();
     writeNew(out, masked(body) + '\n');
-    return { out, pid: run.pid, since: run.since, source: 'package/PID-filtered Android ANR trace' };
+    return { out, pid: process.pid, since: run.since, source: 'package/PID-filtered Android ANR trace' };
+  };
+  const stop = async (bundle, recheck) => {
+    const stopped = await shell(['am', 'force-stop', '--user', '0', bundle], 8000, true, recheck);
+    need(!androidCommandRejected(stopped), 'Dora app termination was rejected');
+    need(!(await processes(bundle)).length, 'Dora app process still present after termination');
+    runs.delete(bundle);
+  };
+  const activity = async (bundle, url, fixture) => {
+    const intent = url ? ['-a', 'android.intent.action.VIEW', '-d', url, '-p', bundle]
+      : ['-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', '-p', bundle];
+    const resolved = fixture ? null : await shell(['cmd', 'package', 'resolve-activity', '--brief', '--query-flags', '65536', '--user', '0', ...intent]);
+    let component = fixture ? `${bundle}/${profile.fixture.activity}`
+      : !androidCommandRejected(resolved) && androidResolvedComponent(resolved.stdout.toString(), bundle);
+    if (!component && !fixture && !url) {
+      const listed = await shell(['cmd', 'package', 'query-activities', '--brief', '--user', '0', ...intent]);
+      component = !androidCommandRejected(listed) && androidLauncherComponent(listed.stdout.toString(), bundle);
+    }
+    need(component && activityPattern.test(component.split('/')[1]), 'Dora could not resolve a unique approved app activity');
+    return [...(fixture ? [] : intent), '-n', component];
+  };
+  const launchClock = async dualClock => {
+    const clock = await ops.shell('date', dualClock ? '+%s.%N|%Y-%m-%d %H:%M:%S' : '+%s.%N');
+    const [since, local] = dualClock ? clock.split('|') : [clock];
+    need(clockPattern.test(since) && (!dualClock || /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(local)), 'Dora Android log window clock is unverified');
+    return { since, local, seen: new Map(), active: [] };
+  };
+  const start = (args, recheck, onDispatch) => shell(['am', 'start', '-W', '--user', '0', ...args], 20_000, true, recheck, onDispatch);
+  const startOk = reply => !androidCommandRejected(reply) && /^Status:\s+ok\s*$/m.test(reply.stdout.toString());
+  const startTimedOut = reply => {
+    const output = reply.stdout.toString();
+    const normalized = output.replace(/^Status:[ \t]+timeout[ \t]*$/im, 'Status: ok');
+    return normalized !== output && startOk({ ...reply, stdout: normalized });
+  };
+  const sample = async (bundle, run) => {
+    await ops.checkpoint();
+    await inspectProcesses(bundle, run);
+    run.pid = run.active[0]?.pid;
+  };
+  const evidenceRead = async (capture, recheck) => {
+    // Never downgrade a lost generation or revoked card into missing evidence.
+    await ops.checkpoint();
+    await recheck?.();
+    let result;
+    try { result = { status: 'PASS', ...await capture() }; }
+    catch (error) { result = { status: 'UNVERIFIED', reason: safeMessage(error) }; }
+    await ops.checkpoint();
+    await recheck?.();
+    return result;
+  };
+  const coldStart = async (bundle, app, cardId, opts, urls, recheck) => {
+    const output = suffix => evidencePath(dir, `${opts.out}${suffix}`);
+    const screenshot = output('.png'), log = output('.log');
+    const traces = [output('-anr-1.txt'), output('-anr-2.txt')];
+    // Resolve all intents before stopping the app. Never fall back to a browser.
+    const launcher = await activity(bundle, undefined, isFixture(profile, bundle, app.sha256, cardId));
+    const links = [];
+    for (const url of urls) links.push(await activity(bundle, url));
+    await ops.prepareScreen(app.markerException ? { wake: false } : undefined);
+    await stop(bundle, recheck);
+    const run = await launchClock(true);
+    let dispatched = false, launch = 'CONFIRMED';
+    try {
+      const reply = await start(launcher, recheck, () => { dispatched = true; runs.set(bundle, run); });
+      if (startTimedOut(reply)) launch = 'TIMED_OUT';
+      else need(startOk(reply), 'Dora app launch was not confirmed');
+    } catch (error) {
+      if (!dispatched || error.code !== 'TIMEOUT' || error.doraEvidence) throw error;
+      launch = 'TIMED_OUT'; // The exact package was dispatched; collect before the next cold start.
+    }
+    await sample(bundle, run);
+    const first = run.active[0];
+    let dispatchedLinks = 0;
+    for (const link of links) {
+      if (launch !== 'CONFIRMED' || !run.pid) break;
+      const focus = await evidenceRead(() => windowOf(bundle), recheck);
+      if (focus.status !== 'PASS') break;
+      const reply = await start(link, recheck);
+      need(startOk(reply), 'Dora app deeplink was not confirmed');
+      dispatchedLinks++;
+      await sample(bundle, run);
+    }
+    const until = performance.now() + Number(opts['observe-seconds']) * 1000;
+    do {
+      const left = until - performance.now();
+      if (left > 0) await delay(Math.min(left, 5000));
+      await sample(bundle, run);
+    } while (performance.now() < until);
+    const newest = run.active[0] ?? [...run.seen.values()].at(-1);
+    // Keep the initial and final primary process, including when one has exited.
+    const candidates = [first, newest].filter((process, index, all) => process && all.findIndex(p => p?.pid === process.pid) === index);
+    const anrNames = [...new Set([...run.seen.values()].map(process => process.name))];
+    const evidence = {
+      screenshot: await evidenceRead(() => shot(bundle, screenshot, undefined, false, anrNames, recheck), recheck),
+      logcat: await evidenceRead(() => captureLogs(bundle, run, log, undefined, 12_000, recheck), recheck),
+      anr: [],
+    };
+    for (const [i, process] of candidates.entries()) {
+      evidence.anr.push({ ...process, events: await evidenceRead(() => readAndroidAnrEvents(ops.device, run.since, process), recheck),
+        trace: await evidenceRead(() => captureAnr(bundle, run, traces[i], process, 15_000, recheck), recheck) });
+    }
+    return { stopped: true, launch, since: run.since, pids: [...run.seen.keys()], activePid: run.pid,
+      ...(!run.pid && { pidStatus: 'UNVERIFIED' }),
+      ...(run.processFailure && { processFailure: run.processFailure }),
+      deeplinks: { requested: links.length, dispatched: dispatchedLinks }, evidence };
   };
   const base = (action, bundle, approvedCard) => ({ action, device: 'dora-android', project: context.project,
     task: context.task, generation: context.generation, bundle, approvedCard, observedAt: new Date().toISOString() });
 
-  return async (action, opts) => {
+  return async (action, opts, urls = []) => {
     const { bundle, 'approved-card': cardId } = opts;
     let name = opts.name;
-    need(Object.hasOwn(actionOptions, action) && Object.entries(opts).every(([k, value]) => actionOptions[action].includes(k)
+    const cold = action === 'cold-start'; // Private to inline run-test; not in the project socket's actionOptions.
+    const allowed = cold ? ['bundle', 'approved-card', 'out', 'observe-seconds'] : actionOptions[action];
+    need(Array.isArray(allowed) && Object.entries(opts).every(([k, value]) => allowed.includes(k)
       && typeof value === 'string' && value.length > 0 && value.length <= 4096 && !/[\r\n\t\0]/.test(value)), 'invalid or forbidden Dora action options');
+    if (cold) {
+      need(opts.out && androidObservationSeconds(opts['observe-seconds']) && Array.isArray(urls) && urls.length <= 3,
+        'Dora cold start needs fresh evidence paths, 0..60 observation seconds, and up to three URLs');
+      for (const url of urls) checkDoraAndroidAppUrl(url);
+    }
     need(opts.transport === undefined || opts.transport === 'native', 'unsupported Dora Android transport');
     const native = opts.transport === 'native';
     const dispatch = native ? (args, before) => probe(`dora-native-${args[0]}`, () => ops.nativeInput(args, before)) : input;
@@ -259,10 +400,7 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
       need(safeText(opts.value), 'Dora only accepts short, clearly non-credential test text; use a registered device for login tests');
       request = { text: opts.value };
     } else if (action === 'open-url') {
-      let url;
-      try { url = new URL(opts.url); } catch { /* Refuse below without printing the URL. */ }
-      need(url && ownedUrlScheme(opts.url) && !url.username && !url.password && !sensitive.test(decodeURIComponent(opts.url)),
-        'Dora requires a non-login app URL without account data');
+      checkDoraAndroidAppUrl(opts.url);
       request = { url: opts.url };
     } else if (action === 'keyevent') {
       need(['HOME', 'BACK', 'POWER'].includes(opts.key), 'Dora keyevent requires card-pinned HOME, BACK or POWER');
@@ -278,10 +416,10 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     const anrOut = opts['anr-out'] && evidencePath(dir, opts['anr-out']);
     const launchCapture = logOut || anrOut;
     const observation = opts['observe-seconds'];
-    need((!logOut || logOut !== anrOut) && (observation === undefined || launchCapture
-      && /^\d{1,2}$/.test(observation) && Number(observation) <= 60), 'Dora launch evidence needs distinct outputs and 0..60 observation seconds');
+    need((!logOut || logOut !== anrOut) && (observation === undefined || (launchCapture || cold) && androidObservationSeconds(observation)), 'Dora launch evidence needs distinct outputs and 0..60 observation seconds');
     const observeMs = Number(observation ?? 15) * 1000;
-    ops.assertBudget(launchCapture ? 100_000 + observeMs + (logOut ? 120_000 : 0) + (anrOut ? 40_000 : 0)
+    ops.assertBudget(cold ? 200_000 + observeMs + urls.length * 60_000
+      : launchCapture ? 100_000 + observeMs + (logOut ? 120_000 : 0) + (anrOut ? 40_000 : 0)
       : ['tap', 'text'].includes(action) ? 155_000 + splitWindowsTransportMs - windowTransportMs
       : action === 'ui-dump' ? 90_000 : action === 'logs' ? 170_000 : 65_000);
     const app = await ops.verify(bundle);
@@ -291,7 +429,7 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
       await requireMarkerCard(board, context, bundle, app.sha256, cardId);
     } : undefined;
     if (markerException) {
-      need(['launch', 'open-url', 'logs', 'anr-traces'].includes(action), 'Dora marker exception allows only launch, deeplink and launch evidence');
+      need(cold || ['launch', 'open-url', 'logs', 'anr-traces'].includes(action), 'Dora marker exception allows only launch, deeplink and launch evidence');
       await recheckMarker();
     } else need(action !== 'anr-traces' && !launchCapture, 'Dora launch evidence options require the card-pinned marker exception');
     name ??= app.name;
@@ -302,35 +440,19 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     const labels = decision.selectors.map(parseUiSelector);
     if (['tap', 'swipe'].includes(action)) await androidAlerts(ops, bundle, name, retry);
     let result;
-    if (action === 'launch' || action === 'open-url') {
-      const intent = action === 'launch' ? ['-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', '-p', bundle]
-        : ['-a', 'android.intent.action.VIEW', '-d', opts.url, '-p', bundle];
-      const fixture = action === 'launch' && isFixture(profile, bundle, app.sha256, cardId);
-      const resolved = fixture ? null : await shell(['cmd', 'package', 'resolve-activity', '--brief', '--query-flags', '65536', '--user', '0', ...intent]);
-      let component = fixture ? `${bundle}/${profile.fixture.activity}`
-        : !androidCommandRejected(resolved) && androidResolvedComponent(resolved.stdout.toString(), bundle);
-      if (!component && !fixture && action === 'launch') {
-        const listed = await shell(['cmd', 'package', 'query-activities', '--brief', '--user', '0', ...intent]);
-        component = !androidCommandRejected(listed) && androidLauncherComponent(listed.stdout.toString(), bundle);
-      }
-      need(component && activityPattern.test(component.split('/')[1]), 'Dora could not resolve a unique approved app activity');
+    if (cold) {
+      result = await coldStart(bundle, app, cardId, opts, urls, recheckMarker);
+    } else if (action === 'launch' || action === 'open-url') {
+      const args = await activity(bundle, opts.url, action === 'launch' && isFixture(profile, bundle, app.sha256, cardId));
       await ops.prepareScreen(markerException ? { wake: false } : undefined);
-      const clock = await ops.shell('date', markerException ? '+%s.%N|%Y-%m-%d %H:%M:%S' : '+%s.%N');
-      const [since, local] = markerException ? clock.split('|') : [clock];
-      need(clockPattern.test(since) && (!markerException || /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(local)), 'Dora Android log window clock is unverified');
-      const attempt = markerException ? { since, local } : { since };
+      const attempt = await launchClock(markerException);
+      const { since } = attempt;
       let launchError;
       try {
         let started;
-        try {
-          started = await shell(['am', 'start', '-W', '--user', '0', ...(fixture ? [] : intent), '-n', component], 20_000, true,
-            recheckMarker && (async () => { await recheckMarker(); runs.set(bundle, attempt); }));
-        } finally {
-          if (markerException && runs.get(bundle) === attempt) {
-            try { attempt.pid = await pid(bundle); } catch { /* No attributed evidence without a verified PID. */ }
-          }
-        }
-        need(!androidCommandRejected(started) && /^Status:\s+ok\s*$/m.test(started.stdout.toString()), 'Dora app launch was not confirmed');
+        try { started = await start(args, recheckMarker, () => runs.set(bundle, attempt)); }
+        finally { if (runs.get(bundle) === attempt) await sample(bundle, attempt); }
+        need(startOk(started), 'Dora app launch was not confirmed');
         let alerts = markerException ? 'skipped (marker exception)' : undefined;
         if (!markerException) {
           try { alerts = await androidAlerts(ops, bundle, name, retry); }
@@ -339,38 +461,30 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
             alerts = 'UNVERIFIED';
           }
         }
-        const window = await ops.foreground(bundle, true);
-        const process = await pid(bundle);
-        if (attempt.pid) need(process === attempt.pid, 'Dora app PID changed during launch');
-        attempt.pid = process;
-        runs.set(bundle, attempt);
-        result = { foreground: true, window, pids: [process], since, alerts };
+        await sample(bundle, attempt);
+        const window = await windowOf(bundle, [...attempt.seen.values()].map(process => process.name));
+        result = { ...window, since, alerts };
       } catch (error) { launchError = error; }
       if (launchCapture && runs.get(bundle) === attempt) {
         // Capture before returning failure: the controller closes the lease on a failed launch.
-        if (attempt.pid && observeMs) await delay(observeMs);
-        const evidence = { markerException, stage: 'launch-evidence', since, ...(attempt.pid && { pid: attempt.pid }) };
-        for (const [field, output, capture] of [['logcat', logOut, captureLogs], ['anrTrace', anrOut, captureAnr]]) {
-          if (!output) continue;
-          try {
-            need(attempt.pid, 'Dora launch has no verified PID');
-            await ops.verify(bundle);
-            await recheckMarker();
-            evidence[field] = { status: 'PASS', ...await capture(bundle, attempt, output) };
-          } catch (error) {
-            evidence[field] = { status: 'UNVERIFIED', reason: safeMessage(error) };
-          }
-        }
+        if (observeMs) await delay(observeMs);
+        await sample(bundle, attempt);
+        const evidence = { markerException, stage: 'launch-evidence', since, ...(attempt.pid && { pid: attempt.pid }),
+          pids: [...attempt.seen.keys()] };
+        await ops.verify(bundle);
+        if (logOut) evidence.logcat = await evidenceRead(() => captureLogs(bundle, attempt, logOut, undefined, undefined, recheckMarker), recheckMarker);
+        if (anrOut) evidence.anrTrace = await evidenceRead(() => captureAnr(bundle, attempt, anrOut,
+          attempt.seen.get(attempt.pid) ?? [...attempt.seen.values()].at(-1), undefined, recheckMarker), recheckMarker);
         if (launchError instanceof DoraError) launchError.doraEvidence = { ...launchError.doraEvidence, ...evidence };
         if (result) result.evidence = evidence;
       }
       if (launchError) throw launchError;
+      result.pids = [...attempt.seen.keys()];
+      result.activePid = attempt.pid;
+      if (!attempt.pid) result.pidStatus = 'UNVERIFIED';
+      if (attempt.processFailure) result.processFailure = attempt.processFailure;
     } else if (action === 'terminate') {
-      const stopped = await shell(['am', 'force-stop', '--user', '0', bundle], 8000, true);
-      need(!androidCommandRejected(stopped), 'Dora app termination was rejected');
-      const processes = await ops.shell('ps', '-A', '-o', 'PID,NAME');
-      need(!androidProcessIds(processes, bundle).length, 'Dora app process still present after termination');
-      runs.delete(bundle);
+      await stop(bundle);
       result = { stopped: true, pids: [] };
     } else if (action === 'alert') {
       result = { alerts: await androidAlerts(ops, bundle, name, retry) };
@@ -448,9 +562,9 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
         result = { key: opts.key, foreground: false };
       }
     } else if (action === 'anr-traces') {
-      result = await captureAnr(bundle, runs.get(bundle), out);
+      result = await captureAnr(bundle, runs.get(bundle), out, undefined, undefined, recheckMarker);
     } else if (action === 'logs') {
-      result = await captureLogs(bundle, runs.get(bundle), out, opts.tag);
+      result = await captureLogs(bundle, runs.get(bundle), out, opts.tag, undefined, recheckMarker);
     } else {
       const services = { activity: ['activity', '-p', bundle, 'activities'], package: ['package', bundle], meminfo: ['meminfo', '--package', bundle] };
       need(Object.hasOwn(services, opts.service), 'Dora dumpsys accepts only package-scoped activity, package or meminfo');
