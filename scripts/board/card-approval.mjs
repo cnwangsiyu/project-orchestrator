@@ -89,7 +89,7 @@ export async function readDoraAndroidMarkerCard(data, { cardId, project, task, d
 
 // Board display and reminder readers can fold the raw log. Authorization callers
 // get only checked decisions; no raw scope event is a grant on its own.
-export async function readCardApproval(data, { cardId, project, device, bundle, ios = false }) {
+export async function readCardApproval(data, { cardId, project, device, bundle, ios = false, existingUninstallTask }) {
   const { same } = readProjectAliases(data ? path.dirname(data) : undefined);
   const { cards } = await readCardLog(data);
   const card = cards.get(cardId);
@@ -100,18 +100,34 @@ export async function readCardApproval(data, { cardId, project, device, bundle, 
   }
   const askScope = scopeFields(asked), answerScope = scopeFields(answer);
   if (!askScope || !answerScope) return { error: 'approval card contains invalid device test scope' };
-  const base = mergeScope(askScope, answerScope);
-  const trusted = [base], ignored = [];
   const target = scope => scope.bundle === bundle && scope.devices?.includes(device);
   const firstAsked = card.sends[0].row;
   const scopeSource = firstAsked.title ?? firstAsked.question ?? cardId;
+  const linked = row => textLine(scopeSource) && row.scopeSource === scopeSource;
+  // The entire removal-only grant must be in one linked rules-owner row.
+  const existingScopes = device === 's21' && !ios ? (card.scopes ?? []).filter(row => {
+    if (row.by !== rulesOwner || !linked(row) || !same(row.project, project) || row.deviceUninstallExisting !== true
+      || row.deviceUninstallUser !== 0 || row.deviceInstall !== false) return false;
+    const scope = scopeFields(row);
+    return scope && target(scope) && scope.transport === undefined && scope.uninstall === true;
+  }) : [];
+  if (existingUninstallTask !== undefined) {
+    const inTask = row => row.task === undefined || row.task === existingUninstallTask;
+    if (inTask(asked) && inTask(answer) && existingScopes.some(inTask)) return { existingUninstall: true };
+    return { error: 'existing S21 removal requires a linked rules-owner scope with deviceUninstall:true, deviceUninstallUser:0, deviceUninstallExisting:true and deviceInstall:false for this package and lease task' };
+  }
+  if (existingScopes.length) return { error: 'this S21 card authorizes existing-package uninstall only' };
+  const base = mergeScope(askScope, answerScope);
+  const trusted = [base], ignored = [];
   let sourceMismatches = 0;
   for (const row of card.scopes ?? []) {
-    if (!same(row.project, project)) continue;
+    // Removal-only rows must not grant launch, observation or install through
+    // the general evaluator, even when they are otherwise valid target scopes.
+    if (!same(row.project, project) || Object.hasOwn(row, 'deviceUninstallExisting') || row.deviceInstall === false) continue;
     const change = scopeFields(row);
     if (!change) continue;
     const scope = mergeScope(base, change);
-    if (!textLine(scopeSource) || row.scopeSource !== scopeSource) {
+    if (!linked(row)) {
       if (target(scope)) sourceMismatches++;
       continue;
     }

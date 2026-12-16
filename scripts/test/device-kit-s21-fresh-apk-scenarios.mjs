@@ -28,7 +28,7 @@ withDeviceFixture(({ app, apk, digest, dir, task, rulesOwner, addCard, approval,
     blocked('PROTECTED_APP', 'install', device, ...install, ...approval(card));
   }
   blocked('FRESH_CONTAINER_FORBIDDEN', 'install', device, ...install, ...approval(good), '--fresh-container');
-  blocked('UNINSTALL_FORBIDDEN', 'uninstall', device, ...remove, ...approval(good));
+  blocked('OWNER_UNVERIFIED', 'uninstall', device, ...remove, ...approval(good));
   update({ androidPresent: true, androidAPK: 'version-two' });
   blocked('APP_ALREADY_INSTALLED', 'install', device, ...install, ...approval(good));
   update({ androidPresent: false, androidWorkProfile: true });

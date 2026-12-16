@@ -1040,6 +1040,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   const readS21Card = (bundle, cardId) => readCardApproval(path.join(root, 'board'), {
     cardId, project: context.project, device: id, bundle,
   });
+  async function requireS21ExistingUninstall(bundle, cardId) {
+    const approval = await readCardApproval(path.join(root, 'board'), {
+      cardId, project: context.project, device: id, bundle, existingUninstallTask: context.task,
+    });
+    if (!approval.existingUninstall) fail('PROTECTED_APP', approval.error);
+  }
+
   function requireS21Pin(approval, sha256) {
     const error = approval.error ?? approval.s21FreshApkRefusal({ task: context.task, sha256 });
     if (error) fail('PROTECTED_APP', error);
@@ -3330,28 +3337,39 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (digest) return device.hash(file);
   }
 
-  async function removeVerified(registration, app, { preserveLoan = false, card, s21Fresh = false } = {}) {
+  async function removeVerified(registration, app, { preserveLoan = false, card, s21Mode } = {}) {
     const { bundle, ...row } = registration;
+    const s21Fresh = s21Mode === 'fresh';
     let packageUsers;
-    if (s21Fresh) {
-      if (!s21FreshSlot(bundle) || preserveLoan || row.project !== context.project || row.task !== context.task
-        || row.s21FreshInstall?.cardId !== card || app.split || row.s21FreshInstall?.sha256 !== app.sha256) {
-        fail('UNINSTALL_FORBIDDEN', 'S21 removal requires this task’s matching card-pinned test install');
+    if (s21Mode) {
+      if (!s21FreshSlot(bundle) || preserveLoan || row.project !== context.project || row.replacement || row.reclaim) {
+        fail('UNINSTALL_FORBIDDEN', 'S21 removal requires an eligible package registered to the lease project without an active transfer');
+      }
+      if (s21Fresh) {
+        if (row.task !== context.task || row.s21FreshInstall?.cardId !== card || app.split || row.s21FreshInstall?.sha256 !== app.sha256) {
+          fail('UNINSTALL_FORBIDDEN', 'S21 removal requires this task’s matching card-pinned test install');
+        }
+      } else if (row.s21FreshInstall || profile.appRegistryNameAliases?.[bundle]?.[row.name]) {
+        fail('UNINSTALL_FORBIDDEN', 'existing S21 removal is not allowed for a card-pinned install or a legacy account registration');
       }
       const before = await androidPackageUsers(bundle);
-      if (before[0].status !== 'PRESENT' || before.slice(1).some(user => user.status === 'PRESENT')) {
-        fail('APP_PROFILE_UNVERIFIED', 'S21 removal requires installation in user 0 and no verified presence in another user', { packageUsers: { before } });
+      if (before[0].status !== 'PRESENT' || s21Fresh && before.slice(1).some(user => user.status === 'PRESENT')) {
+        fail('APP_PROFILE_UNVERIFIED', s21Fresh ? 'S21 removal requires installation in user 0 and no verified presence in another user'
+          : 'S21 removal requires verified installation in user 0', { packageUsers: { before } });
       }
       packageUsers = { before };
-      requireS21Pin(await readS21Card(bundle, card), app.sha256);
+      if (s21Fresh) requireS21Pin(await readS21Card(bundle, card), app.sha256);
+      else await requireS21ExistingUninstall(bundle, card);
     } else if (removalForbidden(bundle)) fail('UNINSTALL_FORBIDDEN', 'uninstall forbidden for this device or bundle');
     checkLease();
     if (JSON.stringify(registryRow(bundle)) !== JSON.stringify(registration)
       || JSON.stringify(await device.installed(bundle, { fresh: true })) !== JSON.stringify(app)) fail('APP_GUARD_REFUSED', 'app changed before uninstall');
     const result = await device.uninstall(bundle);
     const output = requireResult(result, 'uninstall');
-    if (s21Fresh && !/^Success\s*$/m.test(output)) fail('REMOVE_UNVERIFIED', 'ADB returned no uninstall success');
-    if (s21Fresh) {
+    if (s21Mode && (androidCommandRejected(result) || !/^Success\s*$/m.test(output))) {
+      fail('REMOVE_UNVERIFIED', 'ADB returned no uninstall success', { packageUsers });
+    }
+    if (s21Mode) {
       packageUsers.after = await androidPackageUsers(bundle);
       if (packageUsers.after[0].status !== 'ABSENT') {
         fail('REMOVE_UNVERIFIED', 'app still installed in user 0 after uninstall', { packageUsers });
@@ -3364,10 +3382,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       await updateDeviceApp(bundle, row, (_, rows) => { delete rows[bundle]; });
       if (registryRow(bundle)) fail('REMOVE_UNVERIFIED', 'app absent but registration removal not verified');
     }
-    logAccountAction('uninstall', bundle, card, ` previous-project=${row.project} absent=true`);
+    logAccountAction('uninstall', bundle, card, ` previous-project=${row.project} absent=true${s21Mode ? ` android-user=0 mode=${s21Mode}` : ''}`);
     return { device: id, bundle, removed: true, absent: true, registry: preserveLoan ? (row.reclaim ? 'prepared-reclaim' : 'prepared-replacement') : 'cleared',
       previous: { project: row.project, name: app.name, version: app.version, ...(s21Fresh && { sha256: app.sha256 }) },
-      ...(packageUsers && { androidUser: 0, packageUsers }), ...(card && { approvedCard: card }) };
+      ...(packageUsers && { androidUser: 0, packageUsers }), ...(s21Mode === 'existing' && { existing: true }),
+      ...(card && { approvedCard: card }) };
   }
 
   async function installS21FreshApk(opts, candidate, registration, installOptions) {
@@ -3807,18 +3826,26 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     uninstall: async opts => {
       const { bundle, name } = opts;
       const card = opts['approved-card'];
-      const s21Fresh = s21FreshSlot(bundle) && namePattern.test(card ?? '');
-      if (!bundlePattern.test(bundle ?? '') || removalForbidden(bundle) && !s21Fresh) fail('UNINSTALL_FORBIDDEN', 'uninstall forbidden for this device or bundle');
+      const s21Card = s21FreshSlot(bundle) && namePattern.test(card ?? '');
+      if (!bundlePattern.test(bundle ?? '') || removalForbidden(bundle) && !s21Card) fail('UNINSTALL_FORBIDDEN', 'uninstall forbidden for this device or bundle');
       const row = registryRow(bundle);
-      if (s21Fresh && (row?.project !== context.project || row?.task !== context.task || row?.s21FreshInstall?.cardId !== card)) {
+      if (s21Card && row?.project !== context.project) fail('UNINSTALL_FORBIDDEN', 'S21 removal requires a registration owned by the lease project');
+      const s21Mode = s21Card ? row.s21FreshInstall ? 'fresh' : 'existing' : undefined;
+      const s21Fresh = s21Mode === 'fresh';
+      if (s21Fresh && (row.task !== context.task || row.s21FreshInstall.cardId !== card)) {
         fail('UNINSTALL_FORBIDDEN', 'S21 removal requires the current task’s card-pinned test install');
       }
       if (!row || !textLine(name) || row.name !== name) fail('OWNER_UNVERIFIED', 'uninstall requires the exact registered app');
       if (row.replacement || row.reclaim) fail('TRANSFER_REQUIRED', 'settle the registered replacement or use the owner reclaim path before uninstall');
+      const alias = profile.appRegistryNameAliases?.[bundle]?.[row.name];
+      if (s21Mode === 'existing') {
+        if (alias) fail('UNINSTALL_FORBIDDEN', 'existing S21 removal is not allowed for a legacy account registration');
+        await requireS21ExistingUninstall(bundle, card);
+      }
       const account = profile.accountBundleNames?.includes(bundle) && protectedIdentity(bundle, name, row.project);
-      if (!s21Fresh && !account && profile.protectedApps.includes(bundle)) fail('UNINSTALL_FORBIDDEN', 'profile forbids removal of this app');
+      if (!s21Mode && !account && profile.protectedApps.includes(bundle)) fail('UNINSTALL_FORBIDDEN', 'profile forbids removal of this app');
       const protectedWipe = s21Fresh || account || matchesProtectedBundle(bundle);
-      if (!s21Fresh && (protectedWipe || row.project !== context.project || card)) {
+      if (!s21Mode && (protectedWipe || row.project !== context.project || card)) {
         if (!namePattern.test(card ?? '')) fail('PROTECTED_APP', 'an answered deviceUninstall card is required');
         const approval = await readCardApproval(path.join(root, 'board'), { cardId: card, project: context.project, device: id, bundle });
         const error = approval.error || approval.refusal({ uninstall: true });
@@ -3830,14 +3857,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (app.split || app.sha256 !== row.s21FreshInstall.sha256) fail('ARTIFACT_MISMATCH', 'installed S21 APK differs from its test install receipt');
         requireS21Pin(await readS21Card(bundle, card), app.sha256);
       }
-      const alias = profile.appRegistryNameAliases?.[bundle]?.[row.name];
       runLocal('bash', [path.join(here, 'device-app-guard.sh'), '--device', id, '--bundle', bundle, '--project', row.project,
         '--expect-name', row.name, '--actual-name', app.name === alias ? row.name : app.name, '--actual-version', app.version],
       { env: { ...process.env, DEVICE_APP_RES: res } });
       if (protectedWipe) {
         await verifyWipeBackup(opts, app);
       }
-      return removeVerified(row, app, { card, s21Fresh });
+      return removeVerified(row, app, { card, s21Mode });
     },
     'run-test': opts => testRun(opts, false),
     'reclaim-run': opts => testRun(opts, true),
