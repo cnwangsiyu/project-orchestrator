@@ -48,6 +48,19 @@ export function beginIosQuarantine(root, target, receipt, context) {
       app.edge = { ...edge };
       save();
     },
+    recordFallback(app, prior) {
+      const index = state.installs.findIndex(row => row.bundle === app.bundle);
+      const previous = state.installs[index];
+      need(previous?.transport === 'dora-edge-resign' && validEdgeTaskId(previous.edge?.taskId)
+        && previous.edge.taskId === prior.edge?.taskId && previous.edge.providerGeneration === state.providerGeneration
+        && prior.edge.providerGeneration === state.providerGeneration && prior.bundle === app.bundle
+        && previous.inputSha256 === prior.inputSha256 && prior.inputSha256 === app.inputSha256
+        && app.transport === 'dora-url-resign' && app.baselineAbsent === true && app.edge === undefined
+        && prior.edgeStatus === 'timeout' && ['absence verified', 'uninstalled; absence verified'].includes(prior.cleanup),
+      'Dora fallback journal requires a settled Edge timeout and verified app absence');
+      state.installs[index] = { ...app };
+      save();
+    },
     finish(uncertain) { check(); if (!uncertain) clearJournalMarker(marker, initial); },
     archiveReleased(archive) {
       check();

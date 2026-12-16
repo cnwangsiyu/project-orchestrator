@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { leaseActions } from '../res/dora-ios-lease.mjs';
-import { edgeTimeoutFor } from '../res/dora-ios.mjs';
+import { edgeTimeoutFor, installTimeoutFor, largeIpaBytes } from '../res/dora-ios.mjs';
 import { doraAutoRenew, nativeAndroidInput, nativeAndroidScreen, readEdgeIos, submitEdgeIos } from '../res/dora-official.mjs';
 
 const now = 1_800_000_000_000;
@@ -34,10 +34,16 @@ assert.deepEqual(await nativeAndroidScreen(serial, async args => {
 assert(!fs.existsSync(capture));
 const edge = { providerGeneration, taskId };
 assert.equal(edgeTimeoutFor(13), 180);
-assert.equal(edgeTimeoutFor(994_812_075), 692);
-assert.equal(edgeTimeoutFor(2 ** 31), 1200);
-assert.equal(await submitEdgeIos(serial, url, 692, async (args, timeout, input) => {
-  assert.equal(args[args.indexOf('--timeout-seconds') + 1], '692');
+const largeBytes = 994_823_390;
+const edgeSeconds = edgeTimeoutFor(largeBytes);
+assert.equal(edgeSeconds, 542);
+assert.equal(edgeTimeoutFor(2 ** 32), 1500);
+assert.equal(installTimeoutFor(largeBytes, 'bdc-url'), 432_000);
+assert.equal(installTimeoutFor(largeBytes), 1_168_000);
+assert.equal(installTimeoutFor(largeIpaBytes - 1), 430_000);
+assert.equal(installTimeoutFor(2 ** 34, 'bdc-url'), 1_500_000);
+assert.equal(await submitEdgeIos(serial, url, edgeSeconds, async (args, timeout, input) => {
+  assert.equal(args[args.indexOf('--timeout-seconds') + 1], String(edgeSeconds));
   assert(args.includes('--no-wait'));
   assert.equal(args[args.indexOf('--resign') + 1], 'true');
   assert.equal(args[args.indexOf('--url-file') + 1], '-');
@@ -52,11 +58,15 @@ await assert.rejects(readEdgeIos(serial, edge, async () => ({ ...task, session_i
 const failedTask = { ...task, status: 'failed', timeout_seconds: 180, created_at: 1000, finished_at: 1180,
   deadline_at: 1180, failure_stage: 'install', failure_code: 'INSTALL_FAILED', failure_message: '[bdc] resign begin\n/private/path' };
 const failedReadback = await readEdgeIos(serial, edge, async () => failedTask);
-assert.deepEqual(failedReadback, { status: 'failed', evidence: { providerTimeoutSeconds: 180,
-  providerElapsedSeconds: 180, providerDeadlineReached: true, failureStage: 'install', failureCode: 'INSTALL_FAILED', resignStarted: true } });
+const timings = { providerTimeoutSeconds: 180, providerCreatedAt: 1000, providerFinishedAt: 1180, providerDeadlineAt: 1180,
+  providerElapsedSeconds: 180, providerDeadlineReached: true };
+assert.deepEqual(failedReadback, { status: 'failed', evidence: { ...timings,
+  failureStage: 'install', failureCode: 'INSTALL_FAILED', resignStarted: true } });
 assert.deepEqual((await readEdgeIos(serial, edge, async () => ({ ...failedTask, failure_stage: 'raw stage',
-  failure_code: 'raw code', failure_message: 'raw message' }))).evidence,
-{ providerTimeoutSeconds: 180, providerElapsedSeconds: 180, providerDeadlineReached: true });
+  failure_code: 'raw code', failure_message: 'raw message' }))).evidence, timings);
+assert.deepEqual((await readEdgeIos(serial, edge, async () => ({ ...failedTask, status: 'timeout', updated_at: 1180,
+  failure_stage: 'accepted', failure_code: 'INSTALL_TIMEOUT', failure_message: 'raw message' }))).evidence,
+{ ...timings, providerUpdatedAt: 1180, failureStage: 'accepted', failureCode: 'INSTALL_TIMEOUT' });
 
 const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'dora-official-test-'));
 const artifact = path.join(root, 'Fixture.ipa');
@@ -73,7 +83,8 @@ fs.writeFileSync(urlFile, url, { mode: 0o600 });
 fs.writeFileSync(urlReceipt, JSON.stringify(proof), { mode: 0o600 });
 
 function fixture({ status = 'succeeded', loseSubmit = false, preinstalled = false, succeedAfter = 0,
-  requestedSeconds = 180, leaseMs = 1_800_000 } = {}) {
+  requestedSeconds = 180, leaseMs = 2_700_000, lateInstall = false, absenceUnverified = false,
+  uninstallUnverified = false, bdcTimeout = false } = {}) {
   const trace = [];
   let current = preinstalled, clean, clock = now;
   const receipt = { cleanup: {} };
@@ -83,16 +94,33 @@ function fixture({ status = 'succeeded', loseSubmit = false, preinstalled = fals
       fs.copyFileSync(artifact, ipa);
       return { ipa, bundle, name: 'Fixture', version: '1.0', build: '1' };
     },
-    async contains() { return current; },
+    async contains() {
+      if (absenceUnverified && trace.includes('task-id')) throw Error('inventory unavailable');
+      return current;
+    },
     async app() { return { bundle, name: 'Fixture', version: '1.0', build: '1' }; },
-    async uninstall() { trace.push('uninstall'); current = false; },
+    async uninstall() { trace.push('uninstall'); if (!uninstallUnverified) current = false; },
+    async installStaged(_ipa, timeout, _log, source) {
+      trace.push('bdc-url');
+      assert.equal(source, url);
+      assert.equal(timeout, installTimeoutFor(largeBytes, 'bdc-url'));
+      if (bdcTimeout) throw Object.assign(Error('BDC watchdog'), { code: 'TIMEOUT' });
+      current = true;
+      return { outcome: 'CONFIRMED', evidence: {} };
+    },
   };
   const io = { bdc, receipt, providerGeneration, phone: fn => fn(20_000), gate: async () => {},
     budget: () => 20_000, deadline: () => now + leaseMs, setCleanup: fn => { clean = fn; } };
   const { actions } = leaseActions(io, { root, serial, context: { project: 'fixture' }, taskDir: root,
     now: () => clock, assertRunning() {}, authorize() {}, guard() {},
     async pause(ms) { clock += ms + 50_000; },
-    stop: { check() {}, mark() {}, recordInstall() { trace.push('journal'); }, recordEdgeTask() { trace.push('task-id'); } },
+    stop: { check() {}, mark() {}, recordInstall() { trace.push('journal'); }, recordEdgeTask() { trace.push('task-id'); },
+      recordFallback(_, prior) {
+        assert.equal(prior.edgeStatus, 'timeout');
+        assert(!current);
+        assert.match(prior.cleanup, /absence verified/);
+        trace.push('fallback-journal');
+      } },
     async submitEdge(_, __, seconds) {
       assert.equal(seconds, requestedSeconds);
       trace.push('submit'); if (loseSubmit) throw Error('lost submit'); return taskId;
@@ -101,7 +129,7 @@ function fixture({ status = 'succeeded', loseSubmit = false, preinstalled = fals
       assert.equal(row.taskId, taskId);
       trace.push('status');
       if (status === 'succeeded' && clock - now < succeedAfter) return { status: 'install', evidence: {} };
-      if (status === 'succeeded') current = !trace.includes('uninstall');
+      if (status === 'succeeded' || lateInstall && status === 'timeout') current = !trace.includes('uninstall') || uninstallUnverified;
       return status === 'failed' ? failedReadback : { status, evidence: {} };
     },
     async cancelEdge() { trace.push('cancel'); status = 'canceled'; },
@@ -143,17 +171,61 @@ try {
   assert.equal(pending.receipt.installs[0].edgeEvidence.pollDeadlineReached, true);
 
   // Model a large verified download without putting a GiB fixture on disk.
-  fs.writeFileSync(urlReceipt, JSON.stringify({ ...proof, bytes: 994_812_075 }));
-  const shortLease = fixture({ requestedSeconds: 692, leaseMs: 900_000 });
-  await assert.rejects(shortLease.actions.install(opts), /not enough verified lease time/);
+  fs.writeFileSync(urlReceipt, JSON.stringify({ ...proof, bytes: largeBytes }));
+  const defaultOpts = { ...opts, transport: undefined };
+  const fallbackOpts = { ...opts, transport: 'edge-fallback' };
+  const preferred = fixture();
+  assert.equal((await preferred.actions.install(defaultOpts)).install.transport, 'dora-url-resign');
+  assert.deepEqual(preferred.trace, ['journal', 'bdc-url']);
+  await preferred.cleanup();
+  assert.equal(preferred.receipt.cleanup.apps, 'verified');
+  const shortLease = fixture({ requestedSeconds: edgeSeconds, leaseMs: 900_000 });
+  await assert.rejects(shortLease.actions.install(fallbackOpts), /not enough verified lease time/);
   assert.deepEqual(shortLease.trace, []);
-  const large = fixture({ requestedSeconds: 692, succeedAfter: 236_000 });
-  const { install } = await large.actions.install(opts);
+  const large = fixture({ requestedSeconds: edgeSeconds, succeedAfter: 236_000 });
+  const { install } = await large.actions.install(fallbackOpts);
   assert(install.verified);
-  assert.equal(install.edgeEvidence.pollBudgetMs, 732_000);
+  assert.equal(install.edgeEvidence.pollBudgetMs, edgeSeconds * 1000 + 40_000);
   assert(install.edgeEvidence.observedPhaseAtMs.succeeded > 220_000);
   await large.cleanup();
   assert.equal(large.receipt.cleanup.apps, 'verified');
   assert.equal(large.trace.filter(event => event === 'submit').length, 1);
+  assert(!large.trace.includes('bdc-url'));
+
+  for (const lateInstall of [false, true]) {
+    const fallback = fixture({ requestedSeconds: edgeSeconds, status: 'timeout', lateInstall });
+    const { install: result } = await fallback.actions.install(fallbackOpts);
+    assert(result.verified);
+    assert.equal(result.transport, 'dora-url-resign');
+    assert.equal(result.previousAttempt.cleanup, lateInstall ? 'uninstalled; absence verified' : 'absence verified');
+    assert.deepEqual(fallback.trace, ['journal', 'submit', 'task-id', 'status', 'status',
+      ...(lateInstall ? ['uninstall'] : []), 'fallback-journal', 'bdc-url']);
+    await fallback.cleanup();
+    assert.equal(fallback.receipt.cleanup.apps, 'verified');
+  }
+  for (const [options, error] of [
+    [{ status: 'failed' }, /did not reach succeeded/],
+    [{ status: 'timeout', absenceUnverified: true }, /cleanup is unverified/],
+    [{ status: 'timeout', lateInstall: true, uninstallUnverified: true }, /cleanup is unverified/],
+    [{ status: 'install' }, /did not reach succeeded/],
+    [{ loseSubmit: true }, /lost submit/],
+  ]) {
+    const unsafe = fixture({ requestedSeconds: edgeSeconds, ...options });
+    await assert.rejects(unsafe.actions.install(fallbackOpts), error);
+    await unsafe.cleanup();
+    assert(!unsafe.trace.includes('bdc-url'));
+    assert(unsafe.trace.filter(event => event === 'uninstall').length <= 1);
+  }
+  const explicitEdge = fixture({ requestedSeconds: edgeSeconds, status: 'timeout' });
+  await assert.rejects(explicitEdge.actions.install(opts), /did not reach succeeded/);
+  assert(!explicitEdge.trace.includes('bdc-url'));
+  for (const route of [undefined, 'edge-fallback', 'bdc-url']) {
+    const bdc = fixture({ requestedSeconds: edgeSeconds, status: 'timeout', bdcTimeout: true });
+    await assert.rejects(bdc.actions.install({ ...opts, transport: route }), /BDC watchdog/);
+    await bdc.cleanup();
+    assert.equal(bdc.receipt.cleanup.apps, 'UNVERIFIED');
+    assert.equal(bdc.trace.filter(event => event === 'bdc-url').length, 1);
+    assert.equal(bdc.trace.filter(event => event === 'submit').length, route === 'edge-fallback' ? 1 : 0);
+  }
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
 console.log('Dora official transport fixtures passed');

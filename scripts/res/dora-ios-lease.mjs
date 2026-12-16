@@ -11,7 +11,7 @@ import { dora, DoraError, need, safeMessage, detail, findOccupied, matchGenerati
 import { beginIosQuarantine, requireNoIosQuarantine, openIosQuarantine, foreignIosOccupation } from './dora-ios-quarantine.mjs';
 import { doraDeviceLock, leaseIdentity, matchesLeaseIdentity, readDoraGrant, withLeaseOwner, writeNew } from './dora-lease-common.mjs';
 import { bundlePattern, guardDoraIosApp } from './dora-ios-app.mjs';
-import { checkBdc, edgeReadbackMs, edgeTimeoutFor, idPattern, installTimeoutFor, maxInstallTimeout, runDoraIosLease, safeOutput, serialPattern, versionPattern, viewportTimeout } from './dora-ios.mjs';
+import { checkBdc, edgeReadbackMs, edgeTimeoutFor, idPattern, installTimeoutFor, largeIpaBytes, maxInstallTimeout, runDoraIosLease, safeOutput, serialPattern, versionPattern, viewportTimeout } from './dora-ios.mjs';
 import { cancelEdgeIos, doraAutoRenew, edgeTerminal, officialDora, readEdgeIos, submitEdgeIos } from './dora-official.mjs';
 import { pinnedIpaUrl, preparePinnedIpa, readPinnedIpaReceipt } from './dora-ios-url.mjs';
 import { snapshot } from './dora-journal.mjs';
@@ -20,7 +20,7 @@ import { checkIosIdcOptions, forbiddenIosIdc, iosIdc, iosIdcHistory } from './do
 export const leaseUsage = `res device dora-lease dora-ios --minutes 1..240 [--auto-renew-max-minutes N] --by HOLDER --project PROJECT --task TASK --ready /task/ready.json --receipt /task/release.json [--serial SERIAL] [--model MODEL] [--os VERSION] [--idc IDC | --prefer-idc IDC]
 res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK [options]
   install --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 [--approved-card LEGACY] [--diagnostic-log /task/BDC.log] [--url INTERNAL_IPA_URL --url-receipt /task/verified.json]
-  install --transport edge --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 --url-file /task/ipa-url --url-receipt /task/verified.json
+  install [--transport bdc-url|edge|edge-fallback] --bundle BUNDLE --artifact /task/App.ipa --sha256 SHA256 --url-file /task/ipa-url --url-receipt /task/verified.json
   dora-verify-url (without a session) --artifact /task/App.ipa --sha256 SHA256 --url-file /task/ipa-url --url-receipt /task/verified.json
   launch | terminate | get-current-app --bundle BUNDLE
   cert-info
@@ -85,6 +85,13 @@ function launchSettings(opts, url) {
   return { env, seconds: out ? logDuration(seconds) : 0, terminate: terminate === 'true' };
 }
 
+function checkInstallTransport({ transport, url, 'url-file': urlFile, 'url-receipt': proof }) {
+  if (urlFile || transport !== undefined) {
+    need([undefined, 'edge', 'bdc-url', 'edge-fallback'].includes(transport) && urlFile && proof && !url,
+      'Dora install transport requires --url-file and --url-receipt, not --url');
+  } else need(Boolean(url) === Boolean(proof), 'Dora URL install requires a pre-verified URL receipt');
+}
+
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !controllerVerbs.includes(verb) ? ['session'] : [])];
   const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'idc', 'prefer-idc', 'minutes', 'auto-renew-max-minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'dora-verify-url' ? ['task-dir'] : verb === 'install' ? ['diagnostic-log', 'transport', 'url', 'url-file', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only', 'dismiss-apple-verification'] : verb === 'launch' ? [...launchOptions, 'payload-url'] : verb === 'open-url' ? [...launchOptions, 'fallback-url', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : [])];
@@ -106,8 +113,7 @@ function parse(verb, args, client = true) {
   if (verb === 'install') need(validSha(opts.sha256)
     && path.isAbsolute(opts.artifact), leaseUsage);
   if (verb === 'install') {
-    need(opts.transport === 'edge' || Boolean(opts.url) === Boolean(opts['url-receipt']),
-      'Dora URL install requires a pre-verified URL receipt');
+    checkInstallTransport(opts);
     if (opts.url) pinnedIpaUrl(opts.url);
   }
   if (opts.serial) need(serialPattern.test(opts.serial), 'invalid Dora serial');
@@ -338,40 +344,44 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
     Object.assign(app.edgeEvidence ??= {}, evidence);
     return status;
   };
+  async function cleanInstall(app, cleaning) {
+    app.cleanup = unknown;
+    try {
+      if (app.edge) {
+        let status = await observeEdge(app);
+        if (cleaning && !edgeTerminal(status) && io.providerGeneration === app.edge.providerGeneration) {
+          await gate(true); stop.check();
+          try { await cancelEdge(app.edge.taskId); } catch { /* Read back; never resend. */ }
+          status = await observeEdge(app);
+        }
+        if (!edgeTerminal(status) || !cleaning && status !== 'timeout') return;
+      }
+      if (!await observe(timeout => bdc.contains(app.bundle, timeout), cleaning)) {
+        if (definiteRejection(app) || app.recovering || app.edge && app.edgeStatus !== 'succeeded') app.cleanup = 'absence verified';
+        return;
+      }
+      if (!app.baselineAbsent) return;
+      if (app.uninstallDispatched) return;
+      const observed = await observe(timeout => bdc.app(app, timeout), cleaning);
+      app.reported ??= observed;
+      let sent = false;
+      try {
+        await observe(async () => {
+          await guardApp(app);
+          await gate(cleaning);
+          stop.check();
+          const timeout = budget(20_000);
+          sent = true;
+          app.uninstallDispatched = true;
+          await bdc.uninstall(app.bundle, timeout);
+        }, cleaning);
+      } catch { /* Read back a possibly completed write; never resend. */ }
+      if (sent && !await observe(timeout => bdc.contains(app.bundle, timeout), cleaning)) app.cleanup = 'uninstalled; absence verified';
+    } catch { /* Retain quarantine on uncertain cleanup. */ }
+  }
   receipt.installs = [];
   setCleanup(async () => {
-    for (const app of Array.from(installed.values()).reverse()) {
-      app.cleanup = unknown;
-      try {
-        if (app.edge) {
-          let status = await observeEdge(app);
-          if (!edgeTerminal(status) && io.providerGeneration === app.edge.providerGeneration) {
-            await gate(true); stop.check();
-            try { await cancelEdge(app.edge.taskId); } catch { /* Read back; never resend. */ }
-            status = await observeEdge(app);
-          }
-          if (!edgeTerminal(status)) continue;
-        }
-        if (!await observe(timeout => bdc.contains(app.bundle, timeout), true)) {
-          if (definiteRejection(app) || app.recovering || app.edge && app.edgeStatus !== 'succeeded') app.cleanup = 'absence verified';
-          continue;
-        }
-        if (!app.baselineAbsent) continue;
-        const observed = await observe(timeout => bdc.app(app, timeout), true);
-        app.reported ??= observed;
-        let sent = false;
-        try {
-          await observe(async () => {
-            await guardApp(app);
-            await gate(true);
-            stop.check();
-            sent = true;
-            await bdc.uninstall(app.bundle, budget(20_000));
-          }, true);
-        } catch { /* Read back a possibly completed write; never resend. */ }
-        if (sent && !await observe(timeout => bdc.contains(app.bundle, timeout), true)) app.cleanup = 'uninstalled; absence verified';
-      } catch { /* Continue with other bundles, retaining this quarantine. */ }
-    }
+    for (const app of Array.from(installed.values()).reverse()) await cleanInstall(app, true);
     if (installed.size) receipt.cleanup.apps = [...installed.values()].some(app => app.cleanup === unknown) ? unknown : 'verified';
   });
   const actions = {
@@ -420,79 +430,104 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
     async install(opts) {
       const { bundle, artifact, sha256, 'approved-card': card, 'diagnostic-log': debugLog, transport, url: directUrl, 'url-file': urlFile, 'url-receipt': urlReceipt } = opts;
       need(!installed.has(bundle), 'each bundle can be installed only once per lease');
-      const edge = transport === 'edge';
-      need(edge ? !!urlFile && !!urlReceipt && !directUrl && !debugLog : transport === undefined && !urlFile,
-        'Dora iOS Edge requires --transport edge, --url-file and --url-receipt (not --url or --diagnostic-log)');
+      checkInstallTransport(opts);
       if (debugLog) taskOutput(root, context, debugLog, '.log', taskDir);
-      need(edge || Boolean(directUrl) === Boolean(urlReceipt), 'Dora URL install requires a pre-verified URL receipt');
       let url = directUrl, urlVerification;
-      if (edge) {
-        need(taskDir && typeof io.providerGeneration === 'string' && io.providerGeneration.length > 0
-          && [urlFile, urlReceipt, artifact].every(file => path.dirname(file) === taskDir && path.normalize(file) === file),
-          'Dora Edge URL, proof and pinned IPA must be in the active task directory');
+      if (urlFile) {
+        need(taskDir && [urlFile, urlReceipt, artifact].every(file => path.dirname(file) === taskDir && path.normalize(file) === file),
+          'Dora URL, proof and pinned IPA must be in the active task directory');
         url = pinnedIpaUrl(snapshot(urlFile).text.trim());
+      } else if (url) {
+        taskMember(root, context, artifact, '.ipa', taskDir);
+        taskMember(root, context, urlReceipt, '.json', taskDir);
       }
-      if (url) {
-        if (!edge) {
-          taskMember(root, context, artifact, '.ipa', taskDir);
-          taskMember(root, context, urlReceipt, '.json', taskDir);
-        }
-        urlVerification = readPinnedIpaReceipt(urlReceipt, { url, artifact, sha256 }, now());
-      }
-      const edgeTimeoutSeconds = edge ? edgeTimeoutFor(urlVerification.bytes) : 0;
-      const installBudget = edge ? edgeTimeoutSeconds * 1000 + edgeReadbackMs : debugLog ? maxInstallTimeout
-        : installTimeoutFor(urlVerification?.bytes ?? fs.statSync(artifact, { throwIfNoEntry: false })?.size);
-      timeFor(installBudget + 90_000, 180_000);
+      const verifyUrl = () => readPinnedIpaReceipt(urlReceipt, { url, artifact, sha256 }, now());
+      if (url) urlVerification = verifyUrl();
+      const bytes = urlVerification?.bytes ?? fs.statSync(artifact, { throwIfNoEntry: false })?.size;
+      const allowFallback = transport === 'edge-fallback';
+      if (allowFallback) need(bytes >= largeIpaBytes, 'Dora Edge fallback mode is for IPAs of at least 512 MiB');
+      const edge = allowFallback || transport === 'edge';
+      if (edge) need(!debugLog && typeof io.providerGeneration === 'string' && io.providerGeneration.length > 0,
+        'Dora Edge requires a verified provider generation and does not support --diagnostic-log');
+      const edgeTimeoutSeconds = edge ? edgeTimeoutFor(bytes) : 0;
+      const bdcBudget = debugLog ? maxInstallTimeout : installTimeoutFor(bytes, url ? 'bdc-url' : 'bdc-local');
+      const installBudget = edge ? edgeTimeoutSeconds * 1000 + edgeReadbackMs : bdcBudget;
+      const allowance = installBudget + (allowFallback ? bdcBudget + 90_000 : 0);
+      timeFor(allowance + 90_000, 180_000);
       await authorize(root, context.project, opts);
       await guardApp({ bundle });
       const { ipa, ...metadata } = await bdc.stage(artifact, sha256);
-      const record = { ...metadata, card, inputSha256: sha256,
-        transport: edge ? 'dora-edge-resign' : url ? 'dora-url-resign' : 'dora-resign',
-        baselineAbsent: true, outcome: unknown, ...(edge && { edge: { providerGeneration: io.providerGeneration } }) };
+      const base = { ...metadata, card, inputSha256: sha256, baselineAbsent: true, outcome: unknown };
+      let record = { ...base, transport: edge ? 'dora-edge-resign' : url ? 'dora-url-resign' : 'dora-resign',
+        ...(edge && { edge: { providerGeneration: io.providerGeneration } }) };
+      async function dispatchGuard(app, required) {
+        await authorize(root, context.project, opts);
+        await guardApp(app);
+        await gate();
+        timeFor(required, 180_000);
+        if (url) {
+          const latest = verifyUrl();
+          need(JSON.stringify(latest) === JSON.stringify(urlVerification), 'IPA verification receipt changed after staging');
+          receipt.urlVerification = latest;
+        }
+      }
+      async function runInstall(app, useEdge) {
+        const startedAt = now();
+        app.dispatchedAt = new Date(startedAt).toISOString();
+        try {
+          if (!useEdge) {
+            const result = await bdc.installStaged(ipa, bdcBudget, debugLog, url);
+            app.outcome = result.outcome; app.evidence = result.evidence;
+            return;
+          }
+          app.edgeEvidence = { requestedTimeoutSeconds: edgeTimeoutSeconds, pollBudgetMs: installBudget, observedPhaseAtMs: {} };
+          app.edge = { ...app.edge, taskId: await submitEdge(serial, url, edgeTimeoutSeconds) };
+          stop.recordEdgeTask(bundle, app.edge);
+          const started = now(), end = started + installBudget;
+          do {
+            await gate();
+            const status = await observeEdge(app);
+            app.edgeEvidence.observedPhaseAtMs[status] ??= now() - started;
+            if (edgeTerminal(status)) break;
+            await pause(5000);
+          } while (now() + 24_000 < end);
+          if (!edgeTerminal(app.edgeStatus)) app.edgeEvidence.pollDeadlineReached = true;
+          need(app.edgeStatus === 'succeeded' || allowFallback && app.edgeStatus === 'timeout',
+            'Dora Edge install did not reach succeeded; do not resend');
+          if (app.edgeStatus === 'succeeded') app.outcome = 'CONFIRMED';
+        } catch (error) {
+          if (!useEdge || !edgeTerminal(app.edgeStatus) && !app.edgeEvidence?.pollDeadlineReached) {
+            app.evidence = error.code === 'TIMEOUT' && error.evidence
+              ? error.evidence : { categories: [error.code === 'TIMEOUT' ? 'timeout' : 'transport-error'] };
+          }
+          throw error;
+        } finally { app.installElapsedMs = now() - startedAt; }
+      }
       try {
         need(metadata.bundle === bundle, 'the IPA bundle does not match the requested bundle');
         need(!await observe(timeout => bdc.contains(bundle, timeout)), 'app was already installed before this lease');
         await observe(async () => {
-          await authorize(root, context.project, opts);
-          await guardApp(record);
-          await gate();
-          timeFor(installBudget, 180_000);
-          if (url) {
-            const latest = readPinnedIpaReceipt(urlReceipt, { url, artifact, sha256 }, now());
-            need(JSON.stringify(latest) === JSON.stringify(urlVerification), 'IPA verification receipt changed after staging');
-            receipt.urlVerification = latest;
-          }
+          await dispatchGuard(record, allowance);
           stop.recordInstall?.(record);
           stop.mark();
           installed.set(bundle, record); receipt.installs.push(record);
-          try {
-            if (edge) {
-              record.edgeEvidence = { requestedTimeoutSeconds: edgeTimeoutSeconds, pollBudgetMs: installBudget, observedPhaseAtMs: {} };
-              record.edge = { ...record.edge, taskId: await submitEdge(serial, url, edgeTimeoutSeconds) };
-              stop.recordEdgeTask(bundle, record.edge);
-              const started = now(), end = started + installBudget;
-              do {
-                await gate();
-                const status = await observeEdge(record);
-                record.edgeEvidence.observedPhaseAtMs[status] ??= now() - started;
-                if (edgeTerminal(status)) break;
-                await pause(5000);
-              } while (now() + 24_000 < end);
-              if (!edgeTerminal(record.edgeStatus)) record.edgeEvidence.pollDeadlineReached = true;
-              need(record.edgeStatus === 'succeeded', 'Dora Edge install did not reach succeeded; do not resend');
-              record.outcome = 'CONFIRMED';
-            } else {
-              const result = await bdc.installStaged(ipa, installBudget, debugLog, url);
-              record.outcome = result.outcome; record.evidence = result.evidence;
-            }
-          } catch (error) {
-            if (!edge || !edgeTerminal(record.edgeStatus) && !record.edgeEvidence?.pollDeadlineReached) {
-              record.evidence = error.code === 'TIMEOUT' && error.evidence
-                ? error.evidence : { categories: [error.code === 'TIMEOUT' ? 'timeout' : 'transport-error'] };
-            }
-            throw error;
-          }
+          await runInstall(record, edge);
         });
+        if (allowFallback && record.edgeStatus === 'timeout') {
+          const prior = record;
+          await cleanInstall(prior, false);
+          need(prior.cleanup !== unknown, 'Dora Edge timeout cleanup is unverified; no fallback');
+          const fallback = { ...base, transport: 'dora-url-resign', previousAttempt: prior };
+          await observe(async () => {
+            await dispatchGuard(fallback, bdcBudget);
+            need(!await bdc.contains(bundle, budget(20_000)), 'app reappeared after Edge cleanup; no fallback');
+            await gate(); stop.check();
+            stop.recordFallback(fallback, prior);
+            installed.set(bundle, fallback); receipt.installs[receipt.installs.indexOf(prior)] = fallback;
+            record = fallback;
+            await runInstall(fallback, false);
+          });
+        }
       } finally { fs.rmSync(ipa, { force: true }); }
       need(await observe(timeout => bdc.contains(bundle, timeout)), 'app absent after BDC install');
       record.reported = await observe(timeout => bdc.app(record, timeout));
@@ -985,7 +1020,7 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
       const socket = net.createConnection(endpoint);
       let output = '';
       socket.setEncoding('utf8');
-      socket.setTimeout(verb === 'install' ? maxInstallTimeout + edgeReadbackMs + 180_000 : 16 * 60_000, () => socket.destroy());
+      socket.setTimeout(verb === 'install' ? 2 * maxInstallTimeout + edgeReadbackMs + 270_000 : 16 * 60_000, () => socket.destroy());
       socket.on('connect', () => socket.write(JSON.stringify({ action: verb, args: send }) + '\n'));
       socket.on('data', chunk => { output += chunk; if (output.length > 128_000) socket.destroy(); });
       socket.on('error', () => {});

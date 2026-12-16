@@ -39,17 +39,19 @@ export async function readEdgeIos(serial, { taskId, providerGeneration }, call =
   // Provider failure_message can contain commands, routes and file paths.
   // Keep only fixed classifications and numeric timing, never raw text.
   const evidence = {};
-  if (Number.isSafeInteger(task.timeout_seconds) && task.timeout_seconds > 0) evidence.providerTimeoutSeconds = task.timeout_seconds;
+  for (const [field, name] of Object.entries({ timeout_seconds: 'providerTimeoutSeconds', created_at: 'providerCreatedAt',
+    updated_at: 'providerUpdatedAt', deadline_at: 'providerDeadlineAt', finished_at: 'providerFinishedAt' })) {
+    if (Number.isSafeInteger(task[field]) && task[field] > 0) evidence[name] = task[field];
+  }
   if (edgeTerminal(task.status)) {
-    if (Number.isSafeInteger(task.created_at) && Number.isSafeInteger(task.finished_at) && task.finished_at >= task.created_at) {
-      evidence.providerElapsedSeconds = task.finished_at - task.created_at;
-      if (Number.isSafeInteger(task.deadline_at) && task.deadline_at > task.created_at) {
-        evidence.providerDeadlineReached = task.finished_at >= task.deadline_at;
-      }
+    const { providerCreatedAt: created, providerDeadlineAt: deadline, providerFinishedAt: finished } = evidence;
+    if (finished >= created) {
+      evidence.providerElapsedSeconds = finished - created;
+      if (deadline > created) evidence.providerDeadlineReached = finished >= deadline;
     }
     if (task.status !== 'succeeded') {
-      if (['download', 'push', 'install'].includes(task.failure_stage)) evidence.failureStage = task.failure_stage;
-      if (['DOWNLOAD_FAILED', 'PUSH_FAILED', 'INSTALL_FAILED', 'TIMEOUT'].includes(task.failure_code)) evidence.failureCode = task.failure_code;
+      if (['accepted', 'download', 'push', 'install', 'resign'].includes(task.failure_stage)) evidence.failureStage = task.failure_stage;
+      if (['DOWNLOAD_FAILED', 'PUSH_FAILED', 'INSTALL_FAILED', 'INSTALL_TIMEOUT', 'TIMEOUT'].includes(task.failure_code)) evidence.failureCode = task.failure_code;
       if (typeof task.failure_message === 'string' && /\[bdc\] resign begin\b/.test(task.failure_message.slice(0, 4096))) {
         evidence.resignStarted = true;
       }
