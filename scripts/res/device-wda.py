@@ -920,6 +920,8 @@ class SystemAlert(TestTap):
                       and type(apps[0].get('pid')) is int and apps[0]['pid'] == pid)
         if req.get('springboardEndpoint') and len(apps) == 1 and apps[0].get('bundleId') == springboard:
             return self.springboard_prompt(req, lines, labels, apps)
+        if req.get('namedSystemOnly'):
+            refuse(reason='launch can verify only the named SpringBoard alert without an app snapshot')
         if scoped and not app_prompt:
             # The permission can be above the lease project's own app rather than
             # its requester. Attribute it by exact title and unique installed name.
@@ -1038,9 +1040,8 @@ def run_alert(target, session, request, width, height):
                 active_application = client.alert_binding(request)
                 client.check_foreground(request, allow_overlay=True, active_application=active_application)
                 return dict(status='FOREGROUND_READY')
-            if request.get('postSystemAlert'):
-                # The named SpringBoard action already succeeded. Read only the
-                # alert endpoint, not a new snapshot of the animating app.
+            if request.get('alertTextOnly') or request.get('postSystemAlert'):
+                # Observe the alert without taking a snapshot of the animating app.
                 text = client.request(client.session + '/alert/text', bound=client.strict_session,
                                       no_alert_ok=True, timeout=1.5)
                 if text is not no_alert:

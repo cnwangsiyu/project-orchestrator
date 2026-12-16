@@ -36,7 +36,11 @@ const wirelessEn = ['WLAN Only', "Don't Allow", 'WLAN & Cellular'];
 assert.equal(ios('允许“Fixture”使用无线数据？\n关闭无线数据时，部分功能可能无法使用。', wirelessZh).button, wirelessZh[0]);
 assert.equal(ios('Allow “Fixture” to Use Wireless Data?', wirelessEn).button, 'WLAN & Cellular');
 assert.equal(ios('Allow Fixture to Use Wireless Data?', wirelessEn).button, 'WLAN & Cellular');
+assert.equal(ios('“Fixture” would like to use WLAN & Cellular.', wirelessEn).button, 'WLAN & Cellular');
 assert(ios('Allow Other Fixture to Use Wireless Data?', wirelessEn).blocked);
+assert(parseDoraUi('ios-alert', bundle, name, JSON.stringify({
+  text: 'Allow Other to Use WLAN & Cellular?', buttons: ['OK'], testPrompt: true,
+})).blocked);
 assert(ios('Allow Fixture to Use Wireless Data?\nConfirm purchase', wirelessEn).blocked);
 assert(ios('Allow Fixture to Use Wireless Data?', [...wirelessEn, 'WLAN & Cellular']).blocked);
 assert(ios('Allow Fixture to Use Wireless Data?', ['WLAN Only', "Don't Allow"]).blocked);
@@ -79,25 +83,56 @@ assert.deepEqual(ios('“Fixture”想查找并连接到本地网络上的设备
 assert.deepEqual(ios('Allow “Fixture” to find devices on local networks?', ['Don’t Allow', 'Allow']), { button: 'Allow' });
 assert.deepEqual(ios('“Fixture” would like to access the microphone', ['Don’t Allow', 'Allow']), { button: 'Allow' });
 
-for (const [after, refusal] of [
-  [{ text: '', buttons: [] }, null],
-  [{ ...fpsCamera, text: fpsCamera.text.replace('应用特效', '使用特效') }, /did not change/],
-  [{ text: '', buttons: [], probe: 'unavailable' }, /could not verify that the alert cleared/],
+const noAlert = { text: '', buttons: [] };
+const unavailable = { ...noAlert, probe: 'unavailable' };
+const sameTitle = { ...fpsCamera, text: fpsCamera.text.replace('应用特效', '使用特效') };
+for (const [after, clearance, refusal] of [
+  [[noAlert], 'VERIFIED'],
+  [[sameTitle, sameTitle], 'UNVERIFIED'],
+  [[unavailable, unavailable], 'UNVERIFIED'],
+  [[new Error('provider reply unavailable'), noAlert], 'VERIFIED'],
+  [[unavailable, { text: 'Confirm purchase', buttons: ['OK'] }], 'VERIFIED', /payment/],
+  [[unavailable, { text: 'Delete this account?', buttons: ['OK'] }], 'VERIFIED', /destructive/],
+  [[{ ...fpsCamera, editable: true }], 'UNVERIFIED', /editable-prompt/],
 ]) {
-  let observed = fpsCamera, inputs = 0, grants = 0;
+  let inputs = 0, reads = 0;
+  const grants = [];
   const transport = {
-    alert: async id => { assert.equal(id, fpsBundle); return observed; },
+    alert: async id => {
+      assert.equal(id, fpsBundle);
+      if (!inputs) return fpsCamera;
+      assert(reads < after.length, 'clearance must not poll repeatedly');
+      const observation = after[reads++];
+      if (observation instanceof Error) throw observation;
+      return observation;
+    },
     acceptAlert: async (id, button) => {
       assert.deepEqual([id, button], [fpsBundle, '允许']);
       inputs++;
-      observed = after;
     },
   };
-  const result = iosAlerts(transport, fpsBundle, fpsName, fn => fn(5000), undefined, undefined, () => grants++);
+  const result = iosAlerts(transport, fpsBundle, fpsName, fn => fn(5000), undefined, undefined, grant => grants.push(grant));
+  const expected = [{ kind: 'system-alert', button: '允许', alertText: fpsCamera.text, clearance,
+    ...(after.length === 2 && { clearanceRechecked: true }) }];
   if (refusal) await assert.rejects(result, refusal);
-  else assert.deepEqual(await result, [{ kind: 'system-alert', button: '允许', alertText: fpsCamera.text }]);
+  else assert.deepEqual(await result, expected);
   assert.equal(inputs, 1);
-  assert.equal(grants, refusal ? 0 : 1);
+  assert.equal(reads, after.length);
+  assert.deepEqual(grants, expected);
+}
+
+// The provider's failure is optional, never the lease fence after that read.
+{
+  let calls = 0, reads = 0, grant;
+  const transport = { alert: async () => ++reads <= 2 ? fpsCamera : unavailable, acceptAlert: async () => {} };
+  await assert.rejects(iosAlerts(transport, fpsBundle, fpsName, async fn => {
+    const result = await fn(5000);
+    if (++calls === 4) throw Error('lease lost');
+    return result;
+  }, undefined, undefined, value => { grant = value; }), /lease lost/);
+  assert.equal(reads, 3);
+  assert.equal(grant.clearance, 'UNVERIFIED');
+  assert.equal(grant.clearanceRechecked, undefined);
 }
 
 const controller = 'com.android.permissioncontroller';
@@ -112,11 +147,11 @@ assert(parseDoraUi('alert', bundle, 'Other', xml(['Allow'])).blocked);
 let state = { text: 'Fixture would like photos', buttons: ['Select Photos', 'Allow Full Access'] };
 const taps = [];
 const bdc = { alert: async () => state, acceptAlert: async (_, button) => { taps.push(button); state = { text: '', buttons: [] }; } };
-assert.deepEqual(await iosAlerts(bdc, bundle, name, fn => fn(5000)), [{ kind: 'system-alert', button: 'Allow Full Access', alertText: 'Fixture would like photos' }]);
+assert.deepEqual(await iosAlerts(bdc, bundle, name, fn => fn(5000)), [{ kind: 'system-alert', button: 'Allow Full Access', alertText: 'Fixture would like photos', clearance: 'VERIFIED' }]);
 assert.deepEqual(taps, ['Allow Full Access']);
 state = { text: 'Fixture would like photos', buttons: ['Allow Full Access'] };
 bdc.acceptAlert = async (_, button) => taps.push(button);
-await assert.rejects(iosAlerts(bdc, bundle, name, fn => fn(5000)), /did not change/);
+assert.equal((await iosAlerts(bdc, bundle, name, fn => fn(5000)))[0].clearance, 'UNVERIFIED');
 assert.equal(taps.length, 2, 'an unchanged alert must not be tapped again');
 const events = [];
 state = { text: 'Fixture would like photos', buttons: ['Allow Full Access'] };
@@ -128,14 +163,14 @@ await iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, async before => {
 assert.deepEqual(events, ['capture', 'tap']);
 state = { text: 'Fixture setup', buttons: ['OK'] };
 assert.deepEqual(await iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, async () => events.push('capture-unknown')),
-  [{ kind: 'system-alert', button: 'OK', alertText: 'Fixture setup' }]);
+  [{ kind: 'system-alert', button: 'OK', alertText: 'Fixture setup', clearance: 'VERIFIED' }]);
 assert.deepEqual(events, ['capture', 'tap', 'capture-unknown', 'tap']);
 state = { text: 'Apple Account Verification', buttons: ['Later', 'Settings'] };
 await assert.rejects(iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, async () => events.push('capture-apple')), /dismiss-only/);
 assert.equal(events.at(-1), 'capture-apple');
 await assert.rejects(iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, undefined, undefined, true), /dismiss-only/);
 assert.deepEqual(await iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, async () => events.push('capture-later'),
-  undefined, true), [{ kind: 'system-alert', button: 'Later', alertText: 'Apple Account Verification', dismissal: 'apple-account-verification' }]);
+  undefined, true), [{ kind: 'system-alert', button: 'Later', alertText: 'Apple Account Verification', clearance: 'VERIFIED', dismissal: 'apple-account-verification' }]);
 assert.deepEqual(events.slice(-2), ['capture-later', 'tap']);
 console.log('Dora shared prompt policy, strongest grants and alert readback scenarios passed');
 
@@ -179,7 +214,7 @@ for (const [title, controls, expected] of [
     observed = { text: '', buttons: [] };
   } };
   const grant = iosAlerts(transport, bundle, name, fn => fn(5000));
-  if (expected) assert.deepEqual(await grant, [{ kind: 'system-alert', button: expected, alertText: title }]);
+  if (expected) assert.deepEqual(await grant, [{ kind: 'system-alert', button: expected, alertText: title, clearance: 'VERIFIED' }]);
   else await assert.rejects(grant, /needs explicit handling/);
   assert.equal(iosTaps, Number(!!expected));
 }
@@ -197,5 +232,5 @@ const modalTransport = {
   },
 };
 assert.deepEqual(await iosAlerts(modalTransport, bundle, name, fn => fn(5000)),
-  [{ kind: 'test-prompt', button: 'Agree', alertText: 'Privacy options' }]);
+  [{ kind: 'test-prompt', button: 'Agree', alertText: 'Privacy options', clearance: 'VERIFIED' }]);
 assert.equal(modalTaps, 1);

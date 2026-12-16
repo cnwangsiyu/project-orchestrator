@@ -406,6 +406,12 @@ if(verb==='get-sys-log'){
     const first='Dec 12 00:42:29 fixture Fixture[7] <Notice>: first relay record';
     if(mode==='exit'){fs.writeSync(2,'rpc error: code = Unimplemented desc = invalid service\\n');process.exit(1);}
     if(mode==='partial')fs.appendFileSync(file,'fixture BDC banner\\n'+first);
+    if(mode==='markers')fs.appendFileSync(file,
+      'Dec 12 00:42:29 fixture Fixture[7] <Notice>: TTK_REGION {"loggedIn":true,"accountRegion":"SG","phone":"discard-bdc-fixture"}\\n'+
+      'Dec 12 00:42:30 fixture Fixture[7] <Notice>: TTK_AUTOLOGIN skipped_already_signed_in\\n'+
+      'Dec 12 00:42:30 fixture Fixture[8] <Notice>: TTK_REGION {"accountRegion":"GB"}\\n'+
+      'Dec 12 00:42:31 fixture Other[7] <Notice>: TTK_AUTOLOGIN success\\n'+
+      'Dec 12 00:42:31 fixture Fixture[7] <Notice>: https://user:fixture-value@example.test/path\\n');
     if(mode==='live'||mode==='drop'){
       setTimeout(()=>fs.appendFileSync(file,first+'\\n'),150);
       if(mode==='live')setTimeout(()=>fs.appendFileSync(file,'Dec 12 00:42:30 fixture Fixture(Core)[71] <Notice>: wrong PID\\n'+
@@ -531,6 +537,15 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
   await client.launch(trial.bundle, 4000, ['WEBVIEW_STDOUT_LOG=1', 'OS_ACTIVITY_DT_MODE=1']);
   assert.equal(await client.logs({ ...trial, executable: 'Fixture' }, 1, 4000), 'Fixture [Debug] app os_log marker\n');
   const logApp = { ...trial, executable: 'Fixture' };
+  fs.writeFileSync(syslogMode, 'markers');
+  const markers = await client.logs(logApp, 1, 4000, { pid: 7 });
+  assert.match(markers, /^TTK_REGION {"loggedIn":true,"accountRegion":"SG"}$/m);
+  assert.match(markers, /^TTK_AUTOLOGIN {"result":"skipped_already_signed_in"}$/m);
+  assert.match(markers, /example\.test\/path\n/);
+  assert.doesNotMatch(markers, /discard-bdc-fixture|"GB"|"success"|fixture-value/);
+  const unbound = await client.logs(logApp, 1, 4000);
+  assert.doesNotMatch(unbound, /TTK_REGION|TTK_AUTOLOGIN|discard-bdc-fixture/);
+
   for (const mode of ['empty', 'partial', 'exit']) {
     fs.writeFileSync(syslogMode, mode);
     const capture = client.startLogs(logApp, 1, 4000, { readyMs: 500 });

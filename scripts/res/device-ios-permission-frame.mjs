@@ -7,14 +7,13 @@ const titles = {
 };
 const tidy = text => text.replace(/[“”]/g, '"').replace(/’/g, "'").replace(/\s+/g, ' ').trim();
 
-// Round 14's visual proof is deliberately tied to the known M-Staff surface.
-// A readable frame with no recognized prompt is not, on its own, proof of clearance.
-export function iosMStaffLocalNetworkCleared(rows) {
+// Require the qualified M-Staff surface, not just the absence of recognized alert text.
+export function iosMStaffClearSurface(rows) {
   if (!Array.isArray(rows) || rows.length > 96 || !rows.every(row => row && typeof row.text === 'string'
     && [row.x, row.y, row.height].every(value => Number.isFinite(value) && value >= 0 && value <= 1))) return false;
   const rowsWithText = rows.map(row => ({ ...row, text: tidy(row.text).toLowerCase() }));
   const panel = rowsWithText.filter(row => row.x >= 0.15 && row.x <= 0.85 && row.y >= 0.18 && row.y <= 0.83);
-  if (panel.some(({ text }) => /local networks?|allow .?tiktok m-staff|(?:^|\s)(?:don't allow|allow|cancel|ok|not now)(?:$|\s)/.test(text))) return false;
+  if (panel.some(({ text }) => /local networks?|allow .?tiktok m-staff|(?:^|\s)(?:don't allow|allow|cancel|ok|not now)(?:$|\s)|^(?:continue|agree|confirm|close|delete|pay|subscribe|sign out|允许|不允许|取消|继续|同意|关闭|确认)$/.test(text))) return false;
   const top = rowsWithText.filter(row => row.y >= 0.045 && row.y <= 0.16).map(row => row.text).join(' ');
   const tabs = rowsWithText.filter(row => row.y >= 0.89 && row.y <= 0.98).map(row => row.text).join(' ');
   return /\bfor you\b/.test(top) && /\bhome\b/.test(tabs) && /\b(?:inbox|profile)\b/.test(tabs);

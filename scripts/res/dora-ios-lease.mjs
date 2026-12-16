@@ -242,17 +242,21 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
   }
   async function collectLogs(app, out, seconds) {
     const { bundle } = app;
-    let text, started = false;
+    let text, started = false, pid;
     capturing = true;
     try {
       await observe(timeout => bdc.app(app, timeout));
-      need(await observe(timeout => bdc.processExists(bundle, timeout)), 'test app is not running');
+      const running = await observe(timeout => bdc.process(bundle, timeout));
+      need(running, 'test app is not running');
+      if (Number.isInteger(running) && running > 0) pid = running;
       await observe(async timeout => {
         started = true;
-        text = await bdc.logs(app, seconds, timeout, { assertRunning: captureCheck, onPartial: value => { text = value; } });
+        text = await bdc.logs(app, seconds, timeout, { pid, assertRunning: captureCheck, onPartial: value => { text = value; } });
       }, false, seconds * 1000 + 10_000);
-      need(await observe(timeout => bdc.processExists(bundle, timeout)), 'test app stopped during logs');
-      return saveLogs(bundle, out, seconds, text);
+      const after = await observe(timeout => bdc.process(bundle, timeout));
+      if (pid !== undefined && after !== pid) text = undefined;
+      need(after && (pid === undefined || after === pid), 'test app stopped or changed PID during logs');
+      return { ...saveLogs(bundle, out, seconds, text), ...(pid !== undefined && { pid }) };
     } catch (error) {
       if (started) error.captureEvidence = receipt.lastLogCapture = savePartialLogs(app, out, seconds, text);
       throw error;
@@ -364,9 +368,9 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       buttons: before.buttons.map(mask), screenshot }));
     return { proof, screenshot };
   }
-  const capturePermissions = (app, proof, button, allowDismiss) =>
+  const handleAlerts = (app, proof, button, allowDismiss) =>
     iosAlerts(bdc, app.bundle, app.name, observe, button,
-      (before, _choice, index) => captureAlert(app.bundle, proof, before, index),
+      proof ? (before, _choice, index) => captureAlert(app.bundle, proof, before, index) : undefined,
       grant => {
         const field = grant.dismissal ? 'alertDismissals' : 'permissionGrants';
         (receipt[field] ??= []).push({ bundle: app.bundle, at: new Date(now()).toISOString(), ...grant });
@@ -623,7 +627,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
           if (before.text) return { ...result, outcome: 'PROMPT_OBSERVED', prompt: await captureAlert(bundle, proof, before, 0) };
           return { ...result, outcome: 'ACKNOWLEDGED', probe: before.probe ?? 'no-alert' };
         }
-        const alerts = await iosAlerts(bdc, bundle, app.name, observe);
+        const alerts = await handleAlerts(app);
         if (regionCapture) {
           try {
             const pid = await regionProcess(app), marker = await regionFromStream(app, pid, regionCapture);
@@ -741,7 +745,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
             ...(initialProbeError && { initialProbeError }) };
           (receipt.openUrlPermissionRecovery ??= []).push(recovery);
           await own(bundle);
-          alerts = await capturePermissions(app, proof);
+          alerts = await handleAlerts(app, proof);
           need(alerts.length > 0, 'the owned app was not verified in the foreground after URL dispatch; no approved permission prompt');
           evidence = undefined;
           inForeground = await foreground(bundle, value => { evidence = value; });
@@ -867,8 +871,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
         need(!before.probe, 'Dora iOS could not verify the alert state');
         return { bundle, ...(before.text && { prompt: await captureAlert(bundle, proof, before, 0) }) };
       }
-      return { bundle, alerts: proof ? await capturePermissions(app, proof, button, dismissApple === 'true')
-        : await iosAlerts(bdc, bundle, app.name, observe, button) };
+      return { bundle, alerts: await handleAlerts(app, proof, button, dismissApple === 'true') };
     },
     async tap(opts) {
       const { bundle, 'alert-proof': proof, diagnostic } = opts;
@@ -890,7 +893,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
         const before = await step('alertRecovery', () => observe(timeout => bdc.alert(bundle, timeout)));
         const result = { bundle, tapped: false, ...(point && { point, dispatch: unknown }), diagnostic: timing.tapDiagnostic };
         if (before.text && proof) return { ...result, prompt: await captureAlert(bundle, proof, before, 0) };
-        if (before.text) return { ...result, alerts: await iosAlerts(bdc, bundle, app.name, observe) };
+        if (before.text) return { ...result, alerts: await handleAlerts(app) };
         if (diagnostic) return result;
         throw error;
       };
@@ -928,7 +931,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       const app = await own(bundle);
       timeFor(120_000);
       need(typeof value === 'string' && value.length <= 1024 && !/[\x00-\x1f]/.test(value), 'invalid test text');
-      await iosAlerts(bdc, bundle, app.name, observe);
+      await handleAlerts(app);
       need(await foreground(bundle), 'test app is not in the foreground');
       await observe(timeout => bdc.type(bundle, value, timeout));
       need(await foreground(bundle), 'test app left the foreground after text');
@@ -941,10 +944,10 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       need(points.every(value => /^\d{1,5}$/.test(value ?? '')), 'invalid swipe coordinates');
       const duration = opts['duration-ms'] ?? '300';
       need(/^\d{1,4}$/.test(duration) && Number(duration) > 0 && Number(duration) <= 5000, 'invalid swipe duration');
-      await iosAlerts(bdc, bundle, app.name, observe);
+      await handleAlerts(app);
       need(await foreground(bundle), 'test app is not in the foreground');
       await observe(timeout => bdc.swipe(bundle, points, Number(duration) / 1000, timeout));
-      const alerts = await iosAlerts(bdc, bundle, app.name, observe);
+      const alerts = await handleAlerts(app);
       need(await foreground(bundle), 'test app left the foreground after swipe');
       return { bundle, swiped: true, alerts };
     },

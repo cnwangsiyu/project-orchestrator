@@ -14,7 +14,7 @@ if [ -x "$bin/python" ]; then exec "$bin/python" -B -c "$@"; fi
 exec python3 -B -c "$@"
 `;
 
-export function iosFocusObserver(invoke, target, backboardPid) {
+export function iosFocusObserver(invoke, target, backboardPid, { timeout = 120_000, maxFocusAgeMs = 60_000 } = {}) {
   let input, closing = false, ended = false, ready = false, buffer = '', invalid = false, focus, revision = 0, failure;
   const changes = new EventEmitter();
   const ingest = chunk => {
@@ -39,11 +39,11 @@ export function iosFocusObserver(invoke, target, backboardPid) {
     }
   };
   const exit = invoke('sh', ['-c', observerShell, 'ios-focus-observer', source, target, String(backboardPid)], {
-    deviceTool: 'pymobiledevice3', timeout: 120_000, outputLimit: 64 * 1024,
+    deviceTool: 'pymobiledevice3', timeout, outputLimit: 64 * 1024,
     onInput: stream => { input = stream; if (closing) stream.end(); }, onStdout: ingest,
   }).catch(error => { failure = error; }).finally(() => { ended = true; changes.emit('change'); });
   const active = () => ready && !ended && !invalid && !closing;
-  const current = () => active() && !buffer && focus && performance.now() - focus.readAt < 60_000 ? focus : undefined;
+  const current = () => active() && !buffer && focus && performance.now() - focus.readAt < maxFocusAgeMs ? focus : undefined;
   const wait = async (predicate, ms) => {
     const signal = AbortSignal.timeout(ms);
     while (!ended && !invalid && !signal.aborted) {

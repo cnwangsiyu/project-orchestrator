@@ -1,19 +1,13 @@
+import { appBuild, country, locale, safeTestMarker } from './device-test-log.mjs';
+
 const tag = 'TTK_REGION';
 export const regionOptions = ['expect-region', 'out'];
 const unknown = 'UNVERIFIED';
-const country = value => typeof value === 'string' && /^[A-Za-z]{2}$/.test(value) && !/^(?:XX|ZZ)$/i.test(value)
-  ? value.toUpperCase() : undefined;
-
 export function expectedRegion(value) {
   if (value === undefined) return;
   const expected = country(value);
   if (!expected) throw Error('--expect-region requires a two-letter country/territory code (for example SG)');
   return expected;
-}
-
-function locale(value) {
-  if (typeof value !== 'string' || !/^[a-z]{2,3}(?:[-_][A-Za-z]{4})?(?:[-_](?:[A-Za-z]{2}|\d{3}))?$/i.test(value)) return;
-  try { return new Intl.Locale(value.replaceAll('_', '-')).baseName; } catch { /* Unsupported locale. */ }
 }
 
 function timezone(value) {
@@ -25,8 +19,7 @@ const fields = {
   loggedIn: value => typeof value === 'boolean' ? value : undefined,
   accountRegion: country, storeRegion: country, priorityRegion: country, sysRegion: country, carrierRegion: country,
   locale, ipRegion: country,
-  appBuild: value => (typeof value === 'string' || Number.isSafeInteger(value))
-    && /^\d{1,9}(?:\.\d{1,6}){0,3}(?: \(\d{1,9}\))?$/.test(String(value)) ? String(value) : undefined,
+  appBuild,
   timezone,
 };
 
@@ -40,9 +33,8 @@ export function regionMarker(message) {
 }
 
 function markerPayload(text) {
-  let object;
-  try { if (text.length <= 2048) object = JSON.parse(text); } catch { /* Discard the raw payload. */ }
-  if (!object || typeof object !== 'object' || Array.isArray(object)) return {};
+  const object = safeTestMarker(tag, text);
+  if (!object) return {};
   return Object.fromEntries(Object.entries(fields).filter(([key]) => key !== 'timezone' && Object.hasOwn(object, key))
     .flatMap(([key, parse]) => {
       const value = parse(object[key]);

@@ -34,6 +34,9 @@ module.exports = ({ port, bundle, s }) => {
     if (busy && (request.method !== 'POST' || route !== '/wda/tap' || !state.wdaIdleFreeCapabilities ||
         Object.keys(defaultIdleSettings).some(key => idleSettings[key] !== 0))) return;
     const scene = state.wdaSystemAlerts?.[0];
+    if (state.wdaBusyReadback && state.iosPID > 0 && !scene && (
+      ['/wda/apps/list', '/wda/activeAppInfo', '/wda/locked', '/source', '/window/size', '/elements'].includes(route)
+      || route === '/alert/text' && state.wdaBusyReadback === 'alert-timeout')) return;
     const message = scene?.message ?? 'Fixture purpose';
     const alertTag = scene?.sheet ? 'XCUIElementTypeSheet' : 'XCUIElementTypeAlert';
     const appPid = s.wdaForegroundPid ?? (s.wdaDvt ? state.legacyPID : s.iosPID);
