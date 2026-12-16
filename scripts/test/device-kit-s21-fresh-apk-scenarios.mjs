@@ -40,9 +40,29 @@ withDeviceFixture(({ app, apk, digest, dir, task, rulesOwner, addCard, approval,
   blocked('TRANSFER_REQUIRED', 'install', device, ...install, ...approval(good));
   assert.deepEqual(before(), []);
   register(device, project, '48.1.0/480100', 'T430', { name: 'Former Trill' });
+  const policyDenial = user => `Error: java.lang.SecurityException: Shell does not have permission to access user ${user}`;
+  const denied = { stderr: policyDenial(11) + '\n com.android.server.am.ActivityManagerService.handleIncomingUser:16 android.app.ActivityManager.handleIncomingUser:5628' };
+  const user11 = { user: 11, status: 'UNVERIFIED_BY_POLICY' };
+  update({ androidWorkUser: 11 });
+  for (const response of [
+    { stderr: policyDenial(10) },
+    { stderr: 'Error: java.lang.SecurityException: shell command refused' },
+    { stderr: 'error: device offline', code: 1 },
+    { ...denied, stdout: `package:${bundle}` },
+    { stderr: policyDenial(11) + '\nError: package service failed' },
+  ]) {
+    update({ packageListResponses: { 11: response } });
+    blocked(response.code ? 'TRANSPORT' : 'COMMAND_FAILED', 'install', device, ...install, ...approval(good));
+  }
+  update({ packageListResponses: { 0: { stderr: policyDenial(0) }, 11: denied } });
+  blocked('COMMAND_FAILED', 'install', device, ...install, ...approval(good));
+  assert.deepEqual(before(), []);
+  update({ packageListResponses: { 11: denied } });
   const installed = pass('install', device, ...install, ...approval(good), '--receipt', path.join(dir, 'install.json'));
   assert.equal(installed.approvedCard, good);
   assert.equal(installed.sha256, digest());
+  assert.equal(installed.androidUser, 0);
+  assert.deepEqual(installed.packageUsers.before, [{ user: 0, status: 'ABSENT' }, user11]);
   assert.equal(installed.replacedStaleRow.name, 'Former Trill');
   assert.equal(row().task, task);
   assert.deepEqual(row().s21FreshInstall, { cardId: good, sha256: digest() });
@@ -71,16 +91,27 @@ withDeviceFixture(({ app, apk, digest, dir, task, rulesOwner, addCard, approval,
   blocked('BACKUP_REQUIRED', 'uninstall', device, ...app, ...approval(good));
   update({ androidAPK: 'version-three' });
   blocked('ARTIFACT_MISMATCH', 'uninstall', device, ...remove, ...approval(good));
-  update({ androidAPK: 'version-two', androidWorkProfile: true });
+  update({ androidAPK: 'version-two', androidWorkProfile: true, packageListResponses: null });
   blocked('APP_PROFILE_UNVERIFIED', 'uninstall', device, ...remove, ...approval(good));
   update({ androidWorkProfile: false, splitApk: true });
   blocked('ARTIFACT_MISMATCH', 'uninstall', device, ...remove, ...approval(good));
-  update({ splitApk: false });
+  update({ splitApk: false, packageListResponses: { 11: { stderr: policyDenial(10) } } });
+  blocked('COMMAND_FAILED', 'uninstall', device, ...remove, ...approval(good));
+  update({ packageListResponses: { 0: { stderr: policyDenial(0) }, 11: denied } });
+  // A denied user-0 inventory cannot establish the live installed identity.
+  blocked('APP_MISSING', 'uninstall', device, ...remove, ...approval(good));
+  update({ packageListResponses: { 11: denied } });
   assert.equal(before().length, 1);
   const removed = pass('uninstall', device, ...remove, ...approval(good));
   assert.equal(removed.approvedCard, good);
   assert.equal(removed.previous.sha256, digest());
   assert.equal(removed.absent, true);
+  assert.equal(removed.androidUser, 0);
+  assert.deepEqual(removed.packageUsers, {
+    before: [{ user: 0, status: 'PRESENT' }, user11],
+    after: [{ user: 0, status: 'ABSENT' }, user11],
+  });
+  assert.deepEqual(before().at(-1).args.slice(2), ['uninstall', '--user', '0', bundle]);
   assert.equal(row(), undefined);
   assert.equal(read().androidPresent, false);
 
