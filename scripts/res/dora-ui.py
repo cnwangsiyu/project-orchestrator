@@ -42,11 +42,22 @@ def main():
             if sorted(buttons) != sorted([dismiss, settings]) or observation.get('button') not in (None, dismiss):
                 return {'blocked': 'apple-verification-unverified'}
             return {'button': dismiss, 'dismissOnly': 'apple-account-verification'}
-        kind = blocked(text)
-        if kind:
+        if observation.get('editable'):
+            return {'blocked': 'editable-prompt'}
+        if observation.get('testPrompt'):
+            denied = policy['test_prompt_block'](title, body, buttons)
+            if denied:
+                return {'blocked': denied}
+            if policy['foreign_permission_title'](title, name):
+                return {'blocked': 'unverified-app-prompt'}
+            if policy['promo_prompt'](title, body):
+                selected = policy['test_prompt_button'](title, body, buttons, observation.get('button'))
+                return {'button': selected} if selected else {'blocked': 'unverified-button'}
+        if (not observation.get('testPrompt') or policy['exact_permission_kind'](title, name)) and (kind := blocked(text)):
             return {'blocked': kind}
+        fallback = lambda: policy['test_prompt_button'](title, body, buttons, observation.get('button')) if observation.get('testPrompt') else None
         if not re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', title):
-            return {'blocked': 'unverified-app-prompt'}
+            return {'button': selected} if (selected := fallback()) else {'blocked': 'unverified-app-prompt'}
         normalized_title = policy['normalize_title'](title)
         wireless_choice = {
             f'允许"{name}"使用无线数据？': '无线局域网与蜂窝网络',
@@ -66,7 +77,7 @@ def main():
         ask_prompt = re.match(r'^Allow\s+"?' + name_pattern + r'"?\s+to\b', normalized_title, re.I)
         exact_title = policy['exact_permission_kind'](title, name, permission_kinds) == kind
         if kind not in permission_kinds or not (exact_title or normal_prompt or ask_prompt):
-            return {'blocked': 'unrecognized-prompt'}
+            return {'button': selected} if (selected := fallback()) else {'blocked': 'unrecognized-prompt'}
         if kind in ('camera', 'microphone', 'local-network'):
             if not exact_title:
                 return {'blocked': 'unrecognized-prompt'}
@@ -109,13 +120,16 @@ def main():
     owners = {n.get('package') for n in nodes if n.get('package')}
     controllers = {'com.android.permissioncontroller', 'com.google.android.permissioncontroller',
                    'com.android.packageinstaller', 'com.google.android.packageinstaller'}
+    if owners == {bundle}:
+        view = parser['test_modal'](root, bundle, {'name': name})
+        return dict(view, appModal=True) if view.get('point') else view
     if not owners or not owners <= controllers:
         return {'none': True}
     controller = root[0].get('package')
     choose = parser.get('permission_controls')
     if choose:
-        result = choose(root, controller, {'name': name})
-        return {field: result[field] for field in ('button', 'point')} if result.get('point') else {'blocked': 'unrecognized-permission-prompt'}
+        result = choose(root, controller, {'name': name, 'testPrompt': True})
+        return dict(result, kind=result.get('kind', 'runtime-permission')) if result.get('point') else {'blocked': result.get('blocked', 'unrecognized-permission-prompt')}
     message = parser['permission_message'](root, controller)
     if not message or blocked(message) or not re.search(r'^(?:Allow|Choose whether to allow)\s+[“"]?' + re.escape(name) + r'[”"]?\s+to\b|^(?:是否)?允许[“"]?' + re.escape(name), message, re.I):
         return {'blocked': 'unverified-permission-prompt'}

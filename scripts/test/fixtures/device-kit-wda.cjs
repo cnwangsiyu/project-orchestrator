@@ -133,6 +133,9 @@ module.exports = ({ port, bundle, s }) => {
         response.statusCode = 404;
         value = { error: s.wdaAlertUnknown ? 'unknown command' : 'no such alert' };
       }
+    } else if (route === '/alert/accept' && scene && request.method === 'POST') {
+      if (!scene.buttons.includes(body?.name)) { response.statusCode = 400; value = { error: 'invalid argument' }; }
+      else if (!scene.sticky) update({ wdaSystemAlerts: state.wdaSystemAlerts.slice(1) });
     } else if (state.interactionXml && !scene && route === '/source') value = state.interactionXml;
     else if (state.interactionXml && route === '/actions') {
       if (state.afterSwipeXml) update({ interactionXml: state.afterSwipeXml });

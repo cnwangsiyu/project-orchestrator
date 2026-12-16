@@ -324,14 +324,14 @@ try {
       before = { text: '', buttons: [] };
     };
     const result = await f.actions.alert({ bundle, 'alert-proof': proof, 'dismiss-apple-verification': 'true' });
-    assert.deepEqual(result.alerts, [{ button: '以后', dismissal: 'apple-account-verification' }]);
+    assert.deepEqual(result.alerts, [{ kind: 'system-alert', button: '以后', alertText: 'Apple账户验证', dismissal: 'apple-account-verification' }]);
     assert.equal(f.receipt.alertDismissals[0].button, '以后');
     assert.equal(f.receipt.permissionGrants, undefined);
     await f.clean();
   }
   for (const scenario of ['camera', 'camera-zh', 'camera-foreign', 'no-prompt', 'unknown', 'still-out-of-foreground']) {
-    const succeeds = ['camera', 'camera-zh'].includes(scenario);
-    const grant = scenario === 'camera-zh' ? '允许' : 'Allow';
+    const succeeds = ['camera', 'camera-zh', 'unknown'].includes(scenario);
+    const grant = scenario === 'camera-zh' ? '允许' : scenario === 'unknown' ? 'OK' : 'Allow';
     const f = fixture();
     const stage = f.bdc.stage;
     f.bdc.stage = async (...args) => ({ ...await stage(...args), urlSchemes: ['fixturescheme'] });
@@ -366,7 +366,7 @@ try {
     if (succeeds) {
       const result = await action();
       assert(result.foreground && result.evidence.bundleMatches === 1);
-      assert.deepEqual(result.alerts, [{ button: grant }]);
+      assert.deepEqual(result.alerts.map(({ button }) => button), [grant]);
       assert.deepEqual(f.receipt.openUrlPermissionRecovery[0].finalEvidence, { bundleMatches: 1 });
     } else await assert.rejects(action(), /no approved permission|unrecognized-prompt|unverified-app-prompt|not verified in the foreground/);
     assert.equal(dispatches, 1);
@@ -456,7 +456,7 @@ try {
     await f.actions.alert({ bundle, 'alert-proof': path.join(dir, 'grant-proof.json') });
     assert(tapped);
     assert.deepEqual(f.receipt.permissionGrants, [{ bundle, at: new Date(1_800_000_000_000).toISOString(),
-      button: 'Allow While Using App' }]);
+      kind: 'system-alert', button: 'Allow While Using App', alertText: observation.text }]);
     await f.clean();
   }
   {
@@ -1204,7 +1204,7 @@ with zipfile.ZipFile(filename, 'w') as z:
           async stage(...values) { return { ...await f.bdc.stage(...values), urlSchemes: ['fixturescheme'] }; },
           async openUrl() { dispatched = true; },
           async foreground(...values) { return mode === 'abort' ? !dispatched : f.bdc.foreground(...values); },
-          async alert() { return { text: 'Fixture unrelated prompt', buttons: ['OK'] }; },
+          async alert() { return { text: 'Confirm subscription', buttons: ['OK'] }; },
           startLogs(app, _seconds, _timeout, { assertRunning }) {
             assert.equal(app.bundle, bundle);
             return { ready: Promise.resolve(new Date(clock).toISOString()), startWindow: () => true,
@@ -1214,7 +1214,7 @@ with zipfile.ZipFile(filename, 'w') as z:
                   assertRunning();
                   assert.fail('capture should stop at the cleanup deadline');
                 }
-                assert.fail('the unknown prompt must abort before finish');
+                assert.fail('the purchase prompt must abort before finish');
               },
               async readPartial() { return firstRecord + 'unterminated'; }, async close() {} };
           },
@@ -1229,7 +1229,7 @@ with zipfile.ZipFile(filename, 'w') as z:
       ? await send('open-url', ['--bundle', bundle, '--approved-card', id, '--url', 'fixturescheme://openShoot',
         '--alert-proof', path.join(dir, 'abort-prompt.json'), '--out', out, '--seconds', '120'])
       : await send('launch', [...launchArgs, '--out', out, '--seconds', '120']);
-    if (mode === 'abort') assert.match(result.failure, /unrecognized-prompt/);
+    if (mode === 'abort') assert.match(result.failure, /payment/);
     assert.equal(result.status, 'FAILED');
     assert.equal(result.dispatched, true);
     assert.equal(result.capture.status, 'PARTIAL');

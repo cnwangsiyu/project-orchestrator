@@ -525,14 +525,19 @@ export function privateBdc(profile) {
       const { text, buttons: systemButtons } = iosAlertReply(observed);
       const evidence = alertEvidence.at(-1);
       if (evidence?.command === 'get-sysalert-text') Object.assign(evidence, { textLength: text.length, noAlert: !text, systemButtonCount: systemButtons.length });
-      if (!text) return { text: '', buttons: [] };
-      const buttons = [];
+      const buttons = [], modals = [];
+      const typeOf = node => node.type ?? node.elementType ?? '';
+      const labelOf = node => node.label ?? node.name ?? node.text;
+      let editable = false;
       const visit = (node, alert = false) => {
         if (!node || typeof node !== 'object') return;
         if (Array.isArray(node)) { node.forEach(child => visit(child, alert)); return; }
-        const type = node.type ?? node.elementType ?? '';
-        alert ||= /Alert|Dialog/i.test(type);
-        if (alert && /Button/i.test(type)) buttons.push(node.label ?? node.name ?? node.text);
+        if (node.visible === false || node.visible === 'false') return;
+        const type = typeOf(node);
+        if (!alert && /(?:Alert|Dialog|Sheet)$/i.test(type)) modals.push(node);
+        alert ||= /(?:Alert|Dialog|Sheet)$/i.test(type);
+        if (alert && /Button$/i.test(type)) buttons.push(labelOf(node));
+        if (alert && /(?:TextField|TextView|SearchField)$/i.test(type)) editable = true;
         for (const child of Object.values(node)) if (child && typeof child === 'object') visit(child, alert);
       };
       try {
@@ -540,14 +545,39 @@ export function privateBdc(profile) {
         const treeEvidence = alertEvidence.at(-1);
         if (treeEvidence?.command === 'get-element-tree') treeEvidence.buttonCount = buttons.length;
       } catch (error) {
+        if (!text) return { text: '', buttons: [], probe: 'unavailable' };
         if (!systemButtons.length) throw error;
         alertEvidence.push({ command: 'get-element-tree', outcome: 'unavailable; using typed system-alert buttons' });
+      }
+      if (!text) {
+        if (!modals.length) return { text: '', buttons: [] };
+        if (modals.length !== 1) return { text: '', buttons: [], probe: 'ambiguous-modal' };
+        const lines = [], controls = Object.create(null);
+        const content = node => {
+          if (!node || typeof node !== 'object') return;
+          if (Array.isArray(node)) { node.forEach(content); return; }
+          if (node.visible === false || node.visible === 'false') return;
+          const type = typeOf(node), label = labelOf(node);
+          if (typeof label === 'string' && label) {
+            if (/(?:Alert|Dialog|Sheet|StaticText)$/i.test(type)) lines.push(label);
+            if (/Button$/i.test(type) && node.enabled !== false && node.enabled !== 'false') {
+              const rect = elementRect(node);
+              if (rect && rect.x >= 0 && rect.y >= 0) controls[label] = Object.hasOwn(controls, label) ? null
+                : [Math.round(rect.x + rect.width / 2), Math.round(rect.y + rect.height / 2)].map(String);
+            }
+          }
+          for (const child of Object.values(node)) if (child && typeof child === 'object') content(child);
+        };
+        content(modals[0]);
+        const prompt = [...new Set(lines)].join('\n');
+        if (!prompt || prompt.length > 4000) return { text: '', buttons: [], probe: 'unverified-modal' };
+        return { text: prompt, buttons, controls: { ...controls }, editable, appModal: true };
       }
       if (systemButtons.length && buttons.length) need(JSON.stringify([...systemButtons].sort()) === JSON.stringify([...buttons].sort()),
         'BDC alert button observations disagree');
       const verified = systemButtons.length ? systemButtons : buttons;
       need(verified.length > 0 && verified.every(label => typeof label === 'string'), 'BDC alert buttons are unverified');
-      return { text, buttons: verified };
+      return { text, buttons: verified, ...(editable && { editable }) };
     },
     async acceptAlert(bundle, button, timeout) {
       await run(['accept-alert', '--argument', button, '--bundleId', bundle, ...flags(timeout)], timeout);

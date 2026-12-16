@@ -298,3 +298,51 @@ withDeviceFixture(({ dir, env, lease, register, update, registryPath, bundle, la
   assert.doesNotMatch(kit.stderr, /JSONDecodeError|SyntaxError/);
   console.log('PASS direct WDA policy loading, foreground retry and typed non-JSON reply');
 });
+
+// T430 round13.GoF9S7: the only active app was SpringBoard (PID 35),
+// while the freshly launched M-Staff process was still live (PID 9729).
+withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, calls, bundle, app }) => {
+  const id = 'iphone11', runner = 'org.example.fixture.wda', version = '48.1.0/481000';
+  lease(id); register(id, undefined, version);
+  const registry = JSON.parse(fs.readFileSync(registryPath));
+  registry.devices[id][runner] = { project: 'shared', task: 'fixture', name: 'Fixture WDA', version: '1.0/1', at: 1 };
+  fs.writeFileSync(registryPath, JSON.stringify(registry));
+  const springboard = { bundleId: 'com.apple.springboard', pid: 35 };
+  const scene = {
+    title: 'Allow “TikTok M-Staff” to find devices on local networks?',
+    message: 'The TikTok app will be able to discover and connect with devices that have the TikTok app installed for camera and screen sharing.\n' +
+      'Information from networks can be used to determine your location and create a profile of you.',
+    buttons: ['Don’t Allow', 'Allow'], activeApps: [springboard],
+  };
+  const base = [id, ...app, '--wda-session', 'FWDA'];
+  const post = () => calls().filter(row => row.tool === 'wda' && row.args[1] === '/alert/accept');
+  update({ coreVersion: version, wdaTap: true, iosPID: 9729, coreLaunchReadback: 9729, wdaBundle: runner, wdaRunnerPid: 201,
+    wdaDefault: 'auto', wdaActiveAppInfo: springboard, wdaSystemAlerts: [scene] });
+  blocked('ALERT_PRESENT', 'alert', ...base, '--accept'); // No launch journal in this lease.
+  pass('launch', ...base, '--no-auto-alerts');
+  for (const title of ['Allow “A Different App” to find devices on local networks?', 'Confirm Subscription',
+    'Delete this account?', 'Enter your verification code']) {
+    update({ wdaSystemAlerts: [{ ...scene, title, buttons: ['Continue', 'Allow'] }] });
+    blocked('ALERT_PRESENT', 'alert', ...base, '--accept');
+  }
+  update({ wdaSystemAlerts: [scene], iosPID: 9999 });
+  blocked('ALERT_PRESENT', 'alert', ...base, '--accept');
+  assert.equal(post().length, 0);
+  update({ iosPID: 9729 });
+  pass('launch', ...base, '--no-auto-alerts');
+  const before = calls().length;
+  const receipt = pass('alert', ...base, '--accept', '--out', path.join(dir, 'granted'));
+  assert.equal(receipt.alerts[0].kind, 'local-network');
+  assert.equal(receipt.alerts[0].title, scene.title);
+  assert.deepEqual(post().map(row => row.body), [{ name: 'Allow' }]);
+  assert.ok(calls().slice(before).every(row => row.tool !== 'wda' || !['/source', '/elements', '/window/size'].includes(row.args[1])));
+  update({ wdaSystemAlerts: [{ ...scene, title: 'Confirm privacy choices', buttons: ['Agree', 'Continue'] }] });
+  const automatic = pass('launch', ...base, '--auto-alerts');
+  assert.equal(automatic.foreground, true);
+  assert.equal(automatic.alerts[0].kind, 'test-prompt');
+  assert.equal(automatic.alerts[0].button, 'Continue');
+  update({ wdaSystemAlerts: [{ ...scene, title: 'Update available', buttons: ['Continue', 'Not Now'], sticky: true }] });
+  blocked('ALERT_PRESENT', 'alert', ...base, '--accept');
+  assert.equal(post().at(-1).body.name, 'Not Now');
+  assert.equal(post().length, 3); // Sticky readback never clicks twice.
+}, { bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok M-Staff' });

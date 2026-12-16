@@ -74,6 +74,7 @@ try {
   assert.ok(loginAt >= 0 && signingAt > loginAt, 'worker digest must contain adjacent login and test-signing rules');
   assert.match(digest.worker, /registered shared test phones iphone8\/iphone11\/s21.*freely tap Allow\/Authorize\/Trust\/OK/);
   assert.match(digest.worker, /Before stopping, uninstalling or installing on a shared device, run the device-app guard; a bundle id owned by another project is a stop, report to both orchestrators/);
+  assert.match(digest.worker, /On registered test devices, prompts during our test runs may be accepted even when unrecognized; refuse only payment, destructive and credential-entry prompts/);
   assert.match(digest.worker, /No unattended auto-take waiter while another project is queued or has been promised the shared device/);
   assert.match(digest.worker, /waiter starts only on an explicit "returned" or at an agreed time with `res` idle/);
   assert.match(digest.worker, /Cleanup reads back and reports every state it changes, writing UNVERIFIED when readback is unavailable/);

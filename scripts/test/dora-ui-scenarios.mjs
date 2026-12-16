@@ -1,7 +1,7 @@
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
-import { parseDoraUi, iosAlerts, readHierarchy } from '../res/dora-ui.mjs';
+import { parseDoraUi, androidAlerts, iosAlerts, readHierarchy } from '../res/dora-ui.mjs';
 
 const bundle = 'org.example.fixture', name = 'Fixture';
 const ios = (text, buttons) => parseDoraUi('ios-alert', bundle, name, JSON.stringify({ text, buttons }));
@@ -95,7 +95,7 @@ for (const [after, refusal] of [
   };
   const result = iosAlerts(transport, fpsBundle, fpsName, fn => fn(5000), undefined, undefined, () => grants++);
   if (refusal) await assert.rejects(result, refusal);
-  else assert.deepEqual(await result, [{ button: '允许' }]);
+  else assert.deepEqual(await result, [{ kind: 'system-alert', button: '允许', alertText: fpsCamera.text }]);
   assert.equal(inputs, 1);
   assert.equal(grants, refusal ? 0 : 1);
 }
@@ -112,7 +112,7 @@ assert(parseDoraUi('alert', bundle, 'Other', xml(['Allow'])).blocked);
 let state = { text: 'Fixture would like photos', buttons: ['Select Photos', 'Allow Full Access'] };
 const taps = [];
 const bdc = { alert: async () => state, acceptAlert: async (_, button) => { taps.push(button); state = { text: '', buttons: [] }; } };
-assert.deepEqual(await iosAlerts(bdc, bundle, name, fn => fn(5000)), [{ button: 'Allow Full Access' }]);
+assert.deepEqual(await iosAlerts(bdc, bundle, name, fn => fn(5000)), [{ kind: 'system-alert', button: 'Allow Full Access', alertText: 'Fixture would like photos' }]);
 assert.deepEqual(taps, ['Allow Full Access']);
 state = { text: 'Fixture would like photos', buttons: ['Allow Full Access'] };
 bdc.acceptAlert = async (_, button) => taps.push(button);
@@ -127,14 +127,15 @@ await iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, async before => {
 });
 assert.deepEqual(events, ['capture', 'tap']);
 state = { text: 'Fixture setup', buttons: ['OK'] };
-await assert.rejects(iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, async () => events.push('capture-unknown')), /unrecognized-prompt/);
-assert.deepEqual(events, ['capture', 'tap', 'capture-unknown']);
+assert.deepEqual(await iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, async () => events.push('capture-unknown')),
+  [{ kind: 'system-alert', button: 'OK', alertText: 'Fixture setup' }]);
+assert.deepEqual(events, ['capture', 'tap', 'capture-unknown', 'tap']);
 state = { text: 'Apple Account Verification', buttons: ['Later', 'Settings'] };
 await assert.rejects(iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, async () => events.push('capture-apple')), /dismiss-only/);
 assert.equal(events.at(-1), 'capture-apple');
 await assert.rejects(iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, undefined, undefined, true), /dismiss-only/);
 assert.deepEqual(await iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, async () => events.push('capture-later'),
-  undefined, true), [{ button: 'Later', dismissal: 'apple-account-verification' }]);
+  undefined, true), [{ kind: 'system-alert', button: 'Later', alertText: 'Apple Account Verification', dismissal: 'apple-account-verification' }]);
 assert.deepEqual(events.slice(-2), ['capture-later', 'tap']);
 console.log('Dora shared prompt policy, strongest grants and alert readback scenarios passed');
 
@@ -146,3 +147,55 @@ for (const transient of ['', 'ERROR: could not get idle state.', 'ERROR: null ro
 let reads = 0;
 await readHierarchy(async () => { reads++; return Buffer.from(''); });
 assert.equal(reads, 2, 'an empty hierarchy is retried only once');
+
+const modal = (title, controls) => `<hierarchy><node package="${bundle}" class="android.app.Dialog">` +
+  `<node package="${bundle}" class="android.widget.TextView" text="${title}"/>` +
+  controls.map((label, index) => `<node package="${bundle}" class="android.widget.Button" text="${label}" clickable="true" enabled="true" bounds="[0,${index * 50}][100,${index * 50 + 40}]"/>`).join('') +
+  '</node></hierarchy>';
+for (const [title, controls, expected] of [
+  ['Confirm privacy choices', ['Agree', 'Continue'], 'Continue'],
+  ['Update available', ['Continue', 'Not Now'], 'Not Now'],
+  ['Confirm subscription', ['Continue'], null],
+  ['Delete this account?', ['OK'], null],
+  ['Enter your verification code', ['OK'], null],
+]) {
+  let screen = modal(title, controls), tapped = 0;
+  const ops = { checkpoint: async () => {}, foreground: async () => 'fixture-window', device: async args => {
+    if (args[1] === '-tt') return Buffer.from(screen);
+    tapped++;
+    const index = controls.indexOf(expected);
+    assert.equal(args[1], `'input' 'tap' '50' '${index * 50 + 20}'`);
+    screen = `<hierarchy><node package="${bundle}" class="android.widget.FrameLayout"/></hierarchy>`;
+    return { code: 0, output: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+  } };
+  const result = androidAlerts(ops, bundle, name);
+  if (expected) assert.deepEqual(await result, [{ kind: 'test-prompt', button: expected, alertText: title }]);
+  else await assert.rejects(result, /needs explicit handling/);
+  assert.equal(tapped, Number(!!expected));
+  let observed = { text: title, buttons: controls }, iosTaps = 0;
+  const transport = { alert: async () => observed, acceptAlert: async (_bundle, button) => {
+    assert.equal(button, expected);
+    iosTaps++;
+    observed = { text: '', buttons: [] };
+  } };
+  const grant = iosAlerts(transport, bundle, name, fn => fn(5000));
+  if (expected) assert.deepEqual(await grant, [{ kind: 'system-alert', button: expected, alertText: title }]);
+  else await assert.rejects(grant, /needs explicit handling/);
+  assert.equal(iosTaps, Number(!!expected));
+}
+
+let modalBefore = { text: 'Privacy options', buttons: ['Agree'], appModal: true, controls: { Agree: ['90', '100'] } };
+let modalTaps = 0;
+const modalTransport = {
+  alert: async () => modalBefore,
+  foreground: async id => id === bundle,
+  acceptAlert: async () => assert.fail('an app modal must not reach the system accept command'),
+  tap: async (id, point) => {
+    assert.deepEqual([id, point], [bundle, ['90', '100']]);
+    modalTaps++;
+    modalBefore = { text: '', buttons: [] };
+  },
+};
+assert.deepEqual(await iosAlerts(modalTransport, bundle, name, fn => fn(5000)),
+  [{ kind: 'test-prompt', button: 'Agree', alertText: 'Privacy options' }]);
+assert.equal(modalTaps, 1);

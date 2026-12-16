@@ -21,6 +21,11 @@ if '__file__' in globals():
         _alert_policy = run_path(str(Path(__file__).resolve().with_name('device-wda-alerts.py')))
         classify_alert = _alert_policy['classify_alert']
         blocked_kind = _alert_policy['blocked_kind']
+        exact_permission_kind = _alert_policy['exact_permission_kind']
+        test_prompt_block = _alert_policy['test_prompt_block']
+        test_prompt_button = _alert_policy['test_prompt_button']
+        promo_prompt = _alert_policy['promo_prompt']
+        foreign_permission_title = _alert_policy['foreign_permission_title']
     if 'owned_tree' not in globals():
         _tree_policy = run_path(str(Path(__file__).resolve().with_name('device-interaction.py')))
         owned_tree = _tree_policy['owned_tree']
@@ -805,7 +810,7 @@ class SystemAlert(TestTap):
                     readback['alert'].update(kind=alert_summary(lines, req['name'])['alertKind'], buttons=labels)
                     # Classic WDA may report only SpringBoard during a system
                     # prompt. This admits alert proof, not a clear launch.
-                    if (allow_overlay and req.get('pinnedDvt') and locked is False
+                    if (allow_overlay and (req.get('pinnedDvt') or req.get('springboardEndpoint')) and locked is False
                             and isinstance(apps, list) and len(apps) == len(candidates) == 1
                             and candidates[0]['kind'] == 'springboard' and candidates[0]['pid']):
                         return evidence
@@ -843,6 +848,40 @@ class SystemAlert(TestTap):
         except wda_errors + (ET.ParseError,):
             raise TapRefused('ALERT_PRESENT', **alert_summary(lines, req['name'])) from None
 
+    def chosen_test_prompt(self, req, lines, labels):
+        title, *body = lines or ['']
+        if not title or test_prompt_block(title, body, labels) or foreign_permission_title(title, req['name']):
+            return 'unverified-prompt', None
+        kinds = ('camera', 'microphone', 'local-network', 'photos', 'notifications', 'bluetooth')
+        kind = exact_permission_kind(title, req['name'], kinds)
+        if kind == 'photos' and not promo_prompt(title, body):
+            for choice in ('Allow Full Access', 'Allow Access to All Photos', '允许完全访问', '允许访问所有照片'):
+                if choice in labels:
+                    return kind, choice if labels.count(choice) == 1 and req.get('button') in (None, choice) else None
+        return kind or 'test-prompt', test_prompt_button(title, body, labels, req.get('button'))
+
+    def springboard_prompt(self, req, lines, labels, apps):
+        # WDA 10.2.1's named alert action prefers the system alert. Corroborate
+        # the single live SpringBoard PID with the automatic selector so it
+        # cannot fall back to an alert supplied by a foreground app.
+        springboard = apps[0]
+        active = self.call('/wda/activeAppInfo')
+        if (not isinstance(active, dict) or active.get('bundleId') != springboard['bundleId']
+                or type(springboard.get('pid')) is not int or springboard['pid'] <= 0
+                or type(active.get('pid')) is not int or active['pid'] != springboard['pid']
+                or self.call('/wda/locked') is not False):
+            raise TapRefused('ALERT_PRESENT', reason='SpringBoard selection or unlocked state was not verified')
+        kind, button = self.chosen_test_prompt(req, lines, labels)
+        summary = alert_summary(lines, req['name'])
+        if test_prompt_block(lines[0] if lines else '', lines[1:], labels) == 'credential-entry':
+            summary.update(alertTitle='[MASKED]', alertText='[MASKED]')
+        if not button:
+            raise TapRefused('ALERT_PRESENT', **summary, buttons=labels, reason='test prompt has no permitted control')
+        proof = hashlib.sha256(json.dumps([springboard['pid'], req['bundle'], req['pid'], req['launchedAtMs'],
+                                          kind, button, lines, labels], ensure_ascii=True).encode('ascii')).hexdigest()
+        return dict(proof=proof, springboardEndpoint=True, testPrompt=True, kind=kind, button=button, buttons=labels,
+                    alertTitle=summary['alertTitle'], alertText=summary['alertText'])
+
     def verified_alert(self, req, lines, tree=None):
         bundle, pid, name = req['bundle'], req.get('pid'), req['name']
         transferred, borrowed = req.get('transferPermission'), req.get('borrowedPermission')
@@ -863,13 +902,17 @@ class SystemAlert(TestTap):
 
         if not isinstance(apps, list) or any(not isinstance(app, dict) for app in apps):
             source_refused('WDA active application list unverified')
-        if scoped:
+        app_prompt = (req.get('testPrompt') and len(apps) == 1 and apps[0].get('bundleId') == bundle
+                      and type(apps[0].get('pid')) is int and apps[0]['pid'] == pid)
+        if req.get('springboardEndpoint') and len(apps) == 1 and apps[0].get('bundleId') == springboard:
+            return self.springboard_prompt(req, lines, labels, apps)
+        if scoped and not app_prompt:
             # The permission can be above the lease project's own app rather than
             # its requester. Attribute it by exact title and unique installed name.
             if any(not isinstance(app.get('bundleId'), str) or not app['bundleId']
                    or type(app.get('pid')) is not int or app['pid'] <= 0 for app in apps):
                 source_refused('WDA active application identity unverified')
-        else:
+        elif not app_prompt:
             front = any(app.get('bundleId') == bundle and type(app.get('pid')) is int and app['pid'] == pid for app in apps)
             # Classic WDA can report SpringBoard alone. Any non-system entry still
             # has to be the exact leased app and PID, as on the modern route.
@@ -878,11 +921,11 @@ class SystemAlert(TestTap):
                     bundle, apps, None, dict(present=True, kind=summary['alertKind'], buttons=labels), req.get('launchedAtMs')))
             if len(apps) != (2 if front else 1):
                 refuse()
-        if sum(app.get('bundleId') == springboard and type(app.get('pid')) is int and app['pid'] > 0 for app in apps) != 1:
+        if not app_prompt and sum(app.get('bundleId') == springboard and type(app.get('pid')) is int and app['pid'] > 0 for app in apps) != 1:
             source_refused('WDA active application list does not identify a unique SpringBoard')
         if self.call('/wda/locked') is not False:
             source_refused('iOS lock state is not verified as unlocked')
-        if scoped:
+        if scoped and not app_prompt:
             active = self.call('/wda/activeAppInfo')
             system_pid = next(app['pid'] for app in apps if app['bundleId'] == springboard)
             if (not isinstance(active, dict) or active.get('bundleId') != springboard
@@ -890,9 +933,10 @@ class SystemAlert(TestTap):
                 source_refused('WDA automatic display selection does not identify SpringBoard')
         # Use the session's actual source, not an app-local dialog or a title
         # inferred from the global alert endpoint alone.
-        root_apps, alerts = tree if source_only else self.read_source_alerts(sheets=scoped)
-        mixed = len(root_apps) != 1 or root_apps[0].get('name') not in ('SpringBoard', springboard)
-        if mixed and not (scoped and req.get('mixedPermissionTree')):
+        root_apps, alerts = tree if source_only else self.read_source_alerts(sheets=scoped or req.get('testPrompt'))
+        allowed_roots = (name, bundle) if app_prompt else ('SpringBoard', springboard)
+        mixed = len(root_apps) != 1 or root_apps[0].get('name') not in allowed_roots
+        if mixed and (app_prompt or not (scoped and req.get('mixedPermissionTree'))):
             source_refused('WDA source is not the SpringBoard application tree')
         # The WDA selector must independently identify the system PID even if
         # the permission is projected into an app tree or absent at /alert/text.
@@ -919,7 +963,16 @@ class SystemAlert(TestTap):
                 button = None
         else:
             kind, button = classify_alert(title, labels, name, req['dismiss'], body, req.get('button'))
-        if req.get('pinnedDvt') and not scoped:
+        test_prompt = bool(req.get('testPrompt') and not transferred and not borrowed)
+        if test_prompt:
+            blocked = test_prompt_block(title, body, labels)
+            if blocked or foreign_permission_title(title, name):
+                if blocked == 'credential-entry':
+                    summary.update(alertTitle='[MASKED]', alertText='[MASKED]')
+                refuse(blocked_kind('\n'.join((title, *body, *labels))) or blocked or 'unverified-owner')
+            if app_prompt or not button or promo_prompt(title, body):
+                kind, button = self.chosen_test_prompt(req, lines, labels)
+        if req.get('pinnedDvt') and not scoped and not test_prompt:
             declared = req.get('grant')
             default_kinds = ('microphone', 'camera', 'photos', 'photos-full-access', 'local-network',
                              'notifications', 'tracking', 'contacts', 'location', 'open-in', 'paste')
@@ -952,7 +1005,8 @@ class SystemAlert(TestTap):
         if self.call('/element/' + handle + '/attribute/hittable') is not True:
             refuse(kind)
         proof = hashlib.sha256(json.dumps([apps, source_app.get('name'), alert.tag, source_only, handle, kind, button, lines, labels], ensure_ascii=True).encode('ascii')).hexdigest()
-        return dict(proof=proof, handle=handle, kind=kind, button=button, buttons=labels, alertText=summary['alertText'], alertTitle=title[:256])
+        return dict(proof=proof, handle=handle, kind=kind, button=button, buttons=labels, testPrompt=test_prompt,
+                    alertText=summary['alertText'], alertTitle=title[:256])
 
 
 def run_alert(target, session, request, width, height):
@@ -963,7 +1017,7 @@ def run_alert(target, session, request, width, height):
         # Modern launch checks already calibrated this bound session before the
         # app started. Foreground and alert checks use no display coordinates;
         # they still verify the runner, session settings and current app/alert.
-        calibrate = not request.get('verifyForeground') or request.get('pinnedDvt')
+        calibrate = request.get('pinnedDvt') is True
         with usb_wda(SystemAlert, target, session, width, height, calibrate=calibrate, runner=request['runnerBundle'],
                      runner_marker=marker, tool_lookup=request.get('toolLookup')) as client:
             if request.get('foregroundOnly'):
@@ -982,9 +1036,13 @@ def run_alert(target, session, request, width, height):
             if not request.get('proof'):
                 if request.get('screenshot'):
                     receipt['png'] = client.call('/screenshot')
-                return dict(status='READY', alertTitle=first['alertTitle'], alertText=first['alertText'], buttons=first['buttons'], **receipt)
+                return dict(status='READY', alertTitle=first['alertTitle'], alertText=first['alertText'],
+                            buttons=first['buttons'], testPrompt=first.get('testPrompt', False), **receipt)
             status = 'ALERT_UNVERIFIED'
-            client.call('/element/' + first['handle'] + '/click', {})
+            if first.get('springboardEndpoint'):
+                client.call('/alert/accept', {'name': first['button']})
+            else:
+                client.call('/element/' + first['handle'] + '/click', {})
             return dict(status='HANDLED', **receipt)
     except TapRefused as exc:
         if exc.result['status'] == 'IOS_TAP_UNAVAILABLE':
