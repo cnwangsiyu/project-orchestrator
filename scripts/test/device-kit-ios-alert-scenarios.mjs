@@ -337,7 +337,8 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
   assert.deepEqual(receipt.alerts[0].clearance, { state: 'CLEAR', source: 'wda-alert-text' });
   assert.deepEqual(post().map(row => row.body), [{ name: 'Allow' }]);
   assert.ok(calls().slice(before).every(row => row.tool !== 'wda' || !['/source', '/elements', '/window/size'].includes(row.args[1])));
-  update({ wdaSystemAlerts: [{ ...scene, title: 'Confirm privacy choices', buttons: ['Agree', 'Continue'] }] });
+  update({ nativeFocusFixture: true, nativeFocusMode: 'alert-transition', wdaNamedAlertClicked: false,
+    wdaSystemAlerts: [{ ...scene, title: 'Confirm privacy choices', buttons: ['Agree', 'Continue'] }] });
   const automatic = pass('launch', ...base, '--auto-alerts');
   assert.equal(automatic.foreground, true);
   assert.equal(automatic.alerts[0].kind, 'test-prompt');
@@ -384,4 +385,47 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
   refused({ alertClearanceLines: [...clear, row('devices on local networks?', 0.50, 0.30)] }, 'DVT_CLEAR_SURFACE_UNVERIFIED');
   refused({ alertClearanceLines: [] }, 'DVT_CLEAR_SURFACE_UNVERIFIED');
   refused({ nativeFocusMode: 'different-bundle' }, 'NATIVE_FOCUS_UNVERIFIED');
+
+  // Retry matrix: the cold console launches returned new PIDs (9960, 9972,
+  // 9977, 9981, 9984); WDA foreground settle hung with no Local Network alert.
+  const retry = (nextPid, fields, run, needsFrame) => {
+    prepare({ coreLaunchReadback: nextPid, wdaSystemAlerts: [], nativeFocusMode: 'target', wdaBusyReadback: 'alert-clear', ...fields });
+    const startAt = calls().length;
+    const args = ['launch', ...base, '--auto-alerts', '--terminate-existing', '--env', 'OS_ACTIVITY_DT_MODE=1',
+      '--arg', 'fixture-case', '--out', path.join(dir, `retry-${nextPid}.log`), '--seconds', '50'];
+    const proof = run(...args);
+    const trace = calls().slice(startAt);
+    const dispatch = trace.filter(call => call.tool === 'xcrun' && call.args.slice(0, 4).join(' ') === 'devicectl device process launch');
+    assert.equal(dispatch.length, 1, 'the launch is never repeated for readback');
+    const armed = trace.findIndex(call => call.tool === 'native-focus' && call.args[0] === 'StartActivity');
+    assert.ok(armed >= 0 && armed < trace.indexOf(dispatch[0]));
+    const endpoints = trace.filter(call => call.tool === 'wda').map(call => call.args[1]);
+    assert.ok(endpoints.includes('/alert/text'));
+    assert.ok(endpoints.every(route => ['/status', '/appium/settings', '/alert/text'].includes(route)), endpoints.join(', '));
+    assert.equal(trace.some(call => call.tool === 'pymobiledevice3' && call.args.includes('screenshot')), needsFrame);
+    assert.ok(trace.some(call => call.tool === 'native-focus' && call.args[0] === 'closed'));
+    return proof;
+  };
+  const assertNoAlert = (proof, pid, source) => {
+    assert.equal(proof.foreground, true);
+    assert.equal(proof.alertReadback, 'CLEAR');
+    assert.deepEqual(proof.pids, [pid]);
+    assert.deepEqual(proof.alerts, []);
+    assert.deepEqual(proof.foregroundReadback.frontmost, { bundle, pid, kind: 'target' });
+    assert.deepEqual(proof.foregroundReadback.alert, { present: false, source });
+  };
+  assertNoAlert(retry(9960, {}, pass, false), 9960, 'wda-alert-text');
+  assertNoAlert(retry(9972, { wdaBusyReadback: 'alert-timeout' }, pass, true), 9972, 'dvt-frame-ocr');
+  const unverified = (reason, ...args) => {
+    const failure = blocked('ALERT_READBACK_UNVERIFIED', ...args);
+    assert.equal(JSON.parse(failure.stdout).details.clearance.nativeReason, reason);
+  };
+  retry(9977, { nativeFocusMode: 'different-bundle' }, (...args) => unverified('NATIVE_FOCUS_UNVERIFIED', ...args), false);
+  retry(9981, { wdaBusyReadback: 'alert-timeout', alertClearanceLines: [...clear, row('Continue', 0.50, 0.60)] },
+    (...args) => unverified('DVT_CLEAR_SURFACE_UNVERIFIED', ...args), true);
+  prepare({ coreLaunchReadback: 9984, wdaBusyReadback: false, wdaSystemAlerts: [{ ...scene, appOwned: true }] });
+  const inputs = post().length, fromAppPrompt = calls().length;
+  blocked('ALERT_PRESENT', 'launch', ...base, '--auto-alerts');
+  assert.equal(post().length, inputs);
+  assert.ok(calls().slice(fromAppPrompt).every(call => call.tool !== 'wda' || !['/source', '/elements'].includes(call.args[1])));
 }, { bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok M-Staff', nativeFocus: true });
