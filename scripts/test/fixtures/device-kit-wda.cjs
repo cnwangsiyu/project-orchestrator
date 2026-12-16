@@ -30,8 +30,10 @@ module.exports = ({ port, bundle, s }) => {
     let value = null;
     const state = JSON.parse(fs.readFileSync(fixtureState, 'utf8'));
     const idleSettings = state.wdaIdleSettings ?? defaultIdleSettings;
-    if (state.wdaNeverIdle && (route === '/rotation' || route === '/wda/tap') &&
-        Object.keys(defaultIdleSettings).some(key => idleSettings[key] !== 0)) return;
+    const busy = state.wdaNeverIdle && state.iosPID > 0;
+    if (busy && (['/appium/settings', '/session', '/window/size'].includes(route) ||
+      ['/rotation', '/wda/tap'].includes(route) && (!state.wdaIdleFreeCapabilities ||
+        Object.keys(defaultIdleSettings).some(key => idleSettings[key] !== 0)))) return;
     const scene = state.wdaSystemAlerts?.[0];
     const message = scene?.message ?? 'Fixture purpose';
     const alertTag = scene?.sheet ? 'XCUIElementTypeSheet' : 'XCUIElementTypeAlert';
@@ -69,12 +71,16 @@ module.exports = ({ port, bundle, s }) => {
       return response.end(JSON.stringify({ value, sessionId: state.wdaCreated || state.wdaStaleSession ? sessionId : null }));
     } else if (route === '/session' && request.method === 'POST') {
       if (state.wdaSessionRejected) return response.writeHead(500).end(JSON.stringify({ value: { error: 'session not created' } }));
-      update({ wdaCreated: true, wdaStaleSession: false });
+      const caps = body.capabilities.alwaysMatch;
+      const wdaIdleFreeCapabilities = caps.shouldWaitForQuiescence === false && caps.waitForIdleTimeout === 0;
+      update({ wdaCreated: true, wdaStaleSession: false, wdaIdleFreeCapabilities,
+        wdaIdleSettings: { ...defaultIdleSettings, ...(wdaIdleFreeCapabilities && { waitForIdleTimeout: 0 }) } });
       value = { sessionId: s.wdaBadStartSession ? 'invalid/session' : sessionId };
     } else if (route === '/wda/tap/0') {
       response.statusCode = 404;
       value = { error: 'unknown command' };
     } else if (route === '/wda/tap' || route === '/element/field/value') {
+      if (route === '/wda/tap' && state.wdaPointReset) return response.destroy();
       value = null;
     } else if (route === '/element/active') value = element(state.interactionField ? 'approved-control' : 'field');
     else if (route === '/element/field/attribute/type') value = s.wdaFieldType ?? 'XCUIElementTypeTextField';
@@ -84,7 +90,6 @@ module.exports = ({ port, bundle, s }) => {
       rotations++;
       value = state.wdaRotation ?? { x: 0, y: 0, z: rotations >= (state.wdaRotateAt ?? Infinity) ? 180 : 0 };
     } else if (route === '/window/size') {
-      if (state.wdaNeverIdle) return;
       if (state.wdaCalibrationHang) return hang();
       if (state.wdaCalibrationResets > 0) {
         update({ wdaCalibrationResets: state.wdaCalibrationResets - 1,
@@ -97,16 +102,9 @@ module.exports = ({ port, bundle, s }) => {
     } else if (route === '/appium/settings') {
       if (request.method === 'POST') {
         const desired = body.settings;
-        if (Object.hasOwn(desired, 'waitForIdleTimeout')) {
-          if (desired.waitForIdleTimeout === 0 && state.wdaRejectIdleEnable) {
-            // Model a partial write followed by a connection reset.
-            update({ wdaIdleSettings: { ...idleSettings, waitForIdleTimeout: 0 } });
-            return response.destroy();
-          }
-          if (!(desired.waitForIdleTimeout > 0 && state.wdaIgnoreIdleRestore)) {
-            update({ wdaIdleSettings: { ...idleSettings, ...desired } });
-          }
-        } else update({ wdaConfigured: true });
+        update({ wdaConfigured: true, ...(!state.wdaIgnoreIdleSettings && Object.hasOwn(desired, 'waitForIdleTimeout') && {
+          wdaIdleSettings: { ...idleSettings, waitForIdleTimeout: desired.waitForIdleTimeout, animationCoolOffTimeout: desired.animationCoolOffTimeout },
+        }) });
       }
       value = {
         ...(state.wdaMissingIdleSettings ? {} : idleSettings),
@@ -188,7 +186,7 @@ module.exports = ({ port, bundle, s }) => {
         if (s.wdaClickFailed) response.statusCode = 500;
       } else response.statusCode = 400;
     } else response.statusCode = 404;
-    response.end(JSON.stringify({ value, sessionId: s.wdaWrongSession ? 'OTHER' : sessionId }));
+    response.end(JSON.stringify({ value, sessionId: s.wdaWrongSession || busy && state.wdaWrongSessionAfterLaunch ? 'OTHER' : sessionId }));
   }).listen(port, '127.0.0.1');
 };
 

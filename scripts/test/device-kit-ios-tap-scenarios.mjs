@@ -149,84 +149,98 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   assert.equal(textPosts(), beforePrivateField);
 });
 
-// T430: the M-Staff feed never becomes idle. A live /status is not proof
-// that app-frame queries (or a tap with normal idle waits) will return.
-withDeviceFixture(({ lease, register, update, pass, blocked, calls, registryPath, bundle, read }) => {
+// T430: every settings read/write hangs while the never-idle feed is
+// foreground. Keep one prelaunch session and send no settings after launch.
+withDeviceFixture(({ lease, register, update, command, blocked, calls, registryPath, bundle, read, plan, dir }) => {
   const id = 'iphone11', runner = 'org.example.shared.wda';
   lease(id); register(id, 'lynx-view', '48.1.0/481000');
   const registry = JSON.parse(fs.readFileSync(registryPath));
   registry.devices[id][runner] = { project: 'shared', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
   fs.writeFileSync(registryPath, JSON.stringify(registry));
-  const original = { waitForIdleTimeout: 7.5, animationCoolOffTimeout: 3 };
-  const disabled = { waitForIdleTimeout: 0, animationCoolOffTimeout: 0 };
-  update({ coreVersion: '48.1.0/481000', wdaBundle: runner, wdaTap: true, wdaRunnerPid: 201, iosPID: 200,
-    wdaCreated: true, wdaNeverIdle: true, wdaIdleSettings: original });
-  const probe = ['wda-status', id, '--calibrate', '--bundle', bundle];
-  const tap = ['tap', id, '--bundle', bundle, '--x', '373', '--y', '833', '--no-auto-alerts'];
+  const off = { waitForIdleTimeout: 0, animationCoolOffTimeout: 0 };
+  update({ coreVersion: '48.1.0/481000', wdaBundle: runner, wdaTap: true, wdaNeverIdle: true, iosPID: 0, wdaRunnerPid: 0 });
+  const launch = ['launch', '--bundle', bundle, '--no-auto-alerts', '--wda-idle-free'];
+  const probe = ['wda-status', '--calibrate', '--bundle', bundle];
+  const point = ['tap', '--bundle', bundle, '--x', '373', '--y', '833', '--no-auto-alerts'];
+  const capture = ['screenshot', '--bundle', bundle, '--dvt', '--no-input', '--out', path.join(dir, 'never-idle.png')];
+  const stop = ['terminate', '--bundle', bundle];
+  const write = (...steps) => fs.writeFileSync(plan, JSON.stringify(steps));
+  const run = ['run', id, '--plan', plan];
   const checkTrace = (from, pointCount) => {
     const trace = calls().slice(from);
-    const requests = trace.filter(({ tool }) => tool === 'wda');
-    assert.ok(!requests.some(({ args }) => ['/window/size', '/wda/screen', '/screenshot'].includes(args[1])));
-    assert.ok(!trace.some(({ args }) => args.includes('xcuitest') || args.includes('terminate') || args.includes('launch')));
-    assert.equal(read().wdaRunnerPid, 201);
-    const points = requests.filter(({ args }) => args[0] === 'POST' && args[1] === '/wda/tap');
+    const launchAt = trace.findIndex(({ tool, args }) => tool === 'xcrun' && args[3] === 'launch');
+    const wda = trace.filter(({ tool }) => tool === 'wda');
+    if (launchAt < 0) {
+      assert.equal(pointCount, 0);
+      assert.ok(!wda.some(({ args }) => args[1] === '/wda/tap'));
+      return;
+    }
+    const setup = trace.slice(0, launchAt).filter(({ tool }) => tool === 'wda');
+    const posts = setup.filter(({ args }) => args[0] === 'POST');
+    assert.deepEqual(posts.map(({ args }) => args[1]), ['/session', '/appium/settings']);
+    assert.deepEqual(posts[0].body.capabilities.alwaysMatch, {
+      shouldTerminateApp: false, forceAppLaunch: false, shouldWaitForQuiescence: false, ...off,
+    });
+    assert.deepEqual(posts[1].body.settings, { defaultActiveApplication: 'auto', autoClickAlertSelector: '', defaultAlertAction: '', ...off });
+    assert.deepEqual(setup.at(-1).args, ['GET', '/appium/settings']);
+    const foreground = trace.slice(launchAt + 1).filter(({ tool }) => tool === 'wda');
+    assert.ok(!foreground.some(({ args }) => ['/appium/settings', '/session', '/window/size', '/wda/screen', '/source'].includes(args[1])));
+    const points = foreground.filter(({ args }) => args[0] === 'POST' && args[1] === '/wda/tap');
     assert.equal(points.length, pointCount);
     if (pointCount) assert.deepEqual(points[0].body, { x: 373, y: 833 });
-    return { trace, requests };
+    assert.equal(trace.filter(({ tool, args }) => tool === 'pymobiledevice3' && args.includes('xcuitest')).length, 1);
+    assert.equal(read().wdaRunnerPid, 0, 'only the plan-owned runner is cleaned up');
   };
 
-  for (const [command, sendsPoint] of [[probe, false], [tap, true]]) {
-    const from = calls().length;
-    const result = pass(...command);
-    const { trace, requests } = checkTrace(from, Number(sendsPoint));
-    assert.equal(result.tapped, sendsPoint);
-    assert.equal(result.pid, 200);
-    assert.equal(result.foreground, true);
-    assert.equal(result.readiness.calibrationSource, 'dvt-display');
-    assert.deepEqual(result.readiness.nativePixels, [828, 1792]);
-    assert.deepEqual(result.readiness.viewport, [414, 896]);
-    assert.equal(result.readiness.rotation, 'upright-portrait');
-    const screenshots = trace.filter(({ tool, args }) => tool === 'pymobiledevice3' && args.includes('screenshot'));
-    assert.equal(screenshots.length, 1);
-    assert.deepEqual(screenshots[0].args.slice(3, 7), ['--udid', 'FAKEIOS11', '--no-mobdev2', '--userspace']);
-    const [bind, ...posts] = requests.filter(({ args }) => args[0] === 'POST');
-    assert.deepEqual(bind.body.settings, { defaultActiveApplication: 'auto', autoClickAlertSelector: '', defaultAlertAction: '' });
-    assert.deepEqual(posts.map(({ args }) => args[1]), sendsPoint
-      ? ['/appium/settings', '/wda/tap', '/appium/settings'] : ['/appium/settings', '/appium/settings']);
-    assert.deepEqual(posts[0].body.settings, disabled);
-    assert.deepEqual(posts.at(-1).body.settings, original);
-    assert.deepEqual(requests.at(-1).args, ['GET', '/appium/settings']);
-    assert.equal(requests.filter(({ args }) => args[1] === '/rotation').length, 2);
-    assert.deepEqual(read().wdaIdleSettings, original);
-  }
+  blocked('USAGE', 'launch', id, ...launch.slice(1));
+  write(launch, point.slice(0, -1));
+  blocked('USAGE', ...run);
+  write(launch, capture, probe, point, stop);
+  const from = calls().length;
+  const result = command(...run);
+  const receipt = JSON.parse(result.stdout);
+  assert.equal(result.status, 0, JSON.stringify({ status: receipt.status, action: receipt.details?.action,
+    reasonCode: receipt.details?.evidence?.reasonCode, stage: receipt.details?.evidence?.stage,
+    runnerProcessCount: receipt.details?.evidence?.runnerProcessCount,
+    calls: calls().slice(from).filter(({ tool, args }) => tool === 'wda' || args[3] === 'launch' || args[3] === 'terminate'
+      || tool === 'pymobiledevice3' && args.includes('xcuitest')).map(({ tool, args }) => [tool, tool === 'wda' ? args : args[3]]),
+  }));
+  assert.equal(receipt.runnerCleanup, 'PASS');
+  const { completed } = receipt;
+  checkTrace(from, 1);
+  const [started, shot, dry, tapped, stopped] = completed.map(({ result }) => result);
+  assert.equal(started.wdaPrelaunchReadiness.idleFree, true);
+  assert.equal(shot.source, 'dvt');
+  assert.equal(dry.tapped, false);
+  assert.equal(tapped.tapped, true);
+  assert.equal(tapped.pid, started.pids[0]);
+  assert.deepEqual(stopped.pids, []);
+  assert.equal(dry.readiness.calibrationSource, 'dvt-display');
+  assert.deepEqual(dry.readiness.nativePixels, [828, 1792]);
+  assert.deepEqual(dry.readiness.viewport, [414, 896]);
+  assert.equal(dry.readiness.rotation, 'upright-portrait');
 
-  for (const [state, kind, reason] of [
+  write(launch, point);
+  for (const [state, kind, reason, count = 0] of [
+    [{ iosPID: 200 }, 'WDA_SESSION_UNAVAILABLE', 'WDA_IDLE_FREE_APP_RUNNING'],
+    [{ wdaRunnerPid: 201 }, 'WDA_SESSION_UNAVAILABLE', 'WDA_IDLE_FREE_REQUIRES_FRESH_RUNNER'],
+    [{ wdaIgnoreIdleSettings: true }, 'WDA_SESSION_UNAVAILABLE', 'WDA_IDLE_SETTINGS_UNVERIFIED'],
     [{ dvtTruncated: true }, 'WDA_UNAVAILABLE', 'WDA_NATIVE_DISPLAY_UNVERIFIED'],
     [{ dvtPixels: { width: 1792, height: 828 } }, 'WDA_UNAVAILABLE', 'WDA_VIEWPORT_MISMATCH'],
-    [{ wdaRotation: { x: 0, y: 0 } }, 'WDA_UNAVAILABLE', 'WDA_ROTATION_UNVERIFIED'],
     [{ wdaRotateAt: 2 }, 'WDA_UNAVAILABLE', 'WDA_VIEWPORT_MISMATCH'],
-    [{ wdaMissingIdleSettings: true }, 'WDA_UNAVAILABLE', 'WDA_IDLE_SETTINGS_UNVERIFIED'],
-    [{ wdaRejectIdleEnable: true }, 'WDA_UNAVAILABLE', 'WDA_IDLE_SETTINGS_UNVERIFIED'],
-    [{ wdaLocked: true }, 'FOREGROUND_MISMATCH'],
-    [{ wdaSwitchAt: 2 }, 'FOREGROUND_MISMATCH'],
+    [{ wdaLocked: true }, 'FOREGROUND_MISMATCH', 'FOREGROUND_MISMATCH'],
+    [{ wdaSwitchAt: 2 }, 'FOREGROUND_MISMATCH', 'FOREGROUND_MISMATCH'],
+    [{ wdaWrongSessionAfterLaunch: true }, 'WDA_UNAVAILABLE', 'SESSION_STALE'],
+    [{ wdaPointReset: true }, 'TAP_UNVERIFIED', 'ENDPOINT_UNREACHABLE', 1],
   ]) {
-    update(state);
-    const from = calls().length;
-    const { details } = JSON.parse(blocked(kind, ...tap).stdout);
-    assert.equal(details.tapped, false);
-    assert.equal(details.reasonCode, reason);
-    checkTrace(from, 0);
-    assert.deepEqual(read().wdaIdleSettings, original);
+    update({ iosPID: 0, wdaRunnerPid: 0, ...state });
+    const start = calls().length;
+    const { details } = JSON.parse(blocked(kind, ...run).stdout);
+    assert.equal(details.evidence?.reasonCode ?? details.evidence?.lastReadback?.reasonCode, reason);
+    if (count) assert.equal(details.evidence.lastReadback.stage, 'tap-dispatch');
+    checkTrace(start, count);
     update(Object.fromEntries(Object.keys(state).map(key => [key, undefined])));
   }
-
-  update({ wdaIgnoreIdleRestore: true });
-  const failedRestoreAt = calls().length;
-  const { details } = JSON.parse(blocked('TAP_UNVERIFIED', ...tap).stdout);
-  assert.equal(details.tapped, true, 'input acknowledged before settings restoration failed');
-  assert.equal(details.reasonCode, 'WDA_IDLE_RESTORE_UNVERIFIED');
-  assert.equal(details.stage, 'session-settings-restore');
-  checkTrace(failedRestoreAt, 1);
 }, { project: 'lynx-view', bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok M-Staff' });
 
 console.log('device-kit ios-tap scenarios passed');

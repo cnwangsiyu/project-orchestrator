@@ -1,5 +1,5 @@
 """Narrow, USB-bound adapter for a registered WDA runner and calibrated display."""
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import base64
 import hashlib
 import math
@@ -286,14 +286,6 @@ class CalibrationFailure(ReadbackError):
     stage = 'display-calibration'
 
 
-class IdleSettingsFailure(ReadbackError):
-    stage = 'session-settings'
-
-
-class IdleRestoreFailure(ReadbackError):
-    stage = 'session-settings-restore'
-
-
 def verify_portrait(client):
     # /orientation conflates upside-down and upright. /rotation reads the
     # active app's interface rotation without taking an element snapshot.
@@ -487,39 +479,6 @@ class TestTap(BoundWda):
     def binding(self, bundle, managed_dvt=False):
         return self.safe_settings(bundle, managed_dvt)['defaultActiveApplication']
 
-    @contextmanager
-    def without_idle_waits(self, bundle):
-        # WDA implements these settings as process globals. Change only the
-        # verified session under the active lock, and restore and verify both.
-        conf = self.safe_settings(bundle)
-        prior = {key: conf.get(key) for key in no_idle_settings}
-        if any(type(value) not in (int, float) or not 0 <= value < math.inf for value in prior.values()):
-            raise IdleSettingsFailure('WDA idle settings are not readable', 'WDA_IDLE_SETTINGS_UNVERIFIED')
-        if prior == no_idle_settings:
-            yield
-            return
-
-        def set_and_verify(settings):
-            self.call('/appium/settings', {'settings': settings})
-            current = self.safe_settings(bundle)
-            if any(type(current.get(key)) not in (int, float) or current[key] != value for key, value in settings.items()):
-                raise ReadbackError('WDA idle settings did not match the requested values', 'WDA_IDLE_SETTINGS_MISMATCH')
-
-        try:
-            try:
-                set_and_verify(no_idle_settings)
-            except wda_errors as error:
-                raise IdleSettingsFailure('WDA could not verify disabled idle waits', 'WDA_IDLE_SETTINGS_UNVERIFIED',
-                                          last_readback=readback_failure(error, 'session-settings')) from None
-            yield
-        finally:
-            # Even a failed write might have taken effect on the runner.
-            try:
-                set_and_verify(prior)
-            except wda_errors as error:
-                raise IdleRestoreFailure('WDA idle settings restoration could not be verified', 'WDA_IDLE_RESTORE_UNVERIFIED',
-                                         last_readback=readback_failure(error, 'session-settings-restore')) from None
-
     def buttons(self):
         try:
             labels = self.call('/wda/alert/buttons')
@@ -586,8 +545,12 @@ class TestTap(BoundWda):
             pass
         return result
 
-    def guard(self, bundle, pid, name, managed_dvt=False):
-        self.binding(bundle, managed_dvt)
+    def guard(self, bundle, pid, name, managed_dvt=False, *, prepared=False):
+        # Prepared only by the current guarded launch plan on its own runner.
+        # Its bound settings were verified before app launch. All foreground
+        # requests still require the original session in their response.
+        if not prepared:
+            self.binding(bundle, managed_dvt)
         on_screen = self.call('/wda/apps/list')
         locked = self.call('/wda/locked')
         alert = self.call('/alert/text', no_alert_ok=True)
@@ -599,8 +562,9 @@ class TestTap(BoundWda):
                 bundle, on_screen, locked, dict(present=True, kind=summary['alertKind'], buttons=labels), None))
         if (not isinstance(front, dict) or front.get('bundleId') != bundle
                 or type(front.get('pid')) is not int or front['pid'] != pid or locked is not False):
-            raise TapRefused('FOREGROUND_MISMATCH', **self.mismatch_evidence(
-                bundle, on_screen, locked))
+            evidence = (self.foreground_evidence(bundle, on_screen, locked, dict(present=False), None)
+                        if prepared else self.mismatch_evidence(bundle, on_screen, locked))
+            raise TapRefused('FOREGROUND_MISMATCH', **evidence)
         if managed_dvt:
             selected = self.call('/wda/activeAppInfo')
             if (not isinstance(selected, dict) or selected.get('bundleId') != bundle
@@ -664,36 +628,51 @@ wda_errors = (OSError, http.client.HTTPException, ReadbackError, ValueError, Key
 def run_tap(target, session, request, width, height):
     marker = request.get('runnerMarker')
     if request.get('checkBinding') is True:
+        verify_idle_free = request.get('verifyIdleFree') is True
+        stage = 'bound-readback'
         try:
             # Screenshots need no coordinates. Native point taps prove their
-            # display later, inside the foreground guard and idle-wait scope.
+            # display later, inside the foreground guard.
             with usb_wda(TestTap, target, session, width, height,
                          calibrate=not (request.get('screenshotOnly') or request.get('deferCalibration')),
                          runner=request['runnerBundle'], runner_marker=marker, tool_lookup=request.get('toolLookup')) as client:
                 started = time.monotonic()
-                client.binding(request['bundle'], bool(marker))
+                if verify_idle_free:
+                    stage = 'prelaunch-settings'
+                settings = client.safe_settings(request['bundle'], bool(marker) or verify_idle_free)
+                if verify_idle_free and any(type(settings.get(key)) not in (int, float) or settings[key] != value
+                                            for key, value in no_idle_settings.items()):
+                    raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'prelaunch-settings', 'idle-free settings did not read back',
+                                         reasonCode='WDA_IDLE_SETTINGS_UNVERIFIED')
                 return dict(status='PASS', readiness=dict(client.readiness,
                             sessionSettingsMs=round((time.monotonic() - started) * 1000)))
-        except TapRefused as exc:
+        except SessionFailure as exc:
             return exc.result
+        except TapRefused as exc:
+            return dict(exc.result, stage=stage) if verify_idle_free else exc.result
         except wda_errors as exc:
-            return readback_failure(exc, 'bound-readback')
+            return readback_failure(exc, stage)
     bundle, pid, name, kind = (request[field] for field in ('bundle', 'pid', 'name', 'kind'))
     status = 'IOS_TAP_UNAVAILABLE'
     tapped = False
-    phase = 'tap-dispatch'
+    phase = 'foreground-readback'
     resolution = 'coordinates' if kind == 'point' else 'accessibility'
     native_display = request.get('nativeDisplay')
+    prepared = request.get('preparedIdleFree') is True
+    if prepared and (kind != 'point' or native_display is None and request.get('readOnly') is not True):
+        return dict(status='IOS_TAP_UNAVAILABLE', reasonCode='WDA_PRELAUNCH_POINT_REQUIRED', stage='display-calibration', tapped=False)
     try:
-        with (usb_wda(TestTap, target, session, width, height, calibrate=native_display is None,
-                      runner=request['runnerBundle'], runner_marker=marker, tool_lookup=request.get('toolLookup')) as client,
-              client.without_idle_waits(bundle) if native_display is not None else nullcontext()):
-            client.guard(bundle, pid, name, bool(marker))
+        with usb_wda(TestTap, target, session, width, height, calibrate=native_display is None and not prepared,
+                     runner=request['runnerBundle'], runner_marker=marker, tool_lookup=request.get('toolLookup')) as client:
+            def guard():
+                client.guard(bundle, pid, name, bool(marker), prepared=prepared)
+
+            guard()
             if native_display is not None:
                 calibrate_display(client, native_display)
             if request.get('readOnly') is True:
                 if native_display is not None:
-                    client.guard(bundle, pid, name, bool(marker))
+                    guard()
                     verify_portrait(client)
                 return dict(status='PASS', readiness=client.readiness)
             value = request['value']
@@ -719,9 +698,9 @@ def run_tap(target, session, request, width, height):
                 except TapRefused as exc:
                     if request.get('pinnedDvt') or not exc.result.get('ocrEligible') or not request.get('ocrHelper'):
                         raise
-                    client.guard(bundle, pid, name, bool(marker))
+                    guard()
                     first = client.text_ocr(value, request['ocrHelper'])
-                    client.guard(bundle, pid, name, bool(marker))
+                    guard()
                     time.sleep(0.3)
                     # Require the tree still to have no match before the second
                     # fresh screenshot; do not combine two different UI states.
@@ -740,31 +719,35 @@ def run_tap(target, session, request, width, height):
                     resolution = 'screenshot-vision'
                 else:
                     time.sleep(0.3)
-                    client.guard(bundle, pid, name, bool(marker))
+                    guard()
                     second = client.sample(kind, value)
                     if first != second:
                         raise TapRefused('UI_TARGET_CHANGED')
                     route, payload = '/element/' + second[1] + '/click', {}
-            client.guard(bundle, pid, name, bool(marker))
+            guard()
             if native_display is not None:
                 verify_portrait(client)
             status = 'TAP_UNVERIFIED'
+            phase = 'tap-dispatch'
             client.call(route, payload)
             tapped = True
             phase = 'post-tap-readback'
-            client.guard(bundle, pid, name, bool(marker))
+            guard()
         return dict(status='PASS', resolution=resolution, point=payload if route == coordinate_tap_route else None,
                     **({'readiness': client.readiness} if native_display is not None else {}))
     except TapRefused as exc:
-        return dict(exc.result, tapped=tapped, resolution=resolution if tapped else None,
-                    point=payload if tapped and route == coordinate_tap_route else None)
+        result = dict(exc.result, tapped=tapped, resolution=resolution if tapped else None,
+                      point=payload if tapped and route == coordinate_tap_route else None)
+        if prepared:
+            result.setdefault('stage', phase)
+            result.setdefault('reasonCode', result['status'])
+        return result
     except wda_errors as exc:
         if not tapped and status == 'IOS_TAP_UNAVAILABLE':
-            return dict(readback_failure(exc, 'tap-readback'), tapped=False)
-        result = dict(status=status, tapped=tapped, lastReadback=readback_failure(exc, phase))
-        if isinstance(exc, IdleRestoreFailure):
-            result.update(reasonCode=exc.reason_code, stage=exc.stage)
-        return result
+            return dict(readback_failure(exc, phase), tapped=False)
+        failure = readback_failure(exc, phase)
+        return dict(status=status, tapped=tapped, lastReadback=failure,
+                    **({'stage': failure['stage'], 'reasonCode': failure['reasonCode']} if prepared else {}))
 
 
 class SystemAlert(TestTap):
@@ -1190,17 +1173,30 @@ def manage_session(tool, target, override, config, width, height):
                     raise WdaUnavailable('WDA session unavailable')
                 return session
 
+            idle_free = config.get('idleFree') is True
+
             def create():
-                response = client.request('/session', {'capabilities': {'alwaysMatch': {
-                    'shouldTerminateApp': False, 'forceAppLaunch': False}}}, envelope=True)
+                capabilities = {'shouldTerminateApp': False, 'forceAppLaunch': False}
+                if idle_free:
+                    capabilities.update(shouldWaitForQuiescence=False, **no_idle_settings)
+                response = client.request('/session', {'capabilities': {'alwaysMatch': capabilities}}, envelope=True)
                 return checked(response.get('sessionId') or response['value'].get('sessionId'))
 
             def configure(session):
-                client.request('/session/' + checked(session) + '/appium/settings', {'settings': {
-                    'defaultActiveApplication': 'auto', 'autoClickAlertSelector': '', 'defaultAlertAction': ''}})
+                settings = {'defaultActiveApplication': 'auto', 'autoClickAlertSelector': '', 'defaultAlertAction': ''}
+                # WDA 10.2.1 accepts waitForIdleTimeout during session create,
+                # but animationCoolOffTimeout is only applied via settings.
+                if idle_free:
+                    settings.update(no_idle_settings)
+                reply = client.request('/session/' + checked(session) + '/appium/settings', {'settings': settings}, envelope=idle_free)
+                if idle_free and reply.get('sessionId') != session:
+                    raise InvalidSession('prelaunch settings response did not match the new session')
 
             try:
                 session = override or status.get('sessionId')
+                if idle_free and (not config['cold'] or session):
+                    raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'prelaunch-session', 'idle-free mode requires a fresh owned runner and session',
+                                         reasonCode='WDA_IDLE_FREE_REQUIRES_FRESH_RUNNER')
                 if override:
                     checked(session)
                 elif not session:
@@ -1212,7 +1208,12 @@ def manage_session(tool, target, override, config, width, height):
                     except InvalidSession:
                         session = create()
                         configure(session)
-            except (ReadbackError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+            except SessionFailure:
+                raise
+            except (ReadbackError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as error:
+                if idle_free:
+                    raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'prelaunch-session', 'could not create and configure the idle-free session',
+                                         reasonCode='SESSION_BIND_FAILED', lastReadback=readback_failure(error, 'prelaunch-session')) from None
                 raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'session', 'Registered WDA runner could not bind a session', reasonCode='SESSION_BIND_FAILED') from None
             print(session, flush=True)
             sys.stdin.read(1)
