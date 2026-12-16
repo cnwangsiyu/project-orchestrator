@@ -48,6 +48,9 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // Replacement is a chain of dependent installs, reads and registry checks.
       // The loaded devbox gate hit the 300s watchdog; each device call remains bounded.
       ...(f === 'device-kit-android-replacement-scenarios.mjs' ? { timeout: 600_000 } : {}),
+      // Screenrecord's serial CLI and lease readbacks took 261–263s alone
+      // and hit 300s in a loaded devbox shard. Keep per-command bounds intact.
+      ...(f === 'device-kit-screenrecord-scenarios.mjs' ? { timeout: 420_000 } : {}),
       // The tier matrix makes hundreds of serial CLI probes (263 seconds on
       // the fast sweep host). Keep every oracle and allow host CPU variation;
       // its individual fixture CLI calls retain a 10-second deadline.

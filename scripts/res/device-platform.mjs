@@ -701,8 +701,23 @@ d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 target=$1
 shift
+geometry=false
+if [ "\${1:-}" = --geometry ]; then geometry=true; shift; fi
 "$device_tool" developer dvt screenshot --udid "$target" "$@" "$d/screen.png" >&2
-cat "$d/screen.png"
+if "$geometry"; then
+  python3 -B -c '
+import json, struct, sys
+with open(sys.argv[1], "rb") as image:
+    header = image.read(24)
+    image.seek(-12, 2)
+    if (len(header) != 24 or header[:16] != bytes.fromhex("89504e470d0a1a0a0000000d49484452")
+            or image.read(12) != bytes.fromhex("0000000049454e44ae426082")):
+        sys.exit("invalid DVT display PNG")
+    print(json.dumps(struct.unpack(">II", header[16:])))
+' "$d/screen.png"
+else
+  cat "$d/screen.png"
+fi
 `;
 const thermalTrace = `
 set -eu
@@ -1429,6 +1444,8 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5" "$6"
       ? JSON.parse(await execute('python3', ['-B', '-c', plistInfo, file, ...(identity ? ['identity'] : [])], 'iOS package metadata'))
       : apkMetadata(await execute('sh', ['-c', inspectApk, 'inspect-apk', file], 'APK metadata', { timeout: apkInspectionMs(fs.statSync(file).size) })),
     hash: file => artifactDigest(file, invoke, ios ? undefined : apkInspectionMs(fs.statSync(file).size)),
+    displayPixels: () => execute('sh', ['-c', screenshotDvt, 'screenshot', target, '--geometry', '--no-mobdev2', '--userspace'],
+      'iOS display dimensions', { deviceTool: 'pymobiledevice3', timeout: 10_000, outputLimit: 4096 }).then(JSON.parse),
     screenshot: (operation = true, options) => ios ? invoke('sh', ['-c', screenshotDvt, 'screenshot', target,
       ...(!legacy && options?.directDvt ? ['--no-mobdev2', '--userspace'] : [])],
     { retry: true, operation, deviceTool: 'pymobiledevice3', ...options })

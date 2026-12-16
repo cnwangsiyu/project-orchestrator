@@ -1,5 +1,5 @@
 """Narrow, USB-bound adapter for a registered WDA runner and calibrated display."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import base64
 import hashlib
 import math
@@ -58,6 +58,7 @@ class TapRefused(ReadbackError):
 
 no_alert = object()
 coordinate_tap_route = '/wda/tap'
+no_idle_settings = {'waitForIdleTimeout': 0, 'animationCoolOffTimeout': 0}
 
 
 class BoundWda:
@@ -285,8 +286,43 @@ class CalibrationFailure(ReadbackError):
     stage = 'display-calibration'
 
 
-def calibrate_display(client):
+class IdleSettingsFailure(ReadbackError):
+    stage = 'session-settings'
+
+
+class IdleRestoreFailure(ReadbackError):
+    stage = 'session-settings-restore'
+
+
+def verify_portrait(client):
+    # /orientation conflates upside-down and upright. /rotation reads the
+    # active app's interface rotation without taking an element snapshot.
+    try:
+        rotation = client.call('/rotation')
+    except InvalidSession:
+        raise
+    except (ReadbackError, OSError, http.client.HTTPException) as error:
+        raise CalibrationFailure('WDA could not verify display rotation', 'WDA_ROTATION_UNVERIFIED',
+                                 last_readback=readback_failure(error, 'display-calibration')) from None
+    if (not isinstance(rotation, dict) or any(type(rotation.get(axis)) is not int for axis in 'xyz')):
+        raise CalibrationFailure('WDA returned invalid display rotation', 'WDA_ROTATION_UNVERIFIED')
+    if any(rotation[axis] != 0 for axis in 'xyz'):
+        raise CalibrationFailure('WDA coordinates require upright portrait', 'WDA_VIEWPORT_MISMATCH')
+
+
+def calibrate_display(client, native_display=None):
     started = time.monotonic()
+    if native_display is not None:
+        scale = native_display['scale']
+        pixels = native_display['pixels']
+        if pixels != [client.width * scale, client.height * scale]:
+            raise CalibrationFailure('Native display dimensions differ from calibrated profile', 'WDA_VIEWPORT_MISMATCH')
+        verify_portrait(client)
+        client.readiness.update(calibrationMs=round((time.monotonic() - started) * 1000),
+                                calibrationSource='dvt-display', viewport=[client.width, client.height],
+                                nativePixels=pixels, displayScale=scale, nativeCaptureMs=native_display['captureMs'],
+                                rotation='upright-portrait')
+        return
     deadline = started + 12
     attempts = []
     for attempt in range(3):
@@ -440,13 +476,49 @@ def source_alerts(root, sheets=False):
 class TestTap(BoundWda):
     strict_session = True
 
-    def binding(self, bundle, managed_dvt=False):
+    def safe_settings(self, bundle, managed_dvt=False):
         conf = self.call('/appium/settings')
         if conf.get('defaultActiveApplication') not in (('auto',) if managed_dvt else (bundle, 'auto')):
             raise TapRefused('IOS_TAP_UNAVAILABLE', reasonCode='WDA_ACTIVE_APPLICATION_MISMATCH')
         if conf.get('autoClickAlertSelector') != '' or conf.get('defaultAlertAction') != '':
             raise TapRefused('IOS_TAP_UNAVAILABLE', reasonCode='WDA_ALERT_AUTOMATION_UNSAFE')
-        return conf['defaultActiveApplication']
+        return conf
+
+    def binding(self, bundle, managed_dvt=False):
+        return self.safe_settings(bundle, managed_dvt)['defaultActiveApplication']
+
+    @contextmanager
+    def without_idle_waits(self, bundle):
+        # WDA implements these settings as process globals. Change only the
+        # verified session under the active lock, and restore and verify both.
+        conf = self.safe_settings(bundle)
+        prior = {key: conf.get(key) for key in no_idle_settings}
+        if any(type(value) not in (int, float) or not 0 <= value < math.inf for value in prior.values()):
+            raise IdleSettingsFailure('WDA idle settings are not readable', 'WDA_IDLE_SETTINGS_UNVERIFIED')
+        if prior == no_idle_settings:
+            yield
+            return
+
+        def set_and_verify(settings):
+            self.call('/appium/settings', {'settings': settings})
+            current = self.safe_settings(bundle)
+            if any(type(current.get(key)) not in (int, float) or current[key] != value for key, value in settings.items()):
+                raise ReadbackError('WDA idle settings did not match the requested values', 'WDA_IDLE_SETTINGS_MISMATCH')
+
+        try:
+            try:
+                set_and_verify(no_idle_settings)
+            except wda_errors as error:
+                raise IdleSettingsFailure('WDA could not verify disabled idle waits', 'WDA_IDLE_SETTINGS_UNVERIFIED',
+                                          last_readback=readback_failure(error, 'session-settings')) from None
+            yield
+        finally:
+            # Even a failed write might have taken effect on the runner.
+            try:
+                set_and_verify(prior)
+            except wda_errors as error:
+                raise IdleRestoreFailure('WDA idle settings restoration could not be verified', 'WDA_IDLE_RESTORE_UNVERIFIED',
+                                         last_readback=readback_failure(error, 'session-settings-restore')) from None
 
     def buttons(self):
         try:
@@ -593,29 +665,38 @@ def run_tap(target, session, request, width, height):
     marker = request.get('runnerMarker')
     if request.get('checkBinding') is True:
         try:
-            # Screenshot-only binding uses no coordinates. Runner and session
-            # checks still run, as do the observation's foreground checks.
-            with usb_wda(TestTap, target, session, width, height, calibrate=not request.get('screenshotOnly'),
+            # Screenshots need no coordinates. Native point taps prove their
+            # display later, inside the foreground guard and idle-wait scope.
+            with usb_wda(TestTap, target, session, width, height,
+                         calibrate=not (request.get('screenshotOnly') or request.get('deferCalibration')),
                          runner=request['runnerBundle'], runner_marker=marker, tool_lookup=request.get('toolLookup')) as client:
                 started = time.monotonic()
                 client.binding(request['bundle'], bool(marker))
-                readiness = dict(client.readiness, sessionSettingsMs=round((time.monotonic() - started) * 1000))
-                return dict(status='PASS', readiness=readiness)
+                return dict(status='PASS', readiness=dict(client.readiness,
+                            sessionSettingsMs=round((time.monotonic() - started) * 1000)))
         except TapRefused as exc:
             return exc.result
         except wda_errors as exc:
             return readback_failure(exc, 'bound-readback')
-    bundle, pid, name, kind, value = (request[field] for field in ('bundle', 'pid', 'name', 'kind', 'value'))
+    bundle, pid, name, kind = (request[field] for field in ('bundle', 'pid', 'name', 'kind'))
     status = 'IOS_TAP_UNAVAILABLE'
     tapped = False
     phase = 'tap-dispatch'
     resolution = 'coordinates' if kind == 'point' else 'accessibility'
+    native_display = request.get('nativeDisplay')
     try:
-        with usb_wda(TestTap, target, session, width, height, runner=request['runnerBundle'],
-                     runner_marker=request.get('runnerMarker'), tool_lookup=request.get('toolLookup')) as client:
+        with (usb_wda(TestTap, target, session, width, height, calibrate=native_display is None,
+                      runner=request['runnerBundle'], runner_marker=marker, tool_lookup=request.get('toolLookup')) as client,
+              client.without_idle_waits(bundle) if native_display is not None else nullcontext()):
             client.guard(bundle, pid, name, bool(marker))
+            if native_display is not None:
+                calibrate_display(client, native_display)
             if request.get('readOnly') is True:
-                return dict(status='PASS')
+                if native_display is not None:
+                    client.guard(bundle, pid, name, bool(marker))
+                    verify_portrait(client)
+                return dict(status='PASS', readiness=client.readiness)
+            value = request['value']
             if kind == 'point':
                 x, y = map(int, value.split(','))
                 if not (0 <= x < width and 0 <= y < height):
@@ -665,19 +746,25 @@ def run_tap(target, session, request, width, height):
                         raise TapRefused('UI_TARGET_CHANGED')
                     route, payload = '/element/' + second[1] + '/click', {}
             client.guard(bundle, pid, name, bool(marker))
+            if native_display is not None:
+                verify_portrait(client)
             status = 'TAP_UNVERIFIED'
             client.call(route, payload)
             tapped = True
             phase = 'post-tap-readback'
             client.guard(bundle, pid, name, bool(marker))
-        return dict(status='PASS', resolution=resolution, point=payload if route == coordinate_tap_route else None)
+        return dict(status='PASS', resolution=resolution, point=payload if route == coordinate_tap_route else None,
+                    **({'readiness': client.readiness} if native_display is not None else {}))
     except TapRefused as exc:
         return dict(exc.result, tapped=tapped, resolution=resolution if tapped else None,
                     point=payload if tapped and route == coordinate_tap_route else None)
     except wda_errors as exc:
         if not tapped and status == 'IOS_TAP_UNAVAILABLE':
             return dict(readback_failure(exc, 'tap-readback'), tapped=False)
-        return dict(status=status, tapped=tapped, lastReadback=readback_failure(exc, phase))
+        result = dict(status=status, tapped=tapped, lastReadback=readback_failure(exc, phase))
+        if isinstance(exc, IdleRestoreFailure):
+            result.update(reasonCode=exc.reason_code, stage=exc.stage)
+        return result
 
 
 class SystemAlert(TestTap):

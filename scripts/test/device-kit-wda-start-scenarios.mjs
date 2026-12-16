@@ -178,10 +178,9 @@ withWdaFixture(({ dir, lease, register, update, pass, blocked, blockedAfterForeg
 
   const timeoutStart = calls().length;
   update({ wdaRunnerPid: 201, wdaCalibrationHangAfterLaunch: false });
-  // T430: the first point tap reached a live runner, then /window/size
-  // stopped responding. No Profile input or runner replacement was justified.
-  const point = ['tap', id, '--bundle', bundle, '--x', '373', '--y', '833', '--no-auto-alerts'];
-  const calibrationTimeout = JSON.parse(blocked('WDA_UNAVAILABLE', ...point, '--wda-session', 'FWDA').stdout);
+  // The legacy window calibration still times out with a live runner.
+  // The diagnostic must not replace that runner or dispatch input.
+  const calibrationTimeout = JSON.parse(blocked('WDA_UNAVAILABLE', 'wda-status', id, '--wda-session', 'FWDA').stdout);
   assert.equal(calibrationTimeout.details.reasonCode, 'WDA_CALIBRATION_TIMEOUT');
   assert.equal(calibrationTimeout.details.stage, 'display-calibration');
   assert.equal(calibrationTimeout.details.lastReadback.stage, 'display-calibration');
@@ -216,14 +215,14 @@ withWdaFixture(({ dir, lease, register, update, pass, blocked, blockedAfterForeg
 
   const restartStart = calls().length;
   update({ wdaCalibrationResets: 3 });
-  const tapRecovered = pass(...point, '--wda-session', 'FWDA');
-  assert.equal(tapRecovered.tapped, true);
-  assert.equal(tapRecovered.recovery.attempts, 1);
-  assert.equal(tapRecovered.recovery.cause, 'WDA_CALIBRATION_UNREACHABLE');
-  assert.equal(tapRecovered.recovery.stage, 'display-calibration');
+  const recoveredCalibration = pass('wda-status', id, '--wda-session', 'FWDA');
+  assert.equal(recoveredCalibration.sessionBound, true);
+  assert.equal(recoveredCalibration.recovery.attempts, 1);
+  assert.equal(recoveredCalibration.recovery.cause, 'WDA_CALIBRATION_UNREACHABLE');
+  assert.equal(recoveredCalibration.recovery.stage, 'display-calibration');
   const restartTrace = calls().slice(restartStart);
   assert.equal(restartTrace.filter(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'xcuitest').length, 1);
-  assert.equal(restartTrace.filter(({ tool, args }) => tool === 'wda' && args[1] === '/wda/tap').length, 1);
+  assert.ok(!restartTrace.some(({ tool, args }) => tool === 'wda' && args[1] === '/wda/tap'));
   assert.ok(!restartTrace.some(({ tool, args }) => tool === 'xcrun' && args[3] === 'terminate'));
   assert.equal(read().wdaRunnerPid, 0);
 
@@ -382,7 +381,8 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   const failed = JSON.parse(blocked('WDA_START_FAILED', 'wda-status', id).stdout);
   assert.equal(failed.details.reasonCode, 'RUNNER_NOT_READY');
   assert.equal(failed.details.stage, 'runner-status');
-  assert.equal(failed.details.lastReadback.reasonCode, 'WDA_INVALID_RESPONSE');
+  // The last probe may hit the startup deadline before it reads the fixture's 503.
+  assert.match(failed.details.lastReadback.reasonCode, /^(WDA_INVALID_RESPONSE|ENDPOINT_TIMEOUT)$/);
   assert.match(failed.details.nextCommand, /res device wda-status iphone11/);
   assert.equal(calls().slice(failedStart).filter(row => row.tool === 'pymobiledevice3' && row.args[2] === 'xcuitest').length, 1);
   assert.equal(read().wdaRunnerPid, 0);

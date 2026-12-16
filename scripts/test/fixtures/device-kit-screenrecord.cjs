@@ -1,7 +1,7 @@
 // Fake-device recording supervisor. Its files live only in this suite's scratch dir.
 const fs = require('node:fs');
 const path = require('node:path');
-const [file, seconds, lifetime] = process.argv.slice(2);
+const [file, , lifetime] = process.argv.slice(2);
 const state = () => JSON.parse(fs.readFileSync(process.env.FIXTURE_STATE));
 const local = path.join(process.env.RES_DIR, path.basename(file));
 const initial = state();
@@ -15,18 +15,18 @@ const moov = Buffer.from('000000086d6f6f76', 'hex');
 const samples = { 'no-ftyp': Buffer.from('not a recording'), 'not-finalized': ftyp,
   truncated: Buffer.concat([ftyp, Buffer.from('000000206d646174', 'hex')]) };
 const mp4 = samples[initial.recordFormat] ?? Buffer.concat([ftyp, moov]);
-if (initial.recordStartFile) fs.writeFileSync(initial.recordStartFile, file);
 if (initial.recordPidFile) fs.writeFileSync(initial.recordPidFile, String(process.pid));
 if (!initial.recordNoFile) fs.writeFileSync(local, initial.recordEmpty ? '' : mp4, { mode: 0o600 });
-process.stdout.write(`START ${process.pid}\n`);
 let done = false;
-const start = Date.now(), deadline = start + Number(lifetime) * 1000;
-const cleanup = () => {
+const deadline = performance.now() + Number(lifetime) * 1000;
+const acknowledgement = () => {
+  try { return fs.readFileSync(local + '.finish', 'utf8'); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+};
+const cleanup = (ack = acknowledgement()) => {
   clearInterval(timer);
-  const current = state();
-  if (current.recordCleanupFailure) { process.stdout.write('REMOVE_FAILED\n'); return; }
-  const remove = fs.existsSync(local + '.finish') && fs.readFileSync(local + '.finish', 'utf8') === 'finish';
-  for (const suffix of [...(remove ? [''] : []), '.stop', '.finish']) fs.rmSync(local + suffix, { force: true });
+  if (state().recordCleanupFailure) { process.stdout.write('REMOVE_FAILED\n'); return; }
+  for (const suffix of [...(ack === 'finish' ? [''] : []), '.stop', '.finish']) fs.rmSync(local + suffix, { force: true });
   process.stdout.write(fs.existsSync(local) ? 'PRESENT\n' : 'REMOVED\n');
 };
 const finish = () => {
@@ -40,8 +40,19 @@ const finish = () => {
   process.stdout.write(`DONE ${current.recordExitCode ?? 0}\n`);
 };
 const timer = setInterval(() => {
-  const s = state();
-  if (fs.existsSync(local + '.stop') || !s.recordHold && Date.now() - start >= (s.recordHoldMs ?? Number(seconds) * 1000)) finish();
-  if (done && fs.existsSync(local + '.finish') || Date.now() >= deadline) cleanup();
+  if (!done && (fs.existsSync(local + '.stop') || !state().recordHold)) finish();
+  // The mock control command creates the marker before filling it, just like adb.
+  const ack = done && acknowledgement();
+  if (ack === 'finish' || ack === 'keep' || performance.now() >= deadline) cleanup(ack);
 }, 25);
-for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(signal, cleanup);
+for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(signal, () => cleanup());
+process.stdout.write(`START ${process.pid}\n`);
+// A ready marker must not let the test kill us before the capture exists.
+if (initial.recordStartFile) {
+  const ready = initial.recordStartFile + '.' + process.pid;
+  fs.writeFileSync(ready, file);
+  fs.renameSync(ready, initial.recordStartFile);
+}
+// Fixtures that exercise a completed pull do not need to spend the requested
+// capture time; the held scenarios still require an explicit stop to finish.
+if (!initial.recordHold) finish();

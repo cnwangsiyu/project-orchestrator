@@ -112,6 +112,13 @@ const error = text => { console.error(text); process.exit(1); };
 const json = value => out(JSON.stringify(value));
 const png = Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001080200000000000000', 'hex');
 const after = flag => args[args.indexOf(flag) + 1];
+const waitForRelease = (file, finish) => {
+  const poll = setInterval(() => {
+    if (!fs.existsSync(file)) return;
+    clearInterval(poll);
+    finish();
+  }, 50);
+};
 const logOutput = fallback => {
   if (s.logStartFile) fs.writeFileSync(s.logStartFile, String(Date.now()));
   if (s.logPidFile) fs.writeFileSync(s.logPidFile, String(process.pid));
@@ -122,13 +129,8 @@ const logOutput = fallback => {
   } else out(fallback);
   if (s.logStderr) console.error(s.logStderr);
   const finish = () => { if (s.logEndFile) fs.writeFileSync(s.logEndFile, String(Date.now())); };
-  if (s.logReleaseFile) {
-    const poll = setInterval(() => {
-      if (!fs.existsSync(s.logReleaseFile)) return;
-      clearInterval(poll);
-      finish();
-    }, 50);
-  } else if (s.logHoldMs) setTimeout(finish, s.logHoldMs);
+  if (s.logReleaseFile) waitForRelease(s.logReleaseFile, finish);
+  else if (s.logHoldMs) setTimeout(finish, s.logHoldMs);
   else finish();
 };
 fs.appendFileSync(process.env.FIXTURE_TRACE, JSON.stringify({ tool, args, at: Date.now() }) + '\n');
@@ -211,15 +213,19 @@ else if (tool === 'iproxy') {
     response.end(JSON.stringify({ value, sessionId: 'FWDA' }));
   }).listen(port, '127.0.0.1');
 } else if (tool === 'sips') {
-  const wdaPixel = fs.readFileSync(args[3])[33];
+  const frame = fs.readFileSync(args[3]);
+  const wdaPixel = frame.length === 34 ? frame[33] : undefined;
   const pixels = wdaPixel === undefined ? s.dvtPixels : undefined;
-  const { width = 1, height = 1, dark, lit, bright, x = 0, y = 0, span = width } = pixels ?? {};
+  const { dark, lit, bright, x = 0, y = 0 } = pixels ?? {};
+  const width = frame.length >= 24 ? frame.readUInt32BE(16) : 1;
+  const height = frame.length >= 24 ? frame.readUInt32BE(20) : 1;
+  const span = pixels?.span ?? width;
   const stride = Math.ceil(width * 3 / 4) * 4;
-  const b = Buffer.alloc(54 + stride * height, dark ?? 0);
+  const black = wdaPixel === undefined ? s.captureBlack : wdaPixel === 0;
+  const b = Buffer.alloc(54 + stride * height, lit === undefined && !black ? 255 : dark ?? 0);
   b.fill(0, 0, 54);
   b.write('BM'); b.writeUInt32LE(54, 10); b.writeUInt16LE(24, 28);
-  if (lit === undefined) b[54] = (wdaPixel === undefined ? s.captureBlack : wdaPixel === 0) ? 0 : 255;
-  else for (let p = 0; p < lit; p++) {
+  for (let p = 0; p < (lit ?? 0); p++) {
     const at = 54 + (y + Math.floor(p / span)) * stride + (x + p % span) * 3;
     b.fill(bright, at, at + 3);
   }
@@ -463,11 +469,13 @@ else if (tool === 'xcrun') {
     save();
     const shot = () => {
       const frame = Buffer.from(png);
-      if (s.dvtPixels) {
-        frame.writeUInt32BE(s.dvtPixels.width, 16);
-        frame.writeUInt32BE(s.dvtPixels.height, 20);
+      const size = s.dvtPixels ?? (after('--udid') === 'FAKEIOS11' ? { width: 828, height: 1792 } : undefined);
+      if (size) {
+        frame.writeUInt32BE(size.width, 16);
+        frame.writeUInt32BE(size.height, 20);
       }
-      fs.writeFileSync(args.at(-1), frame);
+      fs.writeFileSync(args.at(-1), s.dvtTruncated ? frame :
+        Buffer.concat([frame, Buffer.from('0000000049454e44ae426082', 'hex')]));
     };
     if (s.dvtScreenshotDelayMs) setTimeout(shot, s.dvtScreenshotDelayMs);
     else shot();
@@ -540,17 +548,23 @@ else if (tool === 'xcrun') {
   }
   else if (action === 'install') {
     if (s.installStartFile) fs.writeFileSync(s.installStartFile, String(Date.now()));
-    if (s.installHoldMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.installHoldMs);
-    if (s.installPolicy) error('INSTALL_FAILED_VERIFICATION_FAILURE: AirWatch');
-    if (args[3] === '-R') {
-      if (bundle !== 'com.ss.android.ugc.trill' || args.slice(4, -1).join(' ') !== '--user 0'
-        || s.androidPresent || s.androidWorkProfile || s.androidKeptData) error('not a fresh Trill install');
-    } else if (args[3] !== '-r' || !['', '-g --user 0'].includes(args.slice(4, -1).join(' '))) error('must use only in-place install');
-    s.androidPresent = true; s.androidAPK = fs.readFileSync(args.at(-1), 'utf8');
-    delete s.androidCode;
-    if (s.slowInstallReadback) { s.androidHashUnavailable = true; s.pullDelay = 10_000; }
-    if (s.lockRegistryOnInstall) fs.mkdirSync(path.join(process.env.RES_DIR, 'device-apps.json.lock'));
-    save(); out('Success');
+    const finish = () => {
+      if (s.installPolicy) error('INSTALL_FAILED_VERIFICATION_FAILURE: AirWatch');
+      if (args[3] === '-R') {
+        if (bundle !== 'com.ss.android.ugc.trill' || args.slice(4, -1).join(' ') !== '--user 0'
+          || s.androidPresent || s.androidWorkProfile || s.androidKeptData) error('not a fresh Trill install');
+      } else if (args[3] !== '-r' || !['', '-g --user 0'].includes(args.slice(4, -1).join(' '))) error('must use only in-place install');
+      s.androidPresent = true; s.androidAPK = fs.readFileSync(args.at(-1), 'utf8');
+      delete s.androidCode;
+      if (s.slowInstallReadback) { s.androidHashUnavailable = true; s.pullDelay = 10_000; }
+      if (s.lockRegistryOnInstall) fs.mkdirSync(path.join(process.env.RES_DIR, 'device-apps.json.lock'));
+      save(); out('Success');
+    };
+    if (s.installReleaseFile) waitForRelease(s.installReleaseFile, finish);
+    else {
+      if (s.installHoldMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.installHoldMs);
+      finish();
+    }
   } else if (action === 'uninstall') {
     if (bundle !== 'com.ss.android.ugc.trill' || args.slice(3).join(' ') !== '--user 0 ' + bundle || !s.androidPresent) error('unexpected Android uninstall');
     s.androidPresent = false; s.androidPID = 0; save(); out('Success');

@@ -19,14 +19,22 @@ await withDeviceFixture(async ({ res, env, context, dir, update, calls, setupAnd
       child.stdout.on('data', bytes => { stdout += bytes; });
       child.stderr.on('data', bytes => { stderr += bytes; });
       child.on('error', reject);
-      child.on('close', status => { live.delete(child); resolve({ status, stdout, stderr }); });
+      child.on('close', (status, signal) => { live.delete(child); resolve({ status, signal, stdout, stderr }); });
     });
     result.child = child; child.finished = result;
     return result;
   };
-  const waitFile = async file => {
-    const until = Date.now() + 10000;
-    while (!fs.existsSync(file)) { assert.ok(Date.now() < until); await delay(50); }
+  const waitStarted = async (file, running) => {
+    // Allow for CLI preflight under load; this watchdog does not measure lock timing.
+    const deadline = performance.now() + 60_000;
+    let finished;
+    running.then(result => { finished = result; }, error => { finished = { stderr: error.message }; });
+    for (;;) {
+      if (finished) assert.fail(`${path.basename(file)}: controller exited during startup: ${finished.stderr || finished.stdout || finished.signal || finished.status}`);
+      if (fs.existsSync(file)) return;
+      assert.ok(performance.now() < deadline, `${path.basename(file)}: timed out waiting for native dispatch`);
+      await delay(50);
+    }
   };
   const pass = result => { assert.equal(result.status, 0, result.stderr); return JSON.parse(result.stdout); };
   const busy = (result, holder, mode, reason = 'transport-busy') => {
@@ -42,11 +50,16 @@ await withDeviceFixture(async ({ res, env, context, dir, update, calls, setupAnd
   };
   const lockFile = path.join(dir, 'locks/.device-kit-endpoint-s21.lock');
   const install = [...androidAccount, '--approved-card', androidInstallCard, '--artifact', apk, '--sha256', digest()];
+  const startLogs = async name => {
+    const start = path.join(dir, `${name}-start.txt`);
+    // Never release fake logcat normally; each scenario interrupts it.
+    update({ logStartFile: start, logReleaseFile: path.join(dir, `${name}-release`) });
+    const running = command('logs', ...androidApproved, '--seconds', '120', '--out', path.join(dir, `${name}.log`));
+    await waitStarted(start, running);
+    return { running };
+  };
   try {
-    const logStart = path.join(dir, 'readers-start.txt');
-    update({ logStartFile: logStart, logHoldMs: 40000 });
-    const logs = command('logs', ...androidApproved, '--seconds', '45', '--out', path.join(dir, 'readers.log'));
-    await waitFile(logStart);
+    const { running: logs } = await startLogs('readers');
     const first = JSON.parse(fs.readFileSync(lockFile));
     assert.match(first.leaseGeneration, /^[a-f0-9]{64}$/);
     assert.equal(first.holders[0].action, 'logs');
@@ -59,25 +72,24 @@ await withDeviceFixture(async ({ res, env, context, dir, update, calls, setupAnd
     assert.equal(calls().length, before);
     // Keep the previous controller from observing the lease change while the
     // new generation attempts admission with the same holder/project/task.
-    const oldController = first.holders[0].pid;
-    process.kill(oldController, 'SIGSTOP');
+    assert.equal(first.holders[0].pid, logs.child.pid);
+    assert.ok(logs.child.kill('SIGSTOP'), 'passive holder exited before lease replacement');
     try {
       lease('s21', { start: short() - 60 });
       busy(await command('open-url', ...androidApproved, '--url', readOnlyUrl), 'logs', 'passive');
       assert.equal(calls().length, before, 'a new lease generation dispatched under a passive holder');
-    } finally { process.kill(oldController, 'SIGCONT'); }
+    } finally { logs.child.kill('SIGCONT'); }
     assert.match(JSON.parse((await logs).stdout).status, /^LEASE_/);
     pass(await command('open-url', ...androidApproved, '--url', readOnlyUrl));
 
     // A card-approved install admits passive logs, but blocks another mutation
     // and both shared diagnostic verbs. Report the actual blocking holder.
     const installStart = path.join(dir, 'install-start.txt');
-    const duringStart = path.join(dir, 'during-install-start.txt');
-    update({ installStartFile: installStart, installHoldMs: 23000, logStartFile: duringStart, logHoldMs: 30000 });
+    const installRelease = path.join(dir, 'install-release');
+    update({ installStartFile: installStart, installReleaseFile: installRelease });
     const installing = command('install', ...install);
-    await waitFile(installStart);
-    const duringInstall = command('logs', ...androidApproved, '--seconds', '45', '--out', path.join(dir, 'during-install.log'));
-    await waitFile(duringStart);
+    await waitStarted(installStart, installing);
+    const { running: duringInstall } = await startLogs('during-install');
     const exclusiveBefore = calls().length;
     const exclusiveBlocked = await Promise.all([
       command('launch', ...androidApproved),
@@ -86,19 +98,21 @@ await withDeviceFixture(async ({ res, env, context, dir, update, calls, setupAnd
     ]);
     for (const result of exclusiveBlocked) busy(result, 'install', 'exclusive');
     assert.equal(calls().length, exclusiveBefore, 'an active operation dispatched during install');
-    duringInstall.child.kill('SIGTERM'); await duringInstall;
+    assert.ok(duringInstall.child.kill('SIGTERM'), 'passive capture exited before the contention checks finished');
+    const cancelled = await duringInstall;
+    assert.notEqual(cancelled.status, 0);
+    assert.equal(JSON.parse(cancelled.stdout).status, 'CANCELLED');
+    fs.writeFileSync(installRelease, '');
     pass(await installing);
 
     // Killing the controller releases its guard, stops its owned native group,
     // and allows a fresh exclusive operation without stale holder metadata.
-    const killedStart = path.join(dir, 'killed-start.txt');
-    update({ logStartFile: killedStart, logHoldMs: 30000, installHoldMs: 0 });
-    const killed = command('logs', ...androidApproved, '--seconds', '45', '--out', path.join(dir, 'killed.log'));
-    await waitFile(killedStart);
+    const { running: killed } = await startLogs('killed');
     const old = JSON.parse(fs.readFileSync(lockFile)).holders.find(row => row.action === 'logs');
     assert.ok(old);
-    process.kill(old.pid, 'SIGKILL');
-    await killed;
+    assert.equal(old.pid, killed.child.pid);
+    assert.ok(killed.child.kill('SIGKILL'), 'passive holder exited before the kill');
+    assert.equal((await killed).signal, 'SIGKILL');
     pass(await command('screen-state'));
     const recovered = JSON.parse(fs.readFileSync(lockFile));
     assert.ok(!recovered.holders.some(row => row.id === old.id));
