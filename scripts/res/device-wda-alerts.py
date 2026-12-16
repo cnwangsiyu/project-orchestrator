@@ -138,7 +138,7 @@ def test_prompt_block(title, body, labels):
 
 
 def promo_prompt(title, body):
-    return bool(re.search(r'\b(?:update|upgrade|rating|rate (?:this|us)|promotion|new version|special offer)\b|更新|升级|评分|好评|促销',
+    return bool(re.search(r'\b(?:updat(?:e[ds]?|ing)|upgrade|rating|rate (?:this|us)|promotion|new version|special offer)\b|更新|升级|评分|好评|促销',
                           '\n'.join((title, *body)), re.I))
 
 

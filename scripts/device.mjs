@@ -2346,6 +2346,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (ownModal && !previous && error.kind === 'UI_DUMP_UNAVAILABLE' && !once) return observation;
         throw error;
       }
+      if (systemModal && !previous && view.blocked === 'unverified-prompt-owner') return observation;
       if (view.none && (!runtime || !previous)) return observation;
       const targetVisible = ({ focus, foreground }) => runtime || systemModal ? [focus.mFocusedApp, focus.topResumedActivity].some(record =>
         record?.user === 0 && record.packageName === app.bundle) : foreground === true;
@@ -4311,9 +4312,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       const scoped = transfer || !!(app.borrowedAlertProof || app.ownDvtPermissionClaim);
       const wda = await iosWda(opts, app.bundle, runners, scoped, { deferCalibration: id === 'iphone11' });
-      const pids = scoped ? [] : await wdaPids(app);
+      const pids = scoped && !app.ownDvtPermissionClaim ? [] : await wdaPids(app);
       if (!scoped && pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
-      const alerts = iosAlerts(opts, app, pids[0], wda);
+      // Legacy exact-permission handling can work with SpringBoard alone even
+      // after the test process exits. Only the expanded path needs a live PID.
+      const alerts = iosAlerts(opts, app, pids.length === 1 ? pids[0] : null, wda);
       await alerts.drain(true);
       if (scoped && !alerts.handled.length) fail('ALERT_NOT_FOUND', 'no matching system permission alert was handled');
       return { bundle: app.bundle, alerts: alerts.handled, approvedCard: opts['approved-card'] };
