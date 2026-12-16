@@ -6,23 +6,26 @@ import ImageIO
 do {
     let input = FileHandle.standardInput.readDataToEndOfFile()
     guard let request = try JSONSerialization.jsonObject(with: input) as? [String: String],
-          let encoded = request["image"], request["text"] != nil || ["permission-lines", "classic-lock"].contains(request["mode"] ?? ""),
+          let encoded = request["image"], request["text"] != nil || ["permission-lines", "alert-clearance-lines", "classic-lock"].contains(request["mode"] ?? ""),
           let bytes = Data(base64Encoded: encoded), bytes.count <= 4 * 1024 * 1024,
           let source = CGImageSourceCreateWithData(bytes as CFData, nil),
           let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { exit(1) }
     let recognition = VNRecognizeTextRequest()
     recognition.recognitionLevel = .accurate
     recognition.usesLanguageCorrection = false
-    if request["mode"] == "permission-lines" {
-        // The iPhone 8 portrait permission panel is centred. Ignore the status bar and other edge content.
-        recognition.regionOfInterest = CGRect(x: 0.13, y: 0.23, width: 0.74, height: 0.54)
+    if request["mode"] == "permission-lines" || request["mode"] == "alert-clearance-lines" {
+        let clearance = request["mode"] == "alert-clearance-lines"
+        if !clearance {
+            // The iPhone 8 portrait permission panel is centred. Ignore the status bar and other edge content.
+            recognition.regionOfInterest = CGRect(x: 0.13, y: 0.23, width: 0.74, height: 0.54)
+        }
         try VNImageRequestHandler(cgImage: image).perform([recognition])
         let rows: [[String: Any]] = (recognition.results ?? []).compactMap { row in
             guard let candidate = row.topCandidates(1).first, candidate.string.count <= 256 else { return nil }
             let box = row.boundingBox
             return ["text": candidate.string, "x": box.midX, "y": 1 - box.midY, "height": box.height]
         }
-        guard rows.count <= 32 else { exit(1) }
+        guard rows.count <= (clearance ? 96 : 32) else { exit(1) }
         FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: rows))
         exit(0)
     }

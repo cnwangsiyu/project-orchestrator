@@ -274,9 +274,9 @@ else if (tool === 'xcrun') {
       out(s.legacyFrameClass ?? 'STATUS_BAR_CLOCK');
       process.exit(0);
     }
-    if (request.mode === 'permission-lines') {
+    if (request.mode === 'permission-lines' || request.mode === 'alert-clearance-lines') {
       if (s.permissionOcrUnavailable) error('fixture permission OCR unavailable');
-      json(s.permissionLines ?? []);
+      json((request.mode === 'permission-lines' ? s.permissionLines : s.alertClearanceLines) ?? []);
       process.exit(0);
     }
     if (typeof request.text !== 'string') error('invalid OCR request');
