@@ -67,15 +67,24 @@ export async function androidAlerts(ops, bundle, name, retry = { available: true
 
 export async function iosAlerts(bdc, bundle, name, observe, button, capture, onGrant, allowDismiss = false) {
   const handled = [];
+  const classify = (alert, requested) => parseDoraUi('ios-alert', bundle, name,
+    JSON.stringify({ ...alert, button: requested, testPrompt: true }));
+  const title = alert => alert.text.split(/\r?\n/, 1)[0];
+  const read = () => observe(timeout => bdc.alert(bundle, timeout));
+  const readClearance = () => observe(async timeout => {
+    // An optional provider read can fail; the surrounding lease/UDID checks cannot.
+    try { return await bdc.alert(bundle, timeout); }
+    catch { return { probe: 'unavailable' }; }
+  });
+  let before = await read();
   for (let count = 0; count < 10; count++) {
-    const before = await observe(timeout => bdc.alert(bundle, timeout));
-    const choice = parseDoraUi('ios-alert', bundle, name, JSON.stringify({ ...before, button, testPrompt: true }));
+    const choice = classify(before, button);
     if (choice.none) return handled;
     if (capture && !['credential-entry', 'editable-prompt'].includes(choice.blocked)) await capture(before, choice, count);
     need(!choice.dismissOnly || allowDismiss && capture, 'Dora iOS dismiss-only prompt is not enabled for this action');
     need(!choice.blocked && choice.button, 'Dora iOS prompt needs explicit handling: ' + (choice.blocked ?? 'unverified'));
     if (before.appModal) need(await observe(timeout => bdc.foreground(bundle, timeout)), 'Dora iOS prompt owner is not frontmost');
-    const again = await observe(timeout => bdc.alert(bundle, timeout));
+    const again = await read();
     need(JSON.stringify(before) === JSON.stringify(again), 'Dora iOS alert changed before input');
     if (before.appModal) {
       const point = before.controls?.[choice.button];
@@ -83,15 +92,37 @@ export async function iosAlerts(bdc, bundle, name, observe, button, capture, onG
       need(await observe(timeout => bdc.foreground(bundle, timeout)), 'Dora iOS prompt owner changed before input');
       await observe(timeout => bdc.tap(bundle, point, timeout));
     } else await observe(timeout => bdc.acceptAlert(bundle, choice.button, timeout));
-    const after = await observe(timeout => bdc.alert(bundle, timeout));
-    need(!after.probe, 'Dora iOS could not verify that the alert cleared after input; no repeated tap');
-    need(before.text.split(/\r?\n/, 1)[0] !== after.text.split(/\r?\n/, 1)[0],
-      'Dora iOS alert did not change; no repeated tap');
     const grant = { kind: before.appModal ? 'test-prompt' : 'system-alert', button: choice.button,
-      alertText: maskLogText(choice.dismissOnly ? before.text.split(/\r?\n/, 1)[0] : before.text).text,
-      ...(choice.dismissOnly && { dismissal: choice.dismissOnly }) };
-    handled.push(grant);
-    if (onGrant) onGrant(grant);
+      alertText: maskLogText(choice.dismissOnly ? title(before) : before.text).text,
+      clearance: 'UNVERIFIED', ...(choice.dismissOnly && { dismissal: choice.dismissOnly }) };
+    const cleared = after => {
+      if (after.probe) return false;
+      if (title(before) !== title(after)) return true;
+      // Even a reused title can now contain a forbidden control or editable field.
+      const { blocked } = classify(after);
+      need(!['payment', 'destructive', 'credential-entry', 'editable-prompt'].includes(blocked),
+        'Dora iOS prompt needs explicit handling: ' + blocked);
+      return false;
+    };
+    let after;
+    try {
+      after = await readClearance();
+      let verified = cleared(after);
+      if (!verified) {
+        await delay(500);
+        grant.clearanceRechecked = true;
+        after = await readClearance();
+        verified = cleared(after);
+      }
+      if (verified) grant.clearance = 'VERIFIED';
+    } finally {
+      handled.push(grant);
+      if (onGrant) onGrant(grant);
+    }
+    // No retry of the input. A distinct observed prompt still gets normal
+    // classification and freshness checks; otherwise the next action is gated as usual.
+    if (grant.clearance === 'UNVERIFIED' || !after.text) return handled;
+    before = after;
     button = undefined;
   }
   need(false, 'Dora iOS automatic alert limit reached');

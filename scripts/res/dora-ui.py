@@ -50,25 +50,30 @@ def main():
                 return {'blocked': denied}
             if policy['foreign_permission_title'](title, name):
                 return {'blocked': 'unverified-app-prompt'}
-            if policy['promo_prompt'](title, body):
-                selected = policy['test_prompt_button'](title, body, buttons, observation.get('button'))
-                return {'button': selected} if selected else {'blocked': 'unverified-button'}
+        normalized_title = policy['normalize_title'](title)
+        wireless_title = normalized_title.rstrip('?.？。').casefold()
+        if re.search(r'无线数据|\bwireless data\b|\bwlan\s*&\s*cellular\b', wireless_title):
+            owned_titles = {f'允许"{name}"使用无线数据'.casefold()}
+            for service in ('Wireless Data', 'WLAN & Cellular'):
+                owned_titles.update(request.casefold() for request in (
+                    f'Allow "{name}" to Use {service}', f'Allow {name} to Use {service}',
+                    f'"{name}" Would Like to Use {service}', f'{name} Would Like to Use {service}'))
+            if wireless_title not in owned_titles:
+                return {'blocked': 'unverified-app-prompt'}
+            if kind := blocked('\n'.join((text, *buttons))):
+                return {'blocked': kind}
+            broad = [label for label in buttons if label.casefold() in ('无线局域网与蜂窝网络', 'wlan & cellular')]
+            if len(broad) != 1 or observation.get('button') not in (None, broad[0]):
+                return {'blocked': 'unverified-button'}
+            return {'button': broad[0]}
+        if observation.get('testPrompt') and policy['promo_prompt'](title, body):
+            selected = policy['test_prompt_button'](title, body, buttons, observation.get('button'))
+            return {'button': selected} if selected else {'blocked': 'unverified-button'}
         if (not observation.get('testPrompt') or policy['exact_permission_kind'](title, name)) and (kind := blocked(text)):
             return {'blocked': kind}
         fallback = lambda: policy['test_prompt_button'](title, body, buttons, observation.get('button')) if observation.get('testPrompt') else None
         if not re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', title):
             return {'button': selected} if (selected := fallback()) else {'blocked': 'unverified-app-prompt'}
-        normalized_title = policy['normalize_title'](title)
-        wireless_choice = {
-            f'允许"{name}"使用无线数据？': '无线局域网与蜂窝网络',
-            f'Allow "{name}" to Use Wireless Data?': 'WLAN & Cellular',
-            f'Allow {name} to Use Wireless Data?': 'WLAN & Cellular',
-        }.get(normalized_title)
-        if wireless_choice:
-            if blocked('\n'.join(buttons)) or buttons.count(wireless_choice) != 1 \
-                    or observation.get('button') not in (None, wireless_choice):
-                return {'blocked': 'unverified-button'}
-            return {'button': wireless_choice}
         kind, _ = policy['classify_alert'](title, buttons, name, body=body)
         permission_kinds = {'notifications', 'location', 'local-network', 'tracking', 'camera', 'microphone', 'photos'}
         name_pattern = r'(?<!\w)' + re.escape(name) + r'(?!\w)'

@@ -351,13 +351,14 @@ try {
       before = { text: '', buttons: [] };
     };
     const result = await f.actions.alert({ bundle, 'alert-proof': proof, 'dismiss-apple-verification': 'true' });
-    assert.deepEqual(result.alerts, [{ kind: 'system-alert', button: '以后', alertText: 'Apple账户验证', dismissal: 'apple-account-verification' }]);
+    assert.deepEqual(result.alerts, [{ kind: 'system-alert', button: '以后', alertText: 'Apple账户验证', clearance: 'VERIFIED', dismissal: 'apple-account-verification' }]);
     assert.equal(f.receipt.alertDismissals[0].button, '以后');
     assert.equal(f.receipt.permissionGrants, undefined);
     await f.clean();
   }
-  for (const scenario of ['camera', 'camera-zh', 'camera-foreign', 'no-prompt', 'unknown', 'still-out-of-foreground']) {
-    const succeeds = ['camera', 'camera-zh', 'unknown'].includes(scenario);
+  for (const scenario of ['camera', 'camera-zh', 'camera-foreign', 'no-prompt', 'unknown', 'unverified-clearance', 'still-out-of-foreground']) {
+    const succeeds = ['camera', 'camera-zh', 'unknown', 'unverified-clearance'].includes(scenario);
+    const clearanceUnverified = ['unverified-clearance', 'still-out-of-foreground'].includes(scenario);
     const grant = scenario === 'camera-zh' ? '允许' : scenario === 'unknown' ? 'OK' : 'Allow';
     const f = fixture();
     const stage = f.bdc.stage;
@@ -386,7 +387,7 @@ try {
       assert.deepEqual([id, button], [bundle, grant]);
       assert(fs.existsSync(proof) && fs.existsSync(proof.replace(/\.json$/, '.png')));
       grants++;
-      before = noAlert;
+      before = clearanceUnverified ? { ...noAlert, probe: 'unavailable' } : noAlert;
       inForeground = succeeds;
     };
     const action = () => f.actions['open-url']({ bundle, url: 'fixturescheme://openShoot', 'alert-proof': proof });
@@ -399,7 +400,10 @@ try {
     assert.equal(dispatches, 1);
     assert.equal(grants, Number(succeeds || scenario === 'still-out-of-foreground'));
     assert.equal(fs.existsSync(proof), scenario !== 'no-prompt');
-    if (grants) assert.equal(f.receipt.permissionGrants[0].button, grant);
+    if (grants) {
+      assert.equal(f.receipt.permissionGrants[0].button, grant);
+      assert.equal(f.receipt.permissionGrants[0].clearance, clearanceUnverified ? 'UNVERIFIED' : 'VERIFIED');
+    }
     await f.clean();
     assert.equal(f.receipt.cleanup.apps, 'verified');
   }
@@ -483,7 +487,7 @@ try {
     await f.actions.alert({ bundle, 'alert-proof': path.join(dir, 'grant-proof.json') });
     assert(tapped);
     assert.deepEqual(f.receipt.permissionGrants, [{ bundle, at: new Date(1_800_000_000_000).toISOString(),
-      kind: 'system-alert', button: 'Allow While Using App', alertText: observation.text }]);
+      kind: 'system-alert', button: 'Allow While Using App', alertText: observation.text, clearance: 'VERIFIED' }]);
     await f.clean();
   }
   {
@@ -995,6 +999,22 @@ with zipfile.ZipFile(filename, 'w') as z:
   const originalTemp = process.env.TMPDIR;
   process.env.TMPDIR = path.join(dir, 'long-scratch-'.repeat(8));
   fs.mkdirSync(process.env.TMPDIR);
+  // Replay v4 through the socket, where an action failure used to close the lease.
+  const wireless = { text: '允许“Fixture”使用无线数据？\n关闭无线数据时，部分功能可能无法使用。',
+    buttons: ['无线局域网与蜂窝网络', '仅限无线局域网', '不允许'] };
+  const originalAlert = f.bdc.alert, originalAcceptAlert = f.bdc.acceptAlert;
+  let wirelessVisible = false, wirelessInputs = 0, clearanceReads = 0;
+  f.bdc.alert = async () => {
+    if (wirelessInputs) {
+      clearanceReads++;
+      return { text: '', buttons: [], probe: 'unavailable' };
+    }
+    return wirelessVisible ? wireless : originalAlert();
+  };
+  f.bdc.acceptAlert = async (target, button) => {
+    assert.deepEqual([target, button], [bundle, wireless.buttons[0]]);
+    wirelessInputs++;
+  };
   const run = doraLeaseCli('dora-lease', start, config);
   for (let i = 0; i < 100 && !fs.existsSync(readyFile); i++) await pause(25);
   const { session, deadline, idc: readyIdc } = JSON.parse(fs.readFileSync(readyFile));
@@ -1028,7 +1048,20 @@ with zipfile.ZipFile(filename, 'w') as z:
   assert.equal(socketLaunch.status, 'PASS');
   assert.deepEqual(socketLaunch.environment, ['WEBVIEW_STDOUT_LOG=1', 'OS_ACTIVITY_DT_MODE=1']);
   assert.deepEqual(socketLaunch.coldStart, { terminateSent: false, processAbsent: true });
+  wirelessVisible = true;
+  const accepted = await send('alert', ['--bundle', bundle, '--alert-proof', path.join(dir, 'wireless-proof.json')]);
+  assert.equal(accepted.status, 'PASS');
+  assert.deepEqual(accepted.alerts, [{ kind: 'system-alert', button: wireless.buttons[0], alertText: wireless.text,
+    clearance: 'UNVERIFIED', clearanceRechecked: true }]);
+  assert.deepEqual([wirelessInputs, clearanceReads], [1, 2]);
+  const screen = await send('screenshot', ['--bundle', bundle, '--out', path.join(dir, 'after-wireless.png')]);
+  assert.equal(screen.status, 'PASS');
+  assert(!fs.existsSync(receiptFile), 'clearance uncertainty must not finish the lease');
   const release = await send('release');
+  f.bdc.alert = originalAlert;
+  f.bdc.acceptAlert = originalAcceptAlert;
+  const released = JSON.parse(fs.readFileSync(receiptFile));
+  assert.deepEqual(released.permissionGrants, [{ bundle, at: new Date(clock).toISOString(), ...accepted.alerts[0] }]);
   assert.equal(release.cleanup.release, 'generation absent');
   assert.equal((await run).status, 'PASS');
   assert.equal(iosQuarantines(root).length, 0);
