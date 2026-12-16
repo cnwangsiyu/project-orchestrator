@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { androidInstallGuard, candidateGuard, discover, doraAndroidAppGuard, requestProjectLease, requireProjectRenewal, serveProjectLease, taskDirectory } from '../res/dora-project.mjs';
 import { grant, projectActions } from '../res/dora-project-actions.mjs';
+import { readCardApproval, readDoraAndroidMarkerCard } from '../board/card-approval.mjs';
 import { doraObserveGeneration } from '../lib/device-observe-dora.mjs';
 import { DoraError } from '../res/dora-common.mjs';
 import { leaseProfiles } from '../res/device-host.mjs';
@@ -151,6 +152,89 @@ try {
     },
     ui: { async uiPoint() { return occluded ? { code: 'UI_TARGET_OCCLUDED', reason: 'covering-window',
       coveringWindow: { package: 'android', type: 'SYSTEM_DIALOG', notTouchable: false } } : null; } } });
+  {
+    const by = '9850afbb-edd7-492b-b885-913ccbf40020';
+    const approved = { by, task: context.task, testApkSha256: [sha256] };
+    const candidate = { bundle, name, sha256, version: '1', signers: ['signer'], artifact: '/private/test.apk', dispose() {} };
+    const verifier = path.join(root, 'verifier.py');
+    const fakeProof = { bundle, sha256, passed: false, marker: { checked: true, passed: true },
+      androidBuildConfig: { checked: true, passed: false, fields: [] }, coverage: { checked: true, passed: true, instrumented: [] } };
+    const report = updated => fs.writeFileSync(verifier, `print(${JSON.stringify(JSON.stringify({ ...fakeProof, ...updated }))})\n`);
+    const markerGuard = androidInstallGuard({ s21: { platform: 'android', protectedApps: [bundle] } }, { verifier });
+    const checkMarker = (app = candidate) => markerGuard(app, undefined, { board: root, context, cardId });
+    report();
+    for (const [asked, answer] of [
+      [{ ...approved, testApkSha256: ['b'.repeat(64)] }, { approved: true }],
+      [{ ...approved, by: 'someone-else' }, { approved: true }],
+      [approved, { approved: false }], [approved, { approved: 'true' }],
+      [approved, { event: 'withdrawn', approved: true }],
+      [{ ...approved, devices: ['s21'] }, { approved: true }],
+      [{ ...approved, task: 'other-task' }, { approved: true }],
+      [{ ...approved, deviceTestPackage: 'org.example.other' }, { approved: true }],
+    ]) {
+      save(answer, asked);
+      await assert.rejects(checkMarker(), /rules-owner --approved-card/);
+    }
+    save({ approved: true }, approved);
+    assert.equal(await readDoraAndroidMarkerCard(root, { ...context, cardId, bundle, sha256, device: 's21' }), false);
+    assert((await readCardApproval(root, { ...context, cardId, bundle, device: 's21' })).evaluate({ testSha256: sha256 }).error);
+    await assert.rejects(markerGuard(candidate), /verified unattended BuildConfig marker/);
+    assert.deepEqual(await checkMarker(), { markerException: cardId });
+    report({ coverage: { checked: true, passed: false, instrumented: ['fixture.so'] } });
+    await assert.rejects(checkMarker(), /coverage instrumentation/);
+    report({ sha256: 'b'.repeat(64) });
+    await assert.rejects(checkMarker(), /verified unattended BuildConfig marker/);
+    report();
+
+    const trace = [], anr = path.join(root, 'exception.anr.txt'), log = path.join(root, 'exception.log');
+    let launchTimeout = false, installedException, traceBody;
+    traceBody = `----- pid 1234 at 2026-12-04 00:03:00 -----\nCmd line: ${bundle}\n"main" tid=1\n----- end 1234 -----\n`;
+    const markerActions = projectActions({ profile, context, board: root, dir: root, stage: async () => candidate, approveInstall: markerGuard,
+      ops: { ...ops, async verify() { return installedException; },
+        async install(app, recheck) { await recheck(); installedException = app; return { bundle, sha256 }; },
+        async prepareScreen(options) { assert.deepEqual(options, { wake: false }); },
+        async shell(...args) { return args[0] === 'date' ? '1796400000.000000000|2026-12-04 00:02:00' : '1234'; },
+        async device(args, _timeout, options) {
+          await options.beforeDispatch?.();
+          const reply = output => ({ code: 0, output: Buffer.from(output), stderr: Buffer.alloc(0) });
+          if (args[1]?.startsWith("'cmd' 'package' 'resolve-activity'")) return reply(`${bundle}/.MainActivity`);
+          if (args[1]?.startsWith("'am' 'start'")) {
+            trace.push('launch');
+            if (launchTimeout) throw new DoraError('fixture ANR launch timeout');
+            return reply('Status: ok');
+          }
+          if (args[0] === 'logcat') { assert(args.includes('--pid=1234')); return Buffer.from('12-04 00:03:00.000 1234 1234 I Fixture: scoped output'); }
+          if (args[1]?.startsWith("'sh' '-c'")) { assert(options.operation); return reply(traceBody); }
+          assert.fail('marker exception sent unexpected input');
+        },
+      } });
+    const installResult = await markerActions('install', { ...scope, artifact: '/task/input.apk', sha256 });
+    assert.equal(installResult.markerException, cardId);
+    await assert.rejects(markerActions('launch', { bundle }), /same --approved-card/);
+    await assert.rejects(markerActions('tap', { ...scope, x: '1', y: '2' }), /allows only launch/);
+    await assert.rejects(markerActions('alert', scope), /allows only launch/);
+    assert.deepEqual(trace, []);
+    assert.equal((await markerActions('launch', scope)).markerException, cardId);
+    launchTimeout = true;
+    await assert.rejects(markerActions('launch', { ...scope, 'log-out': log, 'anr-out': anr, 'observe-seconds': '0' }), error => {
+      assert.match(error.message, /fixture ANR launch timeout/);
+      assert.equal(error.doraEvidence.markerException, cardId);
+      assert.equal(error.doraEvidence.logcat.status, 'PASS');
+      assert.equal(error.doraEvidence.anrTrace.pid, '1234');
+      assert.equal(error.doraEvidence.anrTrace.status, 'PASS');
+      return true;
+    });
+    assert.equal((await markerActions('logs', { ...scope, out: log + '.second' })).markerException, cardId);
+    assert.equal((await markerActions('anr-traces', { bundle, 'approved-card': cardId, out: anr + '.second' })).pid, '1234');
+    assert(fs.readFileSync(anr, 'utf8').includes('"main" tid=1'));
+    traceBody = traceBody.replace(`Cmd line: ${bundle}`, 'Cmd line: org.example.foreign');
+    await assert.rejects(markerActions('anr-traces', { bundle, 'approved-card': cardId, out: anr + '.foreign' }), /not attributed/);
+    assert(!fs.existsSync(anr + '.foreign'));
+    save({ approved: false }, approved);
+    await assert.rejects(markerActions('launch', scope), /rules-owner --approved-card/);
+    assert.deepEqual(trace, ['launch', 'launch']);
+    save({ approved: true });
+  }
   await assert.rejects(run('install', { ...scope, artifact: '/task/input.apk', sha256: 'invalid' }), /SHA-256/);
   const install = () => run('install', { ...scope, artifact: '/task/input.apk', sha256 });
   for (const answer of [{}, { approved: false }, { approved: 'true' }]) {

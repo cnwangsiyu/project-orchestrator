@@ -23,7 +23,7 @@ try {
   assert.deepEqual(tapOptions('12,30'), { x: '12', y: '30' });
   assert.deepEqual(tapOptions('text:Start'), { 'element-text': 'Start' });
   assert.throws(() => tapOptions('12'), /--tap/);
-  const simulate = async (args, failureAt, id = 'dora-android') => {
+  const simulate = async (args, failureAt, id = 'dora-android', exception = false) => {
     const trace = [], received = [], selectors = [];
     const result = await doraRunTest(id, args, { dir, root: dir, inspect: async () => metadata,
       leaseCli: async (verb, leaseArgs, { operate }) => {
@@ -37,11 +37,14 @@ try {
         try {
           await operate(async (action, opts) => {
             assert.equal(opts.bundle, metadata.bundle);
-            assert(!Object.hasOwn(opts, 'approved-card'));
+            const forwarded = id === 'dora-android' && (action === 'install' || exception && action === 'launch')
+              && args.includes('--approved-card') ? args[args.indexOf('--approved-card') + 1] : undefined;
+            assert.equal(opts['approved-card'], forwarded);
             trace.push(action);
             received.push(opts);
             if (action === failureAt) throw new DoraError('fixture action failed');
-            return { status: 'PASS', ...(action === 'record' && { out: opts.out }) };
+            return { status: 'PASS', ...(action === 'record' && { out: opts.out }),
+              ...(exception && action === 'install' && { markerException: forwarded }) };
           }, {});
         } catch (error) { status = 'FAILED'; failure = error.message; }
         finally { trace.push('uninstall', 'release', 'readback'); }
@@ -54,6 +57,16 @@ try {
   assert.equal(success.result.status, 'PASS');
   const androidActions = ['install', 'launch', 'tap', 'screenshot', 'record', 'terminate'];
   assert.deepEqual(success.trace, ['occupy', ...androidActions, 'uninstall', 'release', 'readback']);
+  const exceptionArgs = [...base, '--approved-card', 'fixture-marker-exception'];
+  const logOut = path.join(dir, 'start.log'), anrOut = path.join(dir, 'start.anr.txt');
+  const excepted = await simulate([...exceptionArgs, '--log-out', logOut, '--anr-out', anrOut, '--observe-seconds', '20'], undefined, 'dora-android', true);
+  assert.equal(excepted.result.actions[0].markerException, exceptionArgs.at(-1));
+  assert.deepEqual(excepted.received[1], { bundle: metadata.bundle, 'approved-card': exceptionArgs.at(-1),
+    'log-out': logOut, 'anr-out': anrOut, 'observe-seconds': '20' });
+  assert.deepEqual(excepted.trace, ['occupy', 'install', 'launch', 'uninstall', 'release', 'readback']);
+  const noInput = await simulate([...exceptionArgs, '--tap', '5,6'], undefined, 'dora-android', true);
+  assert.match(noInput.result.failure, /allows only install and launch/);
+  assert.deepEqual(noInput.trace, ['occupy', 'install', 'uninstall', 'release', 'readback']);
   for (const action of androidActions) {
     const failed = await simulate([...base, '--tap', 'id:start', '--screenshot', path.join(dir, 's.png'), '--record', '5'], action);
     assert.equal(failed.result.failedStep, action);

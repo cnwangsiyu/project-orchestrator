@@ -69,6 +69,24 @@ function mergeScope(base, change) {
   return { ...(expandsTarget ? {} : base), devices, bundle, ...change };
 }
 
+// The Dora-only marker waiver must be pinned in the actual rules-owner ask.
+// Later scope events and generic artifact/restore pins cannot add this grant.
+export async function readDoraAndroidMarkerCard(data, { cardId, project, task, device, bundle, sha256 }) {
+  if (device !== 'dora-android' || !matches(idPattern)(cardId) || !matches(shaPattern)(sha256)) return false;
+  const { same } = readProjectAliases(data ? path.dirname(data) : undefined);
+  const { cards } = await readCardLog(data);
+  const card = cards.get(cardId);
+  const asked = card?.asked?.row, answer = card?.latest?.row;
+  if (asked?.by !== rulesOwner || answer?.event !== 'answered' || answer.approved !== true
+    || card.asked.index >= card.latest.index || !same(asked.project, project)
+    || (asked.task !== undefined && asked.task !== task)
+    || (answer.project !== undefined && !same(answer.project, project))) return false;
+  const original = scopeFields(asked), changes = scopeFields(answer);
+  if (!original?.devices?.includes(device) || original.bundle !== bundle || !list(asked.testApkSha256).includes(sha256) || !changes) return false;
+  const effective = mergeScope(original, changes);
+  return effective.devices?.includes(device) === true && effective.bundle === bundle && effective.testShas?.includes(sha256) === true;
+}
+
 // Board display and reminder readers can fold the raw log. Authorization callers
 // get only checked decisions; no raw scope event is a grant on its own.
 export async function readCardApproval(data, { cardId, project, device, bundle, ios = false }) {

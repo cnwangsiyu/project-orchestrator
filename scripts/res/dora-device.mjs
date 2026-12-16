@@ -362,8 +362,13 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     || (state.keyguardUser === ANDROID_USER_NULL && state.keyguardUser0Verified === true);
   const unlocked = state => state.screen === 'on' && state.locked === false && state.secure === false
     && forUser0(state);
-  const prepareScreen = async () => {
+  const prepareScreen = async ({ wake = true } = {}) => {
     const observedBeforeWake = await screenState();
+    if (!wake) {
+      receipt.screenBeforeLaunch = observedBeforeWake;
+      need(unlocked(observedBeforeWake), 'Dora marker exception requires an already-awake, unlocked device; no wake input allowed');
+      return;
+    }
     screenBeforeWake ??= observedBeforeWake;
     receipt.screenBeforeWake = observedBeforeWake;
     need(observedBeforeWake.secure === false, 'Dora secure or unverified keyguard; no unlock allowed');
@@ -517,7 +522,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         await verifyApk(bundle, app.sha256);
         return app;
       };
-      const install = async ({ bundle, sha256, artifact, ...metadata }) => {
+      const install = async ({ bundle, sha256, artifact, ...metadata }, recheck) => {
         const bytes = artifactBytes(artifact), parallel = usesParallelTransfer(bytes);
         const transferTimeout = parallel ? androidTransferTimeoutFor(bytes) : androidInstallTimeoutFor(bytes);
         const required = 70_000 + transferTimeout + (parallel ? stagedPackageTimeout + 75_000 : 0);
@@ -553,6 +558,10 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
           need(await absentForAll(bundle), 'package already present on Dora; no update or uninstall allowed');
           await checkpoint();
           assertBudget(70_000 + stagedPackageTimeout);
+        }
+        if (recheck) {
+          await recheck();
+          await checkpoint();
         }
         session.recordInstall?.({ bundle, sha256 });
         const app = { sha256, ...metadata, verified: false };
@@ -632,7 +641,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       };
       await session.serve({ serial, model, sdk, deadline: () => deadline, remaining, reserve, assertBudget, checkpoint,
         checkedUsers, assertAbsent, recover, verify, install, renew, prepareScreen, foreground, shell, device, dump, screenState,
-        nativeInput, nativeScreen,
+        nativeInput, nativeScreen, hasMarkerException: () => [...ownedInstalls.values()].some(app => app.markerException),
         markPower: state => { screenBeforeWake ??= state; screenChanged = true; } });
       receipt.status = 'PASS';
     } else {
@@ -718,7 +727,8 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       receipt.packages = [];
       for (const [bundle, app] of [...ownedInstalls].reverse()) {
         const row = { bundle, sha256: app.sha256, installOutcome: app.installOutcome, cleanup: UNKNOWN,
-          ...(app.coverage && { coverage: app.coverage, coverageEvidence: app.coverageEvidence }) };
+          ...(app.coverage && { coverage: app.coverage, coverageEvidence: app.coverageEvidence }),
+          ...(app.markerException && { markerException: app.markerException }) };
         receipt.packages.push(row);
         try {
           await checkpoint(true);

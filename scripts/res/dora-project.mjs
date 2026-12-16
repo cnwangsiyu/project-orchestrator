@@ -9,7 +9,7 @@ import { Transform } from 'node:stream';
 import { dora, command, DoraError, need, safeMessage, detail, findOccupied, matchGeneration } from './dora-common.mjs';
 import { doraDeviceLock, leaseIdentity, matchesLeaseIdentity, withLeaseOwner, writeNew, taskDirectory } from './dora-lease-common.mjs';
 import { checkCandidateVendor, doraModelPattern, runDoraLease } from './dora-device.mjs';
-import { actionOptions, bundlePattern, evidencePath, grant, idPattern, inspectProjectApk, isFixture, projectActions, shaPattern } from './dora-project-actions.mjs';
+import { actionOptions, bundlePattern, evidencePath, grant, idPattern, inspectProjectApk, isFixture, projectActions, requireMarkerCard, shaPattern } from './dora-project-actions.mjs';
 import { beginAndroidQuarantine, openAndroidQuarantine, requireNoQuarantine } from './dora-android-quarantine.mjs';
 import { assertSame, snapshot } from './dora-journal.mjs';
 
@@ -275,10 +275,11 @@ function guardSystemPackage(bundle) {
 
 export function androidInstallGuard(profiles, { verifier = fileURLToPath(new URL('../lib/tiktok-package-verify.py', import.meta.url)) } = {}) {
   const protectedProfiles = Object.values(profiles).filter(row => row.platform === 'android');
-  return async ({ bundle, artifact, sha256 }, reference) => {
+  return async ({ bundle, artifact, sha256 }, reference, { board, context, cardId } = {}) => {
     guardSystemPackage(bundle);
-    if (!reference && !protectedProfiles.some(row => row.protectedApps?.includes(bundle) || row.accountBundleNames?.includes(bundle)
-      || row.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(bundle)))) return;
+    const protectedApp = protectedProfiles.some(row => row.protectedApps?.includes(bundle) || row.accountBundleNames?.includes(bundle)
+      || row.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(bundle)));
+    if (!reference && !protectedApp) return;
     const { code, output } = await command('python3', ['-I', verifier, '--platform', 'android', '--expected-bundle', bundle,
       '--artifact', artifact, '--report', path.join(path.dirname(artifact), 'unattended.json'),
       ...(reference ? ['--coverage-reference', reference.artifact, '--coverage-reference-sha', reference.sha256] : [])],
@@ -287,18 +288,26 @@ export function androidInstallGuard(profiles, { verifier = fileURLToPath(new URL
     if (code === 0) {
       try { proof = JSON.parse(output); } catch { /* Refuse unverifiable output below. */ }
     }
-    need(proof && proof.sha256 === sha256 && proof.bundle === bundle && proof.marker?.checked === true && proof.marker.passed === true
-      && proof.androidBuildConfig?.checked === true && proof.androidBuildConfig.passed === true,
-    'Dora refuses protected or account app packages without a verified unattended BuildConfig marker for this APK SHA-256');
+    const markerRefusal = 'Dora refuses protected or account app packages without a verified unattended BuildConfig marker for this APK SHA-256';
+    need(proof && !proof.error && proof.sha256 === sha256 && proof.bundle === bundle && proof.marker?.checked === true
+      && typeof proof.marker.passed === 'boolean' && proof.androidBuildConfig?.checked === true
+      && typeof proof.androidBuildConfig.passed === 'boolean', markerRefusal);
+    const marked = proof.marker.passed === true && proof.androidBuildConfig.passed === true;
+    let exception;
+    if (!marked) {
+      need(protectedApp && cardId && board && context, markerRefusal);
+      await requireMarkerCard(board, context, bundle, sha256, cardId);
+      exception = { markerException: cardId };
+    }
     const coverage = proof.coverage;
     const failure = ['UNAPPROVED_REFERENCE', 'NON_SDK_INSTRUMENTATION', 'REFERENCE_SHA256_MISMATCH', 'REFERENCE_UNVERIFIED', 'SDK_FILE_MISMATCH']
       .includes(coverage?.failure) ? ` (${coverage.failure})` : '';
-    need(proof.passed === true && coverage?.checked === true && coverage.passed === true,
-      `Dora refuses APK coverage instrumentation without a verified approved SDK reference${failure}`);
-    if (!coverage.instrumented.length) return;
+    need((marked ? proof.passed === true : proof.passed === false) && coverage?.checked === true && coverage.passed === true
+      && Array.isArray(coverage.instrumented), `Dora refuses APK coverage instrumentation without a verified approved SDK reference${failure}`);
+    if (!coverage.instrumented.length) return exception;
     need(reference && coverage.status === 'sdk-instrumented-matching-approved' && coverage.reference?.sha256 === reference.sha256,
       'Dora coverage reference proof is unverified');
-    return { coverage: coverage.status, coverageEvidence: {
+    return { ...exception, coverage: coverage.status, coverageEvidence: {
       reference: { sha256: coverage.reference.sha256, bitsJobId: coverage.reference.bitsJobId },
       instrumented: coverage.instrumented,
     } };
@@ -471,8 +480,11 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
         await ops.checkedUsers();
         await ops.checkpoint();
         const actions = projectActions({ profile, context: owner, board, dir, stage: stageApk, approveInstall, ops });
-        const execute = (action, options) => action === 'record'
-          ? doraObserveRecord(options, { dir, ops, assertRunning }) : actions(action, options);
+        const execute = (action, options) => {
+          if (action !== 'record') return actions(action, options);
+          need(!ops.hasMarkerException(), 'Dora marker exception does not permit recording');
+          return doraObserveRecord(options, { dir, ops, assertRunning });
+        };
         if (operate) return operate(execute, leaseEvidence(owner, ops));
         return serveProjectLease({ socketFile, context: owner, ops, execute, assertRunning, finalized,
           publish: row => emit({ status: 'LEASED', receipt: receiptPath, ...row }),

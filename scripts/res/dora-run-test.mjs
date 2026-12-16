@@ -56,7 +56,8 @@ export function tapOptions(value) {
 export async function doraRunTest(id, args, deps) {
   const { root, inspect = artifactMetadata } = deps;
   const names = ['by', 'project', 'task', 'artifact', 'bundle', 'sha256', 'name', 'model', 'os', 'sdk', 'idc', 'prefer-idc',
-    'minutes', 'task-dir', 'tap', 'screenshot', 'record', 'record-out', 'approved-card', 'coverage-reference', 'coverage-reference-sha'];
+    'minutes', 'task-dir', 'tap', 'screenshot', 'record', 'record-out', 'approved-card', 'coverage-reference', 'coverage-reference-sha',
+    'log-out', 'anr-out', 'observe-seconds'];
   const opts = {};
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
@@ -71,6 +72,12 @@ export async function doraRunTest(id, args, deps) {
   need(platform === 'android' || !coverageReference, 'coverage references are Dora Android only');
   const context = doraIdentity(opts);
   const dir = deps.dir ?? taskDirectory(root, context, { supplied: opts['task-dir'] ?? process.env.CODEX_WORKER_TASK_DIR });
+  const evidence = Object.fromEntries(['log-out', 'anr-out', 'observe-seconds'].filter(key => opts[key]).map(key => [key, opts[key]]));
+  if (Object.keys(evidence).length) {
+    need(platform === 'android' && opts['approved-card'] && !opts.tap && !opts.screenshot && !opts.record,
+      'Dora launch evidence requires an Android marker exception card and no input or recording options');
+    for (const key of ['log-out', 'anr-out']) if (evidence[key]) evidencePath(dir, evidence[key]);
+  }
   const metadata = await inspect(opts.artifact, platform, opts.sha256);
   need(!opts.bundle || opts.bundle === metadata.bundle, 'artifact bundle differs from --bundle');
   need(!opts.name || opts.name === metadata.name, 'artifact name differs from --name');
@@ -93,16 +100,20 @@ export async function doraRunTest(id, args, deps) {
       const result = await execute(verb, options);
       need(!result?.status || result.status === 'PASS', result?.failure ?? `${verb} did not pass`);
       actions.push({ action: verb, ...result });
+      return result;
     };
-    await run('install', { bundle: metadata.bundle, artifact: opts.artifact, sha256: metadata.sha256,
-      ...(platform === 'android' ? { name: metadata.name } : {}),
+    const card = platform === 'android' && opts['approved-card'];
+    const install = await run('install', { bundle: metadata.bundle, artifact: opts.artifact, sha256: metadata.sha256,
+      ...(platform === 'android' ? { name: metadata.name } : {}), ...(card && { 'approved-card': card }),
       ...(coverageReference && { 'coverage-reference': coverageReference.artifact, 'coverage-reference-sha': coverageReference.sha256 }) });
-    await run('launch', { bundle: metadata.bundle });
+    const exception = install?.markerException;
+    need(!exception || (!tap && !opts.screenshot && !capture), 'Dora marker exception run-test allows only install and launch');
+    await run('launch', { bundle: metadata.bundle, ...(exception && { 'approved-card': card }), ...evidence });
     if (platform === 'ios') await run('get-current-app', { bundle: metadata.bundle });
     if (tap) await run('tap', { bundle: metadata.bundle, ...tap });
     if (opts.screenshot) await run('screenshot', { bundle: metadata.bundle, out: opts.screenshot });
     if (capture) await run('record', { bundle: metadata.bundle, seconds: opts.record, out: capture });
-    if (platform === 'android') await run('terminate', { bundle: metadata.bundle });
+    if (platform === 'android' && !exception) await run('terminate', { bundle: metadata.bundle });
     step = 'cleanup';
   };
   const leaseCli = deps.leaseCli ?? (platform === 'android' ? doraProjectCli : doraLeaseCli);

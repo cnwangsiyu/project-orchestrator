@@ -321,8 +321,14 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
       serve: async ops => {
         if (options.recovery) { await ops.recover([{ bundle, sha256: fingerprint }]); return; }
         await ops.install({ bundle, sha256: fingerprint, artifact: options.large ? largeApk : '/task/fixture.apk',
-          ...(options.coverage && { coverage, coverageEvidence }) });
+          ...(options.coverage && { coverage, coverageEvidence }), ...(options.markerException && { markerException: 'C-marker-fixture' }) },
+          options.markerException ? async () => add('markerCardRechecked') : undefined);
         await ops.verify(bundle);
+        if (options.markerException) {
+          assert(ops.hasMarkerException());
+          await ops.prepareScreen({ wake: false });
+          return;
+        }
         if (options.large) return;
         await ops.install({ bundle: second, sha256: 'd'.repeat(64), artifact: '/task/second.apk' });
         if (options.leaseStolen) {
@@ -366,6 +372,12 @@ assert.deepEqual(project.calls, ['occupy', 'endpoint', 'connect', 'install', 'in
   'uninstallSecond', 'uninstall', 'disconnect', 'close', 'release']);
 assert.deepEqual(project.result.packages.map(row => row.cleanup), ['ABSENCE_VERIFIED', 'ABSENCE_VERIFIED']);
 assert.equal(project.result.cleanup.release, 'generation absent');
+const markerException = await scenario({ projectLease: true, checkJournal: true, markerException: true });
+assert.equal(markerException.result.status, 'PASS');
+assert.deepEqual(markerException.calls, ['occupy', 'endpoint', 'connect', 'markerCardRechecked', 'journal', 'install', 'uninstall', 'disconnect', 'close', 'release']);
+assert.equal(markerException.result.packages[0].markerException, 'C-marker-fixture');
+assert.equal(markerException.result.packages[0].cleanup, 'ABSENCE_VERIFIED');
+assert.equal(markerException.result.cleanup.release, 'generation absent');
 for (const failure of ['leaseStolen', 'lostOnRenew']) {
   const lost = await scenario({ projectLease: true, [failure]: true });
   assert.equal(lost.result.status, 'UNVERIFIED', failure);
