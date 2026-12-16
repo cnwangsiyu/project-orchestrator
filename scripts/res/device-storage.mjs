@@ -25,7 +25,28 @@ const field = (output, name) => {
   const matches = [...output.matchAll(new RegExp(`^[ \\t]*${name}:[ \\t]*(\\d+)[ \\t]*\\r?$`, 'gm'))];
   return matches.length === 1 ? bytes(matches[0][1]) : null;
 };
-const interrupted = error => /^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '');
+export const storageInterrupted = error => /^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '');
+
+export function storageThresholds(env) {
+  const limit = (key, fallback) => {
+    const value = env[key];
+    if (value === undefined) return fallback;
+    const parsed = bytes(value);
+    if (!parsed) throw Error(`${key} must be a positive integer in bytes`);
+    return parsed;
+  };
+  return { maxDynamicBytes: limit('RES_DEVICE_APP_DATA_MAX_BYTES', 8_000_000_000),
+    minInstallerUsableBytes: limit('RES_DEVICE_INSTALLER_MIN_FREE_BYTES', 3_000_000_000) };
+}
+
+export function storageWarnings(app, storage, limits) {
+  const warnings = [];
+  if (Number.isSafeInteger(app.dynamicBytes) && app.dynamicBytes > limits.maxDynamicBytes) warnings.push('APP_DATA_HIGH');
+  if (Number.isSafeInteger(storage.installerUsableBytes) && storage.installerUsableBytes < limits.minInstallerUsableBytes) {
+    warnings.push('INSTALLER_SPACE_LOW');
+  }
+  return warnings;
+}
 
 export function installerSpaceGap(freeBytes, installerUsableBytes) {
   return Number.isSafeInteger(freeBytes) && Number.isSafeInteger(installerUsableBytes)
@@ -53,7 +74,7 @@ export function deviceStorage({ ios, target, execute, shell }) {
       const read = async (...args) => {
         try { return await execute(...args); }
         catch (error) {
-          if (interrupted(error)) throw error;
+          if (storageInterrupted(error)) throw error;
           return '';
         }
       };
@@ -82,10 +103,27 @@ export function deviceStorage({ ios, target, execute, shell }) {
     if (freeBytes === null || !totalBytes || freeBytes > totalBytes) throw Error('data volume size unavailable');
     return { freeBytes, totalBytes };
   }
+  async function iosSizes(command, args, timeout) {
+    const inventory = JSON.parse(await execute('pymobiledevice3', ['apps', command, ...args, '--calculate-sizes', '--udid', target],
+      'iOS app sizes', { timeout }));
+    if (!inventory || Array.isArray(inventory) || typeof inventory !== 'object') throw Error('invalid iOS inventory');
+    return inventory;
+  }
+  async function androidApkBytes(bundle) {
+    // Count all installed APKs, including splits. Never touch an app's data directory.
+    const paths = (await shell(['pm', 'path', '--user', '0', bundle], 'installed APK paths')).split(/\r?\n/)
+      .map(row => row.match(/^package:(\/[^\r\n]+\.apk)$/)?.[1]);
+    if (paths.every(Boolean)) {
+      try {
+        const sizes = (await shell(['stat', '-c', '%s', ...paths], 'installed APK sizes')).split(/\r?\n/);
+        if (sizes.length === paths.length) return sum(sizes.map(bytes));
+      } catch (error) { if (error.kind !== 'COMMAND_FAILED') throw error; }
+    }
+    return null;
+  }
   async function appsBySize() {
     if (ios) {
-      const inventory = JSON.parse(await execute('pymobiledevice3', ['apps', 'list', '--type', 'User', '--calculate-sizes', '--udid', target], 'iOS app sizes', { timeout: 90_000 }));
-      if (!inventory || Array.isArray(inventory) || typeof inventory !== 'object') throw Error('invalid iOS inventory');
+      const inventory = await iosSizes('list', ['--type', 'User'], 90_000);
       return Object.entries(inventory).map(([bundle, app]) => ({ bundle,
         sizeBytes: sum([bytes(app.StaticDiskUsage), bytes(app.DynamicDiskUsage)]) }));
     }
@@ -94,21 +132,36 @@ export function deviceStorage({ ios, target, execute, shell }) {
     for (const line of list.split(/\r?\n/).filter(Boolean)) {
       const bundle = line.match(/^package:([\w.]+)$/)?.[1];
       if (!bundle) throw Error('invalid Android inventory');
-      let sizeBytes = null;
-      // Count all installed APKs, including splits. Never touch an app's data directory.
-      const paths = (await shell(['pm', 'path', '--user', '0', bundle], 'installed APK paths')).split(/\r?\n/)
-        .map(row => row.match(/^package:(\/[^\r\n]+\.apk)$/)?.[1]);
-      if (paths.every(Boolean)) {
-        try {
-          const sizes = (await shell(['stat', '-c', '%s', ...paths], 'installed APK sizes')).split(/\r?\n/);
-          if (sizes.length === paths.length) sizeBytes = sum(sizes.map(bytes));
-        } catch (error) { if (error.kind !== 'COMMAND_FAILED') throw error; }
-      }
-      rows.push({ bundle, sizeBytes });
+      rows.push({ bundle, sizeBytes: await androidApkBytes(bundle) });
     }
     return rows;
   }
-  return { storage, appsBySize, installSize: async (file, { core = false } = {}) => {
+  async function appStorage(bundle) {
+    let installed = unknown, staticBytes = null, dynamicBytes = null;
+    try {
+      if (ios) {
+        const apps = await iosSizes('query', [bundle], 15_000);
+        if (!Object.hasOwn(apps, bundle)) installed = false;
+        else {
+          const app = apps[bundle];
+          if (!app || typeof app !== 'object' || Array.isArray(app)) throw Error('invalid iOS app metadata');
+          installed = true;
+          staticBytes = bytes(app.StaticDiskUsage);
+          dynamicBytes = bytes(app.DynamicDiskUsage);
+        }
+      } else {
+        const list = await shell(['pm', 'list', 'packages', '--user', '0', bundle], 'installed package');
+        installed = list.split(/\r?\n/).includes(`package:${bundle}`);
+        if (installed) staticBytes = await androidApkBytes(bundle);
+      }
+    } catch (error) {
+      if (storageInterrupted(error)) throw error;
+    }
+    return { bundle, installed, staticBytes: staticBytes ?? unknown, dynamicBytes: dynamicBytes ?? unknown,
+      totalBytes: sum([staticBytes, dynamicBytes]) ?? unknown,
+      sizeSource: ios ? 'installation_proxy' : 'installed_apks' };
+  }
+  return { storage, appsBySize, appStorage, installSize: async (file, { core = false } = {}) => {
     const size = JSON.parse(await execute('python3', ['-B', '-c', estimate, file, core ? 'core' : 'staged'], 'install space estimate'));
     const { expandedBytes, stagingBytes, marginBytes, neededBytes } = size;
     if (bytes(neededBytes) === null || !neededBytes || sum([expandedBytes, stagingBytes, marginBytes].map(bytes)) !== neededBytes) {

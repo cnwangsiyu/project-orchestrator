@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagnose, fields, iosAlertDisplayName, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { iosFocusObserver } from './res/device-ios-focus.mjs';
 import { iosPermissionFrame } from './res/device-ios-permission-frame.mjs';
-import { installerSpaceGap, iosInstallerRefusal } from './res/device-storage.mjs';
+import { installerSpaceGap, iosInstallerRefusal, storageInterrupted, storageThresholds, storageWarnings } from './res/device-storage.mjs';
 import { waitForReboot } from './res/device-reboot.mjs';
 import { networkRoutes, netrouteSnapshot, routeBaseline, routeLine, routeRemedy, routeVerdict } from './res/device-netroute.mjs';
 import { androidRegionFallbacks, androidRegionLog, androidRegionSince, commandText, expectedRegion, iosRegionFallbacks, lastIosRegionLog, regionSummary } from './res/device-region.mjs';
@@ -53,7 +53,7 @@ const options = {
   'run-test': [...runOptions, 'tap', 'screenshot', 'region-check', 'expect-region', ...runChecks],
   'reclaim-run': [...runOptions, 'owner-attests-release'],
   region: ['bundle', 'expect-region', 'out'],
-  info: [], storage: [], apps: ['by-size'], reboot: [], netroute: ['clear'],
+  info: [], storage: [], 'app-storage': ['bundle'], apps: ['by-size'], reboot: [], netroute: ['clear'],
   'wda-status': [...wdaOptions, 'reuse-only', 'calibrate', 'bundle'],
   preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe', 'approved-card', 'offline-ok'],
   wake: ['bundle', 'name', 'out', 'approved-card', 'offline-ok'],
@@ -111,6 +111,7 @@ const fail = (kind, message, details) => { throw new DeviceError(kind, message, 
 const human = (action, details) => fail('NEEDS_HUMAN', `needs human: ${action}`, details);
 const textLine = value => typeof value === 'string' && value.length > 0 && !/[\r\n\0\t]/.test(value);
 const releaseAlias = 'release-approved-by';
+const storageAlreadyChecked = Symbol('storage already checked for this test session');
 
 function parse(verb, args, global = false, warn = console.error) {
   if (!Object.hasOwn(options, verb)) fail('USAGE', `unknown or forbidden verb ${verb}`);
@@ -153,7 +154,7 @@ function parse(verb, args, global = false, warn = console.error) {
     try { parsed['expect-region'] = expectedRegion(parsed['expect-region']); }
     catch (error) { fail('USAGE', error.message); }
   }
-  if (verb === 'region' && !bundlePattern.test(parsed.bundle ?? '')) fail('USAGE', 'region requires an exact --bundle');
+  if (['region', 'app-storage'].includes(verb) && !bundlePattern.test(parsed.bundle ?? '')) fail('USAGE', `${verb} requires an exact --bundle`);
   return parsed;
 }
 
@@ -2790,9 +2791,26 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   async function launchTest(opts, action) {
+    let storageGuard;
+    const checkStorage = async app => {
+      if (action === 'launch' && !opts[storageAlreadyChecked] && !opts['check-alerts-only']) {
+        storageGuard ??= await preTestStorage(app.bundle);
+      }
+    };
+    try {
+      const result = await launchTestFlow(opts, action, checkStorage);
+      return storageGuard ? { ...result, storageGuard } : result;
+    } catch (error) {
+      if (storageGuard) error.details = { ...error.details, storageGuard };
+      throw error;
+    }
+  }
+
+  async function launchTestFlow(opts, action, checkStorage) {
     if (opts['wda-idle-free']) {
       try {
         const app = await owned(opts, action);
+        await checkStorage(app);
         await trustPreflight(app, action, opts);
         return await launchIdleFree(opts, app);
       } catch (error) {
@@ -2811,7 +2829,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       await updateDeviceApp(bundle, expected, current => { delete current.freshLaunchPending; });
     };
     let first;
-    try { first = await launchTestAttempt(opts, action); }
+    try { first = await launchTestAttempt(opts, action, checkStorage); }
     catch (error) {
       if (!fresh || error.kind !== 'FOREGROUND_MISMATCH') throw error;
       await consumeFresh();
@@ -2821,7 +2839,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       await owned(opts, action);
       const retryOpts = opts.out ? { ...opts, out: opts.out + '.foreground-retry.log' } : opts;
       try {
-        const result = await launchTestAttempt(retryOpts, action, true);
+        const result = await launchTestAttempt(retryOpts, action, checkStorage, true);
         return { ...result, foregroundRetry: { attempts: 2, reason: 'FOREGROUND_MISMATCH', stopped,
           ...(opts.out && { firstConsole: opts.out }) } };
       } catch (retryError) {
@@ -2833,7 +2851,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return first;
   }
 
-  async function launchTestAttempt(opts, action, freshReadback = false) {
+  async function launchTestAttempt(opts, action, checkStorage, freshReadback = false) {
     const readOnly = opts['check-alerts-only'] || device.ios && opts.bundle === 'com.apple.Preferences' && !opts['no-auto-alerts'];
     if (readOnly && !device.ios) fail('USAGE', '--check-alerts-only applies only to iOS launch');
     const pinnedAlertLaunch = pinnedDvt && (readOnly || opts['auto-alerts']);
@@ -2848,6 +2866,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (!app.s21FreshInstall) fail('USAGE', '--receipt on launch requires a card-pinned fresh S21 test APK');
       taskOutputAvailable(opts.receipt);
     }
+    await checkStorage(app);
     await trustPreflight(app, action, opts);
     if (!device.ios) return launch(opts, app);
     const borrowed = app.borrowedSlot || app.launchOnlyClaim;
@@ -3684,9 +3703,33 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   async function storageView() {
     try { return await device.storage(); }
     catch (error) {
-      if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;
+      if (storageInterrupted(error)) throw error;
       return { freeBytes: UNKNOWN, totalBytes: UNKNOWN };
     }
+  }
+
+  async function appStorageView(bundle) {
+    const app = await device.appStorage(bundle);
+    const volume = await storageView();
+    const storage = device.ios ? { installerUsableBytes: UNKNOWN, installerSpaceSource: UNKNOWN,
+      installerSpaceConfidence: UNKNOWN, ...volume } : { ...volume, installerUsableBytes: volume.freeBytes,
+      installerSpaceSource: volume.freeBytes === UNKNOWN ? UNKNOWN : 'df:/data',
+      installerSpaceConfidence: volume.freeBytes === UNKNOWN ? UNKNOWN : 'FREE_BLOCKS_ESTIMATE' };
+    checkLease();
+    return { device: id, app, storage, observedAt: new Date().toISOString() };
+  }
+
+  async function preTestStorage(bundle) {
+    let limits;
+    try { limits = storageThresholds(process.env); }
+    catch (error) { fail('USAGE', error.message); }
+    const view = await appStorageView(bundle);
+    const { app: { dynamicBytes }, storage: { installerUsableBytes } } = view;
+    const warnings = storageWarnings(view.app, view.storage, limits);
+    if (warnings.length) {
+      console.error(`res device: ${id} ${bundle}: ${warnings.join(', ')} (app data ${dynamicBytes} B; installer usable ${installerUsableBytes} B). No cleanup performed; recheck with res device app-storage ${id} --bundle ${bundle}.`);
+    }
+    return { ...view, limits, warnings };
   }
 
   async function storageInventory() {
@@ -3805,7 +3848,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   async function testRun(opts, reclaim) {
     const completed = [];
-    let step = 'artifact';
+    let step = 'artifact', storageGuard;
     const record = async (action, params) => {
       step = action;
       checkLease();
@@ -3836,6 +3879,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (opts['fresh-container'] && (removalForbidden(bundle) || protectedIdentity(bundle, row.name, row.project))) {
         fail('FRESH_CONTAINER_FORBIDDEN', 'fresh-container cannot remove this device or app registration');
       }
+      step = 'app-storage';
+      storageGuard = await preTestStorage(bundle);
       if (reclaim) {
         await record('prepare-reclaim', { ...app, ...card, sha256, version: candidate.version,
           'owner-attests-release': opts['owner-attests-release'],
@@ -3854,7 +3899,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           // marker at the relay and accept only the subsequently verified PID.
           capture = iosRegionLog(undefined, 15_000, abort.signal).catch(() => ({ code: null }));
         }
-        const launched = await record('launch', { ...app, ...alerts });
+        const launched = await record('launch', { ...app, ...alerts, [storageAlreadyChecked]: true });
         if (opts['region-check']) {
           step = 'region';
           checkLease();
@@ -3866,8 +3911,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       for (const [action, params] of checks) await record(action, { ...app, ...alerts, ...params });
       if (opts.screenshot) await record('screenshot', { ...app, out: opts.screenshot });
       if (opts.terminate) await record('terminate', app);
-      return { device: id, bundle, sha256, completed, ...(region && { region }) };
-    } catch (error) { fail(error.kind ?? 'STEP_FAILED', error.message, { step, completed, evidence: error.details }); }
+      return { device: id, bundle, sha256, completed, storageGuard, ...(region && { region }) };
+    } catch (error) {
+      fail(error.kind ?? 'STEP_FAILED', error.message, { step, completed, evidence: error.details, ...(storageGuard && { storageGuard }) });
+    }
   }
 
   const interactions = interactionActions({ id, device, owned, isAccountHost, iosWda, approvedUiRead, approvedUiFocus, approvedUiInput,
@@ -4029,6 +4076,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return storageInventory();
     },
     storage: async () => ({ device: id, storage: await storageView() }),
+    'app-storage': opts => appStorageView(opts.bundle),
     info: async () => {
       const radio = radioView(radios.state(), expectedRadios);
       if (radio.observation?.source === 'manual') console.error(`res device: ${radio.observation.message}`);
