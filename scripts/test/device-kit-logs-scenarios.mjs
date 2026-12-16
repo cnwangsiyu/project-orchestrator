@@ -95,15 +95,38 @@ withDeviceFixture(({ dir, env, bundle, label, app, update, calls, pass, blocked,
   const native = calls().findLast(row => row.tool === 'adb' && row.args.at(-1).includes("'logcat'"));
   assert.match(native.args.at(-1), /'--pid=330'.*'-v' 'threadtime'.*'\*:S' 'SDK:V'/);
   assert.ok(!native.args.at(-1).includes('LYRIC_DIAG'));
-  // iOS filtering retains process scoping and its exclusive transport path.
   env.FIXTURE_BUNDLE = bundle; env.FIXTURE_NAME = label;
   setupAndroid();
+  const region = { loggedIn: true, accountRegion: 'SG', storeRegion: 'US', priorityRegion: 'SG', sysRegion: 'US',
+    carrierRegion: null, locale: 'en_SG', ipRegion: 'SG', appBuild: '48.3.0', accountId: 'discard-device-fixture' };
+  const login = { result: 'success', stage: 'verify_sms', errorCode: 0, phone: 'discard-device-fixture' };
+  fs.writeFileSync(input, line(JSON.stringify(region), 'TTK_REGION') + line(JSON.stringify(login), 'TTK_AUTOLOGIN')
+    + line('"{broken discard-device-fixture', 'TTK_REGION') + line('{"result":"success"}', 'TTK_AUTOLOGIN_OTHER')
+    + line('success', 'TTK_AUTOLOGIN') + line('{"errorCode":"16505550199","result":{"opaque":1}}', 'TTK_AUTOLOGIN')
+    + line('password=FAKE_VALUE', 'Ordinary') + line('{"result":"truncated"}', 'TTK_AUTOLOGIN').trimEnd());
+  log('test-markers');
+  const markers = fs.readFileSync(output('test-markers'), 'utf8');
+  assert.match(markers, /TTK_REGION: {"loggedIn":true,"accountRegion":"SG","storeRegion":"US","priorityRegion":"SG","sysRegion":"US","carrierRegion":null,"locale":"en-SG","ipRegion":"SG","appBuild":"48.3.0"}/);
+  assert.match(markers, /TTK_AUTOLOGIN: {"result":"success","stage":"verify_sms","errorCode":0}/);
+  assert.match(markers, /TTK_AUTOLOGIN: {"result":"success"}/);
+  assert.match(markers, /TTK_AUTOLOGIN_OTHER: {"result":"success"}/);
+  assert.doesNotMatch(markers, /discard-device-fixture|16505550199|opaque|FAKE_VALUE|"truncated"/);
+  // iOS filtering retains process scoping and its exclusive transport path.
   lease('iphone8'); register('iphone8');
   update({ legacyPID: 330 });
   fs.writeFileSync(input, '12-05 10:20:30 phone Fixture[330] <Notice>: LYRIC_DIAG ios\n');
   pass('logs', 'iphone8', ...app, '--grep', 'LYRIC_DIAG', '--out', output('ios'));
   assert.match(fs.readFileSync(output('ios'), 'utf8'), /LYRIC_DIAG ios/);
   assert.ok(calls().some(row => row.tool === 'pymobiledevice3' && row.args.includes('--process-name')));
+  fs.writeFileSync(input, '2026-12-05 10:20:30.123456 Fixture{Fixture}[330] <NOTICE>: TTK_AUTOLOGIN success\n'
+    + '2026-12-05 10:20:31.123456 Fixture{Fixture}[330] <NOTICE>: TTK_REGION ' + JSON.stringify(region) + '\n'
+    + '2026-12-05 10:20:31.123456 Fixture{Fixture}[331] <NOTICE>: TTK_REGION {"accountRegion":"GB"}\n');
+  pass('logs', 'iphone8', ...app, '--out', output('ios-markers'));
+  const iosMarkers = fs.readFileSync(output('ios-markers'), 'utf8');
+  assert.match(iosMarkers, /^TTK_AUTOLOGIN {"result":"success"}$/m);
+  assert.match(iosMarkers, /^TTK_REGION {"loggedIn":true,"accountRegion":"SG"/m);
+  assert.doesNotMatch(iosMarkers, /GB|discard-device-fixture/);
+  assert(calls().some(({ tool, args }) => tool === 'pymobiledevice3' && args.includes('--pid') && args[args.indexOf('--pid') + 1] === '330'));
 
   // T505: a requested 90s syslog failed with OUTPUT_LIMIT after 82.5s.
   lease('iphone11'); register('iphone11'); update({ iosPID: 330 });

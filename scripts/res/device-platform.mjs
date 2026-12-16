@@ -1493,7 +1493,7 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5" "$6"
       const output = await shell(['sh', '-c', androidRemoveRecordingScript, 'res-screenrecord-recover', file], 'recording leftover removal', { timeout: 8000 });
       return output.trim() === 'REMOVED';
     },
-    iosLog: (name, options) => pmd(['syslog', 'live', '--process-name', name], options),
+    iosLog: (name, pid, options) => pmd(['syslog', 'live', '--process-name', name, '--pid', String(pid)], options),
     iosSystemLog: options => pmd(['syslog', 'live', '--format', 'json'], options),
     iosRegionLog: (pid, options) => pmd(['syslog', 'live', '--format', 'json', '--match', 'TTK_REGION',
       ...(pid === undefined ? [] : ['--pid', String(pid)])], options),

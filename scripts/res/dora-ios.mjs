@@ -8,6 +8,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { command, dora, detail, findOccupied, matchGeneration, settleOccupy, DoraError, need, safeMessage, epoch } from './dora-common.mjs';
+import { maskDeviceTestLog } from './device-test-log.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
 import { requireNoIosQuarantine } from './dora-ios-quarantine.mjs';
 import { doraDeviceLock, readDoraGrant } from './dora-lease-common.mjs';
@@ -195,6 +196,8 @@ function diagnosticSink(file) {
     },
   };
 }
+
+const maskBdcLogs = (text, pid) => maskDeviceTestLog(text, 'ios', pid, value => maskLogText(value).text);
 
 const syslogHeader = /^(?:[A-Z][a-z]{2} +\d{1,2} +\d\d:\d\d:\d\d|\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d)(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)? +(.+?)\[([1-9]\d{0,9})\] +<[^>\r\n]+>:/;
 
@@ -411,11 +414,11 @@ export function privateBdc(profile) {
       const output = await run(['get-current-app', ...flags(timeout)], timeout, false);
       return foregroundIs(output.toString().trim(), bundle, record);
     },
-    async logs(app, seconds, timeout, { assertRunning, onPartial } = {}) {
+    async logs(app, seconds, timeout, { assertRunning, onPartial, pid } = {}) {
       const stream = this.startLogs(app, seconds, timeout, { assertRunning, liveRequired: false });
-      try { return await stream.finish(); }
+      try { return await stream.finish(pid); }
       catch (error) {
-        if (onPartial) onPartial(await stream.readPartial());
+        if (onPartial) onPartial(await stream.readPartial(pid));
         throw error;
       } finally { await stream.close(); }
     },
@@ -487,7 +490,7 @@ export function privateBdc(profile) {
         }
         return true;
       };
-      const scoped = (size, pid, select = text => maskLogText(text).text) => {
+      const scoped = (size, pid, select = text => maskBdcLogs(text, pid)) => {
         if (size <= cursor) return '';
         const bytes = readLog(file, size, cursor ? cursor - 1 : 0);
         const start = cursor ? bytes.indexOf(0x0a) + 1 : 0;
@@ -501,7 +504,7 @@ export function privateBdc(profile) {
           const completed = await done;
           const stat = logStat(file);
           need(completed && stat, 'BDC syslog stream did not complete the capture window');
-          return pid === undefined ? maskLogText(fs.readFileSync(file, 'utf8')).text : scoped(stat.size, pid, select);
+          return pid === undefined ? maskBdcLogs(fs.readFileSync(file, 'utf8')) : scoped(stat.size, pid, select);
         },
         async readPartial(pid) {
           controller.abort();
@@ -514,7 +517,7 @@ export function privateBdc(profile) {
             // a partial line may also have split a redaction pattern.
             const bytes = fs.readFileSync(file);
             const end = bytes.lastIndexOf(0x0a);
-            return end < 0 ? undefined : maskLogText(bytes.toString('utf8', 0, end + 1)).text;
+            return end < 0 ? undefined : maskBdcLogs(bytes.toString('utf8', 0, end + 1));
           } catch { return undefined; }
         },
         async close() {

@@ -242,17 +242,21 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
   }
   async function collectLogs(app, out, seconds) {
     const { bundle } = app;
-    let text, started = false;
+    let text, started = false, pid;
     capturing = true;
     try {
       await observe(timeout => bdc.app(app, timeout));
-      need(await observe(timeout => bdc.processExists(bundle, timeout)), 'test app is not running');
+      const running = await observe(timeout => bdc.process(bundle, timeout));
+      need(running, 'test app is not running');
+      if (Number.isInteger(running) && running > 0) pid = running;
       await observe(async timeout => {
         started = true;
-        text = await bdc.logs(app, seconds, timeout, { assertRunning: captureCheck, onPartial: value => { text = value; } });
+        text = await bdc.logs(app, seconds, timeout, { pid, assertRunning: captureCheck, onPartial: value => { text = value; } });
       }, false, seconds * 1000 + 10_000);
-      need(await observe(timeout => bdc.processExists(bundle, timeout)), 'test app stopped during logs');
-      return saveLogs(bundle, out, seconds, text);
+      const after = await observe(timeout => bdc.process(bundle, timeout));
+      if (pid !== undefined && after !== pid) text = undefined;
+      need(after && (pid === undefined || after === pid), 'test app stopped or changed PID during logs');
+      return { ...saveLogs(bundle, out, seconds, text), ...(pid !== undefined && { pid }) };
     } catch (error) {
       if (started) error.captureEvidence = receipt.lastLogCapture = savePartialLogs(app, out, seconds, text);
       throw error;
