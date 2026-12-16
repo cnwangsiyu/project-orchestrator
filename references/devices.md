@@ -32,6 +32,21 @@ res device run-test "$device" --bundle "$bundle" --artifact /absolute/Demo.app \
 
 The launcher supplies worker identity where available. Otherwise set `RES_DEVICE_BY`, `RES_DEVICE_PROJECT` and `RES_DEVICE_TASK` once, or pass `--by`, `--project` and `--task`. `run-test` verifies the registered owner, computes the artifact digest (optionally check `--sha256 DIGEST`), installs, verifies developer launch on iOS, launches, then performs requested steps. `--tap` accepts `id:ID`, `text:LABEL`, `desc:LABEL` or `X,Y`. `--terminate` stops the app at the end. Each step starts after the previous readback; the single JSON result includes completed steps, first failed step if any, and lease return status. Do not enqueue a fallback launch.
 
+### Check account and resource region
+
+On an existing `iphone8`, `iphone11`, or `s21` lease, query the registered app for your lease project. This does not launch or foreground the app:
+
+```sh
+res device region "$device" --bundle "$bundle" --expect-region SG --out /absolute/task/region.json
+res device run-test "$device" --bundle "$bundle" --artifact "$artifact" --region-check --expect-region SG
+```
+
+Pass the **resource delivery region** as `--expect-region`, not the phone locale. For example, compare the account region with `SG` for a Lynx QATest sticker delivered to SG before concluding that the sticker was not delivered. `MISMATCH` means a verified, signed-in account reported a different region. `MATCH` means it matched; with no expectation the same evidence yields `VERIFIED`. `UNVERIFIED` means the account region or its signed-in state could not be established; an SG store, carrier, locale, or egress does not verify an SG account. These are diagnostic verdicts, not test or cleanup failures.
+
+The JSON `fields` each have `status`, `value`, and `source`. This checks only the app's structured `TTK_REGION` marker from the verified app PID (`logcat` on Android, live syslog on iOS); the kit never exports the raw log, account IDs, phone numbers, or the IP address. Use `--region-check` if the app emits its marker only at startup. `run-test` records `region` after the verified launch and before optional UI/termination. An `--out` path must be new; the CLI also prints the summary to stdout.
+
+Missing fields stay `UNVERIFIED` unless a named fallback verifies them: Android reads locale, SIM or registered carrier country, and timezone. It can look up network country through a short HTTPS request to Cloudflare from the phone if `curl` is available, returning only the country; that shell path can differ from an app-specific VPN or proxy. iOS uses named Lockdown/BDC metadata reads where exposed. If iOS has no app egress marker, egress is `UNVERIFIED`: the USB/BDC connection does not prove the phone uses the Mac's public route. Locale and timezone are independent evidence; a system region derived from locale requires an explicit region subtag.
+
 For multiple standalone commands, take from a long-lived wrapper with `res take "$device" --by "$RES_DEVICE_BY" --project "$RES_DEVICE_PROJECT" --task "$RES_DEVICE_TASK" --pid "$$" --until +90m --for 'own test app acceptance'`; return it on every exit. Never claim a personal/unqualified device. Under the live lease:
 
 ```sh
@@ -424,6 +439,15 @@ Android system and vendor system packages and Apple system bundles remain refuse
 For an unattended Dora Android smoke run, `run-test` and lease `install` accept `--coverage-reference /absolute/approved.apk --coverage-reference-sha SHA256` together. The SHA must be registered for that bundle in `scripts/lib/dora-android-coverage-references.json` with its approved SDK paths. Every instrumented file must be on that list and match the same ZIP path in the reference APK byte for byte (SHA-256). Host native, DEX and JaCoCo coverage are still refused. The install/release receipt records `coverage: sdk-instrumented-matching-approved`, the reference APK SHA and Bits job, and hashes for the matched files. This opt-in does not change local-device commands or their default strict verification.
 
 Individual commands remain available under a live controller. Keep the controller process alive; use its returned Android `generation` (`--lease`) or iOS `session` (`--session`) on later commands, with the same holder/project/task. Outputs must be new absolute paths inside that task directory. Outside a worker, the directory is derived from the registered project/task; `--task-dir /absolute/task` can select the same canonical directory explicitly on `run-test`, `dora-lease`, `dora-pool` and `dora-cleanup`.
+
+Dora also supports [account vs resource region checks](#check-account-and-resource-region). Use `--region-check` on `run-test` or query only a verified install from your active lease. Android's card-pinned marker exception requires the same `--approved-card` for the standalone query. `--cold-starts` records one check per completed iteration and the last check at `region`; normal runs check once after launch readback and before teardown.
+
+```sh
+res device run-test dora-android --artifact /absolute/build.apk --region-check --expect-region SG
+res device run-test dora-ios --artifact /absolute/App.ipa --region-check --expect-region SG
+res device region dora-android --lease "$generation" --by "$by" --project "$project" --task "$task" --bundle "$bundle" --expect-region SG --out /absolute/task/region.json
+res device region dora-ios --session "$session" --by "$by" --project "$project" --task "$task" --bundle "$bundle" --expect-region SG --out /absolute/task/region.json
+```
 
 Before iOS readiness, a transient HTTP 5xx from `bdc`, `occupy` or `get`, or an explicit `bdc/get` `Forbidden Device IDC` denial, can try one different eligible phone after a short backoff, and only after the original is verified released, never occupied, or no occupation was dispatched. An explicit `--serial`, rate limit, unknown cleanup or a post-readiness failure does not trigger failover. The first failure is kept in `*.attempt-1.json`; the terminal receipt links it. Lease receipts record the provider operation, HTTP status, sanitized code/message and request ID when Dora reports them. Unpinned controllers skip busy per-phone locks rather than waiting behind another lease. `dora-pool` starts one admission at a time to pace requests, then keeps up to ten verified sessions live concurrently within the account quota.
 

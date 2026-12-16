@@ -163,6 +163,7 @@ else if (tool === 'idevice_id') {
   if (absent && args.includes('-l')) { delete s.rebootDetach; save(); }
   out(['FAKEIOS8', 'FAKEIOS11'].filter(id => id !== absent).join('\n'));
 }
+else if (tool === 'ideviceinfo' && s.regionProperties && ['Locale', 'MobileSubscriberCountryCode', 'TimeZone'].includes(after('-k'))) out(s.regionProperties[after('-k')] ?? '');
 else if (tool === 'ideviceinfo' && args.includes('com.apple.disk_usage')) out('TotalDataAvailable: ' + (s.freeBytes ?? 2**33) + '\nTotalDataCapacity: ' + 2**36);
 else if (tool === 'ideviceinfo' && after('-k') === 'PasswordProtected') {
   if (!args.includes('-s') || after('-u') !== 'FAKEIOS8') error('unexpected legacy Lockdown query');
@@ -492,12 +493,16 @@ else if (tool === 'xcrun') {
     if (s.dvtScreenshotDelayMs) setTimeout(shot, s.dvtScreenshotDelayMs);
     else shot();
   } else if (args[0] === 'crash' && args[1] === 'ls' && s.emptyCrashListing) out('');
+  else if (args[1] === 'live' && args.includes('TTK_REGION') && s.regionLog !== undefined) out(s.regionLog);
   else if (args[1] === 'live') logOutput('fixture app syslog');
   else error('unexpected pymobiledevice3 call');
 } else if (tool === 'adb') {
   const action = args[2], script = args[3] ?? '';
   const words = [...script.matchAll(/'([^']*)'/g)].map(m => m[1]);
   if (args[0] === 'devices') out('List of devices attached\nFAKEANDROID\tdevice');
+  else if (action === 'logcat' && args.includes('TTK_REGION:V') && s.regionLog !== undefined) out(s.regionLog);
+  else if (action === 'shell' && s.regionProperties && words[0] === 'getprop') out(s.regionProperties[words[1]] ?? '');
+  else if (action === 'shell' && s.regionProperties && script.includes('www.cloudflare.com/cdn-cgi/trace')) out(s.regionProperties.egress ?? '');
   else if (action === 'get-state') out('device');
   else if (action === 'reboot') {
     if (args.length !== 3 || args[1] !== 'FAKEANDROID' || s.rebootReject) error('reboot refused');
@@ -714,12 +719,16 @@ else if (tool === 'xcrun') {
     s.background = false;
     save();
     out('Status: ok');
-  } else if (words[0] === 'ps') {
+  } else if (words[0] === 'ps' && words[1] === '-p' && s.regionProperties) out('ELAPSED NAME\r\n00:20 ' + bundle);
+  else if (words[0] === 'ps') {
     out('  PID   NAME\r\n');
     if (s.androidPID) out(s.androidPID + ' ' + bundle);
     if (s.androidService) out(s.androidService + ' ' + bundle + ':service');
     out('999\t[kworker/u16:3 some queue]');
-  } else if (words[0] === 'date') out(words[1] === '+%Y-%m-%d %H:%M:%S' ? '2026-12-03 12:00:00' : s.deviceClock ?? '1796310000.123456789');
+  } else if (words[0] === 'date') {
+    const clock = s.deviceClock ?? '1796310000.123456789';
+    out(words[1] === '+%Y-%m-%d %H:%M:%S' ? '2026-12-03 12:00:00' : words[1] === '+%s' ? clock.split('.')[0] : clock);
+  }
   else if (script.includes("'dora-anr'")) {
     if (!s.anrTrace) process.exit(2);
     out(s.anrTrace);

@@ -14,6 +14,7 @@ import { bundlePattern, guardDoraIosApp } from './dora-ios-app.mjs';
 import { checkBdc, edgeReadbackMs, edgeTimeoutFor, idPattern, installTimeoutFor, largeIpaBytes, maxInstallTimeout, runDoraIosLease, safeOutput, serialPattern, versionPattern, viewportTimeout } from './dora-ios.mjs';
 import { cancelEdgeIos, doraAutoRenew, edgeTerminal, officialDora, readEdgeIos, submitEdgeIos } from './dora-official.mjs';
 import { pinnedIpaUrl, preparePinnedIpa, readPinnedIpaReceipt } from './dora-ios-url.mjs';
+import { expectedRegion, iosRegionFallbacks, lastIosRegionLog, regionOptions, regionSummary } from './device-region.mjs';
 import { snapshot } from './dora-journal.mjs';
 import { checkIosIdcOptions, forbiddenIosIdc, iosIdc, iosIdcHistory } from './dora-ios-idc.mjs';
 
@@ -33,6 +34,7 @@ res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task 
   tap --bundle BUNDLE --x-fraction 0.X --y-fraction 0.Y --alert-proof /task/prompt.json
   open-url --bundle BUNDLE --url APP_DECLARED_CUSTOM_URL [--terminate-existing | --cold-start true|diagnostic] [--fallback-url SAME_ROUTE_WITHOUT_QUERY] [--alert-proof /task/prompt.json] [--out /task/launch.log --seconds 1..300]
   logs --bundle BUNDLE --out /task/app.log [--seconds 1..300]
+  region --bundle BUNDLE [--expect-region SG] [--out /task/region.json]
   Launch options require a compiled unattended marker or --approved-card CARD with the exact test pin; --out is app syslog, not stdout.
   screenshot --bundle BUNDLE --out /task/screen.png [--verify-viewport true]
   reboot | renew --minutes 1..240 | release`;
@@ -50,7 +52,7 @@ const actionOptions = {
   install: ['bundle', 'artifact', 'sha256'],
   launch: ['bundle'], terminate: ['bundle'], 'get-current-app': ['bundle'], 'cert-info': [],
   'open-url': ['bundle', 'url'],
-  logs: ['bundle', 'out'],
+  logs: ['bundle', 'out'], region: ['bundle'],
   tap: ['bundle'], text: ['bundle', 'value'], swipe: ['bundle', 'from-x', 'from-y', 'to-x', 'to-y'], alert: ['bundle'],
   screenshot: ['bundle', 'out'], reboot: [], renew: ['minutes'], release: [],
 };
@@ -72,6 +74,9 @@ const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}
 
 const launchOptions = ['alert-proof', 'terminate-existing', 'out', 'seconds', 'env', 'allow-quiet-relay'];
 const launchEnv = new Set(['WEBVIEW_STDOUT_LOG=1', 'OS_ACTIVITY_DT_MODE=1']);
+const regionExpectation = value => {
+  try { return expectedRegion(value); } catch (error) { throw new DoraError(error.message); }
+};
 const logDuration = (value = '10') => {
   need(/^\d{1,3}$/.test(value) && Number(value) > 0 && Number(value) <= 300, 'logs require 1..300 seconds');
   return Number(value);
@@ -96,7 +101,7 @@ function checkInstallTransport({ transport, url, 'url-file': urlFile, 'url-recei
 
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !controllerVerbs.includes(verb) ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'idc', 'prefer-idc', 'minutes', 'auto-renew-max-minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'dora-verify-url' ? ['task-dir'] : verb === 'install' ? ['diagnostic-log', 'transport', 'url', 'url-file', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only', 'dismiss-apple-verification'] : verb === 'launch' ? [...launchOptions, 'payload-url'] : verb === 'open-url' ? [...launchOptions, 'fallback-url', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'idc', 'prefer-idc', 'minutes', 'auto-renew-max-minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'dora-verify-url' ? ['task-dir'] : verb === 'install' ? ['diagnostic-log', 'transport', 'url', 'url-file', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only', 'dismiss-apple-verification'] : verb === 'launch' ? [...launchOptions, 'payload-url'] : verb === 'open-url' ? [...launchOptions, 'fallback-url', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : verb === 'region' ? regionOptions : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length;) {
     const flag = args[i++], name = typeof flag === 'string' && flag.startsWith('--') && flag.slice(2);
@@ -114,6 +119,7 @@ function parse(verb, args, client = true) {
   if (opts.bundle) need(bundlePattern.test(opts.bundle) && opts.bundle.length <= 255, 'invalid iOS bundle');
   if (verb === 'install') need(validSha(opts.sha256)
     && path.isAbsolute(opts.artifact), leaseUsage);
+  if (verb === 'region') regionExpectation(opts['expect-region']);
   if (verb === 'install') {
     checkInstallTransport(opts);
     if (opts.url) pinnedIpaUrl(opts.url);
@@ -251,6 +257,16 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       if (started) error.captureEvidence = receipt.lastLogCapture = savePartialLogs(app, out, seconds, text);
       throw error;
     } finally { capturing = false; }
+  }
+  const launchRegions = new Map();
+  const regionStream = (app, seconds, timeout) => bdc.startLogs(app, seconds, timeout, {
+    liveRequired: false, assertRunning: captureCheck,
+  });
+  const regionProcess = (app) => observe(timeout => bdc.process(app.bundle, timeout), false, 5000);
+  async function regionFromStream(app, pid, stream) {
+    if (!Number.isInteger(pid) || pid <= 0) return;
+    const marker = await stream.finish(pid, text => lastIosRegionLog(text, pid, 'bdc'));
+    if (await regionProcess(app) === pid) return marker;
   }
   async function withLaunchCapture(app, out, seconds, diagnostic, run, armQuiet = false) {
     if (!out) return run(() => {});
@@ -572,36 +588,50 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       const diagnostics = ownBuild ? { bundle, ownBuild, ...(env.length && { environment: env }) } : { bundle };
       if (ownBuild) receipt.lastDiagnosticLaunch = diagnostics;
       else receipt.lastPlainLaunch = diagnostics;
-      const result = await withLaunchCapture(app, out, seconds, diagnostics, async markDispatch => {
-        const coldStart = terminate ? { terminateSent: await stopExisting(app, card) } : undefined;
-        if (coldStart) diagnostics.coldStart = coldStart;
-        await observe(async timeout => {
-          await guardApp(app);
-          if (custom) await customLaunchProof(app, card);
-          await gate();
-          if (coldStart) {
-            await requireProcessAbsent(bundle, timeout);
-            coldStart.processAbsent = true;
-          }
-          const dispatchBudget = budget(35_000);
-          markDispatch();
-          if (!out) diagnostics.dispatchAt = new Date(now()).toISOString();
-          try { await bdc.launch(bundle, dispatchBudget, env); }
-          catch (error) {
-            diagnosticLaunchFailure(error, diagnostics);
-            throw error;
-          }
-          diagnostics.dispatchAcknowledged = true;
-        });
-        return diagnostics;
-      }, opts['allow-quiet-relay'] === 'true');
-      if (proof) {
-        const before = await observe(timeout => bdc.alert(bundle, timeout));
-        if (before.text) return { ...result, outcome: 'PROMPT_OBSERVED', prompt: await captureAlert(bundle, proof, before, 0) };
-        return { ...result, outcome: 'ACKNOWLEDGED', probe: before.probe ?? 'no-alert' };
-      }
-      const alerts = await iosAlerts(bdc, bundle, app.name, observe);
-      return { ...result, outcome: 'ACKNOWLEDGED', alerts };
+      let regionCapture;
+      try {
+        const result = await withLaunchCapture(app, out, seconds, diagnostics, async markDispatch => {
+          const coldStart = terminate ? { terminateSent: await stopExisting(app, card) } : undefined;
+          if (coldStart) diagnostics.coldStart = coldStart;
+          await observe(async timeout => {
+            await guardApp(app);
+            if (custom) await customLaunchProof(app, card);
+            await gate();
+            if (coldStart) {
+              await requireProcessAbsent(bundle, timeout);
+              coldStart.processAbsent = true;
+            }
+            const dispatchBudget = budget(35_000);
+            markDispatch();
+            if (!out) diagnostics.dispatchAt = new Date(now()).toISOString();
+            if (opts['region-check']) {
+              launchRegions.delete(bundle);
+              try { regionCapture = regionStream(app, 12, Math.min(18_000, dispatchBudget)); }
+              catch { /* Region evidence is best effort. */ }
+            }
+            try { await bdc.launch(bundle, dispatchBudget, env); }
+            catch (error) {
+              diagnosticLaunchFailure(error, diagnostics);
+              throw error;
+            }
+            diagnostics.dispatchAcknowledged = true;
+          });
+          return diagnostics;
+        }, opts['allow-quiet-relay'] === 'true');
+        if (proof) {
+          const before = await observe(timeout => bdc.alert(bundle, timeout));
+          if (before.text) return { ...result, outcome: 'PROMPT_OBSERVED', prompt: await captureAlert(bundle, proof, before, 0) };
+          return { ...result, outcome: 'ACKNOWLEDGED', probe: before.probe ?? 'no-alert' };
+        }
+        const alerts = await iosAlerts(bdc, bundle, app.name, observe);
+        if (regionCapture) {
+          try {
+            const pid = await regionProcess(app), marker = await regionFromStream(app, pid, regionCapture);
+            if (marker) launchRegions.set(bundle, { pid, marker });
+          } catch { await gate(); await guardApp(app); }
+        }
+        return { ...result, outcome: 'ACKNOWLEDGED', alerts };
+      } finally { await regionCapture?.close(); }
     },
     async 'open-url'(opts) {
       const { bundle, url, 'fallback-url': fallback, 'alert-proof': proof, 'cold-start': coldStart, 'approved-card': card, out } = opts;
@@ -792,6 +822,33 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       }
       return { bundle, screenshot };
     },
+    async region({ bundle, out, 'expect-region': expect }) {
+      const expected = regionExpectation(expect);
+      if (out) taskOutput(root, context, out, '.json', taskDir);
+      timeFor(60_000);
+      const app = await ownedApp(bundle);
+      const available = async () => { assertRunning(); await gate(); await guardApp(app); };
+      const startup = launchRegions.get(bundle);
+      launchRegions.delete(bundle);
+      let marker;
+      try {
+        await observe(timeout => bdc.app(app, timeout), false, 5000);
+        const pid = await regionProcess(app);
+        if (Number.isInteger(pid) && pid > 0) {
+          if (startup?.pid === pid) marker = startup.marker;
+          else await observe(async timeout => {
+            const stream = regionStream(app, 4, timeout);
+            try { marker = await regionFromStream(app, pid, stream); }
+            finally { await stream.close(); }
+          }, false, 10_000);
+        }
+      } catch { await available(); }
+      const result = { device: 'dora-ios', ...await regionSummary({ bundle, expected, app: marker, available,
+        appSource: 'ios:bdc-pid-syslog:TTK_REGION', fallbacks: iosRegionFallbacks(key =>
+          observe(timeout => bdc.regionValue(key, timeout), false, 5000), 'ios:bdc-deviceinfo') }) };
+      if (out) writeNew(out, json(result));
+      return result;
+    },
     async logs({ bundle, out, seconds }) {
       taskOutput(root, context, out, '.log', taskDir);
       const duration = logDuration(seconds);
@@ -949,7 +1006,7 @@ async function serve(io, { root, serial, context, stop, assertRunning, taskDir, 
       try {
         assertRunning();
         if (action === 'release') { releaseClient = socket; finish(true); return; }
-        if (opts.out && ['launch', 'open-url', 'logs'].includes(action)) captureClient = socket;
+        if (action === 'region' || opts.out && ['launch', 'open-url', 'logs'].includes(action)) captureClient = socket;
         const result = action === 'renew' && autoRenew
           ? { deadline: new Date(await io.renew(duration(opts.minutes), autoRenew.deadline)).toISOString() }
           : await actions[action](opts);

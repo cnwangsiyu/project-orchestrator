@@ -5,7 +5,8 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolveTalkbackIdentity } from '../lib/worker-talkback.mjs';
-import { command, need } from './dora-common.mjs';
+import { expectedRegion } from './device-region.mjs';
+import { command, DoraError, need } from './dora-common.mjs';
 import { androidObservationSeconds, checkDoraAndroidAppUrl, coverageReferenceOptions, inspectProjectApk, evidencePath, idPattern } from './dora-project-actions.mjs';
 import { doraProjectCli, taskDirectory } from './dora-project.mjs';
 import { doraLeaseCli } from './dora-ios-lease.mjs';
@@ -57,15 +58,24 @@ export async function doraRunTest(id, args, deps) {
   const { root, inspect = artifactMetadata } = deps;
   const names = ['by', 'project', 'task', 'artifact', 'bundle', 'sha256', 'name', 'model', 'os', 'sdk', 'idc', 'prefer-idc',
     'minutes', 'task-dir', 'tap', 'screenshot', 'record', 'record-out', 'approved-card', 'coverage-reference', 'coverage-reference-sha',
-    'log-out', 'anr-out', 'observe-seconds', 'cold-starts', 'url'];
+    'log-out', 'anr-out', 'observe-seconds', 'cold-starts', 'url', 'region-check', 'expect-region'];
   const opts = {}, urls = [];
-  for (let i = 0; i < args.length; i += 2) {
-    const name = args[i]?.slice(2), value = args[i + 1];
-    need(args[i]?.startsWith('--') && names.includes(name) && !Object.hasOwn(opts, name)
+  for (let i = 0; i < args.length;) {
+    const flag = args[i++], name = flag?.slice(2);
+    if (flag === '--region-check') {
+      need(!opts[name], 'duplicate --region-check');
+      opts[name] = true;
+      continue;
+    }
+    const value = args[i++];
+    need(flag?.startsWith('--') && names.includes(name) && !Object.hasOwn(opts, name)
       && typeof value === 'string' && value.length && !/[\x00-\x1f\x7f]/.test(value), 'invalid Dora run-test option');
     if (name === 'url') urls.push(value);
     else opts[name] = value;
   }
+  need(opts['expect-region'] === undefined || opts['region-check'], '--expect-region requires --region-check in run-test');
+  let expected;
+  try { expected = expectedRegion(opts['expect-region']); } catch (error) { throw new DoraError(error.message); }
   const platform = id === 'dora-android' ? 'android' : 'ios';
   need(platform === 'android' || opts.sdk === undefined, '--sdk is Android only; use --os for iOS');
   checkIosIdcOptions(opts, platform);
@@ -103,7 +113,7 @@ export async function doraRunTest(id, args, deps) {
     ...(platform === 'ios' ? { idc: opts.idc, 'prefer-idc': opts['prefer-idc'],
       ready: path.join(dir, `dora-${randomUUID()}-ready.json`), receipt: path.join(dir, `dora-${randomUUID()}-receipt.json`) } : {}),
   }).filter(([, value]) => value !== undefined).flatMap(([name, value]) => ['--' + name, value]);
-  let step = 'lease', failedIteration;
+  let step = 'lease', failedIteration, region;
   const actions = [];
   const operate = async execute => {
     const run = async (verb, options, links, iteration) => {
@@ -119,18 +129,27 @@ export async function doraRunTest(id, args, deps) {
       ...(platform === 'android' ? { name: metadata.name } : {}), ...(card && { 'approved-card': card }),
       ...(coverageReference && { 'coverage-reference': coverageReference.artifact, 'coverage-reference-sha': coverageReference.sha256 }) });
     const exception = install?.markerException;
+    const checkRegion = async iteration => {
+      if (!opts['region-check']) return;
+      const { bundle, verdict, expectedRegion, fields } = await run('region', { bundle: metadata.bundle,
+        ...(expected && { 'expect-region': expected }), ...(exception && { 'approved-card': card }) }, undefined, iteration);
+      region = { device: id, bundle, verdict, expectedRegion, fields };
+    };
     if (cold !== undefined) {
       const prefix = path.join(dir, `dora-cold-${randomUUID()}`);
       for (let iteration = 1; iteration <= Number(cold); iteration++) {
         await run('cold-start', { bundle: metadata.bundle, ...(exception && { 'approved-card': card }),
           out: `${prefix}-${String(iteration).padStart(2, '0')}`, 'observe-seconds': opts['observe-seconds'] }, urls, iteration);
+        await checkRegion(iteration);
       }
       step = 'cleanup';
       return;
     }
     need(!exception || (!tap && !opts.screenshot && !capture), 'Dora marker exception run-test allows only install and launch');
-    await run('launch', { bundle: metadata.bundle, ...(exception && { 'approved-card': card }), ...evidence });
+    await run('launch', { bundle: metadata.bundle, ...(exception && { 'approved-card': card }), ...evidence,
+      ...(platform === 'ios' && opts['region-check'] && { 'region-check': true }) });
     if (platform === 'ios') await run('get-current-app', { bundle: metadata.bundle });
+    await checkRegion();
     if (tap) await run('tap', { bundle: metadata.bundle, ...tap });
     if (opts.screenshot) await run('screenshot', { bundle: metadata.bundle, out: opts.screenshot });
     if (capture) await run('record', { bundle: metadata.bundle, seconds: opts.record, out: capture });
@@ -139,6 +158,6 @@ export async function doraRunTest(id, args, deps) {
   };
   const leaseCli = deps.leaseCli ?? (platform === 'android' ? doraProjectCli : doraLeaseCli);
   const result = await leaseCli('dora-lease', leaseArgs, { ...deps, operate });
-  return { ...result, device: id, bundle: metadata.bundle, artifactSha256: metadata.sha256, actions,
-    ...(result.status !== 'PASS' && { failedStep: step, ...(step === 'cold-start' && { failedIteration }) }) };
+  return { ...result, device: id, bundle: metadata.bundle, artifactSha256: metadata.sha256, actions, ...(region && { region }),
+    ...(result.status !== 'PASS' && { failedStep: step, ...(failedIteration && { failedIteration }) }) };
 }

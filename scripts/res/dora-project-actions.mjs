@@ -9,6 +9,7 @@ import { parseUiSelector, readDoraAndroidMarkerCard } from '../board/card-approv
 import { writeNew } from './dora-lease-common.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
 import { androidCommandRejected, androidLauncherComponent, androidPackageProcesses, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
+import { androidRegionFallbacks, androidRegionLog, expectedRegion, regionOptions, regionSummary } from './device-region.mjs';
 import { ownedUrlScheme } from './device-url.mjs';
 import { command, DoraError, need, safeMessage } from './dora-common.mjs';
 import { readAndroidAnrEvents, readAndroidAnrTrace } from './dora-android-anr.mjs';
@@ -29,6 +30,7 @@ export const actionOptions = {
   alert: ['bundle', 'name', 'approved-card', 'button'],
   screenshot: ['bundle', 'name', 'approved-card', 'out', 'transport'],
   logs: ['bundle', 'name', 'approved-card', 'out', 'tag'],
+  region: ['bundle', 'approved-card', ...regionOptions],
   'anr-traces': ['bundle', 'approved-card', 'out'],
   dumpsys: ['bundle', 'name', 'approved-card', 'out', 'service'],
 };
@@ -346,6 +348,10 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     const allowed = cold ? ['bundle', 'approved-card', 'out', 'observe-seconds'] : actionOptions[action];
     need(Array.isArray(allowed) && Object.entries(opts).every(([k, value]) => allowed.includes(k)
       && typeof value === 'string' && value.length > 0 && value.length <= 4096 && !/[\r\n\t\0]/.test(value)), 'invalid or forbidden Dora action options');
+    let expected;
+    if (action === 'region') {
+      try { expected = expectedRegion(opts['expect-region']); } catch (error) { throw new DoraError(error.message); }
+    }
     if (cold) {
       need(opts.out && androidObservationSeconds(opts['observe-seconds']) && Array.isArray(urls) && urls.length <= 3,
         'Dora cold start needs fresh evidence paths, 0..60 observation seconds, and up to three URLs');
@@ -429,7 +435,7 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
       await requireMarkerCard(board, context, bundle, app.sha256, cardId);
     } : undefined;
     if (markerException) {
-      need(cold || ['launch', 'open-url', 'logs', 'anr-traces'].includes(action), 'Dora marker exception allows only launch, deeplink and launch evidence');
+      need(cold || ['launch', 'open-url', 'logs', 'anr-traces', 'region'].includes(action), 'Dora marker exception allows only launch, deeplink and launch evidence');
       await recheckMarker();
     } else need(action !== 'anr-traces' && !launchCapture, 'Dora launch evidence options require the card-pinned marker exception');
     name ??= app.name;
@@ -440,7 +446,19 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     const labels = decision.selectors.map(parseUiSelector);
     if (['tap', 'swipe'].includes(action)) await androidAlerts(ops, bundle, name, retry);
     let result;
-    if (cold) {
+    if (action === 'region') {
+      const run = runs.get(bundle);
+      const available = async () => { await ops.checkpoint(); await recheck(); await recheckMarker?.(); };
+      const currentPid = async () => {
+        const matches = (await processes(bundle)).filter(process => process.name === bundle);
+        const pid = matches.length === 1 && matches[0].pid;
+        if (pid && run?.seen.has(pid)) return Number(pid);
+      };
+      const marker = await androidRegionLog((args, timeout) => raw(args, timeout, true, recheckMarker), currentPid, available, run?.since);
+      result = { device: 'dora-android', ...await regionSummary({ bundle, expected, app: marker, appSource: 'android:pid-logcat:TTK_REGION',
+        fallbacks: androidRegionFallbacks((args, timeout) => shell(args, timeout, true, recheckMarker)), available }) };
+      if (out) writeNew(out, JSON.stringify(result, null, 2) + '\n');
+    } else if (cold) {
       result = await coldStart(bundle, app, cardId, opts, urls, recheckMarker);
     } else if (action === 'launch' || action === 'open-url') {
       const args = await activity(bundle, opts.url, action === 'launch' && isFixture(profile, bundle, app.sha256, cardId));

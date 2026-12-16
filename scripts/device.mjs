@@ -13,6 +13,7 @@ import { iosPermissionFrame } from './res/device-ios-permission-frame.mjs';
 import { installerSpaceGap, iosInstallerRefusal } from './res/device-storage.mjs';
 import { waitForReboot } from './res/device-reboot.mjs';
 import { networkRoutes, netrouteSnapshot, routeBaseline, routeLine, routeRemedy, routeVerdict } from './res/device-netroute.mjs';
+import { androidRegionFallbacks, androidRegionLog, androidRegionSince, commandText, expectedRegion, iosRegionFallbacks, lastIosRegionLog, regionSummary } from './res/device-region.mjs';
 import { androidRuntimeGrants } from './res/device-runtime-grants.mjs';
 import { interactionActions, interactionOptions, interactionCheck, runChecks } from './res/device-interaction.mjs';
 import { ownedUrlScheme } from './res/device-url.mjs';
@@ -49,8 +50,9 @@ const alertOptions = ['auto-alerts', 'no-auto-alerts', ...wdaOptions];
 const runOptions = ['bundle', 'artifact', 'sha256', 'terminate', 'fresh-container', 'approved-card', ...alertOptions];
 const options = {
   ...interactionOptions(wdaOptions),
-  'run-test': [...runOptions, 'tap', 'screenshot', ...runChecks],
+  'run-test': [...runOptions, 'tap', 'screenshot', 'region-check', 'expect-region', ...runChecks],
   'reclaim-run': [...runOptions, 'owner-attests-release'],
+  region: ['bundle', 'expect-region', 'out'],
   info: [], storage: [], apps: ['by-size'], reboot: [], netroute: ['clear'],
   'wda-status': [...wdaOptions, 'reuse-only', 'calibrate', 'bundle'],
   preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe', 'approved-card', 'offline-ok'],
@@ -120,7 +122,7 @@ function parse(verb, args, global = false, warn = console.error) {
       const flag = /^--[a-z][a-z0-9-]*$/.test(args[i]) ? ' ' + args[i] : '';
       fail('USAGE', `unknown option${flag} for ${verb}`);
     }
-    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'terminate-existing', 'audio', 'perfetto', 'clear', 'reuse-only', 'calibrate', 'wda-idle-free', 'dvt-url-argument', 'no-input', 'dvt', 'wda', 'include-system'].includes(name)) {
+    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'terminate-existing', 'audio', 'perfetto', 'clear', 'reuse-only', 'calibrate', 'wda-idle-free', 'dvt-url-argument', 'no-input', 'dvt', 'wda', 'include-system', 'region-check'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -146,6 +148,12 @@ function parse(verb, args, global = false, warn = console.error) {
     }
   }
   if (['auto-alerts', 'no-auto-alerts', 'check-alerts-only'].filter(flag => parsed[flag]).length > 1) fail('USAGE', 'conflicting alert flags');
+  if (parsed['expect-region'] !== undefined) {
+    if (verb === 'run-test' && !parsed['region-check']) fail('USAGE', '--expect-region requires --region-check in run-test');
+    try { parsed['expect-region'] = expectedRegion(parsed['expect-region']); }
+    catch (error) { fail('USAGE', error.message); }
+  }
+  if (verb === 'region' && !bundlePattern.test(parsed.bundle ?? '')) fail('USAGE', 'region requires an exact --bundle');
   return parsed;
 }
 
@@ -231,7 +239,7 @@ async function lock(name, checkLease, action, { label = 'transport', mode = 'exc
 }
 
 function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, systemLog, transportFds = [], onStdout, onInput, onCancel, outputFd,
-  outputLimit = nativeOutputLimit, truncateLogs = false, progress, env }) {
+  outputLimit = nativeOutputLimit, truncateLogs = false, progress, env, abortSignal }) {
   return new Promise((resolve, reject) => {
     const executedAt = new Date().toISOString();
     const child = spawn(process.execPath, [path.join(here, 'res/device-capture-child.mjs'), String(process.pid), String(transportFds.length), exe, ...args],
@@ -288,6 +296,9 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
       if (truncateLogs) { truncated = true; return; }
       error ??= new DeviceError('OUTPUT_LIMIT', 'matching log line exceeded limit'); kill();
     });
+    const abort = () => kill();
+    abortSignal?.addEventListener('abort', abort, { once: true });
+    if (abortSignal?.aborted) abort();
     child.stdout.on('data', filtered ? chunk => filtered.write(chunk) : finish(stdout));
     // Raw system relay diagnostics can contain unrelated device or account data.
     child.stderr.on('data', systemLog ? () => {} : finish(stderr));
@@ -304,6 +315,7 @@ function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, 
     process.on('SIGTERM', terminate);
     child.on('close', code => {
       filtered?.end();
+      abortSignal?.removeEventListener('abort', abort);
       clearTimeout(timer);
       clearTimeout(idleTimer);
       clearInterval(watcher);
@@ -3725,6 +3737,72 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return requireResult(result, label);
   }
 
+  function regionClaim(bundle) {
+    if (!['iphone8', 'iphone11', 's21'].includes(id)) fail('DEVICE_UNSUPPORTED', 'region requires iphone8, iphone11 or s21');
+    checkLease();
+    const row = registryRow(bundle);
+    if (row?.project !== context.project || row.replacement?.phase === 'pending' || row.reclaim || row.iosInstallPending
+      || /^com\.apple\./i.test(bundle)) fail('OWNER_UNVERIFIED', 'region requires a registered app in the lease project with no pending transfer');
+    return () => {
+      checkLease();
+      if (JSON.stringify(registryRow(bundle)) !== JSON.stringify(row)) fail('OWNER_UNVERIFIED', 'app registration changed during region check');
+    };
+  }
+
+  const iosRegionLog = (pid, timeout, abortSignal) => device.iosRegionLog(pid, {
+    timeout, abortSignal, outputLimit: 256 * 1024, truncateLogs: true,
+  });
+
+  async function readRegion(opts, prelaunch) {
+    const { bundle, out } = opts;
+    if (out) outputAvailable(out);
+    const available = regionClaim(bundle);
+    const attempt = async operation => {
+      try { return await operation(); }
+      catch (error) {
+        if (/^(?:LEASE|CANCELLED|OWNER_UNVERIFIED)/.test(error.kind ?? '')) throw error;
+        available();
+      }
+    };
+    let app, fallbacks;
+    if (device.ios) {
+      const installed = await attempt(() => device.installed(bundle, { targetedIOS: true }));
+      const pidOf = async () => {
+        const ids = installed && await device.pids(bundle, installed, false, { bounded: true });
+        if (ids?.length === 1) return ids[0];
+      };
+      app = await attempt(async () => {
+        const pid = await pidOf();
+        if (!pid) return;
+        const from = async result => ((result.code === 0 || result.timedOut) && !result.truncated
+          ? lastIosRegionLog(result.stdout, pid) : undefined);
+        const early = prelaunch?.pid === pid && await from(await prelaunch.capture);
+        const marker = early || await from(await iosRegionLog(pid, 4000));
+        if (await pidOf() === pid) return marker;
+      });
+      fallbacks = iosRegionFallbacks(async (key, domain) => commandText(await invoke('ideviceinfo',
+        ['-s', '-u', lease.target, ...(domain ? ['-q', domain] : []), '-k', key], { timeout: 3000, outputLimit: 4096 })), 'ios:lockdown');
+    } else {
+      const adb = (args, timeout) => device.adb(args, { timeout, outputLimit: 256 * 1024 });
+      const shell = (args, timeout) => adb(['shell', args.map(shellQuote).join(' ')], timeout);
+      const pidOf = async () => {
+        const ids = await device.pids(bundle);
+        if (ids.length === 1) return ids[0];
+      };
+      app = await attempt(async () => {
+        const pid = await pidOf();
+        if (!pid) return;
+        const since = await androidRegionSince(shell, bundle, pid);
+        return androidRegionLog(adb, async () => await pidOf() === pid ? pid : undefined, available, since);
+      });
+      fallbacks = androidRegionFallbacks(shell);
+    }
+    const summary = { device: id, ...await regionSummary({ bundle, expected: opts['expect-region'], app,
+      appSource: device.ios ? 'ios:pid-syslog:TTK_REGION' : 'android:pid-logcat:TTK_REGION', fallbacks, available }) };
+    if (out) writeNew(out, json(summary));
+    return summary;
+  }
+
   async function testRun(opts, reclaim) {
     const completed = [];
     let step = 'artifact';
@@ -3767,12 +3845,28 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       await record('install', { ...app, ...card, artifact, sha256, ...alerts, 'fresh-container': opts['fresh-container'],
         ...(reclaim && { 'reclaim-for': context.project }) });
       if (device.ios) await record('verify-developer', { ...app, ...alerts });
-      await record('launch', { ...app, ...alerts });
+      const abort = new AbortController();
+      let capture, region;
+      try {
+        if (opts['region-check'] && device.ios) {
+          regionClaim(bundle);
+          // Startup-only markers may predate the launch readback. Filter by
+          // marker at the relay and accept only the subsequently verified PID.
+          capture = iosRegionLog(undefined, 15_000, abort.signal).catch(() => ({ code: null }));
+        }
+        const launched = await record('launch', { ...app, ...alerts });
+        if (opts['region-check']) {
+          step = 'region';
+          checkLease();
+          region = await readRegion(opts, capture && launched.pids?.length === 1 ? { pid: launched.pids[0], capture } : undefined);
+          completed.push({ action: 'region', result: region });
+        }
+      } finally { abort.abort(); await capture; }
       if (tap) await record('tap', { ...app, ...alerts, ...tap });
       for (const [action, params] of checks) await record(action, { ...app, ...alerts, ...params });
       if (opts.screenshot) await record('screenshot', { ...app, out: opts.screenshot });
       if (opts.terminate) await record('terminate', app);
-      return { device: id, bundle, sha256, completed };
+      return { device: id, bundle, sha256, completed, ...(region && { region }) };
     } catch (error) { fail(error.kind ?? 'STEP_FAILED', error.message, { step, completed, evidence: error.details }); }
   }
 
@@ -5241,6 +5335,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           message: 'Log coverage is UNVERIFIED: no returned line establishes coverage at the receipt start time; older entries may have rolled out.',
         }) };
     },
+    region: opts => readRegion(opts),
     netroute: async opts => {
       if (opts.clear && ios) fail('DEVICE_UNSUPPORTED', 'netroute --clear is Android-only');
       const before = await routes.probe();
@@ -5492,6 +5587,7 @@ async function main() {
   if (!profile.transport || profile.policy === 'never' || profile.forbiddenProjects?.some(name => resolve(name) === context.project)) fail('DEVICE_FORBIDDEN', 'device not qualified for this run');
   if (!bundlePattern.test(opts.bundle ?? '') || !opts.artifact || !path.isAbsolute(opts.artifact)) fail('USAGE', 'one-shot requires --bundle and an absolute --artifact');
   if (opts.screenshot) outputAvailable(opts.screenshot);
+  if (opts['region-check'] && !['iphone8', 'iphone11', 's21'].includes(id)) fail('DEVICE_UNSUPPORTED', 'region requires iphone8, iphone11 or s21');
   let taken = false, takenInstance, result, issue, returned = false, step = 'take';
   let interrupted;
   const interrupt = signal => { interrupted = signal; };
