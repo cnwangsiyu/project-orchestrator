@@ -107,7 +107,11 @@ try {
       if (args[0] === 'exec-out') { assert(operation); return fakePng; }
       if (args[0] === 'logcat') {
         assert(operation && args.includes('--pid=1234') && args.includes('1796400000.000000000'));
-        return answer('12-05 09:12:01.123 1234 1234 I Fixture: test marker\n12-05 09:12:01.124 9999 9999 I Other: must not be returned\n');
+        return answer('12-05 09:12:01.123 1234 1234 I Fixture: test marker\n12-05 09:12:01.124 9999 9999 I Other: must not be returned\n'
+          + (args.includes('*:S') ? '' : '12-05 09:12:01.125 1234 1234 I TTK_REGION: {"loggedIn":true,"accountRegion":"SG","accountId":"discard-dora-fixture"}\n'
+            + '12-05 09:12:01.126 1234 1234 I TTK_AUTOLOGIN: failure_attempt_marker\n'
+            + '12-05 09:12:01.127 9999 9999 I TTK_REGION: {"accountRegion":"GB"}\n'
+            + '12-05 09:12:01.128 1234 1234 I Other: password=FAKE_VALUE\n'));
       }
       if (args[1] === '-tt') {
         if (timedOut) throw Object.assign(new DoraError('private ADB: timed out'), { code: 'TIMEOUT' });
@@ -431,6 +435,13 @@ try {
   await run('logs', { ...scope, out: logFile, tag: 'Fixture' });
   assert.match(fs.readFileSync(logFile, 'utf8'), /test marker/);
   assert.doesNotMatch(fs.readFileSync(logFile, 'utf8'), /must not be returned/);
+  const markerLog = path.join(root, 'markers.log');
+  await run('logs', { ...scope, out: markerLog });
+  const markers = fs.readFileSync(markerLog, 'utf8');
+  assert.match(markers, /I TTK_REGION: {"loggedIn":true,"accountRegion":"SG"}/);
+  assert.match(markers, /I TTK_AUTOLOGIN: {"result":"failure_attempt_marker"}/);
+  assert.doesNotMatch(markers, /discard-dora-fixture|"GB"|FAKE_VALUE/);
+
   await run('dumpsys', { ...scope, service: 'package', out: path.join(root, 'dump.txt') });
   await assert.rejects(run('dumpsys', { ...scope, service: 'audio', out: path.join(root, 'audio.txt') }), /package-scoped/);
   await assert.rejects(run('terminate', scope), /process still present/);

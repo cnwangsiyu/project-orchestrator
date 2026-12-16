@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseUiSelector, readDoraAndroidMarkerCard } from '../board/card-approval.mjs';
 import { writeNew } from './dora-lease-common.mjs';
+import { maskDeviceTestLog } from './device-test-log.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
 import { androidCommandRejected, androidLauncherComponent, androidPackageProcesses, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
 import { androidRegionFallbacks, androidRegionLog, expectedRegion, regionOptions, regionSummary } from './device-region.mjs';
@@ -221,10 +222,14 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     const output = await ops.device(['logcat', '-d', `--pid=${process.pid}`, '-T', run.since, '-v', 'threadtime',
       ...(tag ? [`${tag}:V`, '*:S'] : ['*:V'])], timeout, { operation: true, beforeDispatch: recheck });
     need(await owned(), 'Dora app PID changed during log capture');
-    const lines = output.toString().split(/\r?\n/).filter(line => /^\d\d-\d\d\s+\d\d:\d\d:\d\d\.\d+\s+(\d+)\s+\d+\s+[VDIWEFA]\s/.exec(line)?.[1] === process.pid);
+    const text = output.toString(), rows = text.split(/\r?\n/);
+    const lines = rows.filter(line => /^\d\d-\d\d\s+\d\d:\d\d:\d\d\.\d+\s+(\d+)\s+\d+\s+[VDIWEFA]\s/.exec(line)?.[1] === process.pid);
     await ops.checkpoint();
     await recheck?.();
-    writeNew(out, masked(lines.join('\n')) + '\n');
+    // Pass only complete, scoped records to the structured marker projection.
+    const scoped = lines.join('\n') + (rows.at(-1) && lines.at(-1) === rows.at(-1) ? '' : '\n');
+    const safe = maskDeviceTestLog(scoped, 'android', process.pid, masked);
+    writeNew(out, safe.endsWith('\n') ? safe : safe + '\n');
     return { out, pid: process.pid, lines: lines.length, source: 'PID-filtered Android run-window logcat' };
   };
   const captureAnr = async (bundle, run, out, process = run?.seen.get(run.pid), timeout, recheck) => {

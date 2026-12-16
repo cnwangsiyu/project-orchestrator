@@ -14,6 +14,7 @@ import { installerSpaceGap, iosInstallerRefusal } from './res/device-storage.mjs
 import { waitForReboot } from './res/device-reboot.mjs';
 import { networkRoutes, netrouteSnapshot, routeBaseline, routeLine, routeRemedy, routeVerdict } from './res/device-netroute.mjs';
 import { androidRegionFallbacks, androidRegionLog, androidRegionSince, commandText, expectedRegion, iosRegionFallbacks, lastIosRegionLog, regionSummary } from './res/device-region.mjs';
+import { maskDeviceTestLog } from './res/device-test-log.mjs';
 import { androidRuntimeGrants } from './res/device-runtime-grants.mjs';
 import { interactionActions, interactionOptions, interactionCheck, runChecks } from './res/device-interaction.mjs';
 import { ownedUrlScheme } from './res/device-url.mjs';
@@ -5300,8 +5301,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         ...(opts.grep && { logGrep: opts.grep, logFormat: device.ios ? 'ios' : 'android' }) };
       let source, result, receiptSince;
       if (device.ios) {
-        source = 'process-filtered syslog; use launch --out for stderr receipts';
-        result = await device.iosLog(path.basename(app.url ?? app.name, '.app'),
+        source = 'PID-filtered syslog; use launch --out for stderr receipts';
+        result = await device.iosLog(path.basename(app.url ?? app.name, '.app'), pid,
           { ...capture, truncateLogs: true, outputLimit: 32 * 1024 * 1024 });
       } else if (approvedAndroid) {
         source = 'PID-filtered Android run-window logcat';
@@ -5323,11 +5324,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         result = await device.adb(['shell', args.map(shellQuote).join(' ')], capture);
       } else {
         source = 'PID-filtered logcat';
-        result = await device.adb(['logcat', `--pid=${pid}`, '-T', '1', ...(opts.grep ? ['-v', 'threadtime'] : [])], capture);
+        result = await device.adb(['logcat', `--pid=${pid}`, '-T', '1', '-v', 'threadtime'], capture);
       }
-      writeNew(opts.out, consoleEvidence(result) + (result.truncated
+      const logPlatform = device.ios ? 'ios' : 'android';
+      const stdout = maskDeviceTestLog(result.stdout.toString(), logPlatform, pid, masked);
+      const stderr = maskDeviceTestLog(result.stderr.toString(), logPlatform, undefined, masked);
+      writeNew(opts.out, '[stdout]\n' + stdout + '\n[stderr]\n' + stderr + (result.truncated
         ? '\n[TRUNCATED: iOS syslog output omitted by retention limits]\n' : ''));
-      if (!result.timedOut) requireResult(result, 'log capture');
+      if (!result.timedOut && result.code !== 0) fail(diagnose(result), `log capture failed (exit ${result.code ?? 'unknown'})`, {
+        exitCode: result.code, stdoutTail: stdout.slice(-2048), stderrTail: stderr.slice(-2048),
+      });
       const coverage = receiptSince && (androidLogCoversSince(result.stdout, receiptSince) ? 'VERIFIED' : UNKNOWN);
       return { source, pid, out: path.resolve(opts.out), ...(opts.grep && { grep: opts.grep.map(value => masked(value)) }),
         ...(result.truncated && { truncated: true, outputLimitBytes: result.outputLimitBytes }),
