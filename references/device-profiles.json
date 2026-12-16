@@ -90,7 +90,7 @@
       "volume": "runner-readback",
       "thermal": { "stateBelow": 2 },
       "safeState": "bound-wda",
-      "wda": { "viewport": [414, 896] },
+      "wda": { "viewport": [414, 896], "nativeDisplayScale": 2 },
       "accountBundleNames": ["com.ss.iphone.ugc.TrillInhouse1", "com.zhiliaoapp.musically"],
       "inPlaceOnlyApps": ["com.ss.iphone.ugc.TrillInhouse1", "com.zhiliaoapp.musically"],
       "freshContainerCardApps": ["com.zhiliaoapp.musically.ep"],

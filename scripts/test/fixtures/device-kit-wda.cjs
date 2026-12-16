@@ -17,7 +17,8 @@ module.exports = ({ port, bundle, s }) => {
     ...JSON.parse(fs.readFileSync(fixtureState, 'utf8')), ...fields,
   }));
   const escape = text => text.replace(/[<&"]/g, character => ({ '<': '&lt;', '&': '&amp;', '"': '&quot;' })[character]);
-  let sample = 0, guard = 0, clicked = false, preciseSwitch = false;
+  let sample = 0, guard = 0, rotations = 0, clicked = false, preciseSwitch = false;
+  const defaultIdleSettings = { waitForIdleTimeout: 10, animationCoolOffTimeout: 2 };
   http.createServer(async (request, response) => {
     let data = '';
     for await (const chunk of request) data += chunk;
@@ -28,6 +29,9 @@ module.exports = ({ port, bundle, s }) => {
     }) + '\n');
     let value = null;
     const state = JSON.parse(fs.readFileSync(fixtureState, 'utf8'));
+    const idleSettings = state.wdaIdleSettings ?? defaultIdleSettings;
+    if (state.wdaNeverIdle && (route === '/rotation' || route === '/wda/tap') &&
+        Object.keys(defaultIdleSettings).some(key => idleSettings[key] !== 0)) return;
     const scene = state.wdaSystemAlerts?.[0];
     const message = scene?.message ?? 'Fixture purpose';
     const alertTag = scene?.sheet ? 'XCUIElementTypeSheet' : 'XCUIElementTypeAlert';
@@ -72,8 +76,11 @@ module.exports = ({ port, bundle, s }) => {
     else if (route === '/element/field/attribute/type') value = s.wdaFieldType ?? 'XCUIElementTypeTextField';
     else if (route === '/element/field/attribute/name' || route === '/element/field/attribute/label') value = s.wdaFieldLabel ?? 'Fixture input';
     else if (route === '/wda/alert/buttons') { if (s.wdaNoButtonsEndpoint) response.statusCode = 404; else value = scene?.reportedButtons ?? scene?.buttons ?? [];
+    } else if (route === '/rotation') {
+      rotations++;
+      value = state.wdaRotation ?? { x: 0, y: 0, z: rotations >= (state.wdaRotateAt ?? Infinity) ? 180 : 0 };
     } else if (route === '/window/size') {
-      if (state.wdaCalibrationHang) return;
+      if (state.wdaCalibrationHang || state.wdaNeverIdle) return;
       if (state.wdaCalibrationResets > 0) {
         update({ wdaCalibrationResets: state.wdaCalibrationResets - 1,
           ...(state.wdaCalibrationResets === 1 && { wdaRunnerPid: 0 }) });
@@ -83,8 +90,21 @@ module.exports = ({ port, bundle, s }) => {
     } else if (route === '/appium/settings' && state.wdaStaleSession) {
       response.statusCode = 404; value = { error: 'invalid session id' };
     } else if (route === '/appium/settings') {
-      if (request.method === 'POST') update({ wdaConfigured: true });
+      if (request.method === 'POST') {
+        const desired = body.settings;
+        if (Object.hasOwn(desired, 'waitForIdleTimeout')) {
+          if (desired.waitForIdleTimeout === 0 && state.wdaRejectIdleEnable) {
+            // Model a partial write followed by a connection reset.
+            update({ wdaIdleSettings: { ...idleSettings, waitForIdleTimeout: 0 } });
+            return response.destroy();
+          }
+          if (!(desired.waitForIdleTimeout > 0 && state.wdaIgnoreIdleRestore)) {
+            update({ wdaIdleSettings: { ...idleSettings, ...desired } });
+          }
+        } else update({ wdaConfigured: true });
+      }
       value = {
+        ...(state.wdaMissingIdleSettings ? {} : idleSettings),
         defaultActiveApplication: defaultApp,
         autoClickAlertSelector: s.wdaAutoSelector ?? '',
         defaultAlertAction: s.wdaDefaultAlert ?? '',

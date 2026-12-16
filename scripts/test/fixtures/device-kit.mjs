@@ -211,15 +211,19 @@ else if (tool === 'iproxy') {
     response.end(JSON.stringify({ value, sessionId: 'FWDA' }));
   }).listen(port, '127.0.0.1');
 } else if (tool === 'sips') {
-  const wdaPixel = fs.readFileSync(args[3])[33];
+  const frame = fs.readFileSync(args[3]);
+  const wdaPixel = frame.length === 34 ? frame[33] : undefined;
   const pixels = wdaPixel === undefined ? s.dvtPixels : undefined;
-  const { width = 1, height = 1, dark, lit, bright, x = 0, y = 0, span = width } = pixels ?? {};
+  const { dark, lit, bright, x = 0, y = 0 } = pixels ?? {};
+  const width = frame.length >= 24 ? frame.readUInt32BE(16) : 1;
+  const height = frame.length >= 24 ? frame.readUInt32BE(20) : 1;
+  const span = pixels?.span ?? width;
   const stride = Math.ceil(width * 3 / 4) * 4;
-  const b = Buffer.alloc(54 + stride * height, dark ?? 0);
+  const black = wdaPixel === undefined ? s.captureBlack : wdaPixel === 0;
+  const b = Buffer.alloc(54 + stride * height, lit === undefined && !black ? 255 : dark ?? 0);
   b.fill(0, 0, 54);
   b.write('BM'); b.writeUInt32LE(54, 10); b.writeUInt16LE(24, 28);
-  if (lit === undefined) b[54] = (wdaPixel === undefined ? s.captureBlack : wdaPixel === 0) ? 0 : 255;
-  else for (let p = 0; p < lit; p++) {
+  for (let p = 0; p < (lit ?? 0); p++) {
     const at = 54 + (y + Math.floor(p / span)) * stride + (x + p % span) * 3;
     b.fill(bright, at, at + 3);
   }
@@ -463,11 +467,13 @@ else if (tool === 'xcrun') {
     save();
     const shot = () => {
       const frame = Buffer.from(png);
-      if (s.dvtPixels) {
-        frame.writeUInt32BE(s.dvtPixels.width, 16);
-        frame.writeUInt32BE(s.dvtPixels.height, 20);
+      const size = s.dvtPixels ?? (after('--udid') === 'FAKEIOS11' ? { width: 828, height: 1792 } : undefined);
+      if (size) {
+        frame.writeUInt32BE(size.width, 16);
+        frame.writeUInt32BE(size.height, 20);
       }
-      fs.writeFileSync(args.at(-1), frame);
+      fs.writeFileSync(args.at(-1), s.dvtTruncated ? frame :
+        Buffer.concat([frame, Buffer.from('0000000049454e44ae426082', 'hex')]));
     };
     if (s.dvtScreenshotDelayMs) setTimeout(shot, s.dvtScreenshotDelayMs);
     else shot();

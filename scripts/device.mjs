@@ -50,7 +50,7 @@ const options = {
   'run-test': [...runOptions, 'tap', 'screenshot', ...runChecks],
   'reclaim-run': [...runOptions, 'owner-attests-release'],
   info: [], storage: [], apps: ['by-size'], reboot: [], netroute: ['clear'],
-  'wda-status': [...wdaOptions, 'reuse-only', 'calibrate'],
+  'wda-status': [...wdaOptions, 'reuse-only', 'calibrate', 'bundle'],
   preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe', 'approved-card', 'offline-ok'],
   wake: ['bundle', 'name', 'out', 'approved-card', 'offline-ok'],
   'verify-wake-helper': ['bundle', 'name'],
@@ -1377,6 +1377,21 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   const pinnedDvt = device.legacy && profile.wda?.launch === 'dvt';
+  const nativeDisplayScale = profile.wda?.nativeDisplayScale;
+  async function readNativeDisplay() {
+    // Cache the scale in the per-device profile, not screen state. Sample
+    // pixel dimensions for each operation so display zoom cannot go stale.
+    try {
+      const started = performance.now();
+      const pixels = await device.displayPixels();
+      return { pixels, scale: nativeDisplayScale, captureMs: Math.round(performance.now() - started) };
+    } catch (error) {
+      if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;
+      fail('WDA_UNAVAILABLE', 'could not verify native display dimensions', {
+        reasonCode: 'WDA_NATIVE_DISPLAY_UNVERIFIED', stage: 'display-calibration', source: 'dvt-display',
+      });
+    }
+  }
   let closeRunner, runnerBackend, reusableSession;
   async function releaseIosWda() {
     const close = closeRunner;
@@ -1438,15 +1453,23 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const alerts = fs.readFileSync(path.join(here, 'res/device-wda-alerts.py'), 'utf8');
     return async (mode, request, readBudgetMs) => {
       const extra = ['interaction', 'observe'].includes(mode) ? fs.readFileSync(path.join(here, 'res/device-interaction.py'), 'utf8') : '';
+      // Each bound request is short; leave the native path enough outer budget
+      // to restore idle settings even after a slow series of guard reads.
+      const timeout = readBudgetMs ?? (request.nativeDisplay ? 120_000 : mode === 'observe' ? (request.calibrate ? 30_000 : 20_000)
+        : mode === 'tap' && request.kind === 'text' ? 90_000 : 55_000);
       const result = await invoke('python3', ['-B', '-c', extra + '\n' + alerts + '\n' + source,
         lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, runnerMarker, pinnedDvt, toolLookup, ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode],
-      { timeout: readBudgetMs ?? (mode === 'observe' ? (request.calibrate ? 30_000 : 20_000) : mode === 'tap' && request.kind === 'text' ? 90_000 : 55_000), operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
+      { timeout, operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
       if (readBudgetMs !== undefined && result.timedOut) return { status: 'FOREGROUND_SETTLE_TIMEOUT' };
+      const nativeProbe = mode === 'tap' && request.readOnly && request.nativeDisplay;
       const unverified = mode === 'observe' ? ({ tree: 'UI_DUMP_UNAVAILABLE', status: 'WDA_UNAVAILABLE' }[request.op] ?? 'UNVERIFIED_CAPTURE')
-        : mode === 'interaction' ? 'INTERACTION_UNVERIFIED' : mode === 'tap' ? 'TAP_UNVERIFIED' : 'ALERT_UNVERIFIED';
+        : mode === 'interaction' ? 'INTERACTION_UNVERIFIED' : nativeProbe ? 'WDA_UNAVAILABLE'
+          : mode === 'tap' ? 'TAP_UNVERIFIED' : 'ALERT_UNVERIFIED';
       if (result.code !== 0 || result.timedOut) {
-        fail(unverified, 'WDA did not return a verified result; do not retry blindly', mode === 'alert' && !request.proof
-          ? { reasonCode: result.timedOut ? 'WDA_HELPER_TIMEOUT' : 'WDA_HELPER_FAILED' } : undefined);
+        const reasonCode = result.timedOut ? 'WDA_HELPER_TIMEOUT' : 'WDA_HELPER_FAILED';
+        fail(unverified, 'WDA did not return a verified result; do not retry blindly', request.nativeDisplay
+          ? { reasonCode, stage: 'native-tap-helper', idleSettingsRestored: UNKNOWN, ...(nativeProbe && { tapped: false }) }
+          : mode === 'alert' && !request.proof ? { reasonCode } : undefined);
       }
       let view;
       try { view = JSON.parse(result.stdout); }
@@ -1467,7 +1490,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
   }
 
-  async function iosWda(opts, targetBundle, registered, automatic = false, { screenshotOnly = false } = {}) {
+  async function iosWda(opts, targetBundle, registered, automatic = false, { screenshotOnly = false, deferCalibration = false } = {}) {
     if (!profile.wda) fail('IOS_TAP_UNAVAILABLE', 'no WDA backend for this device');
     if (runnerBackend) return runnerBackend;
     const selected = await selectIosRunner(opts, targetBundle, registered);
@@ -1561,7 +1584,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       if (!failure) {
         const check = await invokeWda('tap', { checkBinding: true, bundle: automatic ? 'auto' : targetBundle ?? 'auto',
-          ...(screenshotOnly && { screenshotOnly }) });
+          ...(screenshotOnly && { screenshotOnly }), ...(deferCalibration && { deferCalibration }) });
         try { failure = JSON.parse(check.stdout); } catch {}
         if (check.code === 0 && !check.timedOut && failure?.status === 'PASS') {
           bindingReadiness = failure.readiness;
@@ -1810,18 +1833,20 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (pinnedDvt) app.dvtAlertGrant = grant;
     const pids = await wdaPids(app);
     if (pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
-    const wda = await iosWda(opts, app.bundle);
+    const nativePoint = kind === 'point' && !!nativeDisplayScale;
+    const wda = await iosWda(opts, app.bundle, undefined, false, { deferCalibration: nativePoint });
     const alerts = (pinnedDvt ? opts['auto-alerts'] : !opts['no-auto-alerts']) && iosAlerts(opts, app, pids[0], wda);
     const cardId = opts['approved-card'];
     const detail = kind === 'type' ? ' text-input' : ` target=${JSON.stringify(masked(uiSelector))}`;
     logAccountAction('tap', app.bundle, cardId, detail + ' result=PENDING');
     let outcome = UNKNOWN;
-    let tapped = false, resolution, point;
+    let tapped = false, resolution, point, readiness;
     try {
       for (;;) {
-        const view = await wda('tap', { bundle: app.bundle, name: app.name, pid: pids[0], kind, value, readOnly: tapped });
+        const nativeDisplay = nativePoint ? await readNativeDisplay() : undefined;
+        const view = await wda('tap', { bundle: app.bundle, name: app.name, pid: pids[0], kind, value, nativeDisplay, readOnly: tapped });
         tapped ||= view.tapped === true;
-        resolution ??= view.resolution; point ??= view.point;
+        resolution ??= view.resolution; point ??= view.point; readiness ??= view.readiness;
         if (view.status === 'PASS') break;
         if (view.status === 'ALERT_PRESENT' && alerts) {
           const count = alerts.handled.length;
@@ -1831,14 +1856,17 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (!['IOS_TAP_UNAVAILABLE', 'FOREGROUND_MISMATCH', 'ALERT_PRESENT', 'UI_TARGET_UNRESOLVED',
           'UI_TARGET_CHANGED', 'TAP_UNVERIFIED'].includes(view.status)) fail('TAP_UNVERIFIED', 'invalid WDA tap result');
         fail(view.status, 'iOS tap stopped: ' + view.status, {
+          ...(view.reasonCode && { reasonCode: view.reasonCode }), ...(view.stage && { stage: view.stage }),
           ...(view.lastReadback && { lastReadback: view.lastReadback }),
           ...iosForegroundEvidence(view),
-          ...(view.status === 'UI_TARGET_UNRESOLVED' && { reasonCode: view.reasonCode, nextCommand: `res device tap ${id} --bundle ${app.bundle} --x X --y Y --by ${context.by} --project ${context.project} --task ${context.task}` }),
+          ...(view.status === 'UI_TARGET_UNRESOLVED' && { nextCommand: `res device tap ${id} --bundle ${app.bundle} --x X --y Y --by ${context.by} --project ${context.project} --task ${context.task}` }),
           ...(view.status === 'ALERT_PRESENT' && { alertKind: view.alertKind, alertTitle: masked(view.alertTitle), alertText: masked(view.alertText ?? view.alertTitle), buttons: view.buttons ?? [] }),
         });
       }
       outcome = 'PASS';
-      return { bundle: app.bundle, tapped: true, foreground: true, resolution, ...(point && { point }), ...(wda.recovery && { recovery: wda.recovery }), ...(kind === 'type' ? { textSent: true } : { target: masked(uiSelector) }), approvedCard: cardId,
+      return { bundle: app.bundle, tapped: true, foreground: true, resolution, ...(point && { point }),
+        ...(readiness && { pid: pids[0], readiness }), ...(wda.recovery && { recovery: wda.recovery }),
+        ...(kind === 'type' ? { textSent: true } : { target: masked(uiSelector) }), approvedCard: cardId,
         ...(alerts && { alerts: alerts.handled }) };
     } catch (error) {
       outcome = (error.kind ?? UNKNOWN) + (tapped ? '_AFTER_TAP' : '');
@@ -3382,7 +3410,23 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     'fresh-container-reinstall': opts => reinstallOwnBuild(opts, true),
     ...interactions,
     'wda-status': async opts => {
-      if (opts.calibrate && !opts['reuse-only']) fail('USAGE', '--calibrate requires --reuse-only');
+      if (opts.bundle !== undefined) {
+        if (!opts.calibrate || !nativeDisplayScale || opts['reuse-only']) {
+          fail('USAGE', '--bundle requires managed --calibrate on a device with native display calibration');
+        }
+        const app = await owned(opts, 'screenshot');
+        const pids = await wdaPids(app);
+        if (pids.length !== 1) fail('FOREGROUND_MISMATCH', 'calibration requires a unique process for the registered app');
+        const backend = await iosWda(opts, app.bundle, undefined, false, { deferCalibration: true });
+        const view = await backend('tap', { bundle: app.bundle, name: app.name, pid: pids[0], kind: 'point',
+          readOnly: true, nativeDisplay: await readNativeDisplay() });
+        if (view.status !== 'PASS') fail(view.status, 'foreground calibration refused; no input sent', {
+          ...(view.reasonCode && { reasonCode: view.reasonCode }), ...(view.stage && { stage: view.stage }),
+          ...(view.lastReadback && { lastReadback: view.lastReadback }), ...iosForegroundEvidence(view), tapped: false,
+        });
+        return { status: 'PASS', bundle: app.bundle, pid: pids[0], foreground: true, tapped: false, readiness: view.readiness };
+      }
+      if (opts.calibrate && !opts['reuse-only']) fail('USAGE', '--calibrate requires --bundle or --reuse-only');
       if (opts['reuse-only']) {
         const session = opts['wda-session'];
         if (session !== undefined && !namePattern.test(session)) fail('USAGE', 'invalid WDA session id');
