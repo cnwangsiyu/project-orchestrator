@@ -37,19 +37,23 @@ module.exports = ({ port, bundle, s }) => {
     if (route === state.wdaNonJsonRoute || route === '/alert/text' && state.wdaNonJsonAlert) {
       return response.writeHead(500, { 'Content-Type': 'text/plain' }).end('fixture WDA error');
     }
-    if (state.wdaUnhealthy) return response.writeHead(503).end('{}');
+    // The startup suite's Python fixture consumes these delays against the
+    // actual HTTP timeout. Still record each request and apply its state changes.
+    const latency = ms => response.setHeader('X-Fixture-WDA-Latency-Ms', ms);
+    const hang = () => { latency('hang'); response.end(); };
+    if (state.wdaUnhealthy) {
+      if (route === '/status' && state.wdaRecoveryFails) latency(2250);
+      return response.writeHead(503).end('{}');
+    }
     if (route === '/status') {
       if (state.wdaResetStatus) return response.destroy();
-      if (state.wdaStatusHang) return;
+      if (state.wdaStatusHang) return hang();
       if (state.wdaStatusHangs > 0) {
         update({ wdaStatusHangs: state.wdaStatusHangs - 1,
           ...(state.wdaStatusHangs === 1 && state.wdaLoseRunnerOnTimeout && { wdaRunnerPid: 0 }) });
-        return;
+        return hang();
       }
-      if (state.wdaStatusDelayMs) {
-        await new Promise(resolve => setTimeout(resolve, state.wdaStatusDelayMs));
-        if (response.destroyed) return;
-      }
+      if (state.wdaStatusDelayMs) latency(state.wdaStatusDelayMs);
       if (s.wdaDvt && !state.wdaBootMarker && !state.wdaRunnerPid) return response.destroy();
       if (s.wdaDvt && state.wdaBootMarker) {
         value = { ready: true, build: { productBundleIdentifier: s.wdaForeignEndpoint ? 'org.example.foreign' : state.wdaBootMarker },
@@ -73,7 +77,7 @@ module.exports = ({ port, bundle, s }) => {
     else if (route === '/element/field/attribute/name' || route === '/element/field/attribute/label') value = s.wdaFieldLabel ?? 'Fixture input';
     else if (route === '/wda/alert/buttons') { if (s.wdaNoButtonsEndpoint) response.statusCode = 404; else value = scene?.reportedButtons ?? scene?.buttons ?? [];
     } else if (route === '/window/size') {
-      if (state.wdaCalibrationHang) return;
+      if (state.wdaCalibrationHang) return hang();
       if (state.wdaCalibrationResets > 0) {
         update({ wdaCalibrationResets: state.wdaCalibrationResets - 1,
           ...(state.wdaCalibrationResets === 1 && { wdaRunnerPid: 0 }) });

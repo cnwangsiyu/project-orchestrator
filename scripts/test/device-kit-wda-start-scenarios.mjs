@@ -12,12 +12,8 @@ assert.equal(budgets.status, 0, budgets.stderr || budgets.error?.message);
 
 function withWdaFixture(run, options) {
   withDeviceFixture(fixture => {
-    // Keep the real listener probe on macOS. On Linux only this fixture
-    // translates the same probe to /proc; production still uses Darwin lsof.
-    if (process.platform === 'linux') {
-      fixture.env.PYTHONPATH = fileURLToPath(new URL('./fixtures/linux-wda/', import.meta.url));
-      fixture.env.PYTHONDONTWRITEBYTECODE = '1';
-    }
+    fixture.env.PYTHONPATH = fileURLToPath(new URL('./fixtures/wda-start-clock/', import.meta.url));
+    fixture.env.PYTHONDONTWRITEBYTECODE = '1';
     run(fixture);
   }, options);
 }
@@ -190,6 +186,7 @@ withWdaFixture(({ dir, lease, register, update, pass, blocked, blockedAfterForeg
   assert.equal(calibrationTimeout.details.stage, 'display-calibration');
   assert.equal(calibrationTimeout.details.lastReadback.stage, 'display-calibration');
   assert.equal(calibrationTimeout.details.lastReadback.reasonCode, 'ENDPOINT_TIMEOUT');
+  assert.deepEqual(calibrationTimeout.details.lastReadback.calibrationAttemptsMs, [12000]);
   assert.equal(calibrationTimeout.details.runnerProcessCount, 1);
   assert.equal(calibrationTimeout.details.recovery, undefined);
   assert.equal(read().wdaRunnerPid, 201, 'a warm runner stays live after a calibration timeout');

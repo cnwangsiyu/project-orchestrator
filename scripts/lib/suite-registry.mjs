@@ -42,8 +42,8 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // The additional recorder permission probes hit the 300s Mini2 watchdog.
       // Keep the serial proof and refusal checks and their individual deadlines.
       ...(f === 'device-kit-ios-borrower-replacement-scenarios.mjs' ? { timeout: 420_000 } : {}),
-      // The live/stopped runner fixtures each exhaust a real status budget;
-      // this suite took 353s on a shared devbox. Keep per-command limits intact.
+      // Endpoint latency is simulated; keep headroom for serial device-tool
+      // invocations and real proxy/runner process startup on shared devboxes.
       ...(f === 'device-kit-wda-start-scenarios.mjs' ? { timeout: 420_000 } : {}),
       // Replacement is a chain of dependent installs, reads and registry checks.
       // The loaded devbox gate hit the 300s watchdog; each device call remains bounded.
