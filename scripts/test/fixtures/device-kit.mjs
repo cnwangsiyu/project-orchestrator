@@ -72,7 +72,7 @@ export function withDeviceFixture(run, { removals = [], bundle = 'com.example.de
   const verify = () => {
     assert.ok(!calls().some(row => row.args.some(arg => /\bpm clear\b/.test(arg))));
     assert.deepEqual(calls().filter(row => row.args.includes('uninstall')).map(({ tool, args }) =>
-      [tool, args.includes('--udid') ? args[args.indexOf('--udid') + 1] : args[args.indexOf('--device') + 1], args.at(-1)]), removals);
+      [tool, args[args.indexOf(tool === 'adb' ? '-s' : args.includes('--udid') ? '--udid' : '--device') + 1], args.at(-1)]), removals);
   };
   const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
   try {
@@ -542,12 +542,18 @@ else if (tool === 'xcrun') {
     if (s.installStartFile) fs.writeFileSync(s.installStartFile, String(Date.now()));
     if (s.installHoldMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.installHoldMs);
     if (s.installPolicy) error('INSTALL_FAILED_VERIFICATION_FAILURE: AirWatch');
-    if (args[3] !== '-r' || !['', '-g --user 0'].includes(args.slice(4, -1).join(' '))) error('must use only in-place install');
+    if (args[3] === '-R') {
+      if (bundle !== 'com.ss.android.ugc.trill' || args.slice(4, -1).join(' ') !== '--user 0'
+        || s.androidPresent || s.androidWorkProfile || s.androidKeptData) error('not a fresh Trill install');
+    } else if (args[3] !== '-r' || !['', '-g --user 0'].includes(args.slice(4, -1).join(' '))) error('must use only in-place install');
     s.androidPresent = true; s.androidAPK = fs.readFileSync(args.at(-1), 'utf8');
     delete s.androidCode;
     if (s.slowInstallReadback) { s.androidHashUnavailable = true; s.pullDelay = 10_000; }
     if (s.lockRegistryOnInstall) fs.mkdirSync(path.join(process.env.RES_DIR, 'device-apps.json.lock'));
     save(); out('Success');
+  } else if (action === 'uninstall') {
+    if (bundle !== 'com.ss.android.ugc.trill' || args.slice(3).join(' ') !== '--user 0 ' + bundle || !s.androidPresent) error('unexpected Android uninstall');
+    s.androidPresent = false; s.androidPID = 0; save(); out('Success');
   } else if (action === 'pull') {
     if (s.pullFailure) error('fixture base APK unavailable');
     if (s.pullDelay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, s.pullDelay);
@@ -628,7 +634,7 @@ else if (tool === 'xcrun') {
   else if ((words[0] === 'pm' && words[1] === 'list' && words[2] === 'packages') ||
       (words[0] === 'cmd' && words[1] === 'package' && words[2] === 'list' && words[3] === 'packages')) {
     const user = words[words.indexOf('--user') + 1];
-    if (user === '0' && s.androidPresent || user === '10' && s.androidWorkProfile) out('package:' + bundle);
+    if (user === '0' && (s.androidPresent || words.includes('-u') && s.androidKeptData) || user === '10' && s.androidWorkProfile) out('package:' + bundle);
     else if (user !== '0' && user !== '10') error('unexpected package user');
   }
   else if (words[0] === 'pm' && words[1] === 'list' && words[2] === 'users') {
@@ -681,7 +687,11 @@ else if (tool === 'xcrun') {
     if (s.androidPID) out(s.androidPID + ' ' + bundle);
     if (s.androidService) out(s.androidService + ' ' + bundle + ':service');
     out('999\t[kworker/u16:3 some queue]');
-  } else if (words[0] === 'date') out(s.deviceClock ?? '1796310000.123456789');
+  } else if (words[0] === 'date') out(words[1] === '+%Y-%m-%d %H:%M:%S' ? '2026-12-03 12:00:00' : s.deviceClock ?? '1796310000.123456789');
+  else if (script.includes("'dora-anr'")) {
+    if (!s.anrTrace) process.exit(2);
+    out(s.anrTrace);
+  }
   else if (words[0] === 'logcat') logOutput('fixture approved PID logcat');
   else if (words[0] === 'cmd' && words[1] === 'package' && words[2] === 'dump') {
     if (s.cmdDumpFailure) error('fixture cmd package dump unavailable');

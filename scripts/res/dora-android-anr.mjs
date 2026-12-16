@@ -28,16 +28,16 @@ const selectTrace = String.raw`
   exit 3`;
 
 export async function readAndroidAnrTrace(device, bundle, { pid, local } = {}) {
-  need(/^[1-9]\d*$/.test(pid ?? '') && clock.test(local ?? ''), 'Dora ANR traces require a verified launch PID and device clock');
+  need(/^[1-9]\d*$/.test(pid ?? '') && clock.test(local ?? ''), 'Android ANR traces require a verified launch PID and device clock');
   const script = ['sh', '-c', selectTrace, 'dora-anr', bundle, pid, local, String(maxBytes)].map(shellQuote).join(' ');
   const { code, output } = await device(['shell', script], 40_000, { packageReply: true, operation: true });
-  need(code !== 2, 'Dora Android shell cannot read ANR traces; no elevated pull was attempted');
-  need(code === 0 && output.length <= maxBytes, 'no readable Dora ANR trace matched the launch window and package/PID');
+  need(code !== 2, 'Android shell cannot read ANR traces; no elevated pull was attempted');
+  need(code === 0 && output.length <= maxBytes, 'no readable Android ANR trace matched the launch window and package/PID');
   const body = output.toString().trimEnd(), lines = body.split(/\r?\n/);
   const start = new RegExp(`^----- pid ${pid} at (.{19})(?:.*) -----$`).exec(lines[0]);
   need(start && clock.test(start[1]) && start[1] >= local
     && lines.filter(line => line.startsWith('----- pid ')).length === 1
     && lines.filter(line => line.startsWith('Cmd line: ')).join('\n') === `Cmd line: ${bundle}`
-    && lines.at(-1) === `----- end ${pid} -----`, 'Dora ANR trace was not attributed to this launch');
+    && lines.at(-1) === `----- end ${pid} -----`, 'Android ANR trace was not attributed to this launch');
   return body;
 }

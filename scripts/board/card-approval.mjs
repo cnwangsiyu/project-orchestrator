@@ -234,6 +234,19 @@ export async function readCardApproval(data, { cardId, project, device, bundle, 
 
   return {
     requiresInstalledSha,
+    s21FreshRequested: device === 's21' && (asked.deviceUninstall === true || answer.deviceUninstall === true
+      || targets.some(scope => scope.uninstall === true)),
+    s21FreshApkRefusal({ task, sha256 }) {
+      // Later scope rows and generic/restore pins cannot add this grant.
+      if (ios || device !== 's21' || asked.by !== rulesOwner || (asked.task !== undefined && asked.task !== task)
+        || (answer.task !== undefined && answer.task !== task) || !target(askScope) || !target(base)
+        || askScope.uninstall !== true || base.uninstall !== true || base.transport !== undefined) {
+        return 'S21 fresh install and removal require an answered rules-owner card for this device, package and task with deviceUninstall:true';
+      }
+      if (!matches(shaPattern)(sha256) || !list(asked.testApkSha256).includes(sha256)
+        || !base.testShas?.includes(sha256) || Object.hasOwn(answer, 'testArtifactSha256')) return shaRefusal;
+      return null;
+    },
     evaluate(request, { nonIpaField } = {}) { return result(evaluate(request, { field: nonIpaField })); },
     async evaluateIPA(request, field, verify) {
       // When a file is available, an unverified log row cannot override its measured digest.
