@@ -244,11 +244,12 @@ def test_modal(root, package, selection, *, controller=False):
         return {'blocked': blocked}
     if controller and policy['foreign_permission_title'](title, selection['name']):
         return {'blocked': 'unverified-prompt-owner'}
+    result = dict(kind='test-prompt', text='\n'.join(lines), buttons=labels)
     button = policy['test_prompt_button'](title, body, labels, selection.get('button'))
     if not button:
-        return {'blocked': 'unverified-prompt-control'}
+        return dict(result, blocked='unverified-prompt-control')
     x1, y1, x2, y2 = bounds(controls[labels.index(button)])
-    return dict(kind='test-prompt', text='\n'.join(lines), buttons=labels, button=button, point=[(x1+x2)//2, (y1+y2)//2])
+    return dict(result, button=button, point=[(x1+x2)//2, (y1+y2)//2])
 
 
 def permission_controls(root, package, selection):
