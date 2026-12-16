@@ -281,6 +281,51 @@ def wait_runner_status(client, runner, marker=None):
             time.sleep(pause)
 
 
+class CalibrationFailure(ReadbackError):
+    stage = 'display-calibration'
+
+
+def calibrate_display(client):
+    started = time.monotonic()
+    deadline = started + 12
+    attempts = []
+    for attempt in range(3):
+        begin = time.monotonic()
+        try:
+            # WDA may still be serving a slow geometry request after the caller
+            # times out. Don't keep queuing new requests behind it every 4s.
+            remaining = deadline - begin
+            if remaining <= 0:
+                raise TimeoutError()
+            match = client.request(client.session + '/window/size', bound=client.strict_session,
+                                   max_bytes=16384, timeout=remaining)
+            if time.monotonic() > deadline:
+                raise TimeoutError()
+        except InvalidSession:
+            raise
+        except (ReadbackError, OSError, http.client.HTTPException) as error:
+            attempts.append(round((time.monotonic() - begin) * 1000))
+            last = readback_failure(error, CalibrationFailure.stage)
+            code = last['reasonCode']
+            remaining = deadline - time.monotonic()
+            if code in ('ENDPOINT_UNREACHABLE', 'WDA_HTTP_PROTOCOL_ERROR') and attempt < 2 and remaining > 0.25:
+                time.sleep(0.25)
+                continue
+            reason, code = {
+                'ENDPOINT_TIMEOUT': ('WDA display calibration timed out', 'WDA_CALIBRATION_TIMEOUT'),
+                'ENDPOINT_UNREACHABLE': ('WDA display endpoint did not respond', 'WDA_CALIBRATION_UNREACHABLE'),
+                'WDA_HTTP_PROTOCOL_ERROR': ('WDA display endpoint returned an invalid HTTP response', 'WDA_CALIBRATION_UNREACHABLE'),
+            }.get(code, ('WDA display calibration could not be verified', code))
+            raise CalibrationFailure(reason, code, last_readback=dict(last, **client.readiness,
+                                                                       calibrationAttemptsMs=attempts)) from None
+        if not isinstance(match, dict) or any(type(match.get(field)) is not int for field in ('width', 'height')):
+            raise CalibrationFailure('WDA returned invalid display dimensions', 'INVALID_WDA_RESPONSE')
+        if (match['width'], match['height']) != (client.width, client.height):
+            raise CalibrationFailure('WDA display differs from calibrated profile', 'WDA_VIEWPORT_MISMATCH')
+        client.readiness['calibrationMs'] = round((time.monotonic() - started) * 1000)
+        return
+
+
 @contextmanager
 def usb_wda(client_type, target, session, width, height, *, calibrate=True, runner=None, runner_marker=None, bootstrap=False, tool_lookup=None):
     with socket.socket() as reserved:
@@ -308,25 +353,7 @@ def usb_wda(client_type, target, session, width, height, *, calibrate=True, runn
         if not bootstrap and runner is not None:
             wait_runner_status(client, runner, runner_marker)
         if not bootstrap and calibrate:
-            # Neither listener startup nor runner status consumes the
-            # existing calibration readback budget.
-            start = time.monotonic()
-            deadline = start + 12
-            while True:
-                if proxy.poll() is not None:
-                    raise ReadbackError('owned USB WDA forward failed')
-                try:
-                    match = client.call('/window/size')
-                    client.readiness['calibrationMs'] = round((time.monotonic() - start) * 1000)
-                    break
-                except (OSError, http.client.HTTPException) as error:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        last = dict(readback_failure(error, 'display-calibration'), **client.readiness)
-                        raise ReadbackError('WDA display calibration timed out', 'WDA_CALIBRATION_TIMEOUT', last_readback=last) from None
-                    time.sleep(min(0.2, remaining))
-            if (match.get('width'), match.get('height')) != (width, height):
-                raise ReadbackError('WDA display differs from calibrated profile')
+            calibrate_display(client)
         if proxy.poll() is not None:
             raise ReadbackError('owned USB WDA forward exited')
         yield client
@@ -919,6 +946,10 @@ def observe_bound(target, session, request, width, height):
             except TapRefused:
                 raise InvalidSession('WDA session settings are not safe for observation') from None
             if op == 'status':
+                if request.get('calibrate'):
+                    issue, stage = 'WDA_UNAVAILABLE', 'display-calibration'
+                    calibrate_display(client)
+                    return dict(status='PASS', session=session, readiness=client.readiness)
                 return dict(status='PASS', session=session)
 
             def focus(expected, capture_stage):
@@ -960,7 +991,7 @@ def observe_bound(target, session, request, width, height):
         return dict(status='WDA_SESSION_UNAVAILABLE')
     except wda_errors + (ET.ParseError, RecursionError) as error:
         if op == 'status':
-            return dict(readback_failure(error, 'runner-status' if issue == 'WDA_UNAVAILABLE' else 'bound-readback'), status=issue)
+            return dict(readback_failure(error, 'bound-readback' if stage == 'session-readback' else stage), status=issue)
         failure = readback_failure(error, stage)
         return dict(status=issue, reason='bound WDA observation unavailable', stage=stage, reasonCode=failure['reasonCode'])
 
@@ -989,7 +1020,7 @@ def readback_failure(error, stage):
     else:
         code = 'BOUND_READBACK_FAILED'
     reason = str(error) if isinstance(error, ReadbackError) else code
-    result = dict(status='WDA_UNAVAILABLE', reasonCode=code, stage=stage, reason=reason,
+    result = dict(status='WDA_UNAVAILABLE', reasonCode=code, stage=getattr(error, 'stage', stage), reason=reason,
                   exceptionType=type(error).__name__, osErrno=getattr(error, 'errno', None))
     if getattr(error, 'last_readback', None):
         result['lastReadback'] = error.last_readback
@@ -1032,7 +1063,11 @@ def manage_session(tool, target, override, config, width, height):
                     if 'No such option' in diagnostic or 'Usage:' in diagnostic:
                         reason = 'XCTest command rejected its arguments'
                         reason_code = 'XCTEST_ARGUMENTS_REJECTED'
-                    elif 'Tunnel' in diagnostic or 'tunnel' in diagnostic:
+                    elif re.search(r'\bENOSPC\b|no space left on device|\bNSFileWriteOutOfSpaceError\b|'
+                                   r'\bNSPOSIXErrorDomain\s+Code=28\b|\bNSCocoaErrorDomain\s+Code=640\b', diagnostic, re.I):
+                        reason = 'XCTest reported insufficient space; the failing volume is unverified'
+                        reason_code = 'XCTEST_NO_SPACE'
+                    elif 'tunnel' in diagnostic.lower():
                         reason = 'XCTest device tunnel unavailable'
                         reason_code = 'XCTEST_TUNNEL_UNAVAILABLE'
                     elif 'trust' in diagnostic.lower() or 'provision' in diagnostic.lower():
@@ -1043,12 +1078,23 @@ def manage_session(tool, target, override, config, width, height):
                         else line for line in diagnostic.splitlines())[-2048:]
                     raise SessionFailure('WDA_START_FAILED', 'xctest', reason, reasonCode=reason_code, exitCode=process.returncode, diagnostic=safe)
                 try:
-                    status = client.verify_runner(runner) if process else wait_runner_status(client, runner)
+                    if process:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError()
+                        status = client.verify_runner(runner, timeout=min(4, remaining))
+                    else:
+                        status = wait_runner_status(client, runner)
                     break
                 except RunnerMismatch:
                     raise SessionFailure('RUNNER_IDENTITY_MISMATCH', 'runner-status', 'WDA status does not match the registered runner bundle') from None
                 except (ReadbackError, OSError, http.client.HTTPException) as exc:
-                    if not process or time.monotonic() >= deadline:
+                    # An exit during the last status request may explain the
+                    # failed read. Prefer the XCTest exit diagnosis if present.
+                    if process and process.poll() is not None:
+                        continue
+                    remaining = deadline - time.monotonic()
+                    if not process or remaining <= 0.25:
                         raise SessionFailure('WDA_START_FAILED', 'runner-status', 'Registered XCTest runner did not become ready', reasonCode='RUNNER_NOT_READY',
                                              lastReadback=readback_failure(exc, 'runner-status')) from None
                     time.sleep(0.25)
