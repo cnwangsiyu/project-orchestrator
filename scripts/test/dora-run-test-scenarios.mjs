@@ -37,14 +37,14 @@ try {
         try {
           await operate(async (action, opts, urls) => {
             assert.equal(opts.bundle, metadata.bundle);
-            const forwarded = id === 'dora-android' && (action === 'install' || exception && ['launch', 'cold-start'].includes(action))
+            const forwarded = id === 'dora-android' && (action === 'install' || exception && ['launch', 'cold-start', 'region'].includes(action))
               && args.includes('--approved-card') ? args[args.indexOf('--approved-card') + 1] : undefined;
             assert.equal(opts['approved-card'], forwarded);
             trace.push(action);
             received.push(opts);
             if (urls) links.push(urls);
             if (action === failureAt) throw new DoraError('fixture action failed');
-            return { status: 'PASS', ...(action === 'record' && { out: opts.out }),
+            return { status: 'PASS', ...(action === 'region' && { bundle: opts.bundle, verdict: 'MISMATCH', expectedRegion: opts['expect-region'], fields: {} }), ...(action === 'record' && { out: opts.out }),
               ...(exception && action === 'install' && { markerException: forwarded }) };
           }, {});
         } catch (error) { status = 'FAILED'; failure = error.message; }
@@ -109,6 +109,20 @@ try {
   assert.equal(ios.result.idc, 'fixture');
   await assert.rejects(simulate([...base, '--prefer-idc', 'fixture']), /iOS only/);
   assert.deepEqual(ios.trace, ['occupy', 'install', 'launch', 'get-current-app', 'uninstall', 'release', 'readback']);
+  const iosRegion = await simulate([...base.slice(0, -1), '/fixture.ipa', '--region-check', '--expect-region', 'sg'], undefined, 'dora-ios');
+  assert.deepEqual(iosRegion.trace, ['occupy', 'install', 'launch', 'get-current-app', 'region', 'uninstall', 'release', 'readback']);
+  assert.equal(iosRegion.received[1]['region-check'], true);
+  assert.equal(iosRegion.result.region.expectedRegion, 'SG');
+  assert.equal(iosRegion.result.status, 'PASS');
+  const androidRegion = await simulate([...exceptionArgs, '--region-check', '--expect-region', 'SG'], undefined, 'dora-android', true);
+  assert.deepEqual(androidRegion.trace, ['occupy', 'install', 'launch', 'region', 'uninstall', 'release', 'readback']);
+  assert.equal(androidRegion.result.region.verdict, 'MISMATCH');
+  const coldRegion = await simulate([...base, '--region-check', '--cold-starts', '2', '--observe-seconds', '0']);
+  assert.deepEqual(coldRegion.result.actions.filter(action => action.action === 'region').map(action => action.iteration), [1, 2]);
+  const noLaunch = await simulate([...base, '--region-check'], 'launch');
+  assert(!noLaunch.trace.includes('region'));
+  await assert.rejects(simulate([...base, '--expect-region', 'SG']), /requires --region-check/);
+  await assert.rejects(simulate([...base, '--region-check', '--expect-region', 'Singapore']), /two-letter/);
   const unsupported = await simulate([...base, '--record', '5'], undefined, 'dora-ios');
   assert.equal(unsupported.result.status, 'UNSUPPORTED');
   assert.deepEqual(unsupported.trace, []);

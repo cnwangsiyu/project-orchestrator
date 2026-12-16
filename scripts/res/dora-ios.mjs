@@ -314,6 +314,15 @@ export function privateBdc(profile) {
       need(evidence.category === 'matched', `BDC ${name} reply was ${evidence.category}`);
       return value;
     },
+    async regionValue(key, timeout) {
+      need(['Locale', 'TimeZone', 'MobileSubscriberCountryCode'].includes(key), 'unsupported BDC region field');
+      const output = await run(['get-deviceinfo', '--argument', key, '--option', 'json', ...flags(timeout)], timeout, false);
+      if (output.length > 16384) return;
+      let value = payload(output);
+      if (value && typeof value === 'object') value = value[key] ?? value.result;
+      if (value && typeof value === 'object') value = value[key];
+      if (typeof value === 'string') return value.replace(new RegExp('^' + key + ':\\s*'), '').trim();
+    },
     async bootTime(timeout) {
       const data = payload(await run(['get-boot-time', '--type', 'time', ...flags(timeout)], timeout));
       const value = data?.bootTime ?? data?.boot_time ?? data?.time ?? data;
@@ -478,21 +487,21 @@ export function privateBdc(profile) {
         }
         return true;
       };
-      const scoped = (size, pid) => {
+      const scoped = (size, pid, select = text => maskLogText(text).text) => {
         if (size <= cursor) return '';
         const bytes = readLog(file, size, cursor ? cursor - 1 : 0);
         const start = cursor ? bytes.indexOf(0x0a) + 1 : 0;
         if (cursor && !start) return '';
-        return maskLogText(scopedIosSyslog(bytes.toString('utf8', start), app.executable, pid)).text;
+        return select(scopedIosSyslog(bytes.toString('utf8', start), app.executable, pid));
       };
       if (!liveRequired) startWindow();
       return {
         ready, startWindow, diagnostics,
-        async finish(pid) {
+        async finish(pid, select) {
           const completed = await done;
           const stat = logStat(file);
           need(completed && stat, 'BDC syslog stream did not complete the capture window');
-          return pid === undefined ? maskLogText(fs.readFileSync(file, 'utf8')).text : scoped(stat.size, pid);
+          return pid === undefined ? maskLogText(fs.readFileSync(file, 'utf8')).text : scoped(stat.size, pid, select);
         },
         async readPartial(pid) {
           controller.abort();

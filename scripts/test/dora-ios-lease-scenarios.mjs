@@ -105,6 +105,33 @@ try {
   fs.mkdirSync(path.dirname(marker));
   fs.writeFileSync(path.join(root, 'resources.tsv'), 'iphone11\tdevice\topen\tFAKE-LOCAL-001\tfixture\n');
   {
+    const f = fixture(), out = path.join(dir, 'region.json');
+    assert.equal(routesDoraIos('region', 'dora-ios'), true);
+    await assert.rejects(f.actions.region({ bundle }), /no verified install/);
+    await f.actions.install(appOpts);
+    let captures = 0;
+    f.bdc.startLogs = (_, seconds, timeout, options) => {
+      assert.equal(options.liveRequired, false);
+      captures++;
+      return { async finish(pid, select) {
+        assert.equal(pid, 7);
+        assert.equal(typeof select, 'function');
+        return select('Dec 16 12:00:00 Fixture[7] <Notice>: TTK_REGION {"loggedIn":true,"accountRegion":"US","ignored":"discarded"}\n');
+      }, async close() {} };
+    };
+    f.bdc.regionValue = async key => ({ Locale: 'en_SG', TimeZone: 'Asia/Singapore' })[key];
+    await f.actions.launch({ bundle, 'region-check': true });
+    const result = await f.actions.region({ bundle, 'expect-region': 'sg', out });
+    assert.equal(captures, 1);
+    assert.equal(result.verdict, 'MISMATCH');
+    assert.equal(result.fields.sysRegion.value, 'SG');
+    assert.equal(result.fields.timezone.source, 'ios:bdc-deviceinfo:TimeZone');
+    assert(!fs.readFileSync(out, 'utf8').includes('discarded'));
+    await f.actions.terminate({ bundle });
+    assert.equal((await f.actions.region({ bundle })).verdict, 'UNVERIFIED');
+    await f.clean();
+  }
+  {
     const urls = ['fixturescheme'];
     const env = ['WEBVIEW_STDOUT_LOG=1', 'OS_ACTIVITY_DT_MODE=1'];
     const url = 'fixturescheme://studio/create?sticker_id=123';

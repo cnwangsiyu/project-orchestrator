@@ -1495,6 +1495,8 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5" "$6"
     },
     iosLog: (name, options) => pmd(['syslog', 'live', '--process-name', name], options),
     iosSystemLog: options => pmd(['syslog', 'live', '--format', 'json'], options),
+    iosRegionLog: (pid, options) => pmd(['syslog', 'live', '--format', 'json', '--match', 'TTK_REGION',
+      ...(pid === undefined ? [] : ['--pid', String(pid)])], options),
     settings: async () => {
       const safely = async (probe) => {
         try { return await probe(); }
