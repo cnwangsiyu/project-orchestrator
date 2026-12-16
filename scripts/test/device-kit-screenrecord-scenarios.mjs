@@ -120,7 +120,7 @@ await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, ad
     assert.equal(result.deviceFileRemoved, true);
     if (classification === 'not-finalized') assert.match(result.message, /ftyp but no moov.*not finalized/);
   }
-  update({ recordFormat: null, recordEmpty: false, recordFirstPullShort: true, recordHoldMs: 100, recordSizeSequence: [8, 16, 32, 32] });
+  update({ recordFormat: null, recordEmpty: false, recordFirstPullShort: true, recordSizeSequence: [8, 16, 32, 32] });
   const retryRun = command('screenrecord', 's21', ...args(next(), card, '120'));
   const retried = JSON.parse(retryRun.stdout);
   assert.equal(retryRun.status, 0, JSON.stringify({ status: retried.status, attempts: retried.details?.pullAttempts,
@@ -129,7 +129,6 @@ await withDeviceFixture(async ({ dir, env, context, res, setupAndroidAccount, ad
   assert.equal(retried.pullAttempts[0].deviceSize, 32, 'wait for the first pair of equal sizes before pulling');
   assert.deepEqual(retried.pullAttempts.map(p => p.classification), ['truncated', 'mp4']);
   assert.ok(retried.recovery.preservedDeviceFiles?.length >= 1);
-  update({ recordHoldMs: undefined });
   addCard('C-keep', { ...pinned, deviceTestScreenRecordKeepOnForegroundLost: true });
   update({ recordBackgroundAtEnd: true });
   const keptFile = next();
