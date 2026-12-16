@@ -75,6 +75,7 @@ function fixture({ exists = false, reply = installReply('Install successfully'),
     async launch() { trace.push('launch'); foreground = true; },
     async terminate() { trace.push('terminate'); foreground = false; },
     async processExists() { trace.push('process'); return foreground; },
+    async process() { return foreground ? 7 : false; },
     async foreground(id, _, record = () => {}) {
       trace.push('foreground'); record({ bundleMatches: 1 });
       return foreground && !(++foregroundReads === 3 && leaveForeground);
@@ -128,6 +129,8 @@ try {
     assert(f.trace.indexOf('capture-ready') < f.trace.indexOf('launch'));
     assert.equal(result.capture.level, 'provider-default');
     assert.equal(result.capture.stdoutCaptured, false);
+    assert.equal(result.capture.pid, 7);
+    assert.equal(result.capture.status, 'VERIFIED');
     assert.equal(fs.readFileSync(out, 'utf8'), 'fixture debug os_log entry\n');
     let coldDispatches = 0;
     f.bdc.openUrl = async (id, target) => {
@@ -184,6 +187,22 @@ try {
     assert.equal(report.foreground, true);
     assert.match(fs.readFileSync(out, 'utf8'), /^Dec 12 00:42:29/);
     assert.equal(f.trace.at(-1), 'capture-close');
+    f.bdc.startLogs = (_app, _seconds, _timeout, { armQuiet }) => {
+      assert.equal(armQuiet, true);
+      return { ready: Promise.resolve({ armedAt: firstLine }), startWindow: () => true,
+        async finish(pid) { assert.equal(pid, 7); return ''; }, async close() {} };
+    };
+    const quiet = path.join(dir, 'armed-without-logs.log');
+    await assert.rejects(f.actions['open-url']({ bundle, url, out: quiet, 'allow-quiet-relay': 'true' }), error => {
+      assert.equal(error.code, 'LOG_CAPTURE_FAILED');
+      assert.equal(error.captureTiming.captureArmedAt, firstLine);
+      assert.equal(error.captureTiming.captureStartAt, null);
+      assert.equal(error.captureTiming.dispatched, true);
+      assert.equal(error.captureEvidence.status, 'UNVERIFIED');
+      assert.equal(error.captureEvidence.archiveFallback.code, 'BDC_LOG_ARCHIVE_UNAVAILABLE');
+      return true;
+    });
+    assert(!fs.existsSync(quiet));
     for (const [verb, options, captureStartAt] of [
       ['launch', {}, null], ['open-url', { url }, firstLine],
     ]) {
@@ -1150,7 +1169,8 @@ with zipfile.ZipFile(filename, 'w') as z:
   const refused = await sendQuiet('launch', [...launchArgs, '--out', quietOut]);
   assert.deepEqual(refused, { status: 'FAILED', failure: 'Dora iOS syslog was not verified live; launch not dispatched',
     code: 'LOG_CAPTURE_NOT_READY', captureStartAt: null, dispatchAt: null, dispatched: false,
-    capture: { status: 'UNVERIFIED', bytes: 0, reason: 'no bounded syslog records retained' },
+    capture: { status: 'UNVERIFIED', bytes: 0, reason: 'no bounded syslog records retained',
+      archiveFallback: { status: 'UNVERIFIED', code: 'BDC_LOG_ARCHIVE_UNAVAILABLE' } },
     action: 'launch', releaseReceipt: quietReceipt, partialReceipt: quietReceipt + '.partial.json' });
   await quiet;
   assert(!fs.existsSync(quietOut));

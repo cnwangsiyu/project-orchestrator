@@ -7,6 +7,7 @@ import { androidInstallGuard, candidateGuard, discover, doraAndroidAppGuard, req
 import { grant, projectActions } from '../res/dora-project-actions.mjs';
 import { readCardApproval, readDoraAndroidMarkerCard } from '../board/card-approval.mjs';
 import { doraObserveGeneration } from '../lib/device-observe-dora.mjs';
+import { androidAnrFocus } from '../res/device-platform.mjs';
 import { DoraError } from '../res/dora-common.mjs';
 import { leaseProfiles } from '../res/device-host.mjs';
 
@@ -74,7 +75,7 @@ try {
   const calls = [], capture = path.join(root, 'screenshot.png'), logFile = path.join(root, 'app.log');
   let installed, mode = 'button', occluded = false, removed = false, badHierarchy = false, timedOut = false, atDispatch, emptyDumps = 0, failSplit = false, wmTransportTimeout = true;
   const xml = () => `<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation="0"><node package="${bundle}" class="android.widget.FrameLayout" bounds="[0,0][300,600]" enabled="true" clickable="false"><node package="${bundle}" resource-id="${bundle}:id/${mode}" class="android.widget.${mode === 'editor' ? 'EditText' : 'Button'}" text="${mode === 'editor' ? 'Private editable content' : 'Tap'}" bounds="[30,30][100,100]" enabled="true" clickable="true" password="false" focused="${mode === 'editor'}"/></node></hierarchy>`;
-  let stopLeavesProcess = true;
+  let stopLeavesProcess = true, appStarted = false;
   const ops = {
     assertBudget() {},
     async verify(app) { assert.equal(app, bundle); assert(installed); await guard(app); return installed; },
@@ -91,15 +92,16 @@ try {
       if (args[0] === 'date') return '1796400000.000000000';
       if (args[0] === 'ps') {
         assert.deepEqual(args, ['ps', '-A', '-o', 'PID,NAME']);
-        return `PID NAME\n111 org.example.foreign${stopLeavesProcess ? `\n1234 ${bundle}:service` : ''}`;
+        return `PID NAME\n111 org.example.foreign${appStarted ? `\n1234 ${bundle}` : stopLeavesProcess ? `\n1234 ${bundle}:service` : ''}`;
       }
-      assert.deepEqual(args, ['pidof', '-s', bundle]); return '1234';
+      assert.fail('unexpected shell probe');
     },
-    async device(args, timeout, { operation, packageReply, beforeDispatch } = {}) {
+    async device(args, timeout, { operation, packageReply, beforeDispatch, onDispatch } = {}) {
       if (beforeDispatch) {
         atDispatch?.();
         await beforeDispatch();
       }
+      onDispatch?.();
       calls.push(args.join(' '));
       const answer = value => packageReply ? { code: 0, output: Buffer.from(value), stderr: Buffer.alloc(0) } : Buffer.from(value);
       if (args[0] === 'exec-out') { assert(operation); return fakePng; }
@@ -126,8 +128,8 @@ try {
         return answer(failSplit ? wmWindows + "\n*** SERVICE 'window' DUMP TIMEOUT (5000ms) EXPIRED ***" : wmWindows);
       }
       assert(operation, 'native app dispatch must request the provider lease gate');
-      if (args[1].startsWith("'am' 'start'")) return answer('Status: ok');
-      if (args[1] === `'am' 'force-stop' '--user' '0' '${bundle}'`) return answer('');
+      if (args[1].startsWith("'am' 'start'")) { appStarted = true; return answer('Status: ok'); }
+      if (args[1] === `'am' 'force-stop' '--user' '0' '${bundle}'`) { appStarted = false; return answer(''); }
       if (args[1].startsWith("'dumpsys'")) return answer(`Package [${bundle}]`);
       if (args[1].startsWith("'input'")) return answer('');
       assert.fail('unrouted transport');
@@ -187,24 +189,64 @@ try {
     report();
 
     const trace = [], anr = path.join(root, 'exception.anr.txt'), log = path.join(root, 'exception.log');
-    let launchTimeout = false, installedException, traceBody;
+    let launchTimeout = false, installedException, traceBody, processReads = 0, restart = false, stopped = false, anrDialog = false;
+    let staleLink = false, revokeAtStop = false, forceStopLeavesProcess = false, appProcessMissing = false;
     traceBody = `----- pid 1234 at 2026-12-04 00:03:00 -----\nCmd line: ${bundle}\n"main" tid=1\n----- end 1234 -----\n`;
     const markerActions = projectActions({ profile, context, board: root, dir: root, stage: async () => candidate, approveInstall: markerGuard,
       ops: { ...ops, async verify() { return installedException; },
         async install(app, recheck) { await recheck(); installedException = app; return { bundle, sha256 }; },
         async prepareScreen(options) { assert.deepEqual(options, { wake: false }); },
-        async shell(...args) { return args[0] === 'date' ? '1796400000.000000000|2026-12-04 00:02:00' : '1234'; },
+        async foreground(app, strict, expected, names) {
+          if (!anrDialog) return ops.foreground(app, strict, expected);
+          if (!names?.includes(`${bundle}:splash`)) throw new DoraError('Dora app foreground unverified');
+          return { window: 'def', anrProcess: `${bundle}:splash` };
+        },
+        async shell(...args) {
+          if (args[0] === 'date') return '1796400000.000000000|2026-12-04 00:02:00';
+          assert.deepEqual(args, ['ps', '-A', '-o', 'PID,NAME']);
+          const app = stopped || appProcessMissing ? '' : restart && ++processReads > 1 ? `\n4321 ${bundle}:splash` : `\n1234 ${bundle}`;
+          return `PID NAME\n9999 ${bundle}.foreign${app}`;
+        },
         async device(args, _timeout, options) {
-          await options.beforeDispatch?.();
           const reply = output => ({ code: 0, output: Buffer.from(output), stderr: Buffer.alloc(0) });
-          if (args[1]?.startsWith("'cmd' 'package' 'resolve-activity'")) return reply(`${bundle}/.MainActivity`);
+          if (args[1]?.startsWith("'cmd' 'package' 'resolve-activity'")) {
+            return reply(staleLink && args[1].includes('android.intent.action.VIEW') ? 'org.example.other/.Browser' : `${bundle}/.MainActivity`);
+          }
+          if (args[1]?.startsWith("'am' 'force-stop'")) {
+            if (revokeAtStop) save({ approved: false }, approved);
+            await options.beforeDispatch?.();
+            assert.equal(args[1], `'am' 'force-stop' '--user' '0' '${bundle}'`);
+            trace.push('stop');
+            stopped = !forceStopLeavesProcess;
+            return reply('');
+          }
+          await options.beforeDispatch?.();
+          options.onDispatch?.();
           if (args[1]?.startsWith("'am' 'start'")) {
-            trace.push('launch');
-            if (launchTimeout) throw new DoraError('fixture ANR launch timeout');
+            const link = args[1].includes('android.intent.action.VIEW');
+            assert(args[1].endsWith(`'-n' '${bundle}/.MainActivity'`));
+            trace.push(link ? 'deeplink' : 'launch');
+            if (!link) { stopped = false; processReads = 0; }
+            if (launchTimeout) throw Object.assign(new DoraError('fixture ANR launch timeout'), { code: 'TIMEOUT' });
             return reply('Status: ok');
           }
-          if (args[0] === 'logcat') { assert(args.includes('--pid=1234')); return Buffer.from('12-04 00:03:00.000 1234 1234 I Fixture: scoped output'); }
-          if (args[1]?.startsWith("'sh' '-c'")) { assert(options.operation); return reply(traceBody); }
+          if (args[0] === 'exec-out') { assert(options.operation); trace.push('screenshot'); return fakePng; }
+          if (args[0] === 'logcat') {
+            const pid = restart ? '4321' : '1234';
+            assert(args.includes(`--pid=${pid}`));
+            trace.push('logcat');
+            return Buffer.from(`12-04 00:03:00.000 ${pid} ${pid} I Fixture: scoped output\n12-04 00:03:00.001 9999 9999 I Foreign: unrelated`);
+          }
+          if (args[1]?.includes("'dora-anr-events'")) {
+            assert(options.operation); trace.push('events'); return reply(args[1].includes("'4321'") ? '1' : '0');
+          }
+          if (args[1]?.startsWith("'sh' '-c'")) {
+            assert(options.operation);
+            if (args[1].includes("'4321'")) {
+              return reply(`----- pid 4321 at 2026-12-04 00:03:00 -----\nCmd line: ${bundle}:splash\n"main" tid=1\n----- end 4321 -----\n`);
+            }
+            return reply(traceBody);
+          }
           assert.fail('marker exception sent unexpected input');
         },
       } });
@@ -232,7 +274,57 @@ try {
     assert(!fs.existsSync(anr + '.foreign'));
     save({ approved: false }, approved);
     await assert.rejects(markerActions('launch', scope), /rules-owner --approved-card/);
-    assert.deepEqual(trace, ['launch', 'launch']);
+    assert.deepEqual(trace, ['launch', 'launch', 'logcat', 'logcat']);
+    save({ approved: true }, approved);
+    restart = true;
+    launchTimeout = false;
+    const restarted = await markerActions('launch', scope);
+    assert.deepEqual(restarted.pids, ['1234', '4321']);
+    assert.equal(restarted.activePid, '4321');
+    const coldOpts = { bundle, 'approved-card': cardId, 'observe-seconds': '0' };
+    const cold = (label, urls) => markerActions('cold-start', { ...coldOpts, out: path.join(root, label) }, urls);
+    await assert.rejects(markerActions('terminate', scope), /allows only launch/);
+    await assert.rejects(markerActions('screenshot', { ...scope, out: path.join(root, 'standalone.png') }), /allows only launch/);
+    const dismissBefore = trace.length;
+    const firstCold = await cold('first-cold', ['project://one']);
+    assert.deepEqual(trace.slice(dismissBefore, dismissBefore + 4), ['stop', 'launch', 'deeplink', 'screenshot']);
+    assert.equal(firstCold.deeplinks.dispatched, 1);
+    assert.equal(firstCold.evidence.logcat.pid, '4321');
+    assert.doesNotMatch(fs.readFileSync(firstCold.evidence.logcat.out, 'utf8'), /unrelated/);
+    assert.equal(firstCold.evidence.anr[1].trace.status, 'PASS');
+    assert.equal(firstCold.evidence.anr[1].events.count, 1);
+    launchTimeout = true;
+    anrDialog = true;
+    const nextCold = await cold('anr-cold', ['project://one']);
+    assert.equal(nextCold.launch, 'TIMED_OUT');
+    assert.deepEqual(nextCold.pids, ['1234', '4321']);
+    assert.equal(nextCold.deeplinks.dispatched, 0);
+    assert.equal(nextCold.evidence.screenshot.anrProcess, `${bundle}:splash`);
+    assert.deepEqual(fs.readFileSync(nextCold.evidence.screenshot.out), fakePng);
+    appProcessMissing = true;
+    const missing = await cold('pid-missing');
+    assert.deepEqual(missing.pids, []); // An exact prefix without ':' does not belong to the package.
+    assert.equal(missing.pidStatus, 'UNVERIFIED');
+    assert.equal(missing.evidence.logcat.status, 'UNVERIFIED');
+    assert.equal(missing.evidence.screenshot.status, 'UNVERIFIED');
+    appProcessMissing = false;
+    const beforeRefusals = trace.length;
+    staleLink = true;
+    await assert.rejects(cold('foreign-link', ['project://foreign']), /unique approved app activity/);
+    revokeAtStop = true;
+    await assert.rejects(cold('card-revoked'), /rules-owner --approved-card/);
+    assert.equal(trace.length, beforeRefusals);
+    save({ approved: true }, approved);
+    revokeAtStop = false;
+    forceStopLeavesProcess = true;
+    await assert.rejects(cold('not-stopped'), /process still present/);
+    assert.deepEqual(trace.slice(beforeRefusals), ['stop']);
+
+    const displays = `WINDOW MANAGER DISPLAY CONTENTS\n  Display: mDisplayId=0\n  mCurrentFocus=Window{abe u0 Application Not Responding: ${bundle}:splash}`;
+    const windows = `WINDOW MANAGER WINDOWS\n  Window #0 Window{abe u0 Application Not Responding: ${bundle}:splash}:\n    mDisplayId=0\n    mOwnerUid=1000 package=android\n    mAttrs={ty=SYSTEM_ERROR}`;
+    assert.deepEqual(androidAnrFocus(displays, windows, [`${bundle}:splash`]), { id: 'abe', name: `${bundle}:splash` });
+    assert.equal(androidAnrFocus(displays, windows, [bundle]), undefined);
+    assert.equal(androidAnrFocus(displays, windows.replace('mOwnerUid=1000', 'mOwnerUid=10123'), [`${bundle}:splash`]), undefined);
     save({ approved: true });
   }
   await assert.rejects(run('install', { ...scope, artifact: '/task/input.apk', sha256: 'invalid' }), /SHA-256/);
@@ -365,6 +457,7 @@ try {
     assert.equal((await request('dora-status', {}, { ...context, [field]: 'wrong-owner' })).status, 'FAILED');
   }
   assert.equal((await request('dora-status', { generation: 'wrong-generation' })).status, 'FAILED');
+  assert.equal((await request('cold-start', { bundle, 'observe-seconds': '0' })).status, 'FAILED');
   const renewed = await request('dora-renew', { minutes: '1' });
   assert.equal(Date.parse(renewed.expiresAt) - Date.parse(lease.expiresAt), 60_000);
   assert.equal(renewed.generation, lease.generation);

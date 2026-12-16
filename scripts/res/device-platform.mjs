@@ -225,7 +225,10 @@ function androidWindowGeometry(section) {
     const display = line.match(/^[ \t]*(?:mDisplayId|displayId)[ \t]*[:=][ \t]*(-?\d+)\b/)?.[1];
     if (display !== undefined) row.display = Number(display);
     const pkg = androidWindowPackage(line);
-    if (androidPackageName(pkg)) row.package = pkg;
+    if (androidPackageName(pkg)) {
+      row.package = pkg;
+      row.ownerUid = Number(line.match(/^\s*mOwnerUid=(\d+)\b/)?.[1]);
+    }
     if (/^[ \t]*(?:mAttrs[ \t]*[:=]|ty=|type=)/.test(line)) {
       const type = line.match(/\b(?:ty|type)[ \t]*[:=][ \t]*(\w+)\b/)?.[1];
       row.type = /^\d{1,5}$/.test(type ?? '') || windowTypes.has(type) ? type : null;
@@ -439,6 +442,24 @@ export function androidLaunchFocus(windowOutput, activityOutput, bundle) {
     else if (observed.packageName) foreground = observed.packageName === bundle;
   }
   return { foreground, focus };
+}
+
+// A focused AOSP ANR window is readable evidence only, not an input target.
+// Match the live display's title and the same system-owned WindowState.
+export function androidAnrFocus(displays, windows, names) {
+  const live = androidLiveWindowDump(displays);
+  const focus = androidWindowFocus(live);
+  const values = androidOwners(live, ['mcurrentfocus']).get('mcurrentfocus');
+  if (focus.otherDisplay || values?.size !== 1) return;
+  const match = /^Window\{([a-f0-9]+) u0 Application Not Responding: ([A-Za-z0-9_.:]+)\}$/.exec([...values][0]);
+  if (!match || !names.includes(match[2])) return;
+  const [, id, name] = match;
+  const rows = windowsSections(windowSections(windows)).flatMap(androidWindowGeometry).filter(row => row.id === id);
+  if (rows.length !== 1) return;
+  const row = rows[0];
+  if (row.display === 0 && row.ownerUid === 1000 && row.package === 'android' && ['SYSTEM_ERROR', '2010', 'SYSTEM_ALERT', '2003'].includes(row.type)) {
+    return { id, name };
+  }
 }
 
 function androidRouteActivity({ mCurrentFocus: current, mFocusedApp: app, topResumedActivity: resumed }) {
@@ -827,6 +848,10 @@ export function androidPackageDump(output, bundle) {
 }
 
 export function androidProcessIds(output, bundle) {
+  return androidPackageProcesses(output, bundle).map(({ pid }) => Number(pid));
+}
+
+export function androidPackageProcesses(output, bundle) {
   const lines = output.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   const header = /^PID[ \t]+(?:NAME|CMD|COMMAND|COMM)$/;
   if (!header.test(lines.shift() ?? '')) throw Error('unverified Android process inventory');
@@ -842,7 +867,7 @@ export function androidProcessIds(output, bundle) {
     pids.set(pid, row[2]);
   }
   return [...pids].filter(([, name]) => name === bundle || name.startsWith(bundle + ':') && name.length > bundle.length + 1)
-    .map(([pid]) => pid);
+    .map(([pid, name]) => ({ pid: String(pid), name }));
 }
 
 export const androidRecordingLeftoversScript = `

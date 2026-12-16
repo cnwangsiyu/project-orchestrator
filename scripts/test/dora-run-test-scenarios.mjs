@@ -24,7 +24,7 @@ try {
   assert.deepEqual(tapOptions('text:Start'), { 'element-text': 'Start' });
   assert.throws(() => tapOptions('12'), /--tap/);
   const simulate = async (args, failureAt, id = 'dora-android', exception = false) => {
-    const trace = [], received = [], selectors = [];
+    const trace = [], received = [], selectors = [], links = [];
     const result = await doraRunTest(id, args, { dir, root: dir, inspect: async () => metadata,
       leaseCli: async (verb, leaseArgs, { operate }) => {
         assert.equal(verb, 'dora-lease');
@@ -35,13 +35,14 @@ try {
         trace.push('occupy');
         let status = 'PASS', failure;
         try {
-          await operate(async (action, opts) => {
+          await operate(async (action, opts, urls) => {
             assert.equal(opts.bundle, metadata.bundle);
-            const forwarded = id === 'dora-android' && (action === 'install' || exception && action === 'launch')
+            const forwarded = id === 'dora-android' && (action === 'install' || exception && ['launch', 'cold-start'].includes(action))
               && args.includes('--approved-card') ? args[args.indexOf('--approved-card') + 1] : undefined;
             assert.equal(opts['approved-card'], forwarded);
             trace.push(action);
             received.push(opts);
+            if (urls) links.push(urls);
             if (action === failureAt) throw new DoraError('fixture action failed');
             return { status: 'PASS', ...(action === 'record' && { out: opts.out }),
               ...(exception && action === 'install' && { markerException: forwarded }) };
@@ -50,7 +51,7 @@ try {
         finally { trace.push('uninstall', 'release', 'readback'); }
         return { status, failure, ...(id === 'dora-ios' && { idc: 'fixture' }), cleanup: { packages: 'all absent', release: 'generation absent' } };
       } });
-    return { trace, result, received, selectors };
+    return { trace, result, received, selectors, links };
   };
   const success = await simulate([...base, '--approved-card', 'obsolete-card', '--tap', '5,6',
     '--screenshot', path.join(dir, 's.png'), '--record', '5']);
@@ -67,6 +68,25 @@ try {
   const noInput = await simulate([...exceptionArgs, '--tap', '5,6'], undefined, 'dora-android', true);
   assert.match(noInput.result.failure, /allows only install and launch/);
   assert.deepEqual(noInput.trace, ['occupy', 'install', 'uninstall', 'release', 'readback']);
+  const coldArgs = ['--cold-starts', '10', '--observe-seconds', '0'];
+  const cold = await simulate([...exceptionArgs, ...coldArgs, '--url', 'fixture://one', '--url', 'fixture://two'], undefined, 'dora-android', true);
+  assert.deepEqual(cold.trace, ['occupy', 'install', ...Array(10).fill('cold-start'), 'uninstall', 'release', 'readback']);
+  assert.deepEqual(cold.result.actions.slice(1).map(action => action.iteration), Array.from({ length: 10 }, (_, i) => i + 1));
+  assert.equal(new Set(cold.received.slice(1).map(options => options.out)).size, 10);
+  assert.deepEqual(cold.links, Array(10).fill(['fixture://one', 'fixture://two']));
+  const coldFailure = await simulate([...base, ...coldArgs], 'cold-start');
+  assert.deepEqual(coldFailure.trace, ['occupy', 'install', 'cold-start', 'uninstall', 'release', 'readback']);
+  assert.equal(coldFailure.result.failedStep, 'cold-start');
+  assert.equal(coldFailure.result.failedIteration, 1);
+  for (const args of [['--cold-starts', '11', '--observe-seconds', '0'], ['--cold-starts', '0'],
+    ['--cold-starts', '2'], ['--cold-starts', '2', '--observe-seconds', '61']]) {
+    await assert.rejects(simulate([...base, ...args]), /1\.\.10 launches/);
+  }
+  await assert.rejects(simulate([...base, '--url', 'fixture://one']), /requires --cold-starts/);
+  await assert.rejects(simulate([...base, ...coldArgs, '--url', 'intent://invalid']), /non-login app URL/);
+  await assert.rejects(simulate([...base, ...coldArgs, '--tap', '5,6']), /read-only evidence/);
+  await assert.rejects(simulate([...base, ...coldArgs, '--screenshot', path.join(dir, 's.png')]), /read-only evidence/);
+  await assert.rejects(simulate([...base.slice(0, -1), '/fixture.ipa', ...coldArgs], undefined, 'dora-ios'), /Dora Android/);
   for (const action of androidActions) {
     const failed = await simulate([...base, '--tap', 'id:start', '--screenshot', path.join(dir, 's.png'), '--record', '5'], action);
     assert.equal(failed.result.failedStep, action);

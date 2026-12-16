@@ -12,7 +12,9 @@ export const usesParallelTransfer = bytes => bytes >= 16 * MiB;
 // through the private tunnel, with a ceiling that still fits a 30-minute lease.
 export const androidTransferTimeoutFor = bytes => Math.min(20 * 60_000, 60_000 + Math.ceil(bytes / MiB) * 1350);
 export const androidStagePattern = /^\/data\/local\/tmp\/res-dora-apk-[a-f0-9]{32}$/;
-export const stagedPackageTimeout = 90_000;
+// T517 exceeded 90 s on 677 MiB (<7.6 MiB/s). Budget at 4 MiB/s with
+// 2x headroom for Package Manager verification, copying and native extraction.
+export const stagedPackageTimeoutFor = bytes => Math.min(10 * 60_000, 60_000 + Math.ceil(bytes / MiB) * 500);
 const maxStreams = 16;
 const partNames = Array.from({ length: maxStreams }, (_, i) => `part.${String(i).padStart(2, '0')}`);
 const shellCommand = (...args) => ['shell', args.map(shellQuote).join(' ')];

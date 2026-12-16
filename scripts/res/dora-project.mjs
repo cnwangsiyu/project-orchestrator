@@ -480,8 +480,8 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
         await ops.checkedUsers();
         await ops.checkpoint();
         const actions = projectActions({ profile, context: owner, board, dir, stage: stageApk, approveInstall, ops });
-        const execute = (action, options) => {
-          if (action !== 'record') return actions(action, options);
+        const execute = (action, options, urls) => {
+          if (action !== 'record') return actions(action, options, urls);
           need(!ops.hasMarkerException(), 'Dora marker exception does not permit recording');
           return doraObserveRecord(options, { dir, ops, assertRunning });
         };

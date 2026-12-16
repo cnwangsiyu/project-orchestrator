@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolveTalkbackIdentity } from '../lib/worker-talkback.mjs';
 import { command, need } from './dora-common.mjs';
-import { coverageReferenceOptions, inspectProjectApk, evidencePath, idPattern } from './dora-project-actions.mjs';
+import { androidObservationSeconds, checkDoraAndroidAppUrl, coverageReferenceOptions, inspectProjectApk, evidencePath, idPattern } from './dora-project-actions.mjs';
 import { doraProjectCli, taskDirectory } from './dora-project.mjs';
 import { doraLeaseCli } from './dora-ios-lease.mjs';
 
@@ -57,13 +57,14 @@ export async function doraRunTest(id, args, deps) {
   const { root, inspect = artifactMetadata } = deps;
   const names = ['by', 'project', 'task', 'artifact', 'bundle', 'sha256', 'name', 'model', 'os', 'sdk', 'idc', 'prefer-idc',
     'minutes', 'task-dir', 'tap', 'screenshot', 'record', 'record-out', 'approved-card', 'coverage-reference', 'coverage-reference-sha',
-    'log-out', 'anr-out', 'observe-seconds'];
-  const opts = {};
+    'log-out', 'anr-out', 'observe-seconds', 'cold-starts', 'url'];
+  const opts = {}, urls = [];
   for (let i = 0; i < args.length; i += 2) {
     const name = args[i]?.slice(2), value = args[i + 1];
     need(args[i]?.startsWith('--') && names.includes(name) && !Object.hasOwn(opts, name)
       && typeof value === 'string' && value.length && !/[\x00-\x1f\x7f]/.test(value), 'invalid Dora run-test option');
-    opts[name] = value;
+    if (name === 'url') urls.push(value);
+    else opts[name] = value;
   }
   const platform = id === 'dora-android' ? 'android' : 'ios';
   need(platform === 'android' || opts.sdk === undefined, '--sdk is Android only; use --os for iOS');
@@ -72,8 +73,18 @@ export async function doraRunTest(id, args, deps) {
   need(platform === 'android' || !coverageReference, 'coverage references are Dora Android only');
   const context = doraIdentity(opts);
   const dir = deps.dir ?? taskDirectory(root, context, { supplied: opts['task-dir'] ?? process.env.CODEX_WORKER_TASK_DIR });
+  const cold = opts['cold-starts'];
+  need(cold !== undefined || !urls.length, '--url requires --cold-starts');
+  if (cold !== undefined) {
+    need(platform === 'android' && /^(?:[1-9]|10)$/.test(cold) && androidObservationSeconds(opts['observe-seconds']),
+      '--cold-starts requires Dora Android, 1..10 launches and --observe-seconds 0..60');
+    need(!opts.tap && !opts.screenshot && !opts.record && !opts['record-out'] && !opts['log-out'] && !opts['anr-out'],
+      'Dora cold starts produce their own read-only evidence and do not accept input, recording or evidence overrides');
+    need(urls.length <= 3, 'Dora cold starts allow up to three --url values');
+    for (const url of urls) checkDoraAndroidAppUrl(url);
+  }
   const evidence = Object.fromEntries(['log-out', 'anr-out', 'observe-seconds'].filter(key => opts[key]).map(key => [key, opts[key]]));
-  if (Object.keys(evidence).length) {
+  if (cold === undefined && Object.keys(evidence).length) {
     need(platform === 'android' && opts['approved-card'] && !opts.tap && !opts.screenshot && !opts.record,
       'Dora launch evidence requires an Android marker exception card and no input or recording options');
     for (const key of ['log-out', 'anr-out']) if (evidence[key]) evidencePath(dir, evidence[key]);
@@ -92,14 +103,15 @@ export async function doraRunTest(id, args, deps) {
     ...(platform === 'ios' ? { idc: opts.idc, 'prefer-idc': opts['prefer-idc'],
       ready: path.join(dir, `dora-${randomUUID()}-ready.json`), receipt: path.join(dir, `dora-${randomUUID()}-receipt.json`) } : {}),
   }).filter(([, value]) => value !== undefined).flatMap(([name, value]) => ['--' + name, value]);
-  let step = 'lease';
+  let step = 'lease', failedIteration;
   const actions = [];
-  const operate = async (execute, lease) => {
-    const run = async (verb, options) => {
+  const operate = async execute => {
+    const run = async (verb, options, links, iteration) => {
       step = verb;
-      const result = await execute(verb, options);
+      failedIteration = iteration;
+      const result = await execute(verb, options, links);
       need(!result?.status || result.status === 'PASS', result?.failure ?? `${verb} did not pass`);
-      actions.push({ action: verb, ...result });
+      actions.push({ action: verb, ...result, ...(iteration && { iteration }) });
       return result;
     };
     const card = platform === 'android' && opts['approved-card'];
@@ -107,6 +119,15 @@ export async function doraRunTest(id, args, deps) {
       ...(platform === 'android' ? { name: metadata.name } : {}), ...(card && { 'approved-card': card }),
       ...(coverageReference && { 'coverage-reference': coverageReference.artifact, 'coverage-reference-sha': coverageReference.sha256 }) });
     const exception = install?.markerException;
+    if (cold !== undefined) {
+      const prefix = path.join(dir, `dora-cold-${randomUUID()}`);
+      for (let iteration = 1; iteration <= Number(cold); iteration++) {
+        await run('cold-start', { bundle: metadata.bundle, ...(exception && { 'approved-card': card }),
+          out: `${prefix}-${String(iteration).padStart(2, '0')}`, 'observe-seconds': opts['observe-seconds'] }, urls, iteration);
+      }
+      step = 'cleanup';
+      return;
+    }
     need(!exception || (!tap && !opts.screenshot && !capture), 'Dora marker exception run-test allows only install and launch');
     await run('launch', { bundle: metadata.bundle, ...(exception && { 'approved-card': card }), ...evidence });
     if (platform === 'ios') await run('get-current-app', { bundle: metadata.bundle });
@@ -119,5 +140,5 @@ export async function doraRunTest(id, args, deps) {
   const leaseCli = deps.leaseCli ?? (platform === 'android' ? doraProjectCli : doraLeaseCli);
   const result = await leaseCli('dora-lease', leaseArgs, { ...deps, operate });
   return { ...result, device: id, bundle: metadata.bundle, artifactSha256: metadata.sha256, actions,
-    ...(result.status !== 'PASS' && { failedStep: step }) };
+    ...(result.status !== 'PASS' && { failedStep: step, ...(step === 'cold-start' && { failedIteration }) }) };
 }

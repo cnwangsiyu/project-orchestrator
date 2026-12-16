@@ -27,6 +27,7 @@ res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task 
   terminate --bundle BUNDLE --diagnostic true
   launch --bundle BUNDLE [--terminate-existing] [--env WEBVIEW_STDOUT_LOG=1] [--env OS_ACTIVITY_DT_MODE=1] [--out /task/launch.log --seconds 1..300]
   launch --bundle BUNDLE --payload-url APP_DECLARED_CUSTOM_URL [--out /task/launch.log --seconds 1..300]
+  launch/open-url capture may opt in to --allow-quiet-relay true; the resulting logs must still verify the launch PID.
   launch | alert --bundle BUNDLE --alert-proof /task/prompt.json
   alert --bundle BUNDLE --alert-proof /task/prompt.json --dismiss-apple-verification true
   tap --bundle BUNDLE --x-fraction 0.X --y-fraction 0.Y --alert-proof /task/prompt.json
@@ -69,7 +70,7 @@ const validSession = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f
 // use the short system temp path; the random directory and socket are private.
 const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}`);
 
-const launchOptions = ['alert-proof', 'terminate-existing', 'out', 'seconds', 'env'];
+const launchOptions = ['alert-proof', 'terminate-existing', 'out', 'seconds', 'env', 'allow-quiet-relay'];
 const launchEnv = new Set(['WEBVIEW_STDOUT_LOG=1', 'OS_ACTIVITY_DT_MODE=1']);
 const logDuration = (value = '10') => {
   need(/^\d{1,3}$/.test(value) && Number(value) > 0 && Number(value) <= 300, 'logs require 1..300 seconds');
@@ -82,6 +83,7 @@ function launchSettings(opts, url) {
   need(!url || !env.length, 'BDC open-scheme cannot pass launch environment; use an env-only launch or a cold URL launch');
   need(terminate === undefined || terminate === 'true', 'invalid terminate-existing option');
   need(seconds === undefined || out, '--seconds requires --out for launch capture');
+  need(opts['allow-quiet-relay'] === undefined || out && opts['allow-quiet-relay'] === 'true', '--allow-quiet-relay requires launch capture');
   return { env, seconds: out ? logDuration(seconds) : 0, terminate: terminate === 'true' };
 }
 
@@ -250,8 +252,10 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       throw error;
     } finally { capturing = false; }
   }
-  async function withLaunchCapture(app, out, seconds, diagnostic, run) {
+  async function withLaunchCapture(app, out, seconds, diagnostic, run, armQuiet = false) {
     if (!out) return run(() => {});
+    // The pinned BDC exposes a live GetSysLog stream, not a time/PID-filtered archive.
+    const archiveFallback = { status: unknown, code: 'BDC_LOG_ARCHIVE_UNAVAILABLE' };
     const timing = { captureStartAt: null, dispatchAt: null };
     Object.assign(diagnostic, timing);
     const captureFailure = (fallback = false) => {
@@ -263,14 +267,18 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       Object.assign(diagnostic, { captureFailure: code });
       return Object.assign(new DoraError(message), { code, captureTiming: { ...timing, dispatched } });
     };
-    let stream, text;
+    let stream, text, pid;
     capturing = true;
     try {
       await observe(async timeout => {
-        try { stream = bdc.startLogs(app, seconds, timeout, { assertRunning: captureCheck, clock: now }); }
+        try { stream = bdc.startLogs(app, seconds, timeout, { assertRunning: captureCheck, clock: now, armQuiet }); }
         catch { throw captureFailure(); }
-        diagnostic.captureStartAt = timing.captureStartAt = await stream.ready;
-        if (!timing.captureStartAt) throw captureFailure();
+        const ready = await stream.ready;
+        if (stream.diagnostics) diagnostic.relay = stream.diagnostics;
+        if (!ready) throw captureFailure();
+        if (typeof ready === 'string') diagnostic.captureStartAt = timing.captureStartAt = ready;
+        else if (armQuiet && ready.armedAt) diagnostic.captureArmedAt = timing.captureArmedAt = ready.armedAt;
+        else throw captureFailure();
       }, false, seconds * 1000 + 60_000);
       const result = await run(() => {
         captureCheck();
@@ -278,25 +286,34 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
         const field = timing.dispatchAt === null ? 'dispatchAt' : 'fallbackDispatchAt';
         diagnostic[field] = timing[field] = new Date(now()).toISOString();
       });
-      try { text = await stream.finish(); } catch { throw captureFailure(); }
+      pid = await observe(timeout => bdc.process(app.bundle, timeout));
+      if (!Number.isInteger(pid) || pid <= 0) throw captureFailure();
+      try { text = await stream.finish(pid); } catch { throw captureFailure(); }
       await observe(timeout => bdc.app(app, timeout));
-      need(await observe(timeout => bdc.processExists(app.bundle, timeout)), 'test app stopped during logs');
-      diagnostic.capture = saveLogs(app.bundle, out, seconds, text);
+      if (!text || await observe(timeout => bdc.process(app.bundle, timeout)) !== pid) throw captureFailure();
+      diagnostic.capture = { ...saveLogs(app.bundle, out, seconds, text), status: 'VERIFIED', pid };
       return { ...result, ...timing, capture: diagnostic.capture };
     } catch (error) {
       if (stream) {
         // This is a local read of an already owned, scoped stream, not a new
         // device command. It must work even when the lease fence is closed.
-        text ??= await stream.readPartial?.();
-        error.captureEvidence = diagnostic.capture = savePartialLogs(app, out, seconds, text);
-        error.captureTiming ??= { ...timing, dispatched: timing.dispatchAt !== null };
+        text ??= await stream.readPartial?.(Number.isInteger(pid) ? pid : undefined);
       }
+      error.captureEvidence = diagnostic.capture = { ...savePartialLogs(app, out, seconds, text),
+        archiveFallback, ...(stream?.diagnostics && { relay: stream.diagnostics }),
+        ...(Number.isInteger(pid) && { candidatePid: pid }) };
+      error.captureTiming ??= { ...timing, dispatched: timing.dispatchAt !== null };
       throw error;
     } finally {
       capturing = false;
       await stream?.close();
     }
   }
+  const diagnosticLaunchFailure = (error, diagnostic) => {
+    diagnostic.dispatchAcknowledged = false;
+    error.launchDispatchAt = diagnostic.dispatchAt;
+    if (error.bdcEvidence) diagnostic.bdc = error.bdcEvidence;
+  };
   const foreground = (bundle, record) => observe(timeout => bdc.foreground(bundle, timeout, record));
   const verifiedScreens = new Map();
   const terminatedApps = new Map();
@@ -554,6 +571,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       tapApp = undefined;
       const diagnostics = ownBuild ? { bundle, ownBuild, ...(env.length && { environment: env }) } : { bundle };
       if (ownBuild) receipt.lastDiagnosticLaunch = diagnostics;
+      else receipt.lastPlainLaunch = diagnostics;
       const result = await withLaunchCapture(app, out, seconds, diagnostics, async markDispatch => {
         const coldStart = terminate ? { terminateSent: await stopExisting(app, card) } : undefined;
         if (coldStart) diagnostics.coldStart = coldStart;
@@ -567,10 +585,16 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
           }
           const dispatchBudget = budget(35_000);
           markDispatch();
-          await bdc.launch(bundle, dispatchBudget, env);
+          if (!out) diagnostics.dispatchAt = new Date(now()).toISOString();
+          try { await bdc.launch(bundle, dispatchBudget, env); }
+          catch (error) {
+            diagnosticLaunchFailure(error, diagnostics);
+            throw error;
+          }
+          diagnostics.dispatchAcknowledged = true;
         });
         return diagnostics;
-      });
+      }, opts['allow-quiet-relay'] === 'true');
       if (proof) {
         const before = await observe(timeout => bdc.alert(bundle, timeout));
         if (before.text) return { ...result, outcome: 'PROMPT_OBSERVED', prompt: await captureAlert(bundle, proof, before, 0) };
@@ -658,7 +682,10 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
             await bdc.openUrl(bundle, target, dispatchBudget);
             if (cold) cold.dispatchAcknowledged = true;
           } catch (error) {
-            if (!diagnosticCold) throw error;
+            if (!diagnosticCold) {
+              diagnosticLaunchFailure(error, diagnostics);
+              throw error;
+            }
             cold.dispatchAcknowledged = false;
             cold.dispatchDiagnostic = safeMessage(error);
           }
@@ -696,7 +723,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
         if (cold) diagnostics.coldStart = cold;
         return { ...diagnostics, scheme, outcome: 'ACKNOWLEDGED', foreground: true, evidence,
           ...(alerts && { alerts }), ...(fallback && { fallbackUsed }) };
-      });
+      }, opts['allow-quiet-relay'] === 'true');
     },
     async terminate({ bundle, diagnostic }) {
       timeFor(100_000);
@@ -881,7 +908,9 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
 const reply = (socket, result) => { if (!socket.destroyed) socket.end(json(result)); };
 const failure = error => ({ status: 'FAILED', failure: safeMessage(error),
   ...error.captureTiming, ...(error.code && error.captureTiming && { code: error.code }),
-  ...(error.captureEvidence && { capture: error.captureEvidence }) });
+  ...(error.captureEvidence && { capture: error.captureEvidence }),
+  ...(error.bdcEvidence && { bdc: error.bdcEvidence }),
+  ...(!error.captureTiming && error.launchDispatchAt && { dispatchAt: error.launchDispatchAt, dispatched: true }) });
 
 async function serve(io, { root, serial, context, stop, assertRunning, taskDir, readyFile, receiptFile, checkpoint, autoRenew, emit = () => {} }) {
   let captureClient;

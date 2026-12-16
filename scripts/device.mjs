@@ -4811,7 +4811,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }, app.bundle, { pid: run.pids[0], local: run.local });
       } catch (error) {
         if (error.kind) throw error;
-        fail('ANR_TRACE_UNAVAILABLE', error.message);
+        fail('ANR_TRACE_UNAVAILABLE', error.message.replace(/\bDora /g, ''));
       }
       checkLease();
       writeNew(opts.out, masked(body) + '\n');
