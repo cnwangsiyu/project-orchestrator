@@ -21,6 +21,7 @@ import { canonicalPath } from './lib/launch-paths.mjs';
 import { profiles, leaseProfiles, cableProbe, cableCommand } from './res/device-host.mjs';
 import { deviceInvocation } from './res/device-tools.mjs';
 import { androidLogCoversSince, logLineFilter, nativeOutputLimit, maxLogGreps, maxLogGrepBytes, iosLifecycleProcesses, iosSystemLogLimit, iosSystemLogFilter } from './res/device-log-filter.mjs';
+import { readAndroidAnrTrace } from './res/dora-android-anr.mjs';
 import { doraUsage, doraProjectUsage, doraRunTestUsage } from './res/dora-usage.mjs';
 import { doraIosUsage } from './res/dora-ios-usage.mjs';
 import { doraLeaseCli, leaseUsage, routesDoraIos } from './res/dora-ios-lease.mjs';
@@ -66,7 +67,7 @@ const options = {
   'replacement-status': ['bundle'],
   uninstall: ['bundle', 'name', 'approved-card', 'backup-artifact'],
   install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'reclaim-for', 'approved-card', 'unattended-proof', 'fresh-container', 'backup-artifact', 'owner-waived-restore', 'waiver-reason', 'no-auto-alerts'],
-  launch: ['bundle', 'name', 'activity', 'env', 'arg', 'payload-url', 'terminate-existing', 'out', 'seconds', 'approved-card', 'offline-ok', 'check-alerts-only', ...alertOptions],
+  launch: ['bundle', 'name', 'activity', 'env', 'arg', 'payload-url', 'terminate-existing', 'out', 'receipt', 'seconds', 'approved-card', 'offline-ok', 'check-alerts-only', ...alertOptions],
   'open-url': ['bundle', 'name', 'url', 'env', 'terminate-existing', 'out', 'seconds', 'approved-card', 'receipt', 'offline-ok', 'dvt-url-argument'],
   dumpsys: ['bundle', 'name', 'service', 'out', 'approved-card'],
   'dismiss-debug-dialog': ['bundle', 'name', 'approved-card', 'out'],
@@ -76,6 +77,7 @@ const options = {
   alert: ['bundle', 'name', 'approved-card', 'accept', 'dismiss', 'button', 'out', 'transfer-approved-by', 'reason', ...wdaOptions],
   text: ['bundle', 'name', 'approved-card', 'selector', 'value', 'submit', 'task-dir', 'out', ...wdaOptions],
   terminate: ['bundle', 'name', 'approved-card', 'unattended-proof', 'replace-approved-by', 'reclaim-for'],
+  'anr-trace': ['bundle', 'name', 'approved-card', 'since-receipt', 'out'],
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep', 'process', 'task-dir'],
   screenshot: ['bundle', 'name', 'out', 'approved-card', 'no-input', 'wake', 'dvt', 'wda', ...wdaOptions],
   screenrecord: ['bundle', 'name', 'out', 'approved-card', 'seconds'],
@@ -89,7 +91,7 @@ const options = {
 const androidOwnedDiagnostics = ['dumpsys', 'keyevent', 'dismiss-debug-dialog', 'ui-dump'];
 const androidScopedActions = new Set([...androidOwnedDiagnostics, 'tap', 'text']);
 const approvedUiActions = new Set(['ui-dump', 'tap', 'text']);
-const androidCardActions = new Set([...androidScopedActions, 'open-url', 'logs', 'launch', 'screenshot', 'screenrecord', 'terminate']);
+const androidCardActions = new Set([...androidScopedActions, 'anr-trace', 'open-url', 'logs', 'launch', 'screenshot', 'screenrecord', 'terminate']);
 const androidKeys = new Set(['HOME', 'POWER', 'BACK']);
 const androidClockPattern = /^\d{10}\.\d{3,9}$/;
 const accountActions = new Set(['wake', 'launch', 'open-url', 'logs', 'screenshot', 'terminate', 'crashes']);
@@ -755,10 +757,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         return withLock(() => {
           checkLease();
           const state = readState(), current = appProjectView(state.devices[id]?.[bundle], projectView().resolve);
-          if (!current || JSON.stringify(current) !== JSON.stringify(expected)) {
+          if (JSON.stringify(current) !== JSON.stringify(expected)) {
             fail('TRANSFER_REQUIRED', 'device-app registry changed before update');
           }
-          state.devices[id][bundle] = current;
+          state.devices[id] ??= {};
+          if (current) state.devices[id][bundle] = current;
           update(current, state.devices[id]);
           writeState(state);
         });
@@ -1012,8 +1015,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   const matchesProtectedBundle = bundle => profile.protectedBundlePatterns?.some(pattern => new RegExp(pattern).test(bundle));
 
+  const s21FreshSlot = bundle => id === 's21' && !device.ios && profile.freshApkCardApps?.includes(bundle)
+    && profile.protectedApps.includes(bundle) && !profile.accountBundleNames?.includes(bundle)
+    && bundle !== 'com.zhiliaoapp.musically' && !/^com\.apple\./i.test(bundle);
+
   function isAccountHost(bundle, name, project = context.project) {
-    return profile.accountBundleNames?.includes(bundle)
+    // An existing Trill may be the legacy signed-in install. Preserve its account guards.
+    return (profile.accountBundleNames?.includes(bundle) || s21FreshSlot(bundle))
       && !(bundle === 'com.ss.iphone.ugc.TrillInhouse1' && projectView().same(project, 'video-agent') && name === 'VideoAgent');
   }
 
@@ -1022,7 +1030,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       || isAccountHost(bundle, name, project));
   }
 
-  async function owned(opts, action, replacement, onApproval, stale) {
+  const readS21Card = (bundle, cardId) => readCardApproval(path.join(root, 'board'), {
+    cardId, project: context.project, device: id, bundle,
+  });
+  function requireS21Pin(approval, sha256) {
+    const error = approval.error ?? approval.s21FreshApkRefusal({ task: context.task, sha256 });
+    if (error) fail('PROTECTED_APP', error);
+  }
+
+  async function owned(opts, action, replacement, onApproval, stale, freshApk) {
     const { bundle, name } = opts;
     const lifecycle = device.ios && (action === 'crashes' || action === 'logs' && opts.process);
     const verifyWakeHelper = action === 'verify-wake-helper';
@@ -1057,6 +1073,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
     }
     const accountHost = isAccountHost(bundle, name);
+    const s21Row = s21FreshSlot(bundle) && registryRow(bundle);
+    const freshProof = s21Row?.s21FreshInstall;
+    if (s21FreshSlot(bundle) && !freshApk && opts['approved-card']) {
+      const card = await readS21Card(bundle, opts['approved-card']);
+      if (card.s21FreshRequested && !freshProof) fail('PROTECTED_APP', 'S21 fresh APK card requires the recorded test install');
+    }
+    if (freshProof && (!['launch', 'terminate', 'open-url', 'logs', 'screenshot', 'dismiss-debug-dialog', 'anr-trace'].includes(action)
+      || opts['approved-card'] !== freshProof.cardId || s21Row.project !== context.project || s21Row.task !== context.task)) {
+      fail('PROTECTED_APP', 'action is not approved for this card-pinned S21 install or does not match its task/card');
+    }
     const customLaunch = ['launch', 'open-url'].includes(action) && (opts.env || opts['payload-url']
       || opts['terminate-existing'] || opts.out && Number(opts.seconds) > 60);
     const ownLaunch = device.ios && accountHost && !!customLaunch;
@@ -1115,7 +1141,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       } };
     }
     const approvedAndroidPreflight = !device.ios && action === 'preflight' && !!opts['approved-card'];
-    if (launchOnly || borrowedAlert) {
+    if (freshApk) {
+      approval = { cardId: opts['approved-card'] };
+    } else if (launchOnly || borrowedAlert) {
       approval = await accountApproval(opts, action, false, undefined, ownLaunch);
     } else if (pinnedDvt && iosTap && !alertClaim && (action !== 'alert' || opts['approved-card'])) {
       approval = await accountApproval(opts, action, false);
@@ -1210,10 +1238,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (verifyWakeHelper && (line !== 'OWNED-BY-YOU' || !wakeHelperClaim)) {
       fail('OWNER_UNVERIFIED', 'wake helper verification requires the exact ordinary project-owned registration');
     }
-    const app = await device.installed(bundle, { fresh: !!alertClaim || !!launchOnly || borrowedAlert || packageOperation || !!stopTest || action === 'screenrecord',
+    const app = await device.installed(bundle, { fresh: !!alertClaim || !!launchOnly || borrowedAlert || packageOperation || !!stopTest || action === 'screenrecord' || !!freshProof,
       allowMissingVersion: allowMissingVersion || !!wakeHelperClaim,
       includeSystemApp: settingsLifecycle, knownApks: registeredApks(bundle, replacement?.row ?? row),
       requireSigners: packageOperation, targetedIOS: lifecycle || opts.dvt && ['screenshot', 'launch'].includes(action) });
+    if (freshProof) {
+      if (!app || app.split || app.sha256 !== freshProof.sha256) fail('ARTIFACT_MISMATCH', 'installed S21 APK differs from its test install receipt');
+      requireS21Pin(await readS21Card(bundle, freshProof.cardId), app.sha256);
+      if (action === 'launch') opts['no-auto-alerts'] = true;
+    }
     const removedBorrower = replacement?.reclaim?.removedBorrower && !app;
     const retryReclaim = replacement?.reclaimFor && reclaimArtifactObserved(app, bundle, replacement.reclaim);
     const pendingTest = pendingRestore || stopTest;
@@ -1307,6 +1340,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       logAccountAction(action, bundle, cardId);
     }
     let verifiedApp = ownLaunchProof ? { ...app, ownLaunchProof, ownLaunchClaim: row } : app;
+    if (freshProof) verifiedApp = { ...app, s21FreshInstall: freshProof };
     if ((action === 'launch' || borrowedAlert) && id === 'iphone11' && launchOnlyRow?.replacement?.phase === 'active' && !launchOnlyRow.reclaim) {
       const proof = launchOnly?.installedProof ?? launchOnlyRow.installProof;
       verifiedApp = { ...verifiedApp, borrowedSlot: launchOnlyRow };
@@ -1327,7 +1361,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (alertClaim) return { ...verifiedApp, alertClaim, ...(alertName && { alertName }), alertTransfer: {
       owner: alertClaim.project, approvedBy: approver, reason: masked(opts.reason),
     } };
-    return ownedOpenUrl ? { ...verifiedApp, urlClaim: row } : verifiedApp;
+    return ownedOpenUrl || freshProof && action === 'open-url' ? { ...verifiedApp, urlClaim: row } : verifiedApp;
   }
 
   function verifyLegacyWakeMetadata(app, claim, readOnly) {
@@ -2291,7 +2325,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const screenReadiness = await androidScreenReady();
     const user = '0', intent = ['-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER'];
     const interrupted = error => /^(?:LEASE|CANCELLED)/.test(error.kind ?? '');
-    let failure, result, startAttempted = false;
+    let failure, result, runClock, startAttempted = false;
     try {
       let component = opts.activity && opts.bundle + '/' + opts.activity;
       if (!component) {
@@ -2309,6 +2343,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const start = ['am', 'start', '-W', '--user', user, ...intent, '-n', component];
       const command = ['adb', 'shell', ...start, ...(extras.length ? ['[extras redacted]'] : [])].join(' ');
       const privateValues = [...Object.values(env), ...args];
+      if (opts.receipt) runClock = await androidRunClock();
       startAttempted = true;
       result = await device.shellResult([...start, ...extras], { operation: true, diagnosticCommand: command, privateValues });
       if (opts.out) writeNew(opts.out, commandEvidence(result, command, privateValues).console);
@@ -2391,8 +2426,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return failLaunch(error);
     }
     if (!pids.length) return failLaunch(new DeviceError('LAUNCH_UNVERIFIED', 'owned app PID absent after launch'));
-    return { bundle: opts.bundle, installedVersion: app.version, pids, foreground, screenReadiness, screenAfterLaunch, alerts,
-      console: opts.out && path.resolve(opts.out) };
+    const receipt = { bundle: opts.bundle, installedVersion: app.version, pids, foreground, screenReadiness, screenAfterLaunch, alerts,
+      console: opts.out && path.resolve(opts.out), ...(runClock && { ...runClock, device: id, project: context.project, task: context.task,
+        leaseStart: lease.start, card: opts['approved-card'] }) };
+    if (opts.receipt) writeNew(opts.receipt, json(receipt));
+    return receipt;
   }
 
   async function launch(opts, app, wake = false) {
@@ -2546,6 +2584,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     let grant;
     const app = await owned(opts, pinnedAlertLaunch ? 'alert' : action, undefined, decision => { grant = decision?.scope.alerts; });
     if (pinnedAlertLaunch) app.dvtAlertGrant = grant;
+    if (opts.receipt) {
+      if (!app.s21FreshInstall) fail('USAGE', '--receipt on launch requires a card-pinned fresh S21 test APK');
+      taskOutputAvailable(opts.receipt);
+    }
     await trustPreflight(app, action, opts);
     if (!device.ios) return launch(opts, app);
     const borrowed = app.borrowedSlot || app.launchOnlyClaim;
@@ -3046,6 +3088,31 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return time;
   }
 
+  async function androidRunClock() {
+    const since = await androidClock();
+    const local = await device.shell(['date', '+%Y-%m-%d %H:%M:%S'], 'Android ANR clock');
+    if (!/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(local)) fail('LOG_WINDOW_UNVERIFIED', 'Android ANR clock could not be verified');
+    return { since, local };
+  }
+
+  async function androidPackageUsers(bundle, includeUninstalled = false) {
+    const inventory = await androidPackageQuery(['pm', 'list', 'users'], 'Android user inventory');
+    const lines = inventory.split(/\r?\n/);
+    const users = lines.slice(1).map(line => line.match(/^\s*UserInfo\{(\d+):.*\}[^{}]*$/)?.[1]);
+    if (lines[0] !== 'Users:' || users.some(user => !user) || !users.includes('0') || new Set(users).size !== users.length) {
+      fail('APP_PROFILE_UNVERIFIED', 'Android user inventory could not be verified');
+    }
+    const installed = [];
+    for (const user of users) {
+      const list = await androidPackageQuery(['cmd', 'package', 'list', 'packages', '--user', user,
+        ...(includeUninstalled ? ['-u'] : []), bundle], 'Android package inventory');
+      const packages = list.split(/\r?\n/).filter(Boolean);
+      if (packages.some(line => !/^package:[\w.]+$/.test(line))) fail('APP_PROFILE_UNVERIFIED', 'Android package inventory could not be verified');
+      if (packages.includes('package:' + bundle)) installed.push(user);
+    }
+    return installed;
+  }
+
   const removalForbidden = bundle => id === 's21' || profile.forbiddenActions?.includes('uninstall') || /^com\.apple\./i.test(bundle);
   const validIOSIdentity = (identity, bundle) => {
     const suffix = '.' + bundle;
@@ -3068,15 +3135,26 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (digest) return device.hash(file);
   }
 
-  async function removeVerified(registration, app, { preserveLoan = false, card } = {}) {
+  async function removeVerified(registration, app, { preserveLoan = false, card, s21Fresh = false } = {}) {
     const { bundle, ...row } = registration;
-    if (removalForbidden(bundle)) fail('UNINSTALL_FORBIDDEN', 'uninstall forbidden for this device or bundle');
+    if (s21Fresh) {
+      if (!s21FreshSlot(bundle) || preserveLoan || row.project !== context.project || row.task !== context.task
+        || row.s21FreshInstall?.cardId !== card || app.split || row.s21FreshInstall?.sha256 !== app.sha256) {
+        fail('UNINSTALL_FORBIDDEN', 'S21 removal requires this task’s matching card-pinned test install');
+      }
+      const users = await androidPackageUsers(bundle);
+      if (users.length !== 1 || users[0] !== '0') fail('APP_PROFILE_UNVERIFIED', 'S21 removal requires installation in user 0 only');
+      requireS21Pin(await readS21Card(bundle, card), app.sha256);
+    } else if (removalForbidden(bundle)) fail('UNINSTALL_FORBIDDEN', 'uninstall forbidden for this device or bundle');
     checkLease();
     if (JSON.stringify(registryRow(bundle)) !== JSON.stringify(registration)
       || JSON.stringify(await device.installed(bundle, { fresh: true })) !== JSON.stringify(app)) fail('APP_GUARD_REFUSED', 'app changed before uninstall');
     const result = await device.uninstall(bundle);
-    requireResult(result, 'uninstall');
-    if (await device.installed(bundle, { fresh: true })) fail('REMOVE_UNVERIFIED', 'app still installed after uninstall');
+    const output = requireResult(result, 'uninstall');
+    if (s21Fresh && !/^Success\s*$/m.test(output)) fail('REMOVE_UNVERIFIED', 'ADB returned no uninstall success');
+    if (s21Fresh ? (await androidPackageUsers(bundle)).length : await device.installed(bundle, { fresh: true })) {
+      fail('REMOVE_UNVERIFIED', 'app still installed after uninstall');
+    }
     cache.drop(bundle);
     if (preserveLoan && row.reclaim) {
       await updateDeviceApp(bundle, row, current => { current.reclaim.removedBorrower = true; });
@@ -3086,7 +3164,29 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     logAccountAction('uninstall', bundle, card, ` previous-project=${row.project} absent=true`);
     return { device: id, bundle, removed: true, absent: true, registry: preserveLoan ? (row.reclaim ? 'prepared-reclaim' : 'prepared-replacement') : 'cleared',
-      previous: { project: row.project, name: app.name, version: app.version } };
+      previous: { project: row.project, name: app.name, version: app.version, ...(s21Fresh && { sha256: app.sha256 }) },
+      ...(card && { approvedCard: card }) };
+  }
+
+  async function installS21FreshApk(opts, candidate, registration, installOptions) {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'res-device-s21-apk-'));
+    try {
+      const staged = path.join(scratch, 'test.apk');
+      fs.copyFileSync(opts.artifact, staged, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+      const sha256 = await device.hash(staged);
+      if (sha256 !== opts.sha256 || JSON.stringify(await device.artifact(staged, true)) !== JSON.stringify(candidate)) {
+        fail('ARTIFACT_MISMATCH', 'staged APK differs from the pinned input');
+      }
+      requireS21Pin(await readS21Card(opts.bundle, opts['approved-card']), sha256);
+      if ((await androidPackageUsers(opts.bundle, true)).length
+        || JSON.stringify(registryRow(opts.bundle)) !== JSON.stringify(registration)) {
+        fail('APP_GUARD_REFUSED', 'empty S21 slot or registration changed before install');
+      }
+      // -R forbids replacement in Package Manager even if a package appears after the readback.
+      return await device.adb(['install', '-R', '--user', '0', staged], installOptions);
+    } finally {
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
   }
 
   async function withStagedIPA(artifact, sha256, run) {
@@ -3499,15 +3599,19 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     },
     uninstall: async opts => {
       const { bundle, name } = opts;
-      if (!bundlePattern.test(bundle ?? '') || removalForbidden(bundle)) fail('UNINSTALL_FORBIDDEN', 'uninstall forbidden for this device or bundle');
+      const card = opts['approved-card'];
+      const s21Fresh = s21FreshSlot(bundle) && namePattern.test(card ?? '');
+      if (!bundlePattern.test(bundle ?? '') || removalForbidden(bundle) && !s21Fresh) fail('UNINSTALL_FORBIDDEN', 'uninstall forbidden for this device or bundle');
       const row = registryRow(bundle);
+      if (s21Fresh && (row?.project !== context.project || row?.task !== context.task || row?.s21FreshInstall?.cardId !== card)) {
+        fail('UNINSTALL_FORBIDDEN', 'S21 removal requires the current task’s card-pinned test install');
+      }
       if (!row || !textLine(name) || row.name !== name) fail('OWNER_UNVERIFIED', 'uninstall requires the exact registered app');
       if (row.replacement || row.reclaim) fail('TRANSFER_REQUIRED', 'settle the registered replacement or use the owner reclaim path before uninstall');
       const account = profile.accountBundleNames?.includes(bundle) && protectedIdentity(bundle, name, row.project);
-      if (!account && profile.protectedApps.includes(bundle)) fail('UNINSTALL_FORBIDDEN', 'profile forbids removal of this app');
-      const protectedWipe = account || matchesProtectedBundle(bundle);
-      const card = opts['approved-card'];
-      if (protectedWipe || row.project !== context.project || card) {
+      if (!s21Fresh && !account && profile.protectedApps.includes(bundle)) fail('UNINSTALL_FORBIDDEN', 'profile forbids removal of this app');
+      const protectedWipe = s21Fresh || account || matchesProtectedBundle(bundle);
+      if (!s21Fresh && (protectedWipe || row.project !== context.project || card)) {
         if (!namePattern.test(card ?? '')) fail('PROTECTED_APP', 'an answered deviceUninstall card is required');
         const approval = await readCardApproval(path.join(root, 'board'), { cardId: card, project: context.project, device: id, bundle });
         const error = approval.error || approval.refusal({ uninstall: true });
@@ -3515,6 +3619,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       const app = await device.installed(bundle, { fresh: true });
       if (!app) fail('APP_MISSING', 'registered app is absent');
+      if (s21Fresh) {
+        if (app.split || app.sha256 !== row.s21FreshInstall.sha256) fail('ARTIFACT_MISMATCH', 'installed S21 APK differs from its test install receipt');
+        requireS21Pin(await readS21Card(bundle, card), app.sha256);
+      }
       const alias = profile.appRegistryNameAliases?.[bundle]?.[row.name];
       runLocal('bash', [path.join(here, 'device-app-guard.sh'), '--device', id, '--bundle', bundle, '--project', row.project,
         '--expect-name', row.name, '--actual-name', app.name === alias ? row.name : app.name, '--actual-version', app.version],
@@ -3522,7 +3630,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (protectedWipe) {
         await verifyWipeBackup(opts, app);
       }
-      return removeVerified(row, app, { card });
+      return removeVerified(row, app, { card, s21Fresh });
     },
     'run-test': opts => testRun(opts, false),
     'reclaim-run': opts => testRun(opts, true),
@@ -3627,7 +3735,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (opts.wake && (!device.ios || !opts.bundle || opts['no-input'])) {
         fail('USAGE', '--wake screenshot requires a scoped iOS app and conflicts with --no-input');
       }
-      const approvedAndroid = !device.ios && (!!opts['approved-card'] || profile.accountBundleNames?.includes(opts.bundle));
+      const approvedAndroid = !device.ios && (!!opts['approved-card'] || isAccountHost(opts.bundle, opts.name));
       (opts.dvt || approvedAndroid ? taskOutputAvailable : outputAvailable)(opts.out);
       const scoped = opts.bundle || opts.name || opts['approved-card'];
       const app = scoped ? await owned(opts, 'screenshot') : undefined;
@@ -3720,7 +3828,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         component = !androidCommandRejected(query) && androidResolvedComponent(query.stdout.toString(), opts.bundle);
         if (!component) fail('URL_SCHEME_UNVERIFIED', 'no unique URL handler in this Android package and user 0');
       }
-      const since = opts.receipt ? await androidClock() : undefined;
+      const runClock = opts.receipt ? app.s21FreshInstall ? await androidRunClock() : { since: await androidClock() } : undefined;
       const waitForRoute = !!app.urlClaim || !(await device.pids(opts.bundle, app)).length;
       if (app.urlClaim) checkUrlClaim(app);
       const result = await device.shellResult(['am', 'start', '-W', '--user', '0', ...intent,
@@ -3760,7 +3868,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('FOREGROUND_MISMATCH', `the approved package is not verified in the foreground (${readback}${lastComplete}); screenshot: ${screenshot}`, evidence);
       }
       const receipt = { bundle: opts.bundle, installedVersion: app.version, pids, foreground: true, ...timestamp(),
-        ...(since && { since, device: id, project: context.project, task: context.task, leaseStart: lease.start,
+        ...(runClock && { ...runClock, device: id, project: context.project, task: context.task, leaseStart: lease.start,
           card: opts['approved-card'] }) };
       if (opts.receipt) writeNew(opts.receipt, json(receipt));
       return receipt;
@@ -4115,7 +4223,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (opts.artifact !== undefined && (!device.ios || !path.isAbsolute(opts.artifact) || path.extname(opts.artifact) !== '.ipa')) {
         fail('USAGE', 'replacement preparation --artifact needs an absolute iOS IPA path');
       }
-      if (!profile.accountBundleNames?.includes(bundle) || !profile.inPlaceOnlyApps?.includes(bundle)) {
+      if (!isAccountHost(bundle) || !profile.inPlaceOnlyApps?.includes(bundle)) {
         fail('PROTECTED_APP', 'same-project preparation requires an in-place account app');
       }
       const { bundle: _, ...row } = registryRow(bundle) ?? {};
@@ -4323,7 +4431,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (opts['approved-card'] !== loan.approvedCard) {
         fail('PROTECTED_APP', 'cancellation requires the same --approved-card recorded at preparation');
       }
-      if (!profile.accountBundleNames?.includes(bundle) || !profile.inPlaceOnlyApps?.includes(bundle)) {
+      if (!isAccountHost(bundle) || !profile.inPlaceOnlyApps?.includes(bundle)) {
         fail('PROTECTED_APP', 'cancellation requires an Android in-place account app');
       }
       const approval = await accountApproval(opts, 'cancel-replacement', true);
@@ -4450,6 +4558,21 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
       };
       const registration = registryRow(opts.bundle);
+      let freshApk = false;
+      if (s21FreshSlot(opts.bundle)) {
+        const card = await readS21Card(opts.bundle, opts['approved-card']);
+        const installedForOwner = !card.s21FreshRequested && (await androidPackageQuery(
+          ['pm', 'list', 'packages', '--user', '0', opts.bundle], 'Android package inventory')).split(/\r?\n/).includes('package:' + opts.bundle);
+        freshApk = !installedForOwner;
+        if (freshApk) {
+          requireS21Pin(card, explicitPin);
+          if (replacement || opts['unattended-proof'] || registration && (registration.project !== context.project
+            || registration.replacement || registration.reclaim || registration.s21FreshInstall)) {
+            fail('TRANSFER_REQUIRED', 'S21 fresh APK install requires an empty, unencumbered same-project slot');
+          }
+          if ((await androidPackageUsers(opts.bundle, true)).length) fail('APP_ALREADY_INSTALLED', 'S21 fresh APK install never replaces an existing package');
+        }
+      }
       if (opts['fresh-container'] && !freshCard && registration && protectedIdentity(opts.bundle, registration.name, registration.project)) {
         fail('FRESH_CONTAINER_FORBIDDEN', 'fresh-container cannot remove a protected account registration');
       }
@@ -4457,8 +4580,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       // Only fresh inventory proving absence permits replacing its name/build.
       const stale = !replacement && registration?.project === context.project && !registration.replacement && !registration.reclaim
         && !(await withInspectionReceipt('before-install', () => device.installed(opts.bundle, { fresh: true }))) ? registration : null;
-      const app = await withInspectionReceipt('before-install', () => owned(opts, 'install', replacement, recordApproval, stale));
+      const app = await withInspectionReceipt('before-install', () => owned(opts, 'install', replacement, recordApproval, stale, freshApk));
       const previous = opts['fresh-container'] && app && registration;
+      if (freshApk && app) fail('APP_ALREADY_INSTALLED', 'S21 fresh APK install never replaces an existing package');
       if (opts['fresh-container'] && !stale && !(replacement?.reclaim?.removedBorrower && !app) && (!app || !previous
         || (replacement ? !freshCard && (!replacement.reclaimFor || replacement.reclaimFor !== context.project) : previous.project !== context.project)
         || !freshCard && (protectedIdentity(opts.bundle, opts.name) || protectedIdentity(opts.bundle, app.name, previous.project) || opts['approved-card'])
@@ -4544,7 +4668,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         const { bundle, ...current } = registryRow(opts.bundle) ?? {};
         if (JSON.stringify(current) !== JSON.stringify(replacement.row)) fail('TRANSFER_REQUIRED', 'replacement registry changed');
       } else if (device.ios && app) await stop(opts, app);
-      const pregrant = !device.ios && !opts['no-auto-alerts'] && !replacement?.restoreFor;
+      const pregrant = !device.ios && !freshApk && !opts['no-auto-alerts'] && !replacement?.restoreFor;
       if (previous) {
         if (JSON.stringify(registryRow(opts.bundle)) !== JSON.stringify(previous)
           || JSON.stringify(await device.installed(opts.bundle, { fresh: true })) !== JSON.stringify(app)) {
@@ -4592,7 +4716,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           mark(tracked);
         }
         const progress = dvt && dvtInstallProgress(path.basename(opts.artifact));
-        const result = !device.ios ? await device.adb(['install', '-r', ...(pregrant ? ['-g', '--user', '0'] : []), opts.artifact], { timeout: 240_000, operation: true })
+        const installOptions = { timeout: 240_000, operation: true };
+        const result = freshApk ? await installS21FreshApk(opts, candidate, registration, installOptions)
+          : !device.ios ? await device.adb(['install', '-r', ...(pregrant ? ['-g', '--user', '0'] : []), opts.artifact], installOptions)
           : dvt ? await invoke('pymobiledevice3', ['apps', 'install', '--udid', lease.target, opts.artifact],
             { timeout: dvtBudget || 240_000, progress: progress || undefined, operation: true,
               env: { TTY_COMPATIBLE: '1', TTY_INTERACTIVE: '1', PYTHONUNBUFFERED: '1', COLUMNS: '360', NO_COLOR: '1' } })
@@ -4608,7 +4734,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const actual = await withInspectionReceipt('after-install', () => device.installed(opts.bundle, { fresh: true, includeInspection: true,
         knownApks: device.ios ? [] : [{ ...candidate, sha256 }] }));
       if (!actual || actual.bundle !== candidate.bundle || actual.name !== candidate.name || actual.version !== candidate.version
-        || !device.ios && (actual.signers.join() !== candidate.signers.join() || actual.sha256 !== sha256 || original && actual.split)) {
+        || !device.ios && (actual.signers.join() !== candidate.signers.join() || actual.sha256 !== sha256 || (freshApk || original) && actual.split)) {
         fail('INSTALL_UNVERIFIED', 'installed app does not match the pinned artifact; later steps cancelled');
       }
       const permissions = pregrant && await androidRuntimeGrants(actual.bundle, async args => {
@@ -4661,7 +4787,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
       } else {
         checkLease();
-        if (stale) {
+        if (freshApk) {
+          const { bundle, name, version } = actual;
+          const { bundle: _bundle, ...expected } = registration ?? {};
+          await updateDeviceApp(bundle, registration ? expected : undefined, (_, rows) => {
+            rows[bundle] = { project: recipient, task: recipientTask, name, version, at: Math.floor(Date.now() / 1000),
+              s21FreshInstall: { cardId: opts['approved-card'], sha256 } };
+          });
+          logDeviceAppVersion(root, id, bundle, context.project, version);
+        } else if (stale) {
           const { bundle, ...expected } = stale;
           await updateDeviceApp(bundle, expected, row => {
             delete row.installProof;
@@ -4672,7 +4806,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           logDeviceAppVersion(root, id, bundle, context.project, actual.version);
         } else runLocal(res, claim);
         const registered = registryRow(actual.bundle);
-        if (registered?.project !== recipient || registered.name !== actual.name || registered.version !== actual.version) {
+        if (registered?.project !== recipient || registered.name !== actual.name || registered.version !== actual.version
+          || freshApk && (registered.task !== recipientTask || registered.s21FreshInstall?.cardId !== opts['approved-card']
+            || registered.s21FreshInstall?.sha256 !== sha256)) {
           fail('INSTALL_UNVERIFIED', 'installed app registration readback failed', receipt);
         }
       }
@@ -4697,6 +4833,34 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (opts.receipt) writeNew(opts.receipt, json(receipt));
       return receipt;
     }),
+    'anr-trace': async opts => {
+      if (!s21FreshSlot(opts.bundle) || !registryRow(opts.bundle)?.s21FreshInstall || !opts['since-receipt']) {
+        fail('USAGE', 'anr-trace requires a card-pinned S21 install and --since-receipt');
+      }
+      taskOutputAvailable(opts.out);
+      const app = await owned(opts, 'anr-trace');
+      const run = readJson(opts['since-receipt']);
+      const elapsed = Number(await androidClock()) - Number(run.since);
+      if (run.device !== id || run.bundle !== app.bundle || !projectView().same(run.project, context.project)
+        || run.task !== context.task || run.leaseStart !== lease.start || run.card !== opts['approved-card']
+        || run.installedVersion !== app.version || !Array.isArray(run.pids) || run.pids.length !== 1 || !Number.isSafeInteger(run.pids[0])
+        || !androidClockPattern.test(run.since ?? '') || !(elapsed >= 0 && elapsed <= 600)) {
+        fail('LOG_WINDOW_UNVERIFIED', 'use a fresh S21 launch or open-url receipt from this card and lease with one PID');
+      }
+      let body;
+      try {
+        body = await readAndroidAnrTrace(async (args, timeout) => {
+          const result = await device.adb(args, { timeout, outputLimit: 4 * 1024 ** 2 + 1 });
+          return { code: result.code, output: result.stdout };
+        }, app.bundle, { pid: run.pids[0], local: run.local });
+      } catch (error) {
+        if (error.kind) throw error;
+        fail('ANR_TRACE_UNAVAILABLE', error.message.replace(/\bDora /g, ''));
+      }
+      checkLease();
+      writeNew(opts.out, masked(body) + '\n');
+      return { bundle: app.bundle, pid: run.pids[0], approvedCard: opts['approved-card'], out: path.resolve(opts.out) };
+    },
     logs: async opts => {
       if (opts.process) {
         if (!device.ios || opts.tag || opts['since-receipt']) fail('USAGE', '--process requires live iOS lifecycle logs');
@@ -4749,7 +4913,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             || run.task !== context.task || run.leaseStart !== lease.start || run.card !== opts['approved-card']
             || run.installedVersion !== app.version || !Array.isArray(run.pids) || !run.pids.includes(pid)
             || !androidClockPattern.test(run.since ?? '') || !(elapsed >= 0 && elapsed <= 600)) {
-            fail('LOG_WINDOW_UNVERIFIED', 'use an open-url receipt from this card, lease and app PID within ten minutes');
+            fail('LOG_WINDOW_UNVERIFIED', 'use an open-url or fresh S21 launch receipt from this card, lease and app PID within ten minutes');
           }
           receiptSince = since = run.since;
         }

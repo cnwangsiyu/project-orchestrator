@@ -151,6 +151,7 @@ if (action === 'loan-settle') {
   withLock(() => {
     const state = readState(), old = record(state, device, id);
     let replacement;
+    if (old?.s21FreshInstall) fail('remove the card-pinned S21 test install before changing its claim');
     if (prepareHash) {
       const outstanding = outstandingLoanMessage(device, id, old, { task, name, version, sha256: prepareHash });
       if (outstanding) fail(outstanding);
