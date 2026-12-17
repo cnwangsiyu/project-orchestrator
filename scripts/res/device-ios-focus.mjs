@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { EventEmitter, once } from 'node:events';
 
 const source = fs.readFileSync(new URL('./device-ios-focus.py', import.meta.url), 'utf8');
+const diagnostics = ['record', 'backboard', 'focus-manager', 'focus-message', 'decode-failed'];
 const observerShell = `
 set -eu
 bin=$(dirname "$device_tool")
@@ -17,6 +18,7 @@ exec python3 -B -c "$@"
 export function iosFocusObserver(invoke, target, backboardPid, { timeout = 120_000, maxFocusAgeMs = 60_000 } = {}) {
   let input, closing = false, ended = false, ready = false, buffer = '', invalid = false, focus, revision = 0, failure;
   const changes = new EventEmitter();
+  const observed = new Set();
   const ingest = chunk => {
     if (invalid) return;
     buffer += chunk.toString();
@@ -27,6 +29,7 @@ export function iosFocusObserver(invoke, target, backboardPid, { timeout = 120_0
         if (end < 0 || end > 512) throw Error();
         const row = JSON.parse(buffer.slice(0, end));
         if (row.event === 'ready' && !ready) ready = true;
+        else if (row.event === 'diagnostic' && ready && diagnostics.includes(row.stage)) observed.add(row.stage);
         else if (row.event === 'focus' && ready && (row.pid === null || Number.isSafeInteger(row.pid) && row.pid > 0)
             && (row.bundle === null || /^[A-Za-z0-9.-]+$/.test(row.bundle))) {
           if (!focus || focus.pid !== row.pid || focus.bundle !== row.bundle) revision++;
@@ -54,6 +57,17 @@ export function iosFocusObserver(invoke, target, backboardPid, { timeout = 120_0
     if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(failure?.kind ?? '')) throw failure;
     return false;
   };
-  return { arm: () => wait(active, 6500), waitFor: (match, ms = 8000) => wait(() => match(current()), ms), current,
+  const evidence = (pid, bundle, since) => {
+    let lastFocus = 'not-seen';
+    if (focus) {
+      if (focus.readAt < since) lastFocus = 'before-action';
+      else if (performance.now() - focus.readAt >= maxFocusAgeMs) lastFocus = 'expired';
+      else if (focus.pid === null) lastFocus = 'unparseable';
+      else if (focus.pid !== pid || focus.bundle !== null && focus.bundle !== bundle) lastFocus = 'different-target';
+      else lastFocus = 'target';
+    }
+    return { stream: invalid ? 'invalid' : ended ? 'ended' : ready ? 'ready' : 'not-ready', stages: [...observed], lastFocus };
+  };
+  return { arm: () => wait(active, 6500), waitFor: (match, ms = 8000) => wait(() => match(current()), ms), current, evidence,
     async close() { closing = true; input?.end(); await exit; } };
 }

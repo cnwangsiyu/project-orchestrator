@@ -301,7 +301,7 @@ withDeviceFixture(({ dir, env, lease, register, update, registryPath, bundle, la
 
 // T430 round13.GoF9S7: the only active app was SpringBoard (PID 35),
 // while the freshly launched M-Staff process was still live (PID 9729).
-withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, calls, bundle, app }) => {
+withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, command, calls, bundle, app }) => {
   const id = 'iphone11', runner = 'org.example.fixture.wda', version = '48.1.0/481000';
   lease(id); register(id, undefined, version);
   const registry = JSON.parse(fs.readFileSync(registryPath));
@@ -339,7 +339,9 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
   assert.ok(calls().slice(before).every(row => row.tool !== 'wda' || !['/source', '/elements', '/window/size'].includes(row.args[1])));
   update({ nativeFocusFixture: true, nativeFocusMode: 'alert-transition', wdaNamedAlertClicked: false,
     wdaSystemAlerts: [{ ...scene, title: 'Confirm privacy choices', buttons: ['Agree', 'Continue'] }] });
-  const automatic = pass('launch', ...base, '--auto-alerts');
+  const autoLaunch = command('launch', ...base, '--auto-alerts');
+  assert.equal(autoLaunch.status, 0, autoLaunch.stdout || autoLaunch.stderr);
+  const automatic = JSON.parse(autoLaunch.stdout);
   assert.equal(automatic.foreground, true);
   assert.equal(automatic.alerts[0].kind, 'test-prompt');
   assert.equal(automatic.alerts[0].button, 'Continue');
@@ -423,6 +425,18 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
   retry(9977, { nativeFocusMode: 'different-bundle' }, (...args) => unverified('NATIVE_FOCUS_UNVERIFIED', ...args), false);
   retry(9981, { wdaBusyReadback: 'alert-timeout', alertClearanceLines: [...clear, row('Continue', 0.50, 0.60)] },
     (...args) => unverified('DVT_CLEAR_SURFACE_UNVERIFIED', ...args), true);
+  // Round 21 timed out on /alert/text and never obtained target focus. A
+  // low-level focus event can recover it; a redacted PID cannot be guessed.
+  assertNoAlert(retry(10359, { wdaBusyReadback: 'alert-timeout', nativeFocusMode: 'info-target' }, pass, true), 10359, 'dvt-frame-ocr');
+  retry(10365, { wdaBusyReadback: 'alert-timeout', nativeFocusMode: 'unparseable' }, (...args) => {
+    const failure = blocked('ALERT_READBACK_UNVERIFIED', ...args);
+    const { clearance, alertObservation } = JSON.parse(failure.stdout).details;
+    assert.equal(clearance.wdaReason, 'ENDPOINT_TIMEOUT');
+    assert.equal(clearance.nativeReason, 'NATIVE_FOCUS_UNVERIFIED');
+    assert.deepEqual(clearance.nativeFocus, { stream: 'ready', stages: ['record', 'backboard', 'focus-manager', 'focus-message'],
+      lastFocus: 'unparseable' });
+    assert.equal(alertObservation.reasonCode, 'NO_VERIFIED_OWN_APP_PROMPT');
+  }, true);
   prepare({ coreLaunchReadback: 9984, wdaBusyReadback: false, wdaSystemAlerts: [{ ...scene, appOwned: true }] });
   const inputs = post().length, fromAppPrompt = calls().length;
   blocked('ALERT_PRESENT', 'launch', ...base, '--auto-alerts');

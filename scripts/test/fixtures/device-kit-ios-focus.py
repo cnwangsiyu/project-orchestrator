@@ -21,7 +21,9 @@ def trace(*args):
 
 class OsActivityStreamFlag(IntFlag):
     PAYLOAD = 4
+    DEBUG = 32
     NO_SENSITIVE = 128
+    INFO = 256
 
 
 class OsTraceService:
@@ -29,6 +31,7 @@ class OsTraceService:
         self.service = self
         self.pending = b''
         self.last = None
+        self.flags = 0
 
     async def __aenter__(self):
         return self
@@ -37,7 +40,8 @@ class OsTraceService:
         trace('closed')
 
     async def send_plist(self, request):
-        assert request == {'Request': 'StartActivity', 'Pid': 99, 'MessageFilter': 65535, 'StreamFlags': 132}
+        assert request == {'Request': 'StartActivity', 'Pid': 99, 'MessageFilter': 65535, 'StreamFlags': 420}
+        self.flags = request['StreamFlags']
         trace('StartActivity', 'FAKEIOS11', '99')
         ack = plistlib.dumps({'Status': 'RequestSuccessful' if read().get('nativeFocusMode') != 'refused' else 'Denied'})
         self.pending = struct.pack('<IH', 2, len(ack)) + ack
@@ -46,7 +50,8 @@ class OsTraceService:
         while not self.pending:
             state = read()
             mode = state.get('nativeFocusMode')
-            if state.get('iosPID') and mode != 'silent':
+            if (state.get('iosPID') and mode != 'silent'
+                    and (mode != 'info-target' or self.flags & OsActivityStreamFlag.INFO)):
                 pid = state['iosPID']
                 bundle = os.environ['FIXTURE_BUNDLE']
                 if mode == 'disconnected':
@@ -58,7 +63,8 @@ class OsTraceService:
                 if (mode == 'wrong-pid' or mode == 'lost-on-display' and state.get('nativeDisplayRead')
                         or mode == 'alert-transition' and not state.get('wdaNamedAlertClicked')):
                     bundle, pid = 'com.apple.springboard', 150
-                message = 'Setting foreground application to: ' + f'{bundle} ({pid})'
+                focus = '<private>' if mode == 'unparseable' else f'{bundle} ({pid})'
+                message = 'Setting foreground application to: ' + focus
                 if self.last != message:
                     self.last = message
                     raw = json.dumps({'message': message, 'pid': 99, 'filename': '/usr/libexec/backboardd',

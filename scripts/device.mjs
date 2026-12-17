@@ -1855,12 +1855,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           }
         };
         let lastNativeClickAt;
-        const nativeDiagnostic = (fast, nativeReason) => {
+        const nativeDiagnostic = (fast, clearance) => {
           const lastReadback = fast.lastReadback ?? { stage: 'alert-readback', reasonCode: fast.reasonCode ?? fast.status };
           // Without target focus, a genuine system overlay may still be visible.
           // Preserve the existing advisory permission evidence, never input.
-          return readIosLaunchAlertFrame(app, testClaim, pid, { lastReadback,
-            clearance: { state: UNKNOWN, wdaReason: lastReadback.reasonCode, nativeReason } });
+          return readIosLaunchAlertFrame(app, testClaim, pid, { lastReadback, clearance });
         };
         const finishNativeClearance = async fast => {
           const requireFrame = fast.status !== 'CLEAR';
@@ -1871,13 +1870,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
               { requireFrame, focusWaitMs: lastNativeClickAt ? 3000 : 8000 })
             : { reasonCode: 'NATIVE_OBSERVER_UNAVAILABLE' };
           if (!evidence.foregroundReadback) {
-            const nativeReason = evidence.reasonCode;
+            const { reasonCode: nativeReason, nativeFocus } = evidence;
+            const clearance = { state: UNKNOWN, wdaReason, nativeReason, ...(nativeFocus && { nativeFocus }) };
             if (!handled.length && requireFrame && ['NATIVE_OBSERVER_UNAVAILABLE', 'NATIVE_FOCUS_UNVERIFIED'].includes(nativeReason)) {
-              return nativeDiagnostic(fast, nativeReason);
+              return nativeDiagnostic(fast, clearance);
             }
             fail(handled.length ? 'ALERT_UNVERIFIED' : 'ALERT_READBACK_UNVERIFIED',
               'native launch readback did not prove the app is foreground and clear', {
-                handled, alertReadback: UNKNOWN, clearance: { state: UNKNOWN, wdaReason, nativeReason },
+                handled, alertReadback: UNKNOWN, clearance,
               });
           }
           const current = recentIosLaunch(app);
@@ -2004,7 +2004,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
                 const nativeClearance = backboardPid && await readIosNativeAlertClearance(app, base.pid, observer, backboardPid, dispatchedAt);
                 const wdaReason = after.lastReadback?.reasonCode ?? after.reasonCode ?? after.status;
                 if (!nativeClearance?.foregroundReadback) fail('ALERT_UNVERIFIED', 'could not verify the alert cleared after the click; do not retry blindly', {
-                  handled, clearance: { state: UNKNOWN, wdaReason, nativeReason: nativeClearance?.reasonCode ?? 'NATIVE_OBSERVER_UNAVAILABLE' },
+                  handled, clearance: { state: UNKNOWN, wdaReason, nativeReason: nativeClearance?.reasonCode ?? 'NATIVE_OBSERVER_UNAVAILABLE',
+                    ...(nativeClearance?.nativeFocus && { nativeFocus: nativeClearance.nativeFocus }) },
                 });
                 entry.clearance = { state: 'CLEAR', source: 'dvt-frame-and-backboard-focus', pid: base.pid, wdaReason };
                 return nativeClearance;
@@ -3074,20 +3075,21 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   async function readIosNativeAlertClearance(app, pid, observer, backboardPid, dispatchedAt, { requireFrame = true, focusWaitMs = 3000 } = {}) {
     const matches = row => row?.pid === pid && (row.bundle === null || row.bundle === app.bundle) && row.readAt >= dispatchedAt;
+    const unverifiable = reasonCode => ({ reasonCode, nativeFocus: observer.evidence(pid, app.bundle, dispatchedAt) });
     try {
-      if (!await observer.waitFor(matches, focusWaitMs)) return { reasonCode: 'NATIVE_FOCUS_UNVERIFIED' };
+      if (!await observer.waitFor(matches, focusWaitMs)) return unverifiable('NATIVE_FOCUS_UNVERIFIED');
       const focus = observer.current();
-      if (!matches(focus)) return { reasonCode: 'NATIVE_FOCUS_UNVERIFIED' };
+      if (!matches(focus)) return unverifiable('NATIVE_FOCUS_UNVERIFIED');
       if (requireFrame) {
         const frame = await device.screenshot(false, { directDvt: true, retry: false, timeout: 6500, outputLimit: permissionFrameLimit });
         if (frame.code !== 0 || frame.timedOut || screenCapture(frame.stdout, true).image !== 'visible') {
-          return { reasonCode: 'DVT_FRAME_UNVERIFIED' };
+          return unverifiable('DVT_FRAME_UNVERIFIED');
         }
         const request = JSON.stringify({ mode: 'alert-clearance-lines', image: frame.stdout.toString('base64') });
         const visual = await invoke('xcrun', ['swift', path.join(here, 'res/device-ocr.swift')],
           { timeout: 6500, outputLimit: 64_000, onInput: input => input.end(request) });
         if (visual.code !== 0 || visual.timedOut || !iosMStaffClearSurface(JSON.parse(visual.stdout))) {
-          return { reasonCode: 'DVT_CLEAR_SURFACE_UNVERIFIED' };
+          return unverifiable('DVT_CLEAR_SURFACE_UNVERIFIED');
         }
       }
       const [pids, currentBackboard, screen] = await Promise.all([
@@ -3096,14 +3098,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const current = observer.current();
       checkLease();
       if (pids.length !== 1 || pids[0] !== pid || currentBackboard !== backboardPid
-        || !matches(current) || current.revision !== focus.revision) return { reasonCode: 'NATIVE_FOCUS_CHANGED' };
-      if (screen.locked !== false || screen.unlockedSinceBoot !== true) return { reasonCode: 'NATIVE_UNLOCK_UNVERIFIED' };
+        || !matches(current) || current.revision !== focus.revision) return unverifiable('NATIVE_FOCUS_CHANGED');
+      if (screen.locked !== false || screen.unlockedSinceBoot !== true) return unverifiable('NATIVE_UNLOCK_UNVERIFIED');
       const frontmost = { bundle: app.bundle, pid, kind: 'target' };
       return { foregroundReadback: { source: focusSource, frontmost, activeApps: [frontmost], locked: false,
         alert: { present: false, source: requireFrame ? 'dvt-frame-ocr' : 'wda-alert-text' } } };
     } catch (error) {
       if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;
-      return { reasonCode: 'NATIVE_CLEARANCE_READ_FAILED' };
+      return unverifiable('NATIVE_CLEARANCE_READ_FAILED');
     }
   }
 

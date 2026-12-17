@@ -13,9 +13,11 @@ module.exports = ({ port, bundle, s }) => {
   const sessionId = 'FWDA';
   const element = (id) => ({ 'element-6066-11e4-a52e-4f735466cecf': id });
   const fixtureState = process.env.FIXTURE_STATE;
-  const update = fields => fs.writeFileSync(fixtureState, JSON.stringify({
-    ...JSON.parse(fs.readFileSync(fixtureState, 'utf8')), ...fields,
-  }));
+  const update = fields => {
+    const next = fixtureState + '.' + process.pid;
+    fs.writeFileSync(next, JSON.stringify({ ...JSON.parse(fs.readFileSync(fixtureState, 'utf8')), ...fields }));
+    fs.renameSync(next, fixtureState);
+  };
   const escape = text => text.replace(/[<&"]/g, character => ({ '<': '&lt;', '&': '&amp;', '"': '&quot;' })[character]);
   let sample = 0, guard = 0, rotations = 0, clicked = false, preciseSwitch = false;
   const defaultIdleSettings = { waitForIdleTimeout: 10, animationCoolOffTimeout: 2 };
