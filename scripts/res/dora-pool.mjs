@@ -78,7 +78,7 @@ export async function doraPool(args, deps) {
   }
   const context = doraIdentity(opts), dir = deps.dir ?? taskDirectory(deps.root, context, { supplied: opts['task-dir'] ?? process.env.CODEX_WORKER_TASK_DIR });
   if (opts['release-all']) {
-    need(opts.idc === undefined && opts['prefer-idc'] === undefined, 'Dora IDC selectors require iOS pool acquisition');
+    need(opts.idc === undefined && opts['prefer-idc'] === undefined, 'Dora IDC selectors require pool acquisition');
     const sessions = [];
     for (const name of fs.readdirSync(dir).filter(name => /^dora-pool-[a-f0-9-]+\.json$/.test(name))) {
       const file = path.join(dir, name), stat = fs.lstatSync(file);
@@ -111,8 +111,8 @@ export async function doraPool(args, deps) {
     try {
       for (let index = 0; index < Number(opts.count); index++) {
         running();
-        const values = { ...context, 'task-dir': dir, minutes: opts.minutes ?? '30', model: opts.model, os: opts.os,
-          ...(opts.platform === 'android' ? { sdk: opts.sdk } : { idc: opts.idc, 'prefer-idc': opts['prefer-idc'],
+        const values = { ...context, idc: opts.idc, 'prefer-idc': opts['prefer-idc'], 'task-dir': dir, minutes: opts.minutes ?? '30', model: opts.model, os: opts.os,
+          ...(opts.platform === 'android' ? { sdk: opts.sdk } : {
             ready: path.join(dir, `dora-pool-ready-${randomUUID()}.json`),
             receipt: path.join(dir, `dora-pool-receipt-${randomUUID()}.json`) }) };
         const args = Object.entries(values).filter(([, value]) => value !== undefined).flatMap(([name, value]) => ['--' + name, value]);

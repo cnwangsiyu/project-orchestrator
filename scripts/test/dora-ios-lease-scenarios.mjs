@@ -14,6 +14,7 @@ import { classifyInstallReply, privateBdc, runDoraIosLease } from '../res/dora-i
 import { verifyApp } from '../res/dora-ios-app.mjs';
 import { urlFetchMs } from '../res/dora-ios-url.mjs';
 import { parseDoraResult } from '../res/dora-common.mjs';
+import { idcInstallHistory, installHealthWindowMs } from '../res/dora-idc-health.mjs';
 import { iosIdcHistory, iosIdcTtlMs } from '../res/dora-ios-idc.mjs';
 import { doraRunTest } from '../res/dora-run-test.mjs';
 
@@ -36,7 +37,7 @@ const installReply = (text, code = 0) => classifyInstallReply({ code, output: Bu
 
 function fixture({ exists = false, reply = installReply('Install successfully'), absentAfter = false, invalidApp = false,
   denied = false, revokedAfterStage = false, stageBundle, lostAfterInstall = false, badIdentity = false, leaveForeground = false,
-  leaseMs = 1_800_000, clock = () => 1_800_000_000_000 } = {}) {
+  leaseMs = 1_800_000, clock = () => 1_800_000_000_000, os = '17.7' } = {}) {
   const trace = [], installed = new Set(exists ? [bundle] : []), staged = [];
   const stage = id => {
     trace.push('stage');
@@ -84,7 +85,7 @@ function fixture({ exists = false, reply = installReply('Install successfully'),
     async screenshot() { trace.push('screenshot'); return png; },
     async uninstall(id) { trace.push('uninstall'); installed.delete(id); },
   };
-  const receipt = { cleanup: {} };
+  const receipt = { cleanup: {}, os, observed: { ...(os !== 'UNVERIFIED' && { os }) } };
   const io = { receipt, bdc, gate, rebootSupported: true, rebootOnline: async () => { await gate(); return true; }, budget: () => 20_000, deadline: () => deadlineAt,
     phone: async (fn) => { await gate(); const result = await fn(20_000); await gate(); return result; },
     renew: async seconds => { trace.push('renew'); return deadlineAt += seconds * 1000; },
@@ -235,6 +236,22 @@ try {
     f.bdc.grantPrivacy = async () => { f.invalidate(); throw Error('provider grant failed'); };
     await assert.rejects(f.actions.launch({ bundle, 'pre-grant': 'camera' }), /lease lost/);
     assert.equal(f.trace.filter(step => step === 'launch').length, 2);
+  }
+  for (const os of ['18.0', '26.2', '27.0', 'UNVERIFIED']) {
+    const f = fixture({ os });
+    await f.actions.install(appOpts);
+    let invoked = 0, promptReads = 0;
+    f.bdc.grantPrivacy = async () => { invoked++; };
+    f.bdc.alert = async () => { promptReads++; return { text: '', buttons: [] }; };
+    const result = await f.actions.launch({ bundle, 'pre-grant': 'camera,microphone,photos' });
+    assert.equal(invoked, 0, os);
+    assert.equal(result.dispatchAcknowledged, true, os);
+    assert(promptReads > 0, os);
+    assert.deepEqual(result.preGrants, f.receipt.preGrants);
+    assert.deepEqual(result.preGrants.map(row => [row.service, row.status, row.readback]),
+      ['camera', 'microphone', 'photos'].map(service => [service, 'UNSUPPORTED', 'UNVERIFIED']));
+    assert.match(result.preGrants[0].reason, os === 'UNVERIFIED' ? /version is unverified/ : /physical iOS 18 and later/);
+    await f.clean();
   }
   {
     const options = ['--by', by, '--project', project, '--task', task, '--artifact', '/fixture.ipa',
@@ -880,6 +897,23 @@ try {
     if (locked) assert.equal(r.status, 'NEEDS_HUMAN');
     assert.deepEqual(f.trace, ['boot-time', 'reboot', 'boot-time', 'lock-state']);
   }
+  {
+    const artifact = path.join(dir, 'health-fixture.ipa'), bytes = 512 * 2 ** 20;
+    fs.writeFileSync(artifact, ''); fs.truncateSync(artifact, bytes);
+    const good = fixture(); good.receipt.idc = 'fixture-install-health';
+    await good.actions.install({ ...appOpts, artifact });
+    assert.equal(good.receipt.installs[0].installHealth.outcome, 'success');
+    await good.clean();
+    for (let i = 0; i < 2; i++) {
+      const bad = fixture(); bad.receipt.idc = 'fixture-install-health';
+      bad.bdc.installStaged = async () => { throw Object.assign(Error('install timed out'), { code: 'TIMEOUT' }); };
+      await assert.rejects(bad.actions.install({ ...appOpts, artifact }), /timed out/);
+      assert.equal(bad.receipt.installs[0].installHealth.outcome, 'timeout');
+      await bad.clean();
+    }
+    assert(idcInstallHistory(root, 'ios', () => 1_800_000_000_000).summary('fixture-install-health').poor);
+    fs.rmSync(artifact);
+  }
   const lostReboot = fixture({ badIdentity: true });
   await assert.rejects(lostReboot.actions.reboot(), /lease lost/);
   assert.deepEqual(lostReboot.trace, ['boot-time', 'reboot']);
@@ -1163,6 +1197,29 @@ with zipfile.ZipFile(filename, 'w') as z:
     const learned = await run(['--prefer-idc', denied]);
     assert.equal(learned.idc, unseen);
     assert.deepEqual(attempts.splice(0), [phones[3].serial]);
+    {
+      const health = idcInstallHistory(root, 'ios', () => clock);
+      const event = { bytes: 1024 * 2 ** 20, durationMs: 600_000, transport: 'bdc-url' };
+      health.record(unseen, { ...event, outcome: 'success' });
+      assert.equal((await run()).idc, unseen);
+      attempts.splice(0);
+      health.record(unseen, { ...event, outcome: 'timeout' });
+      assert.equal((await run()).idc, unseen);
+      attempts.splice(0);
+      health.record(unseen, { ...event, outcome: 'timeout' });
+      const adaptive = await run(['--prefer-idc', unseen]);
+      assert.equal(adaptive.idc, healthy);
+      assert.equal(adaptive.idcSelection.largeTimeouts, 0);
+      attempts.splice(0);
+      const pinned = await run(['--idc', unseen]);
+      assert.equal(pinned.idc, unseen);
+      assert.match(pinned.idcSelection.warning, /honoring --idc/);
+      attempts.splice(0);
+      const at = clock; clock += installHealthWindowMs;
+      assert(!health.summary(unseen).poor);
+      clock = at;
+      fs.rmSync(path.join(root, 'locks', `.dora-ios-install-health-${unseen}`), { recursive: true });
+    }
     clock += 1000;
     assert.equal((await run(['--idc', healthy])).idc, healthy); // Beyond the first provider page.
     assert.deepEqual(attempts.splice(0), [phones[2].serial]);
@@ -1468,7 +1525,7 @@ with zipfile.ZipFile(filename, 'w') as z:
   await assert.rejects(doraLeaseCli('dora-lease', [...args, '--minutes', '241'], config), /1..240/);
 
   // R17a: no READY, no app, and no BDC. Cleanup must never allocate a replacement.
-  for (const mode of ['idle', 'offline', 'foreign', 'owned', 'lost-reply', 'unmatched', 'release-failed']) {
+  for (const mode of ['idle', 'offline', 'foreign', 'owned', 'lost-reply', 'unmatched', 'release-failed', 'legacy', 'legacy-endpoint', 'legacy-unknown-usage']) {
     const prior = path.join(dir, `admission-${mode}.json`), output = path.join(dir, `admission-${mode}-cleanup.json`);
     const target = { serial, model, osVersion, idc: row.idc };
     const journal = beginIosQuarantine(root, target, prior, context);
@@ -1476,8 +1533,11 @@ with zipfile.ZipFile(filename, 'w') as z:
     if (known) journal.recordLease({ providerGeneration: 'admission-generation' });
     if (mode === 'lost-reply') journal.recordLease({ occupyStartedAt: new Date(clock).toISOString(),
       requestedExpiresAt: new Date(clock + 900_000).toISOString() });
+    const legacy = mode.startsWith('legacy');
     fs.writeFileSync(prior, JSON.stringify({ ...context, kind: 'dora-ios', serial, model, os: osVersion,
-      leaseVerified: false, outcomes: { bdc: 'NOT_DISPATCHED', connect: 'NOT_DISPATCHED' },
+      leaseVerified: false, outcomes: legacy ? { occupy: 'UNVERIFIED', connect: 'NOT_DISPATCHED',
+        metadata: 'NOT_DISPATCHED', screenshot: 'NOT_DISPATCHED' } : { bdc: 'NOT_DISPATCHED', connect: 'NOT_DISPATCHED' },
+      ...(legacy && { timingsMs: { idle: 20, occupy: 100, release: 100, ...(mode === 'legacy-endpoint' && { endpoint: 1 }) } }),
       cleanup: { release: 'UNVERIFIED' }, status: 'UNVERIFIED' }), { mode: 0o600 });
     let own = ['owned', 'lost-reply', 'unmatched', 'release-failed'].includes(mode), releases = 0;
     const cleanup = () => doraLeaseCli('dora-cleanup', ['--prior', prior, '--receipt', output, ...args], {
@@ -1485,7 +1545,7 @@ with zipfile.ZipFile(filename, 'w') as z:
       runLease: () => assert.fail('unused cleanup must not start a lease'),
       call: async (verb, ...argv) => {
         if (verb === 'get') return { device_info: { device: row, device_state: { state: mode === 'offline' ? 1 : 2 },
-          device_usage_session: { usage: own || mode === 'foreign' ? 2 : 1,
+          device_usage_session: { usage: mode === 'legacy-unknown-usage' ? 3 : own || mode === 'foreign' ? 2 : 1,
             session_id: own ? 'admission-generation' : mode === 'foreign' ? '' : undefined,
             occupier: own ? 'fixture-owner' : mode === 'foreign' ? 'other-owner' : undefined,
             occupied_at: clock / 1000, to_release_at: clock / 1000 + 900 } } };
@@ -1499,8 +1559,8 @@ with zipfile.ZipFile(filename, 'w') as z:
         return {};
       },
     });
-    if (['unmatched', 'release-failed'].includes(mode)) {
-      await assert.rejects(cleanup(), /cannot be matched|release is unverified/);
+    if (['unmatched', 'release-failed', 'legacy-endpoint', 'legacy-unknown-usage'].includes(mode)) {
+      await assert.rejects(cleanup(), /cannot be matched|release is unverified|does not verify an unused admission lease/);
       assert(iosQuarantines(root).some(file => JSON.parse(fs.readFileSync(file)).receipt === prior));
       journal.finish(false); // Fixture disposal only.
     } else {

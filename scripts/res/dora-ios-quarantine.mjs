@@ -114,10 +114,17 @@ export function openIosQuarantine(root, context, prior) {
     admissionReceipt() {
       const original = snapshot(prior), receipt = JSON.parse(original.text);
       if (receipt.leaseVerified !== false || state.installs.length !== 0) return;
+      const { outcomes, timingsMs } = receipt;
+      // Prior to the bdc outcome field, endpoint lookup followed verified
+      // occupation and had its own timing entry. Accept only a failed legacy occupy.
+      const legacy = outcomes && !Object.hasOwn(outcomes, 'bdc') && outcomes.occupy === 'UNVERIFIED'
+        && receipt.status === 'UNVERIFIED' && receipt.cleanup?.release === 'UNVERIFIED' && !state.providerGeneration && Number.isFinite(timingsMs?.occupy)
+        && ['leaseReadback', 'endpoint', 'connect', 'metadata', 'screenshot'].every(step => !Object.hasOwn(timingsMs, step))
+        && outcomes.metadata === 'NOT_DISPATCHED' && outcomes.screenshot === 'NOT_DISPATCHED';
       need(receipt.kind === state.kind && receipt.serial === state.serial && receipt.model === state.model
         && receipt.os === state.osVersion && receipt.project === state.project && receipt.task === state.task
-        && receipt.by === state.by && context.by === state.by && receipt.outcomes?.bdc === 'NOT_DISPATCHED'
-        && receipt.outcomes?.connect === 'NOT_DISPATCHED' && !(receipt.installs?.length),
+        && receipt.by === state.by && context.by === state.by && (outcomes?.bdc === 'NOT_DISPATCHED' || legacy)
+        && outcomes?.connect === 'NOT_DISPATCHED' && !(receipt.installs?.length),
       'prior Dora iOS receipt does not verify an unused admission lease');
       check();
       return original;

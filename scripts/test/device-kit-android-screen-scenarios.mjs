@@ -15,6 +15,7 @@ withDeviceFixture(({
   lease('ipad-air');
   blocked('DEVICE_UNQUALIFIED', 'open-url', 'ipad-air', ...app, '--url', 'fixture://control/ping');
   blocked('LEASE_REQUIRED', 'info', 's21');
+  blocked('LEASE_REQUIRED', 'keyevent', 's21', '--key', 'POWER');
   lease('s21', { pid: 2147483647 });
   blocked('LEASE_REQUIRED', 'info', 's21');
   lease('s21', { start: short() - 7200 });
@@ -121,6 +122,16 @@ withDeviceFixture(({
   assert.ok(calls().slice(beforeSleepAfterStart).some(isAndroidStart));
   assert.ok(!calls().slice(beforeSleepAfterStart).some(row => wakeKey(row) || androidCapture(row)));
   update({ awake: true, screenSleepsOnLaunch: false, nullFocus: false, androidForegroundUnknown: false });
+
+  const hold = path.join(dir, 'locks', 's21.d');
+  const started = short();
+  lease('s21', { start: started });
+  fs.writeFileSync(path.join(hold, 'priority'), 'low');
+  fs.writeFileSync(path.join(hold, 'preempt.json'), JSON.stringify({ by: 'device-kit-fixture', pid: String(process.pid),
+    start: String(started), waiter: 'normal-waiter' }));
+  blocked('PREEMPTED', 'wake', 's21');
+  blocked('PREEMPTED', 'keyevent', 's21', '--key', 'HOME');
+  assert.equal(pass('keyevent', 's21', '--key', 'POWER').screen, 'off-or-dozing');
 
   console.log('device-kit android-screen scenarios passed');
 });

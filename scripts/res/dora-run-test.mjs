@@ -117,9 +117,9 @@ export async function doraRunTest(id, args, deps) {
   if (opts.record) need(/^\d+$/.test(opts.record) && Number(opts.record) >= 1 && Number(opts.record) <= 300,
     '--record requires 1..300 seconds');
   const capture = opts.record && evidencePath(dir, opts['record-out'] ?? path.join(dir, `dora-${randomUUID()}.mp4`));
-  const leaseArgs = Object.entries({ ...context, 'task-dir': dir, minutes: opts.minutes ?? '30', model: opts.model,
+  const leaseArgs = Object.entries({ ...context, idc: opts.idc, 'prefer-idc': opts['prefer-idc'], 'task-dir': dir, minutes: opts.minutes ?? '30', model: opts.model,
     ...(platform === 'android' ? { sdk: opts.sdk, os: opts.os } : { os: opts.os }),
-    ...(platform === 'ios' ? { idc: opts.idc, 'prefer-idc': opts['prefer-idc'],
+    ...(platform === 'ios' ? {
       ready: path.join(dir, `dora-${randomUUID()}-ready.json`), receipt: path.join(dir, `dora-${randomUUID()}-receipt.json`) } : {}),
   }).filter(([, value]) => value !== undefined).flatMap(([name, value]) => ['--' + name, value]);
   let step = 'lease', failedIteration, region;

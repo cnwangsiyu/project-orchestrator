@@ -100,6 +100,23 @@ export function parseWorkers(data, aliases = readBoardAliases()) {
     ['queued', 'waiting'].includes(row.queue?.state) ? 'queued' : 'running', undefined, aliases));
 }
 
+// Older producers can mix status diagnostics into their one-line JSON output.
+// Accept only a worker envelope; invalid/partial output must keep the previous
+// block and its original timestamp rather than become a fresh empty sample.
+export function parseWorkerOutput(text) {
+  try {
+    const data = JSON.parse(text);
+    if (Array.isArray(data?.threads)) return data;
+  } catch { /* Try complete JSON lines around the diagnostics. */ }
+  for (const line of text.split('\n').reverse()) {
+    try {
+      const data = JSON.parse(line);
+      if (Array.isArray(data?.threads)) return data;
+    } catch { /* Skip non-JSON diagnostic lines. */ }
+  }
+  throw new SyntaxError('Invalid worker JSON output');
+}
+
 export function parseQuota(data, fallback = false, now = Date.now(), personal = configuredPersonalAccounts()) {
   record(data, '额度');
   const account = (name) => data.codexAccounts?.find((a) => a.name === name);
@@ -471,7 +488,6 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
   const projectRow = row => row.project ? { ...row, project: aliases.resolve(row.project) } : row;
   const resourceTool = publicKitPath(bundledRes) === bundledRes ? path.join(shared, 'res') : bundledRes;
   const res = (...args) => command(resourceTool, args.slice(1), args[0]);
-  const quota = (signal, ...args) => command(process.execPath, [quotaScript, ...args], signal).then(JSON.parse);
   // Share these subprocesses across sources; each consumer still has its own
   // stale block and the subprocess itself has a ten-second deadline.
   let registry, status, routes;
@@ -529,7 +545,8 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       if (!Number.isFinite(age) || age < 0 || age > 12 * 60_000) throw boardError('健康检查超过 12 分钟未更新');
       return rows(sessions, '主对话健康').filter(activeProjectRow).map(projectRow);
     },
-    workers: (signal) => quota(signal, '--running', '--json').then(data => parseWorkers(data, aliases)),
+    workers: (signal) => command(process.execPath, [quotaScript, '--running', '--json'], signal)
+      .then(parseWorkerOutput).then(data => parseWorkers(data, aliases)),
     quota: (signal) => quotaSource(signal, now),
     companyLogins: () => companyLoginBanner(shared, now),
     devices: async () => (await getStatus()).filter((row) => row.kind === 'device' && Object.hasOwn(deviceNames, row.id))

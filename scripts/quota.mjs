@@ -30,7 +30,7 @@ if (args.includes('--help') || args.includes('-h')) {
   process.exit(0);
 }
 let profiles = {}; try { profiles = readProfiles(); } catch {}
-const running = await runningWorkers({ profiles });
+const running = await runningWorkers({ profiles, reconcileHub: args.includes('--running') });
 running.truncated = readEventHistory().filter(row => row.event === 'truncated').map(({ account, thread, turn, name, status, reason, leases, continuation, t }) =>
   ({ account, thread, turn, name, status, reason, leases, continuation, t }));
 try { checkQuotaWarnings(); running.quotaWarnings = readQuotaWarnings(); running.quotaRefresh = readQuotaRefreshState(); }
@@ -44,13 +44,17 @@ if (args.includes('--running')) {
       console.log(`${account}: ${threads.length} turns running`);
       for (const row of threads) console.log(`  ${row.followerCommand === 'exec' ? 'exec' : row.thread ?? '-'}${row.name ? ` name=${row.name}` : ''} owner=${row.owner ?? '?'} model=${row.model ?? '?'} effort=${row.effort ?? '?'} project=${row.project ?? '?'} task=${row.task ?? '?'} started=${new Date(row.startedAt).toISOString()}; last activity ${Math.max(0, Math.floor((checkedAt - row.lastActivityAt) / 60000))} min ago (${localTime.format(row.lastActivityAt)})${row.finishedNotExited ? `; FINISHED-NOT-EXITED ${Math.floor(row.finishedNotExited.inactiveMs / 60000)} min; cleanup: ${row.finishedNotExited.retireCommand}` : ''}${['queued', 'waiting'].includes(row.queue?.state) ? `; QUEUED position=${row.queue.position ?? '?'}${row.queue.modelQuotaLowPriority ? ' low-priority' : ''}` : ''}${row.queueStalled ? `; ${row.queueStalled}` : ''}`);
     }
-    for (const row of running.unresolved) console.log(`UNKNOWN ${row.account}/${row.thread}: ${row.reason}`);
-    for (const bucket of Object.values(running.quotaWarnings?.buckets ?? {})) console.log(
+    for (const row of running.unresolved) console.error(`UNKNOWN ${row.account}/${row.thread}: ${row.reason}`);
+    for (const bucket of Object.values(running.quotaWarnings?.buckets ?? {})) console.error(
       `quota-warning ${bucket.account}${bucket.model ? '/' + bucket.model : ''}: ${bucket.used}/${bucket.limit}; reset=${new Date(bucket.resetsAt).toISOString()}; sampled=${new Date(bucket.sampledAt).toISOString()}; notified=${JSON.stringify(bucket.notices)}`);
-    if (running.quotaWarningError) console.log(`quota-warning UNKNOWN: ${running.quotaWarningError}`);
-    if (running.quotaRefresh?.status) console.log(`[quota-warning] refresh=${running.quotaRefresh.status}; consecutive failures=${running.quotaRefresh.consecutiveFailures ?? 0}; last attempt=${running.quotaRefresh.lastAttempt ? new Date(running.quotaRefresh.lastAttempt).toISOString() : 'none'}`);
-    for (const row of running.truncated) console.log(`TRUNCATED ${row.account}/${row.thread} turn=${row.turn}: ${row.reason}; leases=${row.leases?.map(lease => lease.id).join(', ') || 'none'}; continue: ${row.continuation}`);
+    if (running.quotaWarningError) console.error(`quota-warning UNKNOWN: ${running.quotaWarningError}`);
+    if (running.quotaRefresh?.status) console.error(`[quota-warning] refresh=${running.quotaRefresh.status}; consecutive failures=${running.quotaRefresh.consecutiveFailures ?? 0}; last attempt=${running.quotaRefresh.lastAttempt ? new Date(running.quotaRefresh.lastAttempt).toISOString() : 'none'}`);
+    for (const row of running.truncated) console.error(`TRUNCATED ${row.account}/${row.thread} turn=${row.turn}: ${row.reason}; leases=${row.leases?.map(lease => lease.id).join(', ') || 'none'}; continue: ${row.continuation}`);
   }
+  // Pipes write asynchronously. Exiting before the callbacks can cut a large
+  // JSON response at the pipe buffer boundary, leaving the board no sample.
+  await Promise.all([process.stdout, process.stderr].map(stream => new Promise((resolve, reject) =>
+    stream.write('', error => error ? reject(error) : resolve()))));
   process.exit(0);
 }
 const hubCheckedAt = Date.now(), liveHubCode = readHubLiveCode(os.homedir());

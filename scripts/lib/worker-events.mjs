@@ -362,6 +362,24 @@ const appendLocked = (row) => {
   return record;
 };
 export const appendEvent = (row) => withEventLock(() => appendLocked(row));
+export const hubTerminalStatus = status => ['completed', 'failed', 'interrupted'].includes(status);
+export const appendHubTerminalObservations = ({ account, thread, runs, observations, alive }) => withEventLock(() => {
+  // Another poll, a follower finishing its report, or a new attachment may
+  // have changed the thread's lifecycle while the hub probe was in flight.
+  const current = [...workerRunStates(readEvents()).values()].map(({ row }) => row)
+    .filter(row => row.account === account && row.thread === thread && !processWorker(row));
+  const snapshot = new Set(runs.map(row => row.id));
+  if (current.length !== snapshot.size || current.some(row => !snapshot.has(row.id))) return;
+  const byId = new Map(current.map(row => [row.id, row]));
+  for (const { id, status, startedAt } of observations) {
+    const row = byId.get(id);
+    if (!hubTerminalStatus(status) || !row?.turn || row.event !== 'running' || row.settled || alive(row)) continue;
+    const { owner, runId, turn, pid, pidIdentity, name, model, effort, project, task, followerCommand, taskDir, outFile } = row;
+    appendLocked({ account, thread, owner, runId, turn, pid, pidIdentity, name, model, effort, project, task, followerCommand, taskDir, outFile,
+      event: 'observed', status, startedAt, reason: 'hub-terminal-reconciliation', settled: true, mayRun: false,
+      finalLine: `hub confirms ${status}; follower result not synthesized` });
+  }
+}, false);
 export const retireWorker = (row, reason) => withEventLock(() => {
   const latest = readEvents().findLast(current => !talkback(current) && workerKey(current) === workerKey(row));
   if (!latest || latest.id !== row.id || latest.owner !== row.owner) throw Error('retire refused: worker state changed; retry');
