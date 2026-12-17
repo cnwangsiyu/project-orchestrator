@@ -446,7 +446,9 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       proof ? (before, _choice, index) => captureAlert(app.bundle, proof, before, options.sent?.size ?? index, app.name) : undefined,
       grant => {
         const field = grant.dismissal ? 'alertDismissals' : 'permissionGrants';
-        (receipt[field] ??= []).push({ bundle: app.bundle, at: new Date(now()).toISOString(), ...grant });
+        const entry = { bundle: app.bundle, at: new Date(now()).toISOString(), ...grant };
+        (receipt[field] ??= []).push(entry);
+        return () => Object.assign(entry, grant);
       }, allowDismiss, { ...options, systemOnly, ocrOnly, onStep: step => (receipt.promptSteps ??= []).push({ bundle: app.bundle, ...step }) });
     if (result.alertReadback) (receipt.alertObservations ??= []).push({ bundle: app.bundle, alertReadback: result.alertReadback, advisory: true });
     return result;
@@ -454,8 +456,8 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
   function startPromptWatch(app, durationMs, proof, ocrOnly, systemOnly = false) {
     const entry = { bundle: app.bundle, startedAt: new Date(now()).toISOString(), durationMs, status: 'ACTIVE' };
     (receipt.promptWatches ??= []).push(entry);
-    return watchIosAlerts((remaining, signal, sent) => handleAlerts(app, proof, undefined, false, systemOnly, ocrOnly,
-      { timeoutMs: remaining, signal, sent, ...(io.promptWatchClock && { now: io.promptWatchClock }),
+    return watchIosAlerts((remaining, signal, sent, attempts) => handleAlerts(app, proof, undefined, false, systemOnly, ocrOnly,
+      { timeoutMs: remaining, signal, sent, attempts, ...(io.promptWatchClock && { now: io.promptWatchClock }),
         ...(io.promptWatchPause && { pause: io.promptWatchPause }) }), {
       durationMs, ...(io.promptWatchClock && { now: io.promptWatchClock }), ...(io.promptWatchPause && { pause: io.promptWatchPause }),
       onStep: row => Object.assign(entry, row),
@@ -698,7 +700,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       if (proof) alertPaths(proof);
       const custom = terminate || requestedEnv.length || seconds;
       timeFor(100_000 + (terminate ? 75_000 : 0) + (seconds ? seconds * 1000 + 60_000 : 0)
-        + (Math.max(regionSeconds, observeSeconds) ? Math.max(regionSeconds, observeSeconds) * 1000 + 35_000 : 0));
+        + (Math.max(regionSeconds, observeSeconds ? Math.max(observeSeconds, 180) : 0) ? Math.max(regionSeconds, observeSeconds ? Math.max(observeSeconds, 180) : 0) * 1000 + 35_000 : 0));
       const app = await own(bundle, custom || checkRegion);
       const unattended = checkRegion && app.unattendedMarker === 'TTK_UNATTENDED_TEST';
       const env = unattended || out && app.unattendedMarker === 'TTK_UNATTENDED_TEST' && !requestedEnv.length
@@ -783,7 +785,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       need(!terminate || !fallback && coldStart === undefined, '--terminate-existing cannot be combined with --cold-start or --fallback-url');
       if (out) taskOutput(root, context, out, '.log', taskDir);
       timeFor((fallback ? 210_000 : 120_000) + (proof ? 180_000 : 0) + (terminate ? 75_000 : 0)
-        + (Math.max(seconds, observeSeconds) ? Math.max(seconds, observeSeconds) * 1000 + 60_000 : 0));
+        + (Math.max(seconds, observeSeconds) ? Math.max(seconds, observeSeconds, 180) * 1000 + 60_000 : 0));
       const app = await own(bundle, terminate || seconds);
       const ownBuild = terminate || seconds ? await customLaunchProof(app, card) : undefined;
       need(coldStart === undefined || ['true', 'diagnostic'].includes(coldStart) && !fallback && proof,
@@ -1051,7 +1053,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       need(accept === undefined || accept === 'true' && !button && observeOnly === undefined && dismissApple === undefined,
         'Dora iOS --accept cannot be combined with a named button, observation or dismissal');
       const app = await own(bundle);
-      timeFor(120_000 + watchSeconds * 1000);
+      timeFor(120_000 + (watchSeconds ? Math.max(watchSeconds, 180) * 1000 : 0));
       if (proof) alertPaths(proof);
       need(dismissApple === undefined || dismissApple === 'true' && proof && !button && observeOnly === undefined,
         'Apple verification dismissal requires an evidence path and no explicit button');

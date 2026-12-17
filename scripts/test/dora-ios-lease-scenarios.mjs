@@ -99,7 +99,7 @@ function fixture({ exists = false, reply = installReply('Install successfully'),
     },
     guard: async () => { trace.push('guard'); if (badIdentity) { live = false; await gate(); } },
     stop: { check: () => {}, mark: () => trace.push('quarantine') } });
-  return { actions, trace, staged, stage, clean: () => clean(), receipt, bdc, promptTime: () => promptTime, invalidate: () => { live = false; } };
+  return { actions, trace, staged, stage, clean: () => clean(), receipt, bdc, promptTime: () => promptTime, advancePrompt: async ms => { promptTime += ms; }, invalidate: () => { live = false; } };
 }
 
 try {
@@ -151,7 +151,7 @@ try {
     const result = await f.actions[verb](opts);
     assert(accepted); assert(firstInput >= 15_000);
     assert.equal(result.promptWatch.status, 'COMPLETED');
-    assert.equal(result.promptWatch.elapsedMs, 30_000);
+    assert.equal(result.promptWatch.elapsedMs, 180_000);
     assert.equal(result.alerts.length, 1);
     assert(result.promptWatch.scans > 10);
     assert.equal(f.receipt.promptWatches[0].status, 'COMPLETED');
@@ -1092,7 +1092,7 @@ with zipfile.ZipFile(filename, 'w') as z:
   };
   const config = { root, profile, call, checkClient: () => {}, lock: async (kind, check, callback) => {
     assert.match(kind, /^dora-ios-[a-f0-9]{24}$/); check(); return callback();
-  }, runLease: (lease, controls) => runDoraIosLease(lease, { ...controls, now: () => clock, startBdc: () => ({ ...f.bdc,
+  }, runLease: (lease, controls) => runDoraIosLease(lease, { ...controls, now: () => clock, promptWatchClock: f.promptTime, promptWatchPause: f.advancePrompt, startBdc: () => ({ ...f.bdc,
     foreground(...values) { return f.bdc.foreground(...values); },
     async connect() {}, async devices() {}, async info(key) { return key === 'ProductType' ? 'iPhone18,3' : osVersion; },
     async close() { return true; }, async disconnect() { return true; },
@@ -1609,7 +1609,7 @@ with zipfile.ZipFile(filename, 'w') as z:
     const run = doraLeaseCli('dora-lease', ['--minutes', '15', '--ready', ready, '--receipt', receiptFile, ...args], {
       ...config,
       runLease: (lease, controls) => runDoraIosLease(lease, {
-        ...controls, now: () => clock,
+        ...controls, now: () => clock, promptWatchClock: f.promptTime, promptWatchPause: f.advancePrompt,
         call: async (verb, ...values) => {
           if (verb === 'release') retained.beforeRelease = readCheckpoint();
           return call(verb, ...values);

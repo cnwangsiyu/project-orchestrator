@@ -385,15 +385,15 @@ assert.equal(modalTaps, 1);
     tapAlertBox: async (_id, point) => { assert(camera); assert(clock >= 15_000);
       assert.deepEqual(point, ['0.678000', '0.576000']); mic = true; } };
   const pause = async ms => { clock += ms; };
-  const watcher = watchIosAlerts((remaining, signal, sent) => handleIosAlerts(transport, fpsBundle, derived.name,
+  const watcher = watchIosAlerts((remaining, signal, sent, attempts) => handleIosAlerts(transport, fpsBundle, derived.name,
     fn => fn(5000), undefined, undefined, undefined, false,
-    { now: () => clock, pause, timeoutMs: remaining, signal, sent }),
+    { now: () => clock, pause, timeoutMs: remaining, signal, sent, attempts }),
     { durationMs: 30_000, now: () => clock, pause });
   const result = await watcher.done;
   assert(camera && mic);
   assert.equal(result.alerts.length, 2);
   assert.equal(result.promptWatch.status, 'COMPLETED');
-  assert.equal(result.promptWatch.elapsedMs, 30_000);
+  assert.equal(result.promptWatch.elapsedMs, 180_000);
   assert(result.promptWatch.scans > 2);
   await watcher.close();
 }
@@ -402,9 +402,9 @@ assert.equal(modalTaps, 1);
   let clock = 0, inputs = 0;
   const pause = async ms => { clock += ms; };
   const transport = { alert: async () => fpsCamera, acceptAlert: async () => { inputs++; } };
-  const watcher = watchIosAlerts((remaining, signal, sent) => handleIosAlerts(transport, fpsBundle, fpsName,
+  const watcher = watchIosAlerts((remaining, signal, sent, attempts) => handleIosAlerts(transport, fpsBundle, fpsName,
     fn => fn(5000), undefined, undefined, undefined, false,
-    { now: () => clock, pause, timeoutMs: remaining, signal, sent }),
+    { now: () => clock, pause, timeoutMs: remaining, signal, sent, attempts }),
     { durationMs: 10_000, now: () => clock, pause });
   const result = await watcher.done;
   assert.equal(inputs, 1); assert(result.promptWatch.scans > 2);
@@ -417,10 +417,10 @@ assert.equal(modalTaps, 1);
   const ready = new Promise(resolve => { entered = resolve; });
   const held = new Promise(resolve => { release = resolve; });
   let reads = 0;
-  const watcher = watchIosAlerts((remaining, signal, sent) => handleIosAlerts({
+  const watcher = watchIosAlerts((remaining, signal, sent, attempts) => handleIosAlerts({
     alert: async () => { reads++; entered(); await held; return fpsCamera; },
     acceptAlert: async () => assert.fail('cancelled watcher must not tap') }, fpsBundle, fpsName,
-    fn => fn(5000), undefined, undefined, undefined, false, { timeoutMs: remaining, signal, sent }),
+    fn => fn(5000), undefined, undefined, undefined, false, { timeoutMs: remaining, signal, sent, attempts }),
     { durationMs: 30_000 });
   await ready;
   const closing = watcher.close(); release(); await closing;
@@ -442,12 +442,120 @@ for (const stop of ['payment', 'destructive', 'credential']) {
   const transport = { alert: async () => clock >= (inputs + 1) * 1000
     ? { text: `Fixture setup ${inputs}`, buttons: ['OK'] } : noAlert,
     acceptAlert: async () => { inputs++; } };
-  const watcher = watchIosAlerts((remaining, signal, sent) => handleIosAlerts(transport, bundle, name,
+  const watcher = watchIosAlerts((remaining, signal, sent, attempts) => handleIosAlerts(transport, bundle, name,
     fn => fn(5000), undefined, undefined, undefined, false,
-    { now: () => clock, pause, timeoutMs: remaining, quietMs: 0, signal, sent }),
+    { now: () => clock, pause, timeoutMs: remaining, quietMs: 0, signal, sent, attempts }),
     { durationMs: 10_000, now: () => clock, pause });
   const result = await watcher.done;
   assert.equal(inputs, 4); assert(result.promptWatch.scans > 4);
   assert.equal(result.promptWatch.inputs, 4);
   assert.equal(result.promptWatch.alertReadback, 'OWN_APP_PROMPT_PENDING');
+}
+
+// R19d: proof/freshness outlived 35 s; the camera command was never dispatched.
+// Active-prompt grace permits it to complete, then continues for a delayed mic.
+{
+  const f = JSON.parse(fs.readFileSync(new URL('./fixtures/dora-ios-18-r19d-pending.json', import.meta.url)));
+  assert.equal(f.watch.inputs, 1); assert.equal(f.cameraDispatched, false);
+  assert.equal(f.cameraSteps.at(-2).phase, 'input-start');
+  let clock = 0, inputs = 0, reads = 0;
+  const transport = { alert: async () => { clock += inputs ? 1000 : ++reads === 1 ? 10_633 : 7890;
+    return inputs ? noAlert : f.camera; }, acceptAlert: async () => { inputs++; } };
+  const bounded = await handleIosAlerts(transport, fpsBundle, fpsName, fn => fn(5000), undefined,
+    async () => { clock += 17_488; }, undefined, false, { timeoutMs: 35_000, now: () => clock });
+  assert.equal(inputs, 0); assert.equal(bounded.alertReadback, 'OWN_APP_PROMPT_PENDING');
+  // A real first accept leaves the camera visible. Only the native-box retry
+  // may clear it; a delayed microphone then appears in a later scan.
+  clock = 0; inputs = 0;
+  let cameraCleared = false, mic = false, cameraClearedAt;
+  const commands = [];
+  const provider = { alert: async () => { clock += 1000;
+      return !cameraCleared ? f.camera : !mic && clock >= cameraClearedAt + 15_000 ? f.microphone : noAlert; },
+    acceptAlert: async (_id, label) => { commands.push(['button', label]); inputs++;
+      if (cameraCleared) mic = true; },
+    tap: async (_id, point) => { commands.push(['native-box', point]); inputs++; cameraCleared = true; cameraClearedAt = clock; } };
+  const pause = async ms => { clock += ms; };
+  const watcher = watchIosAlerts((remaining, signal, sent, attempts) => handleIosAlerts(provider, fpsBundle, fpsName,
+    fn => fn(5000), undefined, async () => { clock += 17_488; }, undefined, false,
+    { now: () => clock, pause, timeoutMs: remaining, signal, sent, attempts }), { durationMs: 35_000, now: () => clock, pause });
+  const result = await watcher.done;
+  assert(cameraCleared && mic); assert.equal(inputs, 3);
+  assert.deepEqual(commands, [['button', '允许'], ['native-box', ['268', '575']], ['button', '好']]);
+  assert(result.promptWatch.scans > 1); assert(result.promptWatch.elapsedMs >= 180_000);
+  assert.equal(result.promptWatch.inputs, 3);
+  assert.equal(result.alerts.length, 2); assert(result.alerts.every(row => row.clearance === 'VERIFIED'));
+  assert.deepEqual(result.alerts[0].attempts.map(row => row.strategy), ['button', 'native-box']);
+}
+// Native accept and its verified box both persist; OCR is the third strategy.
+{
+  let clock = 0, cleared = false;
+  const rows = [ { text: '“Fixture”想访问麦克风', x: .5, y: .4, width: .5, height: .025 } ];
+  const prompt = { text: rows[0].text, buttons: ['不允许', '允许'], controls: { 允许: ['200', '500'] } };
+  const screen = classifyIosOcr({ rows, controls: [{ text: '允许', x: .7, y: .5, width: .1, height: .025 }] }, name);
+  const commands = [];
+  const provider = { alert: async () => cleared ? noAlert : prompt,
+    acceptAlert: async () => commands.push('button'), tap: async () => commands.push('native-box'),
+    alertOcr: async () => screen, tapAlertBox: async (_id, point) => { assert.deepEqual(point, ['0.700000', '0.500000']); commands.push('ocr'); cleared = true; } };
+  const result = await handleIosAlerts(provider, bundle, name, fn => fn(5000), undefined, undefined, undefined, false,
+    { now: () => clock, pause: async ms => { clock += ms; }, quietMs: 0 });
+  assert.deepEqual(commands, ['button', 'native-box', 'ocr']);
+  assert.equal(result[0].clearance, 'VERIFIED');
+  assert.equal(result[0].attempts.length, 3);
+}
+// A later unreadable scan cannot downgrade an already verified clearance.
+{
+  let clock = 0, accepted = false;
+  const pause = async ms => { clock += ms; };
+  const provider = { alert: async () => !accepted ? fpsCamera : clock < 10_000 ? noAlert : noIosPrompt(),
+    acceptAlert: async () => { accepted = true; } };
+  const watcher = watchIosAlerts((remaining, signal, sent, attempts) => handleIosAlerts(provider, fpsBundle, fpsName,
+    fn => fn(5000), undefined, undefined, undefined, false,
+    { now: () => clock, pause, timeoutMs: remaining, signal, sent, attempts }), { durationMs: 15_000, now: () => clock, pause });
+  const result = await watcher.done;
+  assert.equal(result.alerts[0].clearance, 'VERIFIED');
+  assert.equal(result.promptWatch.alertReadback, 'NO_PROMPT_SEEN');
+  assert.equal(result.promptWatch.inputs, 1);
+}
+// Live-24: camera was requested at 5 s while the first 37.543 s probe was
+// still returning an old empty observation. A second scan must see it.
+{
+  let clock = 0, scans = 0, inputs = 0;
+  const provider = { alert: async () => inputs ? noAlert : fpsCamera,
+    acceptAlert: async () => { inputs++; } };
+  const pause = async ms => { clock += ms; };
+  const watcher = watchIosAlerts((remaining, signal, sent, attempts) => {
+    if (++scans === 1) { clock += 37_543; return Promise.resolve([]); }
+    return handleIosAlerts(provider, fpsBundle, fpsName, fn => fn(5000), undefined, undefined, undefined, false,
+      { now: () => clock, pause, timeoutMs: remaining, signal, sent, attempts });
+  }, { durationMs: 35_000, now: () => clock, pause });
+  const result = await watcher.done;
+  assert.equal(inputs, 1); assert(result.promptWatch.scans > 2);
+  assert.equal(result.alerts[0].clearance, 'VERIFIED');
+  assert.equal(result.promptWatch.elapsedMs, 180_000);
+}
+// A later verified empty scan clears a stale pending advisory in the journal.
+// Live-25: an in-flight quiet read reaches the final boundary after mic cleared.
+{
+  let clock = 0, inputs = 0;
+  const pause = async ms => { clock += ms; };
+  const provider = { alert: async () => { clock += 8000; return inputs ? noAlert : fpsCamera; },
+    acceptAlert: async () => { inputs++; } };
+  const watcher = watchIosAlerts((remaining, signal, sent, attempts) => handleIosAlerts(provider, fpsBundle, fpsName,
+    fn => { clock += clock > 170_000 ? 10_000 : 1000; return fn(60_000); }, undefined, undefined, undefined, false,
+    { now: () => clock, pause, timeoutMs: remaining, quietMs: 0, signal, sent, attempts }),
+  { durationMs: 35_000, now: () => clock, pause });
+  const result = await watcher.done;
+  assert.equal(inputs, 1); assert.equal(result.alerts[0].clearance, 'VERIFIED');
+  assert.equal(result.promptWatch.alertReadback, 'NO_PROMPT_SEEN');
+}
+{
+  let clock = 0, scans = 0;
+  const watcher = watchIosAlerts(async () => {
+    const rows = [];
+    if (++scans === 1) rows.alertReadback = 'OWN_APP_PROMPT_PENDING';
+    return rows;
+  }, { durationMs: 2000, now: () => clock, pause: async ms => { clock += ms; } });
+  const result = await watcher.done;
+  assert.equal(result.promptWatch.scans, 2);
+  assert.equal(result.promptWatch.alertReadback, undefined);
 }
