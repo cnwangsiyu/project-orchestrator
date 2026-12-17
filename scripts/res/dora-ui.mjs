@@ -93,6 +93,7 @@ export async function iosAlerts(bdc, bundle, name, observe, button, capture, onG
       await observe(timeout => bdc.tap(bundle, point, timeout));
     } else await observe(timeout => bdc.acceptAlert(bundle, choice.button, timeout));
     const grant = { kind: before.appModal ? 'test-prompt' : 'system-alert', button: choice.button,
+      ...(choice.permission && { permission: choice.permission }),
       alertText: maskLogText(choice.dismissOnly ? title(before) : before.text).text,
       clearance: 'UNVERIFIED', ...(choice.dismissOnly && { dismissal: choice.dismissOnly }) };
     const cleared = after => {

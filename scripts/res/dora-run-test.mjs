@@ -132,7 +132,8 @@ export async function doraRunTest(id, args, deps) {
     const checkRegion = async iteration => {
       if (!opts['region-check']) return;
       const { bundle, verdict, expectedRegion, fields } = await run('region', { bundle: metadata.bundle,
-        ...(expected && { 'expect-region': expected }), ...(exception && { 'approved-card': card }) }, undefined, iteration);
+        ...(platform === 'ios' && { 'launch-only': true }), ...(expected && { 'expect-region': expected }),
+        ...(exception && { 'approved-card': card }) }, undefined, iteration);
       region = { device: id, bundle, verdict, expectedRegion, fields };
     };
     if (cold !== undefined) {
@@ -146,10 +147,19 @@ export async function doraRunTest(id, args, deps) {
       return;
     }
     need(!exception || (!tap && !opts.screenshot && !capture), 'Dora marker exception run-test allows only install and launch');
-    await run('launch', { bundle: metadata.bundle, ...(exception && { 'approved-card': card }), ...evidence,
-      ...(platform === 'ios' && opts['region-check'] && { 'region-check': true }) });
-    if (platform === 'ios') await run('get-current-app', { bundle: metadata.bundle });
+    const iosRegion = platform === 'ios' && opts['region-check'];
+    const launch = { bundle: metadata.bundle, ...(exception && { 'approved-card': card }), ...evidence,
+      ...(iosRegion && { 'region-check': true }) };
+    const first = await run('launch', launch);
+    if (iosRegion && install?.install?.unattendedMarker === 'TTK_UNATTENDED_TEST'
+        && first.capture?.markers?.region?.loggedIn === false
+        && first.alerts?.some(grant => ['local-network', 'wireless-data'].includes(grant.permission))) {
+      const stop = await run('terminate', { bundle: metadata.bundle });
+      need(stop.running === false, 'Dora iOS retry requires verified process absence');
+      await run('launch', { ...launch, 'region-retry': true });
+    }
     await checkRegion();
+    if (platform === 'ios') await run('get-current-app', { bundle: metadata.bundle });
     if (tap) await run('tap', { bundle: metadata.bundle, ...tap });
     if (opts.screenshot) await run('screenshot', { bundle: metadata.bundle, out: opts.screenshot });
     if (capture) await run('record', { bundle: metadata.bundle, seconds: opts.record, out: capture });
