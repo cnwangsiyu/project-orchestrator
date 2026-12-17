@@ -8,7 +8,7 @@ import { parseArgs } from 'node:util';
 import { defaultBoardData, makeQuotaSource, makeSources, pools, projects, sanitize, ticket } from './sources.mjs';
 import { archiveSnapshot, atomic, pruneHistory } from './history.mjs';
 import { makeRouteFeed } from './route-feed.mjs';
-import { finishedNotExited } from '../lib/finished-not-exited.mjs';
+import { completionAfterActivity, finishedNotExited } from '../lib/finished-not-exited.mjs';
 import { projectForTitle } from '../lib/continuation-context.mjs';
 import { isNightMode } from '../lib/night-mode.mjs';
 import { QUEUE_NO_WORK_DEADLINE_MIN } from '../lib/pipeline/policy.mjs';
@@ -125,7 +125,8 @@ function queueNotAdvancing(task, since, now) {
 export function taskStatus(task, quota, now) {
   if (task.state === 'failed') return { state: 'failed', stateReason: '任务失败', stateRank: 0 };
   if (task.state === 'interrupted') return { state: 'interrupted', stateReason: '任务中断，尚未重新发起', stateRank: 0 };
-  const finished = task.finishedNotExited ?? finishedNotExited(task, { now });
+  const finished = task.finishedNotExited && completionAfterActivity(task, task.finishedNotExited.completedAt)
+    ? task.finishedNotExited : finishedNotExited(task, { now });
   if (finished) return { state: 'finished-not-exited', stateReason: `已完成，会话未退出（${elapsed(finished.inactiveMs)}）`, stateRank: 1 };
   const queued = ['queued', 'waiting'].includes(task.queueState) || task.state === 'queued';
   if (queued) {
@@ -141,7 +142,7 @@ export function taskStatus(task, quota, now) {
     return { state: stuck ? 'stalled' : 'queued', queueStalled: stuck,
       stateReason: `排队 ${duration}${stuck ? suffix : ''}`, stateRank: stuck ? 0 : 3 };
   }
-  const lastActivity = Date.parse(task.lastActivityAt ?? task.startedAt);
+  const lastActivity = Math.max(...[task.lastActivityAt, task.startedAt].map(value => Date.parse(value)).filter(Number.isFinite));
   const inactive = Number.isFinite(lastActivity) ? now - lastActivity : 0;
   if (inactive > 20 * 60_000 && !(task.runningTools > 0)) {
     return { state: 'stalled', stateReason: `${elapsed(inactive)}没有 worker 活动，也没有长时间运行的工具`, stateRank: 0 };

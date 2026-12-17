@@ -91,6 +91,25 @@ try {
   assert.ok(panel.browserReadiness.main.checkedAt>=result.data.checkedAt);
   console.log('PASS quota keeps hub connectivity separate from stale usage and counts an active event while usage fails');
 
+  // Force the CLI response past the pipe buffer using synthetic history. A
+  // redirected file does not reproduce the async stdout loss seen by execFile.
+  const truncatedEvent = { ...liveEvent, id: 'large-history', runId: 'large-history', thread: 'history-thread', event: 'truncated',
+    status: 'TRUNCATED', t: Date.now(), reason: 'fixture-history-'.repeat(8000) };
+  fs.writeFileSync(path.join(shared, 'worker-events.jsonl'), [liveEvent, truncatedEvent].map(JSON.stringify).join('\n') + '\n');
+  const large = await promisify(execFile)(process.execPath, [path.join(skill, 'scripts/quota.mjs'), '--running', '--json'],
+    { env, encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 });
+  assert.ok(Buffer.byteLength(large.stdout) > 65536);
+  const largePanel = JSON.parse(large.stdout);
+  assert.equal(largePanel.threads[0].thread, liveEvent.thread);
+  assert.equal(largePanel.truncated[0].reason, truncatedEvent.reason);
+  assert.equal(large.stderr, '');
+  const textPanel = await promisify(execFile)(process.execPath, [path.join(skill, 'scripts/quota.mjs'), '--running'],
+    { env, encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 });
+  assert.doesNotMatch(textPanel.stdout, /TRUNCATED|quota-warning|UNKNOWN/);
+  assert.ok(textPanel.stderr.includes(truncatedEvent.reason), 'diagnostics also flush completely to stderr');
+  fs.writeFileSync(path.join(shared, 'worker-events.jsonl'), JSON.stringify(liveEvent) + '\n');
+  console.log('PASS quota worker JSON flushes beyond 64 KiB and text diagnostics use stderr');
+
   const priorityFile = path.join(shared, 'personal-priority-window.json');
   const priority = { account: 'main', mode: 'exclusive', from: '2026-11-21T00:00:00Z', until: null,
     userDecisionRef: 'standing:personal-priority-fixture', quote: 'fixture priority', revoked: false };
