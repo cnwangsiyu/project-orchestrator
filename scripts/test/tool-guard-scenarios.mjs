@@ -11,13 +11,13 @@ import { prePushHook } from '../lib/tool-guard-git.mjs';
 import { pushLandingMain } from '../lib/landing-git.mjs';
 import { sharedCliEnv, kitSuitePreamble } from '../lib/worker-launch.mjs';
 import { suiteRegistry } from '../lib/suite-registry.mjs';
-import { clockSource, DAYTIME } from './fixtures/fixture-clock.mjs';
+import { DAYTIME, fixtureClock } from './fixtures/fixture-clock.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '');
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kit-guard-'))), home = path.join(temp, 'home'), shared = path.join(home, '_shared');
 const cli = path.join(root, 'scripts/hooks/tool-guard.mjs'), shims = path.join(root, 'scripts/hooks/shims');
 const fakeClock = path.join(temp, 'day-clock.mjs');
-fs.writeFileSync(fakeClock, clockSource(DAYTIME, 'process'));
+fs.writeFileSync(fakeClock, fixtureClock(DAYTIME, { advance: 'process' }).source);
 const env = { NODE_OPTIONS: `--import=${fakeClock}`, PATH: process.env.PATH, TMPDIR: temp, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', HOME: home, RULES_SHARED: shared, ORCHESTRATOR_PROJECT: 'vak', CODEX_WORKER_THREAD: '' };
 const config = defaults;
 const input = { tool: 'Bash', host: 'Bytedances-Mac-mini-main.local', cwd: root, background: false };

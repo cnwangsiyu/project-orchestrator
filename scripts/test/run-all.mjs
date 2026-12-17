@@ -15,6 +15,7 @@ import { guardedSuiteCommand } from '../lib/suite-admission.mjs';
 import { suiteBroker, suiteCancellation } from '../lib/suite-lifecycle.mjs';
 import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts } from '../lib/suite-receipts.mjs';
 import { suiteCpuProfile, suiteMemoryGiB, saveSuiteUsage } from '../lib/suite-memory.mjs';
+import { FIXTURE_EPOCHS } from './fixtures/fixture-clock.mjs';
 const coordinator = path.dirname(path.dirname(path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)))));
 const watchLand = process.env.SUITE_LAND_GATE === '1';
 const root = watchLand && process.connected && process.env.SUITE_GATE_SOURCE
@@ -22,7 +23,7 @@ const root = watchLand && process.connected && process.env.SUITE_GATE_SOURCE
 const base = path.join(root, 'scripts/test');
 const memoryHistory = path.join(process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared'), 'suite-memory');
 const args = process.argv.slice(2), listFailing = args.includes('--list-failing'), stopOnFailure = args.includes('--stop-on-failure');
-const usage = 'usage: run-all.mjs [--list-suites] [--list-failing] [--stop-on-failure] [--no-claim] [--no-local-retry] [--priority] [--on local|devbox] [--files NAME,... | --changed [--base REF]] [--report FILE] [--shards N] [--parallel N] [--receipt-dir DIR]';
+const usage = 'usage: run-all.mjs [--list-suites] [--list-failing] [--stop-on-failure] [--no-claim] [--no-local-retry] [--priority] [--on local|devbox] [--files NAME,... | --changed [--base REF]] [--report FILE] [--shards N] [--parallel N] [--receipt-dir DIR] [--fixture-clock night|noon]';
 if (args.includes('--help') || args.includes('-h')) { console.log(usage); process.exit(0); }
 const noLocalRetry = args.includes('--no-local-retry');
 const priority = args.includes('--priority');
@@ -34,6 +35,7 @@ let selected = filesAt < 0 ? null : args[filesAt + 1]?.split(',');
 const changed = args.includes('--changed'), baseAt = args.indexOf('--base'), baseRef = baseAt < 0 ? 'origin/main' : args[baseAt + 1];
 const receiptAt = args.indexOf('--receipt-dir'), receiptDir = receiptAt < 0 ? null : args[receiptAt + 1];
 const reportAt = args.indexOf('--report'), report = reportAt < 0 ? null : args[reportAt + 1];
+const clockAt = args.indexOf('--fixture-clock'), fixtureClock = clockAt < 0 ? null : args[clockAt + 1];
 const onAt = args.indexOf('--on'), onArg = onAt < 0 ? null : args[onAt + 1];
 const shardsAt = args.indexOf('--shards'), parallelAt = args.indexOf('--parallel');
 const positiveLimit = (at, flag) => {
@@ -49,9 +51,11 @@ if (changed && selected) throw Error('--changed and --files are mutually exclusi
 if (baseAt >= 0 && (!changed || !baseRef || baseRef.startsWith('-'))) throw Error('--base needs a commit or ref and requires --changed');
 if (receiptAt >= 0 && (!receiptDir || receiptDir.startsWith('--'))) throw Error('--receipt-dir needs a directory');
 if (reportAt >= 0 && (!report || report.startsWith('--'))) throw Error('--report needs a new JSON file');
+if (clockAt >= 0 && !Object.hasOwn(FIXTURE_EPOCHS, fixtureClock)) throw Error('--fixture-clock needs night or noon');
+if (fixtureClock && receiptDir) throw Error('--fixture-clock cannot reuse suite receipts');
 if (report && fs.existsSync(report)) throw Error('--report refuses to overwrite an existing file');
 if (onAt >= 0 && !['local', 'devbox'].includes(onArg)) throw Error('--on needs local or devbox');
-if (args.some((arg, index) => !['--list-failing', '--stop-on-failure', '--no-claim', '--no-local-retry', '--files', '--report', '--on', '--shards', '--parallel', '--changed', '--base', '--receipt-dir', '--priority'].includes(arg) && ![filesAt, reportAt, onAt, shardsAt, parallelAt, baseAt, receiptAt].some(at => at >= 0 && index === at + 1))) throw Error(usage);
+if (args.some((arg, index) => !['--list-failing', '--stop-on-failure', '--no-claim', '--no-local-retry', '--files', '--report', '--on', '--shards', '--parallel', '--changed', '--base', '--receipt-dir', '--priority', '--fixture-clock'].includes(arg) && ![filesAt, reportAt, onAt, shardsAt, parallelAt, baseAt, receiptAt, clockAt].some(at => at >= 0 && index === at + 1))) throw Error(usage);
 if (report) fs.mkdirSync(path.dirname(path.resolve(report)), { recursive: true });
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'project-orchestrator-tests-'));
 const fixtureEnv = directory => {
@@ -63,6 +67,9 @@ const fixtureEnv = directory => {
 const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1', SUITE_RUN_ALL_CHILD: '1',
   PATH: [process.env.PATH, ...(process.platform === 'darwin' ? ['/usr/sbin', '/sbin'] : [])].filter(Boolean).join(path.delimiter),
   ORCHESTRATOR_OWNER: '' };
+// Only the explicit option sets the fixture policy time for a suite.
+if (fixtureClock) env.SUITE_FIXTURE_CLOCK = fixtureClock;
+else delete env.SUITE_FIXTURE_CLOCK;
 // Clear caller overrides rather than inventing a new default route-log name:
 // suites must be able to exercise their own RULES_SHARED defaults.
 for (const key of Object.keys(env)) if (key.startsWith('CODEX_WORKER_') || ['CODEX_THREAD_ID', 'TRAECLI_THREAD_ID', 'CODEX_HOME', 'CODEX_HUB', 'RULES_DIGEST',
@@ -124,8 +131,8 @@ const requireOffload = !remoteChild && (!selected || suites.length > 3);
 if (requireOffload && explicitOn === 'local') throw Error('whole-kit and larger selections must be offloaded; choose at most three focused local suites');
 const strictRemote = requireOffload || noLocalRetry;
 const chosenOn = remoteChild ? 'local' : (explicitOn || (requireOffload || fullRun ? 'devbox' : 'local'));
-if (changed && suites.length && chosenOn === 'devbox' && git('status', '--porcelain', '--untracked-files=normal')) {
-  throw Error('--changed remote runs use committed HEAD; commit your changes or use --files for up to three focused local suites');
+if ((changed || fixtureClock) && suites.length && chosenOn === 'devbox' && git('status', '--porcelain', '--untracked-files=normal')) {
+  throw Error(`${changed ? '--changed' : '--fixture-clock'} remote runs use committed HEAD; commit your changes or use --files for up to three focused local suites`);
 }
 const claimTimeout = process.env.SUITE_CLAIM_TIMEOUT_MIN || '20';
 if (!/^\d+(?:\.\d+)?$/.test(claimTimeout)) throw Error('SUITE_CLAIM_TIMEOUT_MIN must be a non-negative number of minutes');
@@ -176,6 +183,7 @@ function devboxLayout(names) {
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
 const remoteCommand = (place, names, parallel) => {
   const remoteArgs = ['scripts/test/run-all.mjs', '--on', 'local', '--no-claim', '--no-local-retry', '--files', names.join(',')];
+  if (fixtureClock) remoteArgs.push('--fixture-clock', fixtureClock);
   if (listFailing) remoteArgs.push('--list-failing');
   if (stopOnFailure) remoteArgs.push('--stop-on-failure');
   if (parallel > 1) remoteArgs.push('--parallel', String(parallel));
@@ -497,7 +505,7 @@ async function runAll() {
   }
   const writeResults = () => {
     fs.writeFileSync(path.join(tmp, 'results.json'), JSON.stringify(results, null, 2) + '\n');
-    if (report) fs.writeFileSync(report, JSON.stringify({ platform: process.platform, node: process.version, revision: receiptRevision, results }, null, 2) + '\n', { mode: 0o600 });
+    if (report) fs.writeFileSync(report, JSON.stringify({ platform: process.platform, node: process.version, revision: receiptRevision ?? (fixtureClock ? remoteHead : undefined), ...(fixtureClock ? { fixtureClock } : {}), results }, null, 2) + '\n', { mode: 0o600 });
   };
   let failed = results.filter(isFailure).length;
   saveSuiteUsage(memoryHistory, location, results.filter(row => row.place === location));

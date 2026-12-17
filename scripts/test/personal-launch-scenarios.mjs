@@ -10,10 +10,11 @@ import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { clockArgs, DAYTIME, setFixtureClock } from './fixtures/fixture-clock.mjs';
+import { fixtureClock } from './fixtures/fixture-clock.mjs';
 
-setFixtureClock(DAYTIME);
-const clock = clockArgs(DAYTIME);
+const timeline = fixtureClock();
+timeline.install();
+const clock = timeline.args;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'personal-launch-'));
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const shared = path.join(tmp, 'shared'), h = 3600000, now = Date.now(), ASTRA = 'gpt-6.2-astra';
