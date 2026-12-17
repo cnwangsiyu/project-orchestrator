@@ -97,7 +97,8 @@ const androidOwnedDiagnostics = ['dumpsys', 'keyevent', 'dismiss-debug-dialog', 
 const androidScopedActions = new Set([...androidOwnedDiagnostics, 'tap', 'text']);
 const approvedUiActions = new Set(['ui-dump', 'tap', 'text']);
 const androidCardActions = new Set([...androidScopedActions, 'anr-trace', 'open-url', 'logs', 'launch', 'screenshot', 'screenrecord', 'terminate']);
-const androidKeys = new Set(['HOME', 'POWER', 'BACK']);
+const androidAppKeys = new Set(['HOME', 'BACK']);
+const screenOff = (action, opts) => action === 'keyevent' && opts.key === 'POWER';
 const androidClockPattern = /^\d{10}\.\d{3,9}$/;
 const accountActions = new Set(['wake', 'launch', 'open-url', 'logs', 'screenshot', 'terminate', 'crashes']);
 const alertLimit = 10;
@@ -753,8 +754,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       || /^(?:file|javascript|data):/i.test(opts.url))) {
       fail('PROTECTED_APP', 'URL must match the read-only navigation URL recorded on the approval card');
     }
-    if (action === 'keyevent' && !androidKeys.has(opts.key)) {
-      fail('PROTECTED_APP', 'keyevent requires HOME, POWER or BACK explicitly listed on the approval card');
+    if (action === 'keyevent' && !androidAppKeys.has(opts.key)) {
+      fail('PROTECTED_APP', 'app keyevent requires HOME or BACK explicitly listed on the approval card');
     }
     const approval = await readCardApproval(path.join(root, 'board'), {
       cardId, project: context.project, device: id, bundle: opts.bundle, ios: device.ios,
@@ -4881,18 +4882,29 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     },
     keyevent: async opts => {
       if (device.ios) fail('USAGE', 'keyevent is Android-only');
+      if (opts.key === 'POWER') {
+        const before = (await device.screen()).screen;
+        if (before === 'off-or-dozing') return { key: opts.key, screen: before };
+        if (before !== 'on') fail('KEYEVENT_UNVERIFIED', 'screen state before POWER could not be verified', { key: opts.key, observed: before });
+        // Restore screen-off without toggling an already sleeping display awake.
+        await device.shell(['input', 'keyevent', 'KEYCODE_SLEEP'], 'Android screen off', { operation: true });
+        let observed;
+        for (let attempt = 0; attempt < 5; attempt++) {
+          observed = (await device.screen()).screen;
+          if (observed === 'off-or-dozing') return { key: opts.key, screen: observed };
+          if (attempt < 4) await delay(250);
+        }
+        fail('KEYEVENT_UNVERIFIED', 'screen-off outcome could not be verified', { key: opts.key, observed });
+      }
       const app = await owned(opts, 'keyevent');
-      if (!androidKeys.has(opts.key)) fail('USAGE', 'keyevent requires HOME, POWER or BACK');
+      if (!androidAppKeys.has(opts.key)) fail('USAGE', 'keyevent requires HOME, POWER or BACK');
       if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'approved app is not running');
       if (opts.key === 'BACK') {
         const issue = androidScreenIssue(await readAndroidScreen());
         if (issue) throw issue;
       }
-      if (opts.key !== 'POWER' && await device.foreground(opts.bundle, { wait: opts.key === 'HOME' }) !== true) {
+      if (await device.foreground(opts.bundle, { wait: opts.key === 'HOME' }) !== true) {
         fail('FOREGROUND_MISMATCH', `${opts.key} requires the approved app in the foreground`);
-      }
-      if (opts.key === 'POWER' && (await device.screen()).screen !== 'on') {
-        fail('KEYEVENT_UNVERIFIED', 'POWER requires the screen to be on before locking');
       }
       await device.shell(['input', 'keyevent', 'KEYCODE_' + opts.key], 'Android keyevent', { operation: true });
       if (opts.key === 'HOME') {
@@ -4900,18 +4912,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (foreground !== false) fail('KEYEVENT_UNVERIFIED', 'HOME outcome could not be verified', { key: opts.key, observed: foreground });
         return { key: opts.key, foreground };
       }
-      if (opts.key === 'BACK') {
-        const foreground = await device.foreground(opts.bundle, { wait: false });
-        if (foreground === UNKNOWN) fail('KEYEVENT_UNVERIFIED', 'BACK foreground could not be read back', { key: opts.key });
-        return { key: opts.key, foreground };
-      }
-      let observed;
-      for (let attempt = 0; attempt < 5; attempt++) {
-        observed = (await device.screen()).screen;
-        if (observed === 'off-or-dozing') return { key: opts.key, screen: observed };
-        if (attempt < 4) await delay(250);
-      }
-      fail('KEYEVENT_UNVERIFIED', 'keyevent outcome could not be verified', { key: opts.key, observed });
+      const foreground = await device.foreground(opts.bundle, { wait: false });
+      if (foreground === UNKNOWN) fail('KEYEVENT_UNVERIFIED', 'BACK foreground could not be read back', { key: opts.key });
+      return { key: opts.key, foreground };
     },
     'verify-developer': async opts => {
       if (!device.ios) return { status: 'not-applicable', platform: profile.platform };
@@ -5737,7 +5740,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       } else if (device.ios && action === 'text' && opts.out) {
         fail('USAGE', '--out on text applies only to Android');
       }
-      if (!['uninstall', 'install', 'reclaim-run', 'run-test'].includes(action) && !opts.name && bundlePattern.test(opts.bundle ?? '')) {
+      if (!['uninstall', 'install', 'reclaim-run', 'run-test'].includes(action) && !screenOff(action, opts)
+        && !opts.name && bundlePattern.test(opts.bundle ?? '')) {
         const registered = registryRow(opts.bundle)?.name;
         opts.name = profile.appRegistryNameAliases?.[opts.bundle]?.[registered] ?? registered;
       }
@@ -5969,7 +5973,8 @@ function checkDeviceHost(lease) {
 async function operate(verb, id, opts, profile, context, leased) {
   // Yielding holders may still perform the exact baseline cleanup and return.
   const cleanup = verb === 'hand-back' || verb === 'safe-state' && Boolean(opts.restore || opts['manual-readback'])
-    || verb === 'install' && Boolean(opts['restore-for']) || verb === 'netroute' && Boolean(opts.clear);
+    || verb === 'install' && Boolean(opts['restore-for']) || verb === 'netroute' && Boolean(opts.clear)
+    || profile.platform === 'android' && screenOff(verb, opts);
   const readLease = leased ?? leaseReader(id, context, profile);
   const checkLease = options => readLease({ ...options, cleanup });
   const lease = checkLease();
@@ -6095,7 +6100,7 @@ async function operate(verb, id, opts, profile, context, leased) {
     else if (['screenshot', 'dumpsys'].includes(verb)) mode = 'shared';
     // App mutations still perform all existing ownership and approval checks.
     // Lease/ownership handoffs and plans always take the full exclusive lock.
-    else if (!opts['replace-approved-by'] && !opts['restore-for'] && !opts['reclaim-for']
+    else if (!cleanup && !opts['replace-approved-by'] && !opts['restore-for'] && !opts['reclaim-for']
       && ['open-url', 'launch', 'terminate', 'install', 'dismiss-debug-dialog', 'tap', 'text', 'keyevent'].includes(verb)) {
       mode = 'mutation';
     }

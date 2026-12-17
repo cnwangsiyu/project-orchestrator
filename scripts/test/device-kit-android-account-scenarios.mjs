@@ -73,7 +73,6 @@ withDeviceFixture(({
   blocked('USAGE', 'dumpsys', 's21', ...androidApproved, '--service', 'settings', '--out', androidEvidence('bad-service'));
   blocked('PROTECTED_APP', 'keyevent', 's21', ...androidApproved, '--key', 'ENTER');
   blocked('PROTECTED_APP', 'keyevent', 's21', ...androidAccount, ...approval('C-fixture-android-single'), '--key', 'BACK');
-  blocked('PROTECTED_APP', 'keyevent', 's21', ...androidAccount, ...approval('C-fixture-android-single'), '--key', 'POWER');
   blocked('PROTECTED_APP', 'logs', 's21', ...androidAccount, '--out', androidEvidence('unapproved-log'));
   blocked('USAGE', 'logs', 's21', ...androidApproved, '--tag', '*:V', '--out', androidEvidence('bad-tag'));
   assert.equal(calls().length, noDeviceCalls);
@@ -207,8 +206,21 @@ withDeviceFixture(({
   update({ backLeavesApp: false, background: false });
   assert.equal(pass('keyevent', 's21', ...androidApproved, '--key', 'HOME').foreground, false);
   update({ awake: true, locked: false });
-  assert.equal(pass('keyevent', 's21', ...androidApproved, '--key', 'POWER').screen, 'off-or-dozing');
-  blocked('KEYEVENT_UNVERIFIED', 'keyevent', 's21', ...androidApproved, '--key', 'POWER');
+  const sleepKeys = () => calls().filter(row => row.tool === 'adb'
+    && row.args.at(-1) === "'input' 'keyevent' 'KEYCODE_SLEEP'").length;
+  const beforeSleep = sleepKeys();
+  const powerReceipt = androidEvidence('screen-restored');
+  // Same protected-app card used above, which does not grant app key events.
+  const slept = pass('keyevent', 's21', ...androidAccount, ...approval('C-fixture-android-single'), '--key', 'POWER', '--out', powerReceipt);
+  assert.equal(slept.screen, 'off-or-dozing');
+  assert.deepEqual(JSON.parse(fs.readFileSync(powerReceipt)), slept);
+  assert.equal(pass('keyevent', 's21', '--key', 'POWER').screen, 'off-or-dozing');
+  assert.equal(sleepKeys(), beforeSleep + 1, 'already sleeping must not dispatch a key');
+  update({ awake: true, locked: false, sleepNoEffect: true });
+  const stale = JSON.parse(blocked('KEYEVENT_UNVERIFIED', 'keyevent', 's21', '--key', 'POWER').stdout);
+  assert.equal(stale.details.observed, 'on');
+  assert.equal(sleepKeys(), beforeSleep + 2, 'failed readback must not repeat the mutation');
+  update({ awake: false, locked: true, sleepNoEffect: false });
   const windowInput = androidEvidence('run-window-input');
   fs.writeFileSync(windowInput, '--------- beginning of main\n'
     + '1796310000.123455   330   331 I PageAudio: before boundary\n'

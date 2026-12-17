@@ -14,7 +14,8 @@ export const reconcileTurnEvents = (rows, { contextFor = (account, thread) => wo
   alive = followerAlive } = {}) => {
   const latest = new Set([...workerRunStates(rows).values()].map(({ row }) => row));
   return rows.map(row => {
-    if (!latest.has(row) || row.event !== 'observed' || processWorker(row) || !alive(row)) return row;
+    if (!latest.has(row) || row.event !== 'observed' || row.reason === 'hub-terminal-reconciliation'
+      || processWorker(row) || !alive(row)) return row;
     let context;
     try { context = contextFor(row.account, row.thread); } catch { return row; }
     if (context?.account !== row.account || context.thread !== row.thread || context.runId !== row.runId

@@ -463,9 +463,7 @@ async function runAll() {
   const runSuite = async (suite, cwd = root) => {
     signal.throwIfAborted();
     const timeout = suite.timeout ?? (suite.name === resName || suite.overrides ? RES_TEST_BUDGET_MS
-      : suite.name === 'devbox-run-scenarios.mjs' ? 3600000
-      // The queue fixture starts a follower per case and can take over five minutes.
-      : suite.name === 'queue-decision-scenarios.mjs' ? 600000 : 300000);
+      : suite.name === 'devbox-run-scenarios.mjs' ? 3600000 : 300000);
     const started = performance.now();
     const directory = concurrent ? fs.mkdtempSync(path.join(tmp, 's-')) : tmp;
     const measureArgs = ['-B', path.join(root, 'scripts/lib/suite-measure.py'), suite.exe, ...suite.args];
