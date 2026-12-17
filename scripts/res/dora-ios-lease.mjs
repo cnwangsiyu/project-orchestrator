@@ -1,6 +1,6 @@
 import { iosPromptStop, noIosPrompt } from './dora-ios-ocr.mjs';
 import fs from 'node:fs';
-import { iosAlerts, iosPreGrants } from './dora-ui.mjs';
+import { iosAlerts, iosPreGrants, watchIosAlerts } from './dora-ui.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
 import { taskDirectory } from './dora-lease-common.mjs';
 import os from 'node:os';
@@ -32,6 +32,7 @@ res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task 
   launch --bundle BUNDLE [--pre-grant camera,microphone,photos]
   launch --bundle BUNDLE --payload-url APP_DECLARED_CUSTOM_URL [--out /task/launch.log --seconds 1..300]
   launch/open-url capture may opt in to --allow-quiet-relay true; the resulting logs must still verify the launch PID.
+  launch/open-url/alert --observe-seconds 1..300 watches later own-app prompts for the entire bounded window.
   launch | alert --bundle BUNDLE --alert-proof /task/prompt.json
   alert --bundle BUNDLE --accept [--alert-proof /task/prompt.json]
   alert --bundle BUNDLE --alert-proof /task/prompt.json --dismiss-apple-verification true
@@ -76,7 +77,7 @@ const validSession = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f
 // use the short system temp path; the random directory and socket are private.
 const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}`);
 
-const launchOptions = ['ocr-only', 'alert-proof', 'terminate-existing', 'out', 'seconds', 'env', 'allow-quiet-relay', 'pre-grant'];
+const launchOptions = ['observe-seconds', 'ocr-only', 'alert-proof', 'terminate-existing', 'out', 'seconds', 'env', 'allow-quiet-relay', 'pre-grant'];
 const launchEnv = new Set(['WEBVIEW_STDOUT_LOG=1', 'OS_ACTIVITY_DT_MODE=1']);
 const regionExpectation = value => {
   try { return expectedRegion(value); } catch (error) { throw new DoraError(error.message); }
@@ -93,7 +94,8 @@ function launchSettings(opts, url) {
   need(terminate === undefined || terminate === 'true', 'invalid terminate-existing option');
   need(seconds === undefined || out, '--seconds requires --out for launch capture');
   need(opts['allow-quiet-relay'] === undefined || out && opts['allow-quiet-relay'] === 'true', '--allow-quiet-relay requires launch capture');
-  return { env, seconds: out ? logDuration(seconds) : 0, terminate: terminate === 'true' };
+  const observeSeconds = opts['observe-seconds'] === undefined ? 0 : logDuration(opts['observe-seconds']);
+  return { env, seconds: out ? logDuration(seconds) : 0, observeSeconds, terminate: terminate === 'true' };
 }
 
 export function checkInstallTransport({ transport, url, 'url-file': urlFile, 'url-receipt': proof }) {
@@ -105,7 +107,7 @@ export function checkInstallTransport({ transport, url, 'url-file': urlFile, 'ur
 
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !controllerVerbs.includes(verb) ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'idc', 'prefer-idc', 'minutes', 'auto-renew-max-minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'dora-verify-url' ? ['task-dir'] : verb === 'install' ? ['diagnostic-log', 'transport', 'url', 'url-file', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['accept', 'button', 'alert-proof', 'observe-only', 'dismiss-apple-verification', 'system-only', 'ocr-only'] : verb === 'launch' ? [...launchOptions, 'payload-url'] : verb === 'open-url' ? [...launchOptions, 'fallback-url', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport', 'optional'] : verb === 'logs' ? ['seconds'] : verb === 'region' ? regionOptions : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'idc', 'prefer-idc', 'minutes', 'auto-renew-max-minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'dora-verify-url' ? ['task-dir'] : verb === 'install' ? ['diagnostic-log', 'transport', 'url', 'url-file', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['accept', 'button', 'alert-proof', 'observe-only', 'dismiss-apple-verification', 'system-only', 'ocr-only', 'observe-seconds'] : verb === 'launch' ? [...launchOptions, 'payload-url'] : verb === 'open-url' ? [...launchOptions, 'fallback-url', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport', 'optional'] : verb === 'logs' ? ['seconds'] : verb === 'region' ? regionOptions : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length;) {
     const flag = args[i++], name = typeof flag === 'string' && flag.startsWith('--') && flag.slice(2);
@@ -297,8 +299,28 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
     } catch { return unknownCapture; }
     return { status, seconds, pid, markers };
   }
-  async function withLaunchCapture(app, out, seconds, diagnostic, run, armQuiet = false) {
-    if (!out) return run(() => {});
+  async function withLaunchCapture(app, out, seconds, diagnostic, run, armQuiet = false, watchOptions = {}) {
+    let watcher;
+    const startWatch = () => {
+      if (watchOptions.durationMs && !watcher) watcher = startPromptWatch(app, watchOptions.durationMs, watchOptions.proof, watchOptions.ocrOnly);
+      return !!watcher;
+    };
+    const collectWatch = async result => {
+      if (!watcher) return result;
+      const watched = await watcher.done;
+      const combined = { ...result, alerts: [...(result.alerts ?? []), ...watched.alerts], promptWatch: watched.promptWatch };
+      if (combined.foreground === unknown) {
+        const frontmost = await observe(async timeout => { try { return await bdc.foreground(app.bundle, timeout); } catch { return false; } });
+        if (frontmost) { combined.foreground = true; combined.outcome = 'ACKNOWLEDGED'; }
+        if (combined.coldStart && frontmost) combined.coldStart.finalForeground = true;
+      }
+      return combined;
+    };
+    if (!out) {
+      capturing = !!watchOptions.durationMs;
+      try { return await collectWatch(await run(() => {}, startWatch)); }
+      finally { await watcher?.close(); capturing = false; }
+    }
     const archiveFallback = { status: unknown, code: 'BDC_LOG_ARCHIVE_UNAVAILABLE' };
     const timing = { captureStartAt: null, dispatchAt: null };
     Object.assign(diagnostic, timing);
@@ -336,7 +358,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
         }
         const field = timing.dispatchAt === null ? 'dispatchAt' : 'fallbackDispatchAt';
         diagnostic[field] = timing[field] = new Date(now()).toISOString();
-      });
+      }, startWatch);
       if (!captureFailure) {
         try {
           pid = await observe(timeout => bdc.process(app.bundle, timeout));
@@ -351,15 +373,16 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
         captureCheck(); await gate();
         await observe(timeout => bdc.app(app, timeout));
       }
-      if (captureFailure) return { ...result, ...timing, capture: await partial() };
+      if (captureFailure) return await collectWatch({ ...result, ...timing, capture: await partial() });
       diagnostic.capture = { ...saveLogs(app.bundle, out, seconds, text), status: 'VERIFIED', pid };
-      return { ...result, ...timing, capture: diagnostic.capture };
+      return await collectWatch({ ...result, ...timing, capture: diagnostic.capture });
     } catch (error) {
       unavailable();
       error.captureEvidence = await partial();
       error.captureTiming ??= { ...timing, dispatched: timing.dispatchAt !== null };
       throw error;
     } finally {
+      await watcher?.close();
       capturing = false;
       try { await stream?.close(); } catch { /* Capture cleanup is advisory. */ }
     }
@@ -420,16 +443,28 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       buttons: before.buttons.map(mask), screenshot }));
     return { proof, screenshot };
   }
-  const handleAlerts = async (app, proof, button, allowDismiss, systemOnly = false, ocrOnly = false) => {
+  const handleAlerts = async (app, proof, button, allowDismiss, systemOnly = false, ocrOnly = false, options = {}) => {
     const result = await iosAlerts(bdc, app.bundle, app.name, observe, button,
-      proof ? (before, _choice, index) => captureAlert(app.bundle, proof, before, index, app.name) : undefined,
+      proof ? (before, _choice, index) => captureAlert(app.bundle, proof, before, options.sent?.size ?? index, app.name) : undefined,
       grant => {
         const field = grant.dismissal ? 'alertDismissals' : 'permissionGrants';
-        (receipt[field] ??= []).push({ bundle: app.bundle, at: new Date(now()).toISOString(), ...grant });
-      }, allowDismiss, { systemOnly, ocrOnly, onStep: step => (receipt.promptSteps ??= []).push({ bundle: app.bundle, ...step }) });
+        const entry = { bundle: app.bundle, at: new Date(now()).toISOString(), ...grant };
+        (receipt[field] ??= []).push(entry);
+        return () => Object.assign(entry, grant);
+      }, allowDismiss, { ...options, systemOnly, ocrOnly, onStep: step => (receipt.promptSteps ??= []).push({ bundle: app.bundle, ...step }) });
     if (result.alertReadback) (receipt.alertObservations ??= []).push({ bundle: app.bundle, alertReadback: result.alertReadback, advisory: true });
     return result;
   };
+  function startPromptWatch(app, durationMs, proof, ocrOnly, systemOnly = false) {
+    const entry = { bundle: app.bundle, startedAt: new Date(now()).toISOString(), durationMs, status: 'ACTIVE' };
+    (receipt.promptWatches ??= []).push(entry);
+    return watchIosAlerts((remaining, signal, sent, attempts) => handleAlerts(app, proof, undefined, false, systemOnly, ocrOnly,
+      { timeoutMs: remaining, signal, sent, attempts, ...(io.promptWatchClock && { now: io.promptWatchClock }),
+        ...(io.promptWatchPause && { pause: io.promptWatchPause }) }), {
+      durationMs, ...(io.promptWatchClock && { now: io.promptWatchClock }), ...(io.promptWatchPause && { pause: io.promptWatchPause }),
+      onStep: row => Object.assign(entry, row),
+    });
+  }
   async function preGrant(app, value) {
     const services = iosPreGrants(value);
     if (!services.length) return;
@@ -681,7 +716,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       iosPreGrants(opts['pre-grant']);
       const { bundle, 'alert-proof': proof, 'payload-url': url, 'approved-card': card, out,
         'region-check': checkRegion, 'region-retry': retryRegion } = opts;
-      const { env: requestedEnv, seconds, terminate } = launchSettings(opts, url);
+      const { env: requestedEnv, seconds, observeSeconds, terminate } = launchSettings(opts, url);
       const regionSeconds = checkRegion ? (retryRegion ? 75 : 15) : 0;
       need(!checkRegion || !out && !proof && !url && !terminate, 'run-test region capture requires a plain launch');
       if (url) return actions['open-url']({ ...opts, url, 'terminate-existing': 'true' });
@@ -689,7 +724,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       if (proof) alertPaths(proof);
       const custom = terminate || requestedEnv.length || seconds;
       timeFor(100_000 + (terminate ? 75_000 : 0) + (seconds ? seconds * 1000 + 60_000 : 0)
-        + (regionSeconds ? regionSeconds * 1000 + 35_000 : 0));
+        + (Math.max(regionSeconds, observeSeconds ? Math.max(observeSeconds, 180) : 0) ? Math.max(regionSeconds, observeSeconds ? Math.max(observeSeconds, 180) : 0) * 1000 + 35_000 : 0));
       const app = await own(bundle, custom || checkRegion);
       const unattended = checkRegion && app.unattendedMarker === 'TTK_UNATTENDED_TEST';
       const env = unattended || out && app.unattendedMarker === 'TTK_UNATTENDED_TEST' && !requestedEnv.length
@@ -719,7 +754,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
             } catch { /* Missing relay evidence must not prevent a guarded launch. */ }
           }, false, regionSeconds * 1000 + 35_000);
         }
-        const result = await withLaunchCapture(app, out, seconds, diagnostics, async markDispatch => {
+        const result = await withLaunchCapture(app, out, seconds, diagnostics, async (markDispatch, startWatch) => {
           const coldStart = terminate ? { terminateSent: await stopExisting(app, card) } : retryRegion ? {} : undefined;
           if (coldStart) diagnostics.coldStart = coldStart;
           await observe(async timeout => {
@@ -745,8 +780,9 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
             }
             diagnostics.dispatchAcknowledged = true;
           });
+          startWatch();
           return diagnostics;
-        }, opts['allow-quiet-relay'] === 'true');
+        }, opts['allow-quiet-relay'] === 'true', { durationMs: Math.max(observeSeconds, proof ? 0 : seconds) * 1000, ocrOnly: opts['ocr-only'] === 'true' });
         if (proof) {
           const before = await observe(timeout => bdc.alert(bundle, timeout, { name: app.name, ocrOnly: opts['ocr-only'] === 'true' }));
           if (before.blocked) await handleAlerts(app);
@@ -759,8 +795,10 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
           captureCheck();
           await gate(); await guardApp(app);
           diagnostics.capture = capture;
+          result.capture = capture;
           if (capture.markers?.region) launchRegions.set(bundle, { pid: capture.pid, marker: capture.markers.region });
         }
+        if (result.promptWatch) return result;
         const alerts = await handleAlerts(app, undefined, undefined, undefined, false, opts['ocr-only'] === 'true');
         return { ...result, outcome: alerts.alertReadback ?? 'ACKNOWLEDGED', ...(alerts.alertReadback && { alertReadback: alerts.alertReadback, advisory: true }), alerts };
       } finally { await regionCapture?.close(); }
@@ -768,11 +806,11 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
     async 'open-url'(opts) {
       iosPreGrants(opts['pre-grant']);
       const { bundle, url, 'fallback-url': fallback, 'alert-proof': proof, 'cold-start': coldStart, 'approved-card': card, out } = opts;
-      const { seconds, terminate } = launchSettings(opts, url);
+      const { seconds, observeSeconds, terminate } = launchSettings(opts, url);
       need(!terminate || !fallback && coldStart === undefined, '--terminate-existing cannot be combined with --cold-start or --fallback-url');
       if (out) taskOutput(root, context, out, '.log', taskDir);
       timeFor((fallback ? 210_000 : 120_000) + (proof ? 180_000 : 0) + (terminate ? 75_000 : 0)
-        + (seconds ? seconds * 1000 + 60_000 : 0));
+        + (Math.max(seconds, observeSeconds) ? Math.max(seconds, observeSeconds, 180) * 1000 + 60_000 : 0));
       const app = await own(bundle, terminate || seconds);
       const ownBuild = terminate || seconds ? await customLaunchProof(app, card) : undefined;
       need(coldStart === undefined || ['true', 'diagnostic'].includes(coldStart) && !fallback && proof,
@@ -792,7 +830,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       const preGrants = await preGrant(app, opts['pre-grant']);
       const diagnostics = { bundle, ...(ownBuild && { ownBuild }), ...(preGrants && { preGrants }) };
       if (ownBuild) receipt.lastDiagnosticLaunch = diagnostics;
-      return withLaunchCapture(app, out, seconds, diagnostics, async markDispatch => {
+      return withLaunchCapture(app, out, seconds, diagnostics, async (markDispatch, startWatch) => {
         let cold;
         tapApp = undefined;
         const diagnosticCold = coldStart === 'diagnostic';
@@ -865,6 +903,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
           fallbackUsed = true;
           await dispatch(fallback);
         }
+        const watching = !cold || cold.dispatchAcknowledged !== false ? startWatch() : false;
         let evidence;
         let inForeground = false, initialProbeError;
         try { inForeground = await foreground(bundle, value => { evidence = value; }); }
@@ -872,6 +911,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
           initialProbeError = error.code === 'TIMEOUT' ? 'TIMEOUT' : 'UNVERIFIED';
         }
         let alerts;
+        if (!inForeground && watching) return { ...diagnostics, scheme, outcome: 'NO_PROMPT_SEEN', foreground: unknown, advisory: true, ...(cold && { coldStart: cold }) };
         if (!inForeground) {
           const recovery = { bundle, initialForeground: false, ...(evidence && { initialEvidence: evidence }),
             ...(initialProbeError && { initialProbeError }) };
@@ -891,7 +931,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
         if (cold) diagnostics.coldStart = cold;
         return { ...diagnostics, scheme, outcome: 'ACKNOWLEDGED', foreground: true, evidence,
           ...(alerts && { alerts }), ...(fallback && { fallbackUsed }) };
-      }, opts['allow-quiet-relay'] === 'true');
+      }, opts['allow-quiet-relay'] === 'true', { durationMs: Math.max(seconds, observeSeconds) * 1000, proof, ocrOnly: opts['ocr-only'] === 'true' });
     },
     async terminate({ bundle, diagnostic }) {
       timeFor(100_000);
@@ -1030,13 +1070,15 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       timeFor(duration * 1000 + 60_000);
       return collectLogs(await ownedApp(bundle), out, duration);
     },
-    async alert({ bundle, button, accept, 'alert-proof': proof, 'observe-only': observeOnly, 'dismiss-apple-verification': dismissApple, 'system-only': systemOnly, 'ocr-only': ocrOnly }) {
+    async alert({ bundle, button, accept, 'alert-proof': proof, 'observe-only': observeOnly, 'dismiss-apple-verification': dismissApple, 'system-only': systemOnly, 'ocr-only': ocrOnly, 'observe-seconds': observation }) {
+      const watchSeconds = observation === undefined ? 0 : logDuration(observation);
+      need(!watchSeconds || observeOnly === undefined && dismissApple === undefined && button === undefined, 'prompt observation cannot name a button or use observe-only/dismissal');
       need(ocrOnly === undefined || ocrOnly === 'true', 'invalid OCR alert option');
       need(systemOnly === undefined || systemOnly === 'true' && dismissApple === undefined, 'invalid system-only alert option');
       need(accept === undefined || accept === 'true' && !button && observeOnly === undefined && dismissApple === undefined,
         'Dora iOS --accept cannot be combined with a named button, observation or dismissal');
       const app = await own(bundle);
-      timeFor(120_000);
+      timeFor(120_000 + (watchSeconds ? Math.max(watchSeconds, 180) * 1000 : 0));
       if (proof) alertPaths(proof);
       need(dismissApple === undefined || dismissApple === 'true' && proof && !button && observeOnly === undefined,
         'Apple verification dismissal requires an evidence path and no explicit button');
@@ -1061,6 +1103,12 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
           return { bundle, outcome: 'NO_PROMPT_SEEN', alertReadback: 'NO_PROMPT_SEEN', advisory: true };
         }
         return { bundle, ...(systemOnly && { scope: 'system-alert' }), ...(before.text && { prompt: await captureAlert(bundle, proof, before, 0, app.name) }) };
+      }
+      if (watchSeconds) {
+        capturing = true;
+        const watcher = startPromptWatch(app, watchSeconds * 1000, proof, ocrOnly === 'true', systemOnly === 'true');
+        try { return { bundle, ...(systemOnly && { scope: 'system-alert' }), ...await watcher.done }; }
+        finally { await watcher.close(); capturing = false; }
       }
       const alerts = await handleAlerts(app, proof, button, dismissApple === 'true', systemOnly === 'true', ocrOnly === 'true');
       return { bundle, ...(systemOnly && { scope: 'system-alert' }), ...(alerts.alertReadback && { alertReadback: alerts.alertReadback, outcome: alerts.alertReadback, advisory: true }), alerts };
@@ -1201,7 +1249,8 @@ async function serve(io, { root, serial, context, stop, assertRunning, taskDir, 
       try {
         assertRunning();
         if (action === 'release') { releaseClient = socket; finish(true); return; }
-        if (action === 'region' || opts.out && ['launch', 'open-url', 'logs'].includes(action)) captureClient = socket;
+        if (action === 'region' || opts.out && ['launch', 'open-url', 'logs'].includes(action)
+            || opts['observe-seconds'] && ['launch', 'open-url', 'alert'].includes(action)) captureClient = socket;
         const result = action === 'renew' && autoRenew
           ? { deadline: new Date(await io.renew(duration(opts.minutes), autoRenew.deadline)).toISOString() }
           : await actions[action](opts);

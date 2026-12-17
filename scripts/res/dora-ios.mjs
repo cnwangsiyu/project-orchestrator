@@ -79,7 +79,7 @@ export function iosAlertReply(value) {
   if (typeof value === 'string' && /^\s*\[/.test(value)) {
     try { const decoded = JSON.parse(value); if (Array.isArray(decoded)) value = decoded; } catch { /* Ordinary alert text remains text. */ }
   }
-  let buttons = [], editable = false;
+  let buttons = [], controls, editable = false;
   if (Array.isArray(value)) {
     if (value.every(item => typeof item === 'string')) value = value.join('\n');
     else {
@@ -93,13 +93,18 @@ export function iosAlertReply(value) {
       'BDC alert buttons are unverified');
       buttons = alert.buttons.map(button => button.label);
       need(new Set(buttons).size === buttons.length, 'BDC alert buttons are ambiguous');
+      controls = Object.fromEntries(alert.buttons.flatMap(button => {
+        const rect = elementRect(button);
+        if (!rect || rect.x < 0 || rect.y < 0 || rect.x + rect.width > 10_000 || rect.y + rect.height > 10_000) return [];
+        return [[button.label, [Math.round(rect.x + rect.width / 2), Math.round(rect.y + rect.height / 2)].map(String)]];
+      }));
       value = [alert.label, alert.message].filter(Boolean).join('\n');
     }
   }
   if (value === null) return { text: '', buttons: [] };
   const text = typeof value === 'string' ? value : value?.text ?? value?.title;
   need(typeof text === 'string' && text.length <= 4096, 'BDC alert text is unverified');
-  return { text: noAlert(text) ? '' : text, buttons, ...(editable && { editable }) };
+  return { text: noAlert(text) ? '' : text, buttons, ...(controls && Object.keys(controls).length && { controls }), ...(editable && { editable }) };
 }
 
 export const iosAlertText = value => iosAlertReply(value).text;
@@ -637,7 +642,7 @@ export function privateBdc(profile, { recognize = recognizeIosPrompt } = {}) {
         'BDC alert button observations disagree');
       const verified = systemButtons.length ? systemButtons : buttons;
       need(verified.length > 0 && verified.every(label => typeof label === 'string'), 'BDC alert buttons are unverified');
-      return { text, buttons: verified, ...(editable && { editable }) };
+      return { text, buttons: verified, ...(native.controls && { controls: native.controls }), ...(editable && { editable }) };
     },
     async acceptAlert(bundle, button, timeout) {
       await run(['accept-alert', '--argument', button, '--bundleId', bundle, ...flags(timeout)], timeout);
@@ -727,6 +732,7 @@ export function privateBdc(profile, { recognize = recognizeIosPrompt } = {}) {
 
 export async function runDoraIosLease({ profile, serial, model, osVersion, idc, seconds, screenshot, recovery, reconcile, operate, resume, recordLease, admitIdc = () => {} }, {
   call: providerCall = dora, startBdc = privateBdc, assertRunning = () => {}, now = Date.now, pause = delay, guard = () => {},
+  promptWatchClock, promptWatchPause,
 } = {}) {
   const receipt = { status: 'FAILED', kind: profile.kind, serial, model, os: osVersion, idc: iosIdc(idc), leaseVerified: false,
     timingsMs: {}, outcomes: { occupy: 'NOT_DISPATCHED', bdc: 'NOT_DISPATCHED', connect: 'NOT_DISPATCHED', metadata: 'NOT_DISPATCHED', screenshot: 'NOT_DISPATCHED' }, cleanup: {} };
@@ -934,6 +940,7 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, idc, 
     if (operate) {
       operationStarted = true;
       completed = await operate({ bdc, phone, gate, tapLease, rebootOnline: () => gate(false, true), rebootSupported: profile.reboot === 'bdc-reboot', budget, renew, receipt, providerGeneration: sessionId, now, deadline: () => deadline,
+        promptWatchClock, promptWatchPause,
         setCleanup: callback => { operationCleanup = callback; } });
       return receipt;
     }

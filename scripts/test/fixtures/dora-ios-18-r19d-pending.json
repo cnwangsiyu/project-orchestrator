@@ -1,0 +1,70 @@
+{
+  "source": "Lynx T426 R19d recorder-entry watcher / iPhone 14 Pro iOS 18.5",
+  "sourceReceipt": "round19d-watch-fh14pro-release.json",
+  "cameraTextSource": "R19b accepted camera text; R19d has no camera capture",
+  "camera": {
+    "text": "“TikTok M-Staff”想访问你的相机\n可拍摄照片和视频并应用特效。",
+    "buttons": [
+      "不允许",
+      "允许"
+    ],
+    "controls": {
+      "允许": [
+        "268",
+        "575"
+      ]
+    }
+  },
+  "microphone": {
+    "text": "“TikTok M-Staff”想访问你的麦克风",
+    "buttons": [
+      "不允许",
+      "好"
+    ]
+  },
+  "watch": {
+    "bundle": "com.zhiliaoapp.musically.ep",
+    "startedAt": "2026-12-17T18:04:42.737Z",
+    "durationMs": 35000,
+    "status": "COMPLETED",
+    "elapsedMs": 36012,
+    "scans": 1,
+    "inputs": 1,
+    "phase": "finished",
+    "alertReadback": "OWN_APP_PROMPT_PENDING"
+  },
+  "cameraSteps": [
+    {
+      "bundle": "com.zhiliaoapp.musically.ep",
+      "prompt": 0,
+      "phase": "observed",
+      "elapsedMs": 10633
+    },
+    {
+      "bundle": "com.zhiliaoapp.musically.ep",
+      "prompt": 0,
+      "phase": "capture-complete",
+      "elapsedMs": 28121
+    },
+    {
+      "bundle": "com.zhiliaoapp.musically.ep",
+      "prompt": 0,
+      "phase": "freshness-verified",
+      "elapsedMs": 36011
+    },
+    {
+      "bundle": "com.zhiliaoapp.musically.ep",
+      "prompt": 0,
+      "phase": "input-start",
+      "elapsedMs": 36011
+    },
+    {
+      "bundle": "com.zhiliaoapp.musically.ep",
+      "prompt": 0,
+      "phase": "OWN_APP_PROMPT_PENDING",
+      "elapsedMs": 36011
+    }
+  ],
+  "cameraDispatched": false,
+  "extensionScenario": "Derived: a real button-text input is acknowledged but camera remains; native box clears it, then microphone appears."
+}
