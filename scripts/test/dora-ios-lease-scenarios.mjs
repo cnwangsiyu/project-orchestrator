@@ -36,7 +36,7 @@ const installReply = (text, code = 0) => classifyInstallReply({ code, output: Bu
 
 function fixture({ exists = false, reply = installReply('Install successfully'), absentAfter = false, invalidApp = false,
   denied = false, revokedAfterStage = false, stageBundle, lostAfterInstall = false, badIdentity = false, leaveForeground = false,
-  leaseMs = 1_800_000, clock = () => 1_800_000_000_000 } = {}) {
+  leaseMs = 1_800_000, clock = () => 1_800_000_000_000, assertCaptureClient = () => {} } = {}) {
   const trace = [], installed = new Set(exists ? [bundle] : []), staged = [];
   const stage = id => {
     trace.push('stage');
@@ -85,19 +85,21 @@ function fixture({ exists = false, reply = installReply('Install successfully'),
     async uninstall(id) { trace.push('uninstall'); installed.delete(id); },
   };
   const receipt = { cleanup: {} };
+  let promptTime = 0;
   const io = { receipt, bdc, gate, rebootSupported: true, rebootOnline: async () => { await gate(); return true; }, budget: () => 20_000, deadline: () => deadlineAt,
     phone: async (fn) => { await gate(); const result = await fn(20_000); await gate(); return result; },
     renew: async seconds => { trace.push('renew'); return deadlineAt += seconds * 1000; },
     setCleanup: fn => { clean = fn; },
+    promptWatchClock: () => promptTime, promptWatchPause: async ms => { promptTime += ms; },
   };
-  const { actions } = leaseActions(io, { root, serial, context, now: clock,
+  const { actions } = leaseActions(io, { root, serial, context, now: clock, assertCaptureClient,
     assertRunning: () => {}, authorize: async () => {
       trace.push('card');
       if (denied || revokedAfterStage && staged.length) throw Error('scope refused');
     },
     guard: async () => { trace.push('guard'); if (badIdentity) { live = false; await gate(); } },
     stop: { check: () => {}, mark: () => trace.push('quarantine') } });
-  return { actions, trace, staged, stage, clean: () => clean(), receipt, bdc, invalidate: () => { live = false; } };
+  return { actions, trace, staged, stage, clean: () => clean(), receipt, bdc, promptTime: () => promptTime, invalidate: () => { live = false; } };
 }
 
 try {
@@ -129,6 +131,65 @@ try {
     assert.equal(scoped.scope, 'system-alert');
     assert.equal(readScope.systemOnly, true);
     await assert.rejects(f.actions.alert({ bundle, 'system-only': 'false' }), /invalid system-only/);
+  }
+  // Both healthy and unavailable log captures keep scanning a late mic alert.
+  for (const verb of ['launch', 'open-url', 'alert']) for (const logs of [false, true]) {
+    const f = fixture();
+    f.bdc.stage = async () => ({ ...f.stage(bundle), urlSchemes: ['fixturescheme'], unattendedMarker: 'TTK_UNATTENDED_TEST' });
+    await f.actions.install(appOpts);
+    if (verb !== 'launch') await f.actions.launch({ bundle });
+    f.bdc.openUrl = async () => f.trace.push('open-url');
+    let accepted = false, firstInput;
+    const started = f.promptTime();
+    f.bdc.alert = async () => f.promptTime() - started >= 15_000 && !accepted
+      ? { text: '“Fixture”想访问你的麦克风', buttons: ['不允许', '好'] } : { text: '', buttons: [] };
+    f.bdc.acceptAlert = async (_bundle, label) => { assert.equal(label, '好'); accepted = true; firstInput = f.promptTime() - started; };
+    f.bdc.startLogs = () => ({ ready: Promise.resolve(logs ? '2026-12-17T00:00:00.000Z' : null),
+      startWindow: () => true, finish: async () => 'Fixture[7] late microphone test\n', close: async () => f.trace.push('capture-close') });
+    const opts = { bundle, 'observe-seconds': '30', ...(verb === 'open-url' && { url: 'fixturescheme://openShoot' }),
+      ...(verb === 'alert' ? { accept: 'true' } : { out: path.join(dir, `watch-${verb}-${logs}.log`), seconds: '30' }) };
+    const result = await f.actions[verb](opts);
+    assert(accepted); assert(firstInput >= 15_000);
+    assert.equal(result.promptWatch.status, 'COMPLETED');
+    assert.equal(result.promptWatch.elapsedMs, 30_000);
+    assert.equal(result.alerts.length, 1);
+    assert(result.promptWatch.scans > 10);
+    assert.equal(f.receipt.promptWatches[0].status, 'COMPLETED');
+    if (verb !== 'alert') assert.equal(result.capture.status, logs ? 'VERIFIED' : 'UNVERIFIED');
+    const reads = f.receipt.promptSteps.length;
+    await f.actions['get-current-app']({ bundle });
+    assert.equal(f.receipt.promptSteps.length, reads, 'watcher ended before the next action');
+    await f.clean();
+  }
+  // A failed dispatch cannot arm a watcher or any later permission input.
+  {
+    const f = fixture(); await f.actions.install(appOpts);
+    f.bdc.launch = async () => { throw Error('fixture dispatch failure'); };
+    await assert.rejects(f.actions.launch({ bundle, 'observe-seconds': '30' }), /dispatch failure/);
+    assert.equal(f.receipt.promptWatches, undefined);
+    await f.clean();
+  }
+  // Loss of ownership during an armed watch closes it without any input.
+  {
+    const f = fixture(); await f.actions.install(appOpts);
+    f.bdc.alert = async () => { f.invalidate(); return { text: '“Fixture”想访问麦克风', buttons: ['不允许', '允许'] }; };
+    f.bdc.acceptAlert = async () => assert.fail('lost lease must not tap');
+    await assert.rejects(f.actions.launch({ bundle, 'observe-seconds': '30' }), /lease lost/);
+    assert.equal(f.receipt.promptWatches[0].status, 'FAILED');
+    assert.equal(f.receipt.permissionGrants, undefined);
+  }
+  // A disconnected observation client closes a no-log watcher before input.
+  for (const verb of ['launch', 'alert']) {
+    let disconnected = false;
+    const f = fixture({ assertCaptureClient: () => { if (disconnected) throw Error('fixture client disconnected'); } });
+    await f.actions.install(appOpts);
+    if (verb === 'alert') await f.actions.launch({ bundle });
+    f.bdc.alert = async () => { disconnected = true; return { text: '“Fixture”想访问麦克风', buttons: ['不允许', '允许'] }; };
+    f.bdc.acceptAlert = async () => assert.fail('disconnected client must not tap');
+    await assert.rejects(f.actions[verb]({ bundle, 'observe-seconds': '30' }), /client disconnected/);
+    assert.equal(f.receipt.promptWatches[0].status, 'FAILED');
+    assert.equal(f.receipt.permissionGrants, undefined);
+    await f.clean();
   }
   // Every public prompt entry returns advisory success for unreadable native/OCR.
   for (const entry of ['launch', 'alert-accept', 'alert-observe', 'open-url', 'run-test']) {

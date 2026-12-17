@@ -77,8 +77,8 @@ export async function androidAlerts(ops, bundle, name, retry = { available: true
 
 export async function iosAlerts(bdc, bundle, name, observe, button, capture, onGrant, allowDismiss = false,
   { now = Date.now, pause = delay, timeoutMs = 180_000, promptTimeoutMs = 60_000, quietMs = 2000, limit = 4,
-    onStep = () => {}, systemOnly = false, ocrOnly = false } = {}) {
-  const handled = [], sent = new Set();
+    onStep = () => {}, systemOnly = false, ocrOnly = false, sent = new Set(), signal } = {}) {
+  const handled = [];
   const startedAt = now(), deadline = startedAt + timeoutMs;
   let promptDeadline = deadline, prompt = 0;
   const step = phase => onStep({ prompt, phase, elapsedMs: now() - startedAt });
@@ -87,7 +87,7 @@ export async function iosAlerts(bdc, bundle, name, observe, button, capture, onG
     step(code); return handled;
   };
   const boundary = () => {
-    if (now() >= deadline || now() >= promptDeadline) {
+    if (signal?.aborted || now() >= deadline || now() >= promptDeadline) {
       const error = new DoraError('Dora iOS bounded prompt observation ended');
       error.alertBoundary = true; throw error;
     }
@@ -129,7 +129,7 @@ export async function iosAlerts(bdc, bundle, name, observe, button, capture, onG
       }
       if (choice.none || !before.text) return before.advisory ? advisory() : handled;
       if (choice.blocked || !choice.button) return advisory();
-      if (count >= limit || sent.has(fingerprint(before))) return advisory('OWN_APP_PROMPT_PENDING');
+      if (count >= limit || sent.size >= limit || sent.has(fingerprint(before))) return advisory('OWN_APP_PROMPT_PENDING');
       prompt = count; promptDeadline = Math.min(deadline, now() + promptTimeoutMs); step('observed');
       try { if (capture) await capture(before, choice, count); }
       catch { step('capture-unavailable'); }
@@ -180,4 +180,36 @@ export async function iosAlerts(bdc, bundle, name, observe, button, capture, onG
     if (error.alertBoundary) return advisory('OWN_APP_PROMPT_PENDING');
     throw error; // Lease, UDID and ownership checks are independent of alert readability.
   }
+}
+
+// One action owns the watcher. Repeated scans share input fingerprints so an
+// uncertain alert can never be tapped again by a later scan of that action.
+export function watchIosAlerts(scan, { durationMs, now = Date.now,
+  pause = (ms, signal) => delay(ms, undefined, { signal }), intervalMs = 1000, onStep = () => {} } = {}) {
+  need(Number.isFinite(durationMs) && durationMs > 0 && durationMs <= 300_000, 'iOS prompt observation requires 1..300 seconds');
+  const controller = new AbortController(), startedAt = now(), deadline = startedAt + durationMs;
+  const sent = new Set(), alerts = [];
+  const metrics = { durationMs, elapsedMs: 0, scans: 0, inputs: 0, status: 'ACTIVE' };
+  const step = phase => { metrics.elapsedMs = now() - startedAt; metrics.inputs = sent.size; onStep({ ...metrics, phase }); };
+  const done = (async () => {
+    step('started');
+    try {
+      while (!controller.signal.aborted && now() < deadline) {
+        metrics.scans++;
+        const rows = await scan(deadline - now(), controller.signal, sent);
+        if (rows.alertReadback) metrics.alertReadback = rows.alertReadback;
+        alerts.push(...rows); step('scanned');
+        if (!controller.signal.aborted && now() < deadline) {
+          try { await pause(Math.min(intervalMs, deadline - now()), controller.signal); }
+          catch (error) { if (!controller.signal.aborted) throw error; }
+        }
+      }
+      metrics.status = controller.signal.aborted ? 'STOPPED' : 'COMPLETED';
+      step('finished'); return { alerts, promptWatch: { ...metrics } };
+    } catch (error) { metrics.status = 'FAILED'; step('failed'); throw error; }
+  })();
+  // A failure is collected by the owning action after its bounded collector;
+  // it must not become an unhandled rejection while the collector is active.
+  done.catch(() => {});
+  return { done, async close() { controller.abort(); try { await done; } catch { /* The owner retains the original failure. */ } } };
 }

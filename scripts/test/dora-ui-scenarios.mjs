@@ -1,8 +1,9 @@
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { classifyIosOcr, noIosPrompt } from '../res/dora-ios-ocr.mjs';
-import { parseDoraUi, androidAlerts, iosAlerts as handleIosAlerts, readHierarchy } from '../res/dora-ui.mjs';
+import { parseDoraUi, androidAlerts, iosAlerts as handleIosAlerts, watchIosAlerts, readHierarchy } from '../res/dora-ui.mjs';
 
 // Existing immediate-clearance fixtures do not simulate a delayed next prompt.
 const iosAlerts = (...args) => handleIosAlerts(...Array.from({ length: 8 }, (_, i) => args[i]),
@@ -359,4 +360,94 @@ assert.equal(modalTaps, 1);
   for (const [text, blocked] of [['Confirm purchase', 'payment'], ['Delete this account?', 'destructive'], ['Enter verification code', 'credential']]) {
     assert.equal(classifyIosOcr({ rows: [box(text, 0.4)], controls: [box('OK', 0.5)] }, name).blocked, blocked);
   }
+}
+
+// Derived iOS 18.5 layout: the owner confirmed R19b has no mic screenshot.
+{
+  const derived = JSON.parse(fs.readFileSync(new URL('./fixtures/dora-ios-18-mic-derived.json', import.meta.url)));
+  assert.equal(derived.derived, true);
+  const prompt = classifyIosOcr(derived, derived.name);
+  assert.equal(prompt.ocrButton, '允许');
+  assert.match(prompt.text, /麦克风/);
+  assert.deepEqual(prompt.ocrControls['允许'], ['0.678000', '0.576000']);
+  for (const label of ['好', '允许', 'OK']) {
+    const result = parseDoraUi('ios-alert', fpsBundle, derived.name,
+      JSON.stringify({ text: derived.text, buttons: ['不允许', label] }));
+    assert.equal(result.button, label);
+    const ocr = classifyIosOcr({ ...derived, controls: derived.controls.map(row =>
+      row.text === '允许' ? { ...row, text: label } : row) }, derived.name);
+    assert.equal(ocr.ocrButton, label);
+  }
+  // Camera at dispatch; microphone 15 seconds later, well past the quiet gap.
+  let clock = 0, camera = false, mic = false;
+  const transport = { alert: async () => !camera ? fpsCamera : clock >= 15_000 && !mic ? prompt : noAlert,
+    acceptAlert: async () => { assert(!camera); camera = true; },
+    tapAlertBox: async (_id, point) => { assert(camera); assert(clock >= 15_000);
+      assert.deepEqual(point, ['0.678000', '0.576000']); mic = true; } };
+  const pause = async ms => { clock += ms; };
+  const watcher = watchIosAlerts((remaining, signal, sent) => handleIosAlerts(transport, fpsBundle, derived.name,
+    fn => fn(5000), undefined, undefined, undefined, false,
+    { now: () => clock, pause, timeoutMs: remaining, signal, sent }),
+    { durationMs: 30_000, now: () => clock, pause });
+  const result = await watcher.done;
+  assert(camera && mic);
+  assert.equal(result.alerts.length, 2);
+  assert.equal(result.promptWatch.status, 'COMPLETED');
+  assert.equal(result.promptWatch.elapsedMs, 30_000);
+  assert(result.promptWatch.scans > 2);
+  await watcher.close();
+}
+// Unchanged uncertain input is never replayed by a later watcher pass.
+{
+  let clock = 0, inputs = 0;
+  const pause = async ms => { clock += ms; };
+  const transport = { alert: async () => fpsCamera, acceptAlert: async () => { inputs++; } };
+  const watcher = watchIosAlerts((remaining, signal, sent) => handleIosAlerts(transport, fpsBundle, fpsName,
+    fn => fn(5000), undefined, undefined, undefined, false,
+    { now: () => clock, pause, timeoutMs: remaining, signal, sent }),
+    { durationMs: 10_000, now: () => clock, pause });
+  const result = await watcher.done;
+  assert.equal(inputs, 1); assert(result.promptWatch.scans > 2);
+  assert.equal(result.promptWatch.alertReadback, 'OWN_APP_PROMPT_PENDING');
+  assert.equal(result.alerts[0].clearance, 'UNVERIFIED');
+}
+// Closing during an in-flight read cancels the next input and all later scans.
+{
+  let release, entered;
+  const ready = new Promise(resolve => { entered = resolve; });
+  const held = new Promise(resolve => { release = resolve; });
+  let reads = 0;
+  const watcher = watchIosAlerts((remaining, signal, sent) => handleIosAlerts({
+    alert: async () => { reads++; entered(); await held; return fpsCamera; },
+    acceptAlert: async () => assert.fail('cancelled watcher must not tap') }, fpsBundle, fpsName,
+    fn => fn(5000), undefined, undefined, undefined, false, { timeoutMs: remaining, signal, sent }),
+    { durationMs: 30_000 });
+  await ready;
+  const closing = watcher.close(); release(); await closing;
+  assert.equal((await watcher.done).promptWatch.status, 'STOPPED');
+  assert.equal(reads, 1);
+}
+for (const stop of ['payment', 'destructive', 'credential']) {
+  let scans = 0;
+  const watcher = watchIosAlerts(async () => { scans++;
+    throw Object.assign(Error('fixture dangerous prompt'), { promptStop: stop }); }, { durationMs: 30_000 });
+  await assert.rejects(watcher.done, error => error.promptStop === stop);
+  await watcher.close(); assert.equal(scans, 1);
+}
+
+// Four inputs are shared across passes, even when later prompts differ.
+{
+  let clock = 0, inputs = 0;
+  const pause = async ms => { clock += ms; };
+  const transport = { alert: async () => clock >= (inputs + 1) * 1000
+    ? { text: `Fixture setup ${inputs}`, buttons: ['OK'] } : noAlert,
+    acceptAlert: async () => { inputs++; } };
+  const watcher = watchIosAlerts((remaining, signal, sent) => handleIosAlerts(transport, bundle, name,
+    fn => fn(5000), undefined, undefined, undefined, false,
+    { now: () => clock, pause, timeoutMs: remaining, quietMs: 0, signal, sent }),
+    { durationMs: 10_000, now: () => clock, pause });
+  const result = await watcher.done;
+  assert.equal(inputs, 4); assert(result.promptWatch.scans > 4);
+  assert.equal(result.promptWatch.inputs, 4);
+  assert.equal(result.promptWatch.alertReadback, 'OWN_APP_PROMPT_PENDING');
 }
