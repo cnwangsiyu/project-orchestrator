@@ -97,7 +97,7 @@ function fixture({ exists = false, reply = installReply('Install successfully'),
     },
     guard: async () => { trace.push('guard'); if (badIdentity) { live = false; await gate(); } },
     stop: { check: () => {}, mark: () => trace.push('quarantine') } });
-  return { actions, trace, staged, stage, clean: () => clean(), receipt, bdc };
+  return { actions, trace, staged, stage, clean: () => clean(), receipt, bdc, invalidate: () => { live = false; } };
 }
 
 try {
@@ -123,6 +123,12 @@ try {
     assert(f.receipt.permissionGrants.every(row => row.clearance === 'VERIFIED'));
     await assert.rejects(f.actions.alert({ bundle, accept: 'true', button: 'Allow' }), /cannot be combined/);
     await assert.rejects(f.actions.alert({ bundle, accept: 'false' }), /cannot be combined/);
+    let readScope;
+    f.bdc.alert = async (_bundle, _timeout, options) => { readScope = options; return { text: '', buttons: [] }; };
+    const scoped = await f.actions.alert({ bundle, 'observe-only': 'true', 'system-only': 'true', 'alert-proof': path.join(dir, 'system-only-proof.json') });
+    assert.equal(scoped.scope, 'system-alert');
+    assert.equal(readScope.systemOnly, true);
+    await assert.rejects(f.actions.alert({ bundle, 'system-only': 'false' }), /invalid system-only/);
   }
   {
     const f = fixture();
@@ -140,9 +146,14 @@ try {
       await assert.rejects(f.actions.launch({ bundle, 'pre-grant': value }), /--pre-grant/);
     assert.equal(f.trace.filter(step => step.startsWith('grant:') || step === 'launch').length, launches);
     f.bdc.grantPrivacy = async () => { throw Error('provider grant unsupported'); };
-    await assert.rejects(f.actions.launch({ bundle, 'pre-grant': 'camera' }), /provider grant unsupported/);
+    await f.actions.launch({ bundle, 'pre-grant': 'camera' });
     assert.equal(f.receipt.preGrants.at(-1).status, 'UNVERIFIED');
-    assert.equal(f.trace.filter(step => step === 'launch').length, 1);
+    assert.equal(typeof f.receipt.preGrants.at(-1).failure, 'string');
+    assert(f.receipt.preGrants.at(-1).failure.length > 0);
+    assert.equal(f.trace.filter(step => step === 'launch').length, 2);
+    f.bdc.grantPrivacy = async () => { f.invalidate(); throw Error('provider grant failed'); };
+    await assert.rejects(f.actions.launch({ bundle, 'pre-grant': 'camera' }), /lease lost/);
+    assert.equal(f.trace.filter(step => step === 'launch').length, 2);
   }
   {
     const options = ['--by', by, '--project', project, '--task', task, '--artifact', '/fixture.ipa',

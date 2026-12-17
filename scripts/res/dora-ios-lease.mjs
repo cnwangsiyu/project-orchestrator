@@ -103,7 +103,7 @@ export function checkInstallTransport({ transport, url, 'url-file': urlFile, 'ur
 
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !controllerVerbs.includes(verb) ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'idc', 'prefer-idc', 'minutes', 'auto-renew-max-minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'dora-verify-url' ? ['task-dir'] : verb === 'install' ? ['diagnostic-log', 'transport', 'url', 'url-file', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['accept', 'button', 'alert-proof', 'observe-only', 'dismiss-apple-verification'] : verb === 'launch' ? [...launchOptions, 'payload-url'] : verb === 'open-url' ? [...launchOptions, 'fallback-url', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : verb === 'region' ? regionOptions : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'idc', 'prefer-idc', 'minutes', 'auto-renew-max-minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'dora-verify-url' ? ['task-dir'] : verb === 'install' ? ['diagnostic-log', 'transport', 'url', 'url-file', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['accept', 'button', 'alert-proof', 'observe-only', 'dismiss-apple-verification', 'system-only'] : verb === 'launch' ? [...launchOptions, 'payload-url'] : verb === 'open-url' ? [...launchOptions, 'fallback-url', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : verb === 'region' ? regionOptions : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length;) {
     const flag = args[i++], name = typeof flag === 'string' && flag.startsWith('--') && flag.slice(2);
@@ -375,11 +375,11 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
     taskOutput(root, context, paths.picture, '.png', taskDir);
     return paths;
   }
-  async function captureAlert(bundle, file, before, index) {
+  async function captureAlert(bundle, file, before, index, name) {
     timeFor(60_000);
     const { proof, picture } = alertPaths(file, index);
     const png = await observe(timeout => bdc.screenshot(timeout));
-    const again = await observe(timeout => bdc.alert(bundle, timeout));
+    const again = await observe(timeout => bdc.alert(bundle, timeout, { name }));
     need(JSON.stringify(before) === JSON.stringify(again), 'Dora iOS alert changed during capture');
     const mask = value => maskLogText(value).text;
     const title = mask(before.text.split(/\r?\n/, 1)[0]);
@@ -390,13 +390,13 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       buttons: before.buttons.map(mask), screenshot }));
     return { proof, screenshot };
   }
-  const handleAlerts = (app, proof, button, allowDismiss) =>
+  const handleAlerts = (app, proof, button, allowDismiss, systemOnly = false) =>
     iosAlerts(bdc, app.bundle, app.name, observe, button,
-      proof ? (before, _choice, index) => captureAlert(app.bundle, proof, before, index) : undefined,
+      proof ? (before, _choice, index) => captureAlert(app.bundle, proof, before, index, app.name) : undefined,
       grant => {
         const field = grant.dismissal ? 'alertDismissals' : 'permissionGrants';
         (receipt[field] ??= []).push({ bundle: app.bundle, at: new Date(now()).toISOString(), ...grant });
-      }, allowDismiss);
+      }, allowDismiss, { systemOnly, onStep: step => (receipt.promptSteps ??= []).push({ bundle: app.bundle, ...step }) });
   async function preGrant(app, value) {
     const services = iosPreGrants(value);
     if (!services.length) return;
@@ -409,8 +409,17 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       (receipt.preGrants ??= []).push(grant);
       // The physical companion exposes grant-privacy, but no permission-state
       // readback. A command acknowledgment never substitutes for prompt checks.
-      await observe(timeout => bdc.grantPrivacy(app.bundle, service, timeout));
-      grant.status = 'ACKNOWLEDGED';
+      await observe(async timeout => {
+        try {
+          await bdc.grantPrivacy(app.bundle, service, timeout);
+          grant.status = 'ACKNOWLEDGED';
+        } catch (error) {
+          // Only the optional command is best-effort. The surrounding provider,
+          // ownership and client checks must still fail the action if lost.
+          grant.failure = safeMessage(error);
+          if (error.bdcEvidence) grant.bdc = error.bdcEvidence;
+        }
+      });
       await guardApp(app);
     }
   }
@@ -920,7 +929,8 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       timeFor(duration * 1000 + 60_000);
       return collectLogs(await ownedApp(bundle), out, duration);
     },
-    async alert({ bundle, button, accept, 'alert-proof': proof, 'observe-only': observeOnly, 'dismiss-apple-verification': dismissApple }) {
+    async alert({ bundle, button, accept, 'alert-proof': proof, 'observe-only': observeOnly, 'dismiss-apple-verification': dismissApple, 'system-only': systemOnly }) {
+      need(systemOnly === undefined || systemOnly === 'true' && dismissApple === undefined, 'invalid system-only alert option');
       need(accept === undefined || accept === 'true' && !button && observeOnly === undefined && dismissApple === undefined,
         'Dora iOS --accept cannot be combined with a named button, observation or dismissal');
       const app = await own(bundle);
@@ -930,11 +940,11 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
         'Apple verification dismissal requires an evidence path and no explicit button');
       if (observeOnly !== undefined) {
         need(observeOnly === 'true' && proof && !button, 'observe-only alert requires an evidence path and no named button');
-        const before = await observe(timeout => bdc.alert(bundle, timeout));
+        const before = await observe(timeout => bdc.alert(bundle, timeout, { name: app.name, systemOnly: systemOnly === 'true' }));
         need(!before.probe, 'Dora iOS could not verify the alert state');
-        return { bundle, ...(before.text && { prompt: await captureAlert(bundle, proof, before, 0) }) };
+        return { bundle, ...(systemOnly && { scope: 'system-alert' }), ...(before.text && { prompt: await captureAlert(bundle, proof, before, 0, app.name) }) };
       }
-      return { bundle, alerts: await handleAlerts(app, proof, button, dismissApple === 'true') };
+      return { bundle, ...(systemOnly && { scope: 'system-alert' }), alerts: await handleAlerts(app, proof, button, dismissApple === 'true', systemOnly === 'true') };
     },
     async tap(opts) {
       const { bundle, 'alert-proof': proof, diagnostic } = opts;

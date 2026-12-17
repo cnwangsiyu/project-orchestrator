@@ -89,6 +89,24 @@ assert.deepEqual(ios('Allow “Fixture” to find devices on local networks?', [
 assert.deepEqual(ios('“Fixture” would like to access the microphone', ['Don’t Allow', 'Allow']), { button: 'Allow' });
 
 const noAlert = { text: '', buttons: [] };
+// A system permission's negative SpringBoard readback must not wait for the
+// unrelated full app tree (which timed out after Wireless Data on Dora iOS 26.2).
+{
+  let clock = 0, accepted = 0;
+  const transport = {
+    alert: async (_bundle, _timeout, options) => {
+      if (!accepted) return fpsCamera;
+      assert.equal(options.systemOnly, true);
+      clock += 1000;
+      return noAlert;
+    },
+    acceptAlert: async () => { accepted++; },
+  };
+  const result = await handleIosAlerts(transport, fpsBundle, fpsName, fn => fn(5000), undefined,
+    undefined, undefined, false, { now: () => clock, pause: async ms => { clock += ms; } });
+  assert.equal(accepted, 1);
+  assert.equal(result[0].clearance, 'VERIFIED');
+}
 // All requested permissions, including iOS 26 Chinese punctuation and 好.
 for (const [title, buttons, expected] of [
   ['“Fixture”想访问麦克风。', ['不允许', '好'], '好'],
@@ -146,7 +164,7 @@ for (const [title, buttons, expected] of [
   const transport = { alert: async () => assert.fail('lease preflight consumed the prompt budget') };
   await assert.rejects(handleIosAlerts(transport, bundle, name, async fn => {
     clock = 20_000; return fn(5000);
-  }, undefined, undefined, undefined, false, { now: () => clock }), /time limit reached/);
+  }, undefined, undefined, undefined, false, { now: () => clock, timeoutMs: 20_000 }), /time limit reached/);
 }
 {
   let clock = 0, inputs = 0;
@@ -155,7 +173,37 @@ for (const [title, buttons, expected] of [
     acceptAlert: async () => { inputs++; },
   };
   await assert.rejects(handleIosAlerts(transport, fpsBundle, fpsName, fn => fn(60_000), undefined,
-    undefined, undefined, false, { now: () => clock }), /time limit reached/);
+    undefined, undefined, false, { now: () => clock, timeoutMs: 20_000 }), /time limit reached/);
+  assert.equal(inputs, 0);
+}
+// Real lease fences and reads take time: four prompts can exceed the old 20 s
+// budget while each remains below the separate per-prompt bound.
+{
+  let clock = 0, accepted = 0;
+  const prompts = ['本地网络', '相机', '麦克风', '照片'].map(resource => ({
+    text: `“Fixture”想访问${resource}。`, buttons: ['不允许', '允许'],
+  }));
+  const steps = [];
+  const transport = {
+    alert: async (_id, _timeout, options) => {
+      assert.equal(options.name, name); clock += 8000; return prompts[accepted] ?? noAlert;
+    },
+    acceptAlert: async () => { clock += 8000; accepted++; },
+  };
+  const grants = await handleIosAlerts(transport, bundle, name, fn => fn(20_000), undefined,
+    undefined, undefined, false, { now: () => clock, quietMs: 0, onStep: row => steps.push(row) });
+  assert.equal(accepted, 4); assert(clock > 90_000 && clock < 180_000);
+  assert(grants.every(row => row.clearance === 'VERIFIED'));
+  assert.equal(steps.filter(row => row.phase === 'input-acknowledged').length, 4);
+}
+{
+  let clock = 0, inputs = 0;
+  const transport = {
+    alert: async () => { clock += 10_000; return fpsCamera; },
+    acceptAlert: async () => { inputs++; },
+  };
+  await assert.rejects(handleIosAlerts(transport, fpsBundle, fpsName, fn => fn(20_000), undefined,
+    undefined, undefined, false, { now: () => clock, promptTimeoutMs: 5000 }), /per-prompt time limit/);
   assert.equal(inputs, 0);
 }
 const unavailable = { ...noAlert, probe: 'unavailable' };

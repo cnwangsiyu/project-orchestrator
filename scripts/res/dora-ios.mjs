@@ -17,6 +17,7 @@ import { isAppleProductType, parseBdcMetadata } from './bdc-metadata.mjs';
 import { foregroundIs, guardDoraIosApp, inventoryContains, verifyApp } from './dora-ios-app.mjs';
 import { pinnedIpaUrl } from './dora-ios-url.mjs';
 import { forbiddenIosIdc, iosIdc } from './dora-ios-idc.mjs';
+import { parseDoraUi } from './dora-ui.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 export const serialPattern = /^[A-Za-z0-9-]{4,80}$/;
@@ -77,12 +78,13 @@ export function iosAlertReply(value) {
   if (typeof value === 'string' && /^\s*\[/.test(value)) {
     try { const decoded = JSON.parse(value); if (Array.isArray(decoded)) value = decoded; } catch { /* Ordinary alert text remains text. */ }
   }
-  let buttons = [];
+  let buttons = [], editable = false;
   if (Array.isArray(value)) {
     if (value.every(item => typeof item === 'string')) value = value.join('\n');
     else {
       need(value.length === 1 && /Alert$/.test(value[0]?.type ?? ''), 'BDC alert is ambiguous');
       const alert = value[0];
+      editable = /"(?:type|elementType)"\s*:\s*"[^"]*(?:TextField|TextView|SearchField)"/i.test(JSON.stringify(alert));
       need(typeof alert.label === 'string' && typeof alert.message === 'string'
         && Array.isArray(alert.buttons) && alert.buttons.length > 0
         && alert.buttons.every(button => /Button$/.test(button?.type ?? '')
@@ -96,7 +98,7 @@ export function iosAlertReply(value) {
   if (value === null) return { text: '', buttons: [] };
   const text = typeof value === 'string' ? value : value?.text ?? value?.title;
   need(typeof text === 'string' && text.length <= 4096, 'BDC alert text is unverified');
-  return { text: noAlert(text) ? '' : text, buttons };
+  return { text: noAlert(text) ? '' : text, buttons, ...(editable && { editable }) };
 }
 
 export const iosAlertText = value => iosAlertReply(value).text;
@@ -233,11 +235,12 @@ export function privateBdc(profile) {
   let attempted = false, selected, endpoint;
   const alertEvidence = [];
   const run = async (args, timeout, checkPayload = true) => {
+    const startedAt = Date.now();
     const result = await command(profile.bdc.path, args, 'private BDC', { env, timeout, captureStderr: true });
-    if (['get-sysalert-text', 'get-element-tree'].includes(args[0]) && alertEvidence.length < 30) {
+    if (['get-sysalert-text', 'get-element-tree', 'accept-alert', 'grant-privacy'].includes(args[0]) && alertEvidence.length < 80) {
       const lines = result.output.toString().trim().split(/\r?\n/).filter(Boolean);
       let value; try { value = JSON.parse(result.output); } catch { /* Text shape is retained without content. */ }
-      alertEvidence.push({ command: args[0], exit: result.code, lines: lines.length,
+      alertEvidence.push({ command: args[0], exit: result.code, durationMs: Date.now() - startedAt, lines: lines.length,
         shape: value === undefined ? 'text' : value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value,
         ...(value !== undefined && { structure: alertShape(value) }),
         ...(value && typeof value === 'object' && !Array.isArray(value) && { fields: Object.keys(value).slice(0, 20) }),
@@ -527,16 +530,30 @@ export function privateBdc(profile) {
         },
       };
     },
-    async alert(bundle, timeout) {
+    async alert(bundle, timeout, { name, systemOnly = false } = {}) {
       let observed;
       try { observed = payload(await run(['get-sysalert-text', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout)); }
       catch (error) {
         alertEvidence.push({ command: 'get-sysalert-text', outcome: error.code === 'TIMEOUT' ? 'TIMEOUT' : 'unavailable' });
         return { text: '', buttons: [], probe: 'unavailable' }; // Foreground checks still decide whether input is safe.
       }
-      const { text, buttons: systemButtons } = iosAlertReply(observed);
+      const native = iosAlertReply(observed);
+      const { text, buttons: systemButtons } = native;
       const evidence = alertEvidence.at(-1);
       if (evidence?.command === 'get-sysalert-text') Object.assign(evidence, { textLength: text.length, noAlert: !text, systemButtonCount: systemButtons.length });
+      if (systemOnly && !text) {
+        if (evidence) evidence.resolution = 'system-alert-absent';
+        return native;
+      }
+      if (name && systemButtons.length) {
+        const choice = parseDoraUi('ios-alert', bundle, name, JSON.stringify(native));
+        // Typed SpringBoard buttons already prove this known own-app permission.
+        // Unknown/app-modal prompts retain the complete hierarchy checks below.
+        if (!choice.blocked && choice.button) {
+          if (evidence) evidence.resolution = 'typed-own-permission';
+          return native;
+        }
+      }
       const buttons = [], modals = [];
       const typeOf = node => node.type ?? node.elementType ?? '';
       const labelOf = node => node.label ?? node.name ?? node.text;

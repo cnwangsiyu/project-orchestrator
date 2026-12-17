@@ -42,6 +42,8 @@ const nativeAlert = { type: 'XCUIElementTypeAlert', label: 'Fixture would like t
   buttons: ['不允许', '允许'].map(label => ({ type: 'XCUIElementTypeButton', label, frame: '{{10, 20}, {30, 40}}' })) };
 const nativeReply = { text: nativeAlert.label + '\n' + nativeAlert.message, buttons: ['不允许', '允许'] };
 assert.deepEqual(iosAlertReply({ result: JSON.stringify([nativeAlert]) }), nativeReply);
+assert.equal(iosAlertReply({ result: JSON.stringify([{ ...nativeAlert,
+  children: [{ type: 'XCUIElementTypeSecureTextField' }] }]) }).editable, true);
 for (const alerts of [[nativeAlert, nativeAlert], [{ ...nativeAlert, type: 'XCUIElementTypeApplication' }],
   [{ ...nativeAlert, buttons: [] }], [{ ...nativeAlert, buttons: [nativeAlert.buttons[0], nativeAlert.buttons[0]] }],
   [{ ...nativeAlert, buttons: [{ type: 'XCUIElementTypeText', label: 'Allow' }] }]])
@@ -472,6 +474,10 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
   ] }] } }));
   assert.deepEqual(await client.alert(trial.bundle, 4000), { text: 'Privacy options', buttons: ['Agree'],
     controls: { Agree: ['25', '40'] }, editable: false, appModal: true });
+  const modalTreeReads = JSON.parse(fs.readFileSync(trace)).filter(row => row.verb === 'get-element-tree').length;
+  assert.deepEqual(await client.alert(trial.bundle, 4000, { name: 'Fixture', systemOnly: true }), { text: '', buttons: [] });
+  assert.equal(JSON.parse(fs.readFileSync(trace)).filter(row => row.verb === 'get-element-tree').length, modalTreeReads);
+  assert.equal(client.alertEvidence.at(-1).resolution, 'system-alert-absent');
   fs.writeFileSync(treeReply, JSON.stringify({ result: JSON.stringify({ type: 'Alert', children: [{ type: 'Button', label: 'Allow', frame: '{{10, 20}, {30, 40}}' }] }) }));
   fs.writeFileSync(alertExit, 'fixture');
   assert.deepEqual(await client.alert(trial.bundle, 4000), { text: '', buttons: [], probe: 'unavailable' });
@@ -509,6 +515,10 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
   fs.unlinkSync(treeExit);
   fs.writeFileSync(treeReply, JSON.stringify({ type: 'Alert', children: [{ type: 'Button', label: 'Different' }] }));
   await assert.rejects(client.alert(trial.bundle, 4000), /observations disagree/);
+  const treeReads = JSON.parse(fs.readFileSync(trace)).filter(row => row.verb === 'get-element-tree').length;
+  assert.deepEqual(await client.alert(trial.bundle, 4000, { name: 'Fixture' }), nativeReply);
+  assert.equal(JSON.parse(fs.readFileSync(trace)).filter(row => row.verb === 'get-element-tree').length, treeReads);
+  assert.equal(client.alertEvidence.at(-1).resolution, 'typed-own-permission');
   assert(!JSON.stringify(client.alertEvidence).includes('Fixture would like'));
   assert(client.alertEvidence.some(row => row.structure?.fields?.result?.type === 'string'));
   assert(client.alertEvidence.some(row => row.structure?.fields?.result?.encoded?.type === 'array'));

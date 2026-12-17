@@ -75,23 +75,28 @@ export async function androidAlerts(ops, bundle, name, retry = { available: true
 }
 
 export async function iosAlerts(bdc, bundle, name, observe, button, capture, onGrant, allowDismiss = false,
-  { now = Date.now, pause = delay, timeoutMs = 20_000, quietMs = 2000, limit = 4 } = {}) {
+  { now = Date.now, pause = delay, timeoutMs = 180_000, promptTimeoutMs = 60_000, quietMs = 2000, limit = 4,
+    onStep = () => {}, systemOnly = false } = {}) {
   const handled = [];
-  const deadline = now() + timeoutMs;
+  const startedAt = now(), deadline = startedAt + timeoutMs;
+  let promptDeadline = deadline, prompt = 0;
+  const step = phase => onStep({ prompt, phase, elapsedMs: now() - startedAt });
   const bounded = fn => {
     need(now() < deadline, 'Dora iOS automatic alert time limit reached');
+    need(now() < promptDeadline, 'Dora iOS per-prompt time limit reached');
     return observe(timeout => {
       need(now() < deadline, 'Dora iOS automatic alert time limit reached');
-      return fn(Math.min(timeout, deadline - now()));
+      need(now() < promptDeadline, 'Dora iOS per-prompt time limit reached');
+      return fn(Math.min(timeout, deadline - now(), promptDeadline - now()));
     });
   };
   const classify = (alert, requested) => parseDoraUi('ios-alert', bundle, name,
     JSON.stringify({ ...alert, button: requested, testPrompt: true }));
   const title = alert => alert.text.split(/\r?\n/, 1)[0];
-  const read = () => bounded(timeout => bdc.alert(bundle, timeout));
+  const read = () => bounded(timeout => bdc.alert(bundle, timeout, { name, systemOnly }));
   const readClearance = () => bounded(async timeout => {
     // An optional provider read can fail; the surrounding lease/UDID checks cannot.
-    try { return await bdc.alert(bundle, timeout); }
+    try { return await bdc.alert(bundle, timeout, { name, systemOnly: systemOnly || !before.appModal }); }
     catch { return { probe: 'unavailable' }; }
   });
   let before = await read();
@@ -99,18 +104,25 @@ export async function iosAlerts(bdc, bundle, name, observe, button, capture, onG
     const choice = classify(before, button);
     if (choice.none) return handled;
     need(count < limit, 'Dora iOS automatic alert limit reached');
+    prompt = count;
+    promptDeadline = Math.min(deadline, now() + promptTimeoutMs);
+    step('observed');
     if (capture && !['credential-entry', 'editable-prompt'].includes(choice.blocked)) await capture(before, choice, count);
+    step('capture-complete');
     need(!choice.dismissOnly || allowDismiss && capture, 'Dora iOS dismiss-only prompt is not enabled for this action');
     need(!choice.blocked && choice.button, 'Dora iOS prompt needs explicit handling: ' + (choice.blocked ?? 'unverified'));
     if (before.appModal) need(await bounded(timeout => bdc.foreground(bundle, timeout)), 'Dora iOS prompt owner is not frontmost');
     const again = await read();
     need(JSON.stringify(before) === JSON.stringify(again), 'Dora iOS alert changed before input');
+    step('freshness-verified');
+    step('input-start');
     if (before.appModal) {
       const point = before.controls?.[choice.button];
       need(point, 'Dora iOS prompt button has no unique bounds');
       need(await bounded(timeout => bdc.foreground(bundle, timeout)), 'Dora iOS prompt owner changed before input');
       await bounded(timeout => bdc.tap(bundle, point, timeout));
     } else await bounded(timeout => bdc.acceptAlert(bundle, choice.button, timeout));
+    step('input-acknowledged');
     const grant = { kind: before.appModal ? 'test-prompt' : 'system-alert', button: choice.button,
       ...(choice.permission && { permission: choice.permission }),
       alertText: maskLogText(choice.dismissOnly ? title(before) : before.text).text,
@@ -135,6 +147,7 @@ export async function iosAlerts(bdc, bundle, name, observe, button, capture, onG
         verified = cleared(after);
       }
       if (verified) grant.clearance = 'VERIFIED';
+      step(verified ? 'clearance-verified' : 'clearance-unverified');
     } finally {
       handled.push(grant);
       if (onGrant) onGrant(grant);
@@ -142,6 +155,7 @@ export async function iosAlerts(bdc, bundle, name, observe, button, capture, onG
     // No retry of the input. A distinct observed prompt still gets normal
     // classification and freshness checks; otherwise the next action is gated as usual.
     if (grant.clearance === 'UNVERIFIED') return handled;
+    promptDeadline = deadline;
     // SpringBoard can briefly report no alert between camera and microphone.
     // Wait for a quiet interval after each accepted prompt, within one budget.
     const quietDeadline = Math.min(deadline, now() + quietMs);
