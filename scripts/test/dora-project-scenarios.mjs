@@ -76,7 +76,22 @@ try {
   let installed, mode = 'button', occluded = false, removed = false, badHierarchy = false, timedOut = false, atDispatch, emptyDumps = 0, failSplit = false, wmTransportTimeout = true;
   const xml = () => `<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation="0"><node package="${bundle}" class="android.widget.FrameLayout" bounds="[0,0][300,600]" enabled="true" clickable="false"><node package="${bundle}" resource-id="${bundle}:id/${mode}" class="android.widget.${mode === 'editor' ? 'EditText' : 'Button'}" text="${mode === 'editor' ? 'Private editable content' : 'Tap'}" bounds="[30,30][100,100]" enabled="true" clickable="true" password="false" focused="${mode === 'editor'}"/></node></hierarchy>`;
   let stopLeavesProcess = true, appStarted = false;
+  let startupMode, streamWrite, streamFinishes = 0, launchClocks = 0;
+  const startupLine = (time, uid, pid, tag, text) => `1796400000.${time} ${uid} ${pid} ${pid} I ${tag}: ${text}\n`;
+  const replayRow = startupLine('006000', 10234, 1234, 'Fixture', 'current app');
+  const startupRows = [
+    startupLine('001000', 10234, 1201, 'TTK_AUTOLOGIN', 'stage=old_launch'),
+    startupLine('003000', 10234, 1201, 'TTK_AUTOLOGIN', 'stage=bootstrap_enter accountId=discard-bootstrap-fixture'),
+    startupLine('003100', 10235, 1201, 'TTK_AUTOLOGIN', 'stage=unrelated_process'),
+    startupLine('004000', 10234, 1202, 'TTK_EFFECT_CHANNEL', 'TTK_EFFECT_CHANNEL {"requestChannel":"local_test","region":"SG","discard":"discard-effect-fixture"}'),
+    startupLine('004001', 10234, 1202, 'TTK_LNXTEST_PREVIEW', 'asset_available=1 sticker=123456'),
+    startupLine('004002', 10234, 1202, 'TTK_CLEANUP', '{"bytesBefore":10,"bytesAfter":5,"buckets":{"caches":5}}'),
+    startupLine('004003', 10234, 1202, 'System.out', 'TTK_AUTOLOGIN {"stage":"application_entry"}'),
+    replayRow,
+  ].join('');
   const ops = {
+    async resizeMainLog() { return 'UNAVAILABLE'; },
+    async restoreMainLog() {},
     assertBudget() {},
     async verify(app) { assert.equal(app, bundle); assert(installed); await guard(app); return installed; },
     async dump() { return { outcome: 'PASS', output: 'mCurrentFocus=Window{home u0 com.android.launcher/.Home}' }; },
@@ -89,14 +104,18 @@ try {
       return 'abc';
     },
     async shell(...args) {
-      if (args[0] === 'date') return '1796400000.000000000';
+      if (args[0] === 'date') {
+        const nanos = startupMode && ++launchClocks % 2 === 0 ? '002000000' : '000000000';
+        return `1796400000.${nanos}${args[1].includes('|') ? '|2026-12-05 09:12:00' : ''}`;
+      }
+      if (args[0] === 'cmd' && startupMode) return `package:${bundle} uid:10234\npackage:org.example.other uid:${startupMode === 'shared' ? 10234 : 10235}`;
       if (args[0] === 'ps') {
         assert.deepEqual(args, ['ps', '-A', '-o', 'PID,NAME']);
         return `PID NAME\n111 org.example.foreign${appStarted ? `\n1234 ${bundle}` : stopLeavesProcess ? `\n1234 ${bundle}:service` : ''}`;
       }
       assert.fail('unexpected shell probe');
     },
-    async device(args, timeout, { operation, packageReply, beforeDispatch, onDispatch } = {}) {
+    async device(args, timeout, { operation, packageReply, beforeDispatch, onDispatch, stream } = {}) {
       if (beforeDispatch) {
         atDispatch?.();
         await beforeDispatch();
@@ -105,6 +124,21 @@ try {
       calls.push(args.join(' '));
       const answer = value => packageReply ? { code: 0, output: Buffer.from(value), stderr: Buffer.alloc(0) } : Buffer.from(value);
       if (args[0] === 'exec-out') { assert(operation); return fakePng; }
+      if (stream) {
+        assert(operation && packageReply && args.includes('--uid=10234') && args.includes('1796400000.000000000') && !args.includes('-d'));
+        if (startupMode === 'logcat-exit') return { ...answer(''), code: 1 };
+        streamWrite = text => stream.onOutput('stdout', Buffer.from(text));
+        return new Promise((_, reject) => stream.signal.addEventListener('abort', () => {
+          streamWrite = undefined;
+          streamFinishes++;
+          reject(Object.assign(new DoraError('stream stopped'), { code: 'ABORTED' }));
+        }, { once: true }));
+      }
+      if (args.includes('--uid=10234')) {
+        assert(operation && packageReply && args.includes('-d') && args.includes('1796400000.002000000'));
+        if (startupMode === 'logcat-exit') return { ...answer(''), code: 1 };
+        return answer(replayRow + startupLine('007000', 10234, 1234, 'TTK_REGION', '{"loggedIn":true,"accountRegion":"SG"}'));
+      }
       if (args[0] === 'logcat') {
         assert(operation && args.includes('--pid=1234') && args.includes('1796400000.000000000'));
         return answer('12-05 09:12:01.123 1234 1234 I Fixture: test marker\n12-05 09:12:01.124 9999 9999 I Other: must not be returned\n'
@@ -132,7 +166,16 @@ try {
         return answer(failSplit ? wmWindows + "\n*** SERVICE 'window' DUMP TIMEOUT (5000ms) EXPIRED ***" : wmWindows);
       }
       assert(operation, 'native app dispatch must request the provider lease gate');
-      if (args[1].startsWith("'am' 'start'")) { appStarted = true; return answer('Status: ok'); }
+      if (args[1].startsWith("'am' 'start'")) {
+        if (startupMode === 'live' || startupMode === 'failed-launch') {
+          assert(streamWrite, 'must arm logcat before dispatch');
+          // Pipe chunks need not align with device records; discard an incomplete final record.
+          streamWrite(startupRows.slice(0, 121));
+          streamWrite(startupRows.slice(121) + startupLine('008000', 10234, 1250, 'TTK_AUTOLOGIN', 'stage=incomplete').trimEnd());
+        }
+        appStarted = true;
+        return answer(startupMode === 'failed-launch' ? 'Status: error' : 'Status: ok');
+      }
       if (args[1] === `'am' 'force-stop' '--user' '0' '${bundle}'`) { appStarted = false; return answer(''); }
       if (args[1].startsWith("'dumpsys'")) return answer(`Package [${bundle}]`);
       if (args[1].startsWith("'input'")) return answer('');
@@ -441,6 +484,48 @@ try {
   assert.match(markers, /I TTK_REGION: {"loggedIn":true,"accountRegion":"SG"}/);
   assert.match(markers, /I TTK_AUTOLOGIN: {"result":"failure_attempt_marker"}/);
   assert.doesNotMatch(markers, /discard-dora-fixture|"GB"|FAKE_VALUE/);
+
+  startupMode = 'live';
+  const startupLog = path.join(root, 'startup.log');
+  const launch = await run('launch', { bundle, 'log-out': startupLog, 'observe-seconds': '0' });
+  assert.deepEqual(launch.startup, { status: 'CAPTURED', pids: ['1201', '1202', '1234'], logcatBuffer: 'UNAVAILABLE' });
+  assert.deepEqual(launch.pids, ['1201', '1202', '1234']);
+  assert.equal(launch.activePid, '1234', 'sample sees only the replacement PID');
+  assert.deepEqual(launch.evidence.logcat.pids, launch.pids);
+  const startupLogText = fs.readFileSync(startupLog, 'utf8');
+  assert.match(startupLogText, /1201 1201 I TTK_AUTOLOGIN: {"stage":"bootstrap_enter"}/);
+  assert.match(startupLogText, /1202 1202 I TTK_EFFECT_CHANNEL: {"requestChannel":"local_test","region":"SG"}/);
+  assert.match(startupLogText, /TTK_LNXTEST_PREVIEW: {"asset_available":1,"sticker":"123456"}/);
+  assert.match(startupLogText, /TTK_CLEANUP: {"bytesBefore":10,"bytesAfter":5,"buckets":{"caches":5}}/);
+  assert.match(startupLogText, /TTK_AUTOLOGIN: {"stage":"application_entry"}/);
+  assert.match(startupLogText, /TTK_REGION: {"loggedIn":true,"accountRegion":"SG"}/);
+  assert.equal(startupLogText.match(/current app/g)?.length, 1, 'replay and stream overlap is deduplicated');
+  assert.doesNotMatch(startupLogText, /old_launch|unrelated_process|incomplete|discard-/);
+  const onlyLogin = path.join(root, 'only-login.log');
+  await run('logs', { bundle, out: onlyLogin, tag: 'TTK_AUTOLOGIN' });
+  assert.match(fs.readFileSync(onlyLogin, 'utf8'), /bootstrap_enter/);
+  assert.doesNotMatch(fs.readFileSync(onlyLogin, 'utf8'), /EFFECT_CHANNEL|application_entry|TTK_REGION/);
+
+  stopLeavesProcess = false;
+  const coldPrefix = path.join(root, 'cold');
+  const cold = await run('cold-start', { bundle, out: coldPrefix, 'observe-seconds': '0' });
+  assert.deepEqual(cold.startup.pids, launch.pids);
+  assert.match(fs.readFileSync(`${coldPrefix}.log`, 'utf8'), /bootstrap_enter/);
+  stopLeavesProcess = true;
+
+  startupMode = 'failed-launch';
+  const failedStartupLog = path.join(root, 'failed-startup.log');
+  await assert.rejects(run('launch', { bundle, 'log-out': failedStartupLog, 'observe-seconds': '0' }), /launch was not confirmed/);
+  assert.match(fs.readFileSync(failedStartupLog, 'utf8'), /bootstrap_enter/);
+  assert.equal(streamFinishes, 3);
+  assert.equal(streamWrite, undefined);
+  startupMode = 'logcat-exit';
+  const unsupported = await run('launch', { bundle });
+  assert.equal(unsupported.startup.status, 'UNVERIFIED');
+  startupMode = 'shared';
+  const sharedUid = await run('launch', { bundle });
+  assert.deepEqual(sharedUid.startup, { status: 'UNVERIFIED', pids: [] });
+  startupMode = undefined;
 
   await run('dumpsys', { ...scope, service: 'package', out: path.join(root, 'dump.txt') });
   await assert.rejects(run('dumpsys', { ...scope, service: 'audio', out: path.join(root, 'audio.txt') }), /package-scoped/);

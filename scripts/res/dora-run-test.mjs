@@ -100,8 +100,9 @@ export async function doraRunTest(id, args, deps) {
   }
   const evidence = Object.fromEntries(['log-out', 'anr-out', 'observe-seconds'].filter(key => opts[key]).map(key => [key, opts[key]]));
   if (cold === undefined && Object.keys(evidence).length) {
-    need(platform === 'android' && opts['approved-card'] && !opts.tap && !opts.screenshot && !opts.record,
-      'Dora launch evidence requires an Android marker exception card and no input or recording options');
+    need(platform === 'android' && (evidence['log-out'] || evidence['anr-out']) && !opts.tap && !opts.screenshot && !opts.record,
+      'Dora launch evidence requires an Android output path and no input or recording options');
+    need(!evidence['anr-out'] || opts['approved-card'], 'Dora ANR evidence requires an Android marker exception card');
     for (const key of ['log-out', 'anr-out']) if (evidence[key]) evidencePath(dir, evidence[key]);
   }
   const metadata = await inspect(opts.artifact, platform, opts.sha256);
@@ -134,6 +135,7 @@ export async function doraRunTest(id, args, deps) {
       ...(platform === 'android' ? { name: metadata.name } : iosInstall), ...(card && { 'approved-card': card }),
       ...(coverageReference && { 'coverage-reference': coverageReference.artifact, 'coverage-reference-sha': coverageReference.sha256 }) });
     const exception = install?.markerException;
+    need(!evidence['anr-out'] || exception, 'Dora ANR evidence requires the card-pinned marker exception');
     const checkRegion = async iteration => {
       if (!opts['region-check']) return;
       const { bundle, verdict, expectedRegion, fields } = await run('region', { bundle: metadata.bundle,

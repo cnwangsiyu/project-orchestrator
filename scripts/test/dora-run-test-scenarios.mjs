@@ -60,6 +60,13 @@ try {
   assert.deepEqual(success.trace, ['occupy', ...androidActions, 'uninstall', 'release', 'readback']);
   const exceptionArgs = [...base, '--approved-card', 'fixture-marker-exception'];
   const logOut = path.join(dir, 'start.log'), anrOut = path.join(dir, 'start.anr.txt');
+  const ownedLog = await simulate([...base, '--log-out', logOut, '--observe-seconds', '0']);
+  assert.equal(ownedLog.result.status, 'PASS');
+  assert.deepEqual(ownedLog.trace, ['occupy', 'install', 'launch', 'terminate', 'uninstall', 'release', 'readback']);
+  assert.deepEqual(ownedLog.received[1], { bundle: metadata.bundle, 'log-out': logOut, 'observe-seconds': '0' });
+  await assert.rejects(simulate([...base, '--anr-out', anrOut]), /ANR evidence requires an Android marker exception card/);
+  const deniedAnr = await simulate([...exceptionArgs, '--anr-out', anrOut]);
+  assert.deepEqual(deniedAnr.trace, ['occupy', 'install', 'uninstall', 'release', 'readback']);
   const excepted = await simulate([...exceptionArgs, '--log-out', logOut, '--anr-out', anrOut, '--observe-seconds', '20'], undefined, 'dora-android', true);
   assert.equal(excepted.result.actions[0].markerException, exceptionArgs.at(-1));
   assert.deepEqual(excepted.received[1], { bundle: metadata.bundle, 'approved-card': exceptionArgs.at(-1),

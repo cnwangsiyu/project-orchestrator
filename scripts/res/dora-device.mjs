@@ -13,6 +13,7 @@ import { doraDeviceLock, readDoraGrant, writeNew } from './dora-lease-common.mjs
 import { deviceTool } from './device-tools.mjs';
 import { doraUsage } from './dora-usage.mjs';
 import { nativeAndroidInput, nativeAndroidScreen } from './dora-official.mjs';
+import { launchMainLogSize, parseMainLogSize, readMainLogSize } from './dora-android-logcat.mjs';
 import { command, checked, dora, detail, findOccupied, matchGeneration, settleOccupy, DoraError, need, safeMessage, epoch } from './dora-common.mjs';
 
 // ADB push plus package install over the private Dora transport scales with the APK:
@@ -65,12 +66,13 @@ export function privateAdb() {
     });
   });
   return {
-    async run(args, timeout, { packageReply = false } = {}) {
+    async run(args, timeout, { packageReply = false, stream } = {}) {
       await ready;
       need(!dead, 'private ADB supervisor exited');
       const argv = ['-H', '127.0.0.1', '-P', String(port), ...args];
       return packageReply
-        ? command(adb, argv, 'private ADB', { env, timeout, captureStderr: true })
+        ? command(adb, argv, 'private ADB', { env, timeout, captureStderr: true,
+          ...(stream && { ...stream, discardStdout: true }) })
         : checked(adb, argv, 'private ADB', { env, timeout });
     },
     async close() {
@@ -209,7 +211,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
   };
   let issued = false, sessionId, registered, adb, target, transport, installIssued = false, removed = false;
   let deadline, suspectConfirmation = false, removeAttempted = false, cleaningUp = false;
-  let screenBeforeWake, screenChanged = false;
+  let screenBeforeWake, screenChanged = false, mainLogBefore;
   const { bundle, activity, sha256 } = fixture ?? {};
   const ownedInstalls = new Map(), ownedStages = new Set();
   let uncertainStagedInstall = false;
@@ -248,7 +250,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       && (!transport || selector === transport), 'private ADB transport is missing, changed or not exclusive');
     transport = selector;
   };
-  const device = async (args, timeout = 8000, { beforeDispatch, onDispatch, packageReply = false, operation = false } = {}) => {
+  const device = async (args, timeout = 8000, { beforeDispatch, onDispatch, packageReply = false, operation = false, stream } = {}) => {
     if (!cleaningUp) assertRunning();
     withinLease();
     if (session && operation) await dispatchCheckpoint('before-dispatch');
@@ -258,8 +260,9 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       assertRunning();
       withinLease();
     }
+    if (stream?.signal.aborted) throw Object.assign(new DoraError('private ADB: cancelled'), { code: 'ABORTED' });
     onDispatch?.();
-    const result = await adb.run(['-t', transport, ...args], Math.min(timeout, deadline - now() - 4000), { packageReply });
+    const result = await adb.run(['-t', transport, ...args], Math.min(timeout, deadline - now() - 4000), { packageReply, ...(stream && { stream }) });
     if (session && operation) await dispatchCheckpoint('after-dispatch');
     return result;
   };
@@ -271,6 +274,40 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         ...error.doraEvidence, phase };
       throw error;
     }
+  };
+  const mainLogSize = async () => {
+    const { code, output } = await device(['shell', readMainLogSize], 4000, { packageReply: true });
+    return code === 0 ? parseMainLogSize(output.toString()) : undefined;
+  };
+  const setMainLogSize = (bytes, beforeDispatch, onDispatch) => device(['logcat', '-b', 'main', '-G', String(bytes)], 4000,
+    { packageReply: true, operation: !cleaningUp, beforeDispatch, onDispatch });
+  const resizeMainLog = async recheck => {
+    // A denied exact read or resize is not a launch failure. Never elevate.
+    let original;
+    try { original = await mainLogSize(); } catch { /* Read unavailable. */ }
+    if (!original) return 'UNAVAILABLE';
+    if (mainLogBefore !== undefined) return 'UNVERIFIED';
+    if (original >= launchMainLogSize) return 'UNCHANGED';
+    try {
+      await setMainLogSize(launchMainLogSize, recheck, () => { mainLogBefore = original; });
+      const current = await mainLogSize();
+      if (current === launchMainLogSize) return 'ENLARGED';
+      if (current === original) return 'UNCHANGED';
+    } catch { /* A dispatched mutation still requires readback in restoreMainLog. */ }
+    return 'UNVERIFIED';
+  };
+  const restoreMainLog = async () => {
+    if (mainLogBefore === undefined) return;
+    cleanup.logcatBuffer = UNKNOWN;
+    await checkpoint(cleaningUp);
+    const current = await mainLogSize();
+    if (current !== mainLogBefore) {
+      await setMainLogSize(mainLogBefore);
+      need(await mainLogSize() === mainLogBefore, 'Dora main logcat ring restoration is unverified');
+    }
+    await checkpoint(cleaningUp);
+    cleanup.logcatBuffer = current === mainLogBefore ? 'unchanged' : 'restored';
+    mainLogBefore = undefined;
   };
   const packageCommand = async (args, timeout, onDispatch, installing) => {
     try { return packageOutcome(await device(args, timeout, { onDispatch, packageReply: true }), installing); }
@@ -653,7 +690,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       };
       await session.serve({ serial, model, sdk, deadline: () => deadline, remaining, reserve, assertBudget, checkpoint,
         checkedUsers, assertAbsent, recover, verify, install, renew, prepareScreen, foreground, shell, device, dump, screenState,
-        nativeInput, nativeScreen, hasMarkerException: () => [...ownedInstalls.values()].some(app => app.markerException),
+        nativeInput, nativeScreen, resizeMainLog, restoreMainLog, hasMarkerException: () => [...ownedInstalls.values()].some(app => app.markerException),
         markPower: state => { screenBeforeWake ??= state; screenChanged = true; } });
       receipt.status = 'PASS';
     } else {
@@ -731,6 +768,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     if (lastUserInventory) receipt.userInventory = lastUserInventory;
   } finally {
     cleaningUp = true;
+    try { await restoreMainLog(); } catch { /* Keep unverified cleanup in quarantine. */ }
     if (installIssued && !removed && !removeAttempted) {
       try { await timed('cleanupUninstall', () => uninstall(true)); } catch {
         if (lastUserInventory) receipt.userInventory ??= lastUserInventory;

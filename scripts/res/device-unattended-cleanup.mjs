@@ -4,7 +4,7 @@ const count = value => Number.isSafeInteger(value) && value >= 0;
 const bucketNames = new Set(['cache', 'caches', 'codeCache', 'externalCache', 'tmp', 'effects', 'models',
   'resources', 'stickers', 'logs', 'traces', 'testDrafts']);
 
-function cleanupMarker(line) {
+export function cleanupMarker(line) {
   const payload = /^TTK_CLEANUP\s+(\{.*\})$/.exec(line?.trim?.() ?? '')?.[1];
   if (!payload) return;
   let row;

@@ -64,7 +64,7 @@ async function scenario(options = {}) {
     + (options.badInventory ? '\nUnparsed Private Account' : '');
   let generation = options.resume ? 'our-generation' : options.busy ? 'other-generation' : '', occupied = !!options.resume, connected = false;
   let installed = !!options.present, profileInstalled = !!options.profileBefore, launchAttempted = false, clock = now;
-  let screenOn = !options.screenOff;
+  let screenOn = !options.screenOff, logSize = 261777;
   let expiry = now / 1000 + (options.nearExpiry ? 20 : options.projectLease ? 480 : 180);
   const expires = () => expiry;
   const second = 'org.example.second';
@@ -150,6 +150,17 @@ async function scenario(options = {}) {
         return reply(options.installReply);
       }
       if (command[0] === 'exec-out') { assert.deepEqual(command, ['exec-out', 'screencap', '-p']); add('screenshot'); return png; }
+      if (options.buffer && command[1]?.startsWith("printf 'getLogSize 0")) {
+        return reply({ stdout: options.buffer === 'no-read' ? '' : String(logSize) });
+      }
+      if (options.buffer && command[0] === 'logcat' && command[3] === '-G') {
+        assert.deepEqual(command.slice(0, 4), ['logcat', '-b', 'main', '-G']);
+        const size = Number(command[4]);
+        add(`ring:${size}`);
+        if (options.buffer === 'denied' || options.buffer === 'restore-fails' && size === 261777) return reply({ code: 1 });
+        logSize = size;
+        return reply({ stdout: '' });
+      }
       if (command[0] === 'logcat') {
         assert.deepEqual(command, ['logcat', '-d', '--pid', '1234', '-v', 'brief', '-s', `${tag}:I`, '*:S']);
         add('logs');
@@ -328,6 +339,13 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
           ...(options.coverage && { coverage, coverageEvidence }), ...(options.markerException && { markerException: 'C-marker-fixture' }) },
           options.markerException ? async () => add('markerCardRechecked') : undefined);
         await ops.verify(bundle);
+        if (options.buffer) {
+          const status = await ops.resizeMainLog();
+          assert.equal(status, options.buffer === 'no-read' ? 'UNAVAILABLE' : options.buffer === 'denied' ? 'UNCHANGED' : 'ENLARGED');
+          if (options.buffer === 'interrupted') throw Error('owner stopped after resize');
+          if (options.buffer !== 'restore-fails') await ops.restoreMainLog();
+          return;
+        }
         if (options.markerException) {
           assert(ops.hasMarkerException());
           await ops.prepareScreen({ wake: false });
@@ -376,6 +394,20 @@ assert.deepEqual(project.calls, ['occupy', 'endpoint', 'connect', 'install', 'in
   'uninstallSecond', 'uninstall', 'disconnect', 'close', 'release']);
 assert.deepEqual(project.result.packages.map(row => row.cleanup), ['ABSENCE_VERIFIED', 'ABSENCE_VERIFIED']);
 assert.equal(project.result.cleanup.release, 'generation absent');
+for (const [buffer, cleanup, changes] of [
+  ['allowed', 'restored', ['ring:4194304', 'ring:261777']],
+  ['interrupted', 'restored', ['ring:4194304', 'ring:261777']],
+  ['denied', 'unchanged', ['ring:4194304']],
+  ['no-read', undefined, []],
+  ['restore-fails', 'UNVERIFIED', ['ring:4194304', 'ring:261777']],
+]) {
+  const run = await scenario({ projectLease: true, buffer });
+  assert.equal(run.result.cleanup.logcatBuffer, cleanup, buffer);
+  assert.deepEqual(run.calls.filter(step => step.startsWith('ring:')), changes, buffer);
+  assert.equal(run.result.status, buffer === 'interrupted' ? 'FAILED' : buffer === 'restore-fails' ? 'UNVERIFIED' : 'PASS', buffer);
+  assert.equal(run.result.cleanup.release, 'generation absent', buffer);
+}
+
 const markerException = await scenario({ projectLease: true, checkJournal: true, markerException: true });
 assert.equal(markerException.result.status, 'PASS');
 assert.deepEqual(markerException.calls, ['occupy', 'endpoint', 'connect', 'markerCardRechecked', 'journal', 'install', 'uninstall', 'disconnect', 'close', 'release']);
