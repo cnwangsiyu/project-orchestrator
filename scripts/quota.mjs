@@ -30,7 +30,7 @@ if (args.includes('--help') || args.includes('-h')) {
   process.exit(0);
 }
 let profiles = {}; try { profiles = readProfiles(); } catch {}
-const running = await runningWorkers({ profiles });
+const running = await runningWorkers({ profiles, reconcileHub: args.includes('--running') });
 running.truncated = readEventHistory().filter(row => row.event === 'truncated').map(({ account, thread, turn, name, status, reason, leases, continuation, t }) =>
   ({ account, thread, turn, name, status, reason, leases, continuation, t }));
 try { checkQuotaWarnings(); running.quotaWarnings = readQuotaWarnings(); running.quotaRefresh = readQuotaRefreshState(); }
