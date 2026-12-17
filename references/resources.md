@@ -878,9 +878,12 @@ configure delivery before relying on monitoring. Read-only sampling/review never
 reports failed collection to that owner independently of its report worker.
 
 `node scripts/quota.mjs --running` lists public worker-event evidence by account: thread, owner, model, first running
-event time and last activity time. It needs no codex-worker command. A live follower PID or a hub-confirmed running
-thread keeps a latest `running` event in the list; an unavailable confirmation is UNKNOWN. Normal quota output reports
-hub `up`, `slow-probe` (HTTP health succeeds but the transport probe times out), and `down`, alongside supervisor state.
+event time and last activity time. It needs no codex-worker command. For registered hub threads, a confirmed terminal
+turn is excluded even if the old PID still exists. If the thread is idle and the original follower is gone, the command
+records an `observed` terminal event for the exact turn without fabricating a worker result. If the hub cannot confirm
+status, an attached follower still counts; otherwise the row is UNKNOWN. Non-hub workers remain PID-based.
+Normal quota output reports hub `up`, `slow-probe` (HTTP health succeeds but the transport probe times out), and `down`,
+alongside supervisor state.
 A successful hub recovery refreshes a cached unavailable reading. No monitor restarts a hub.
 
 ## Build and cache execution
