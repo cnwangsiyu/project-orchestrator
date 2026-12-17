@@ -356,7 +356,8 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
   const row = (text, x, y) => ({ text, x, y, height: 0.025 });
   const clear = [row('For You', 0.77, 0.079), row('Home', 0.10, 0.95), row('Inbox', 0.70, 0.95)];
   const prepare = fields => update({ iosPID: pid, coreLaunchReadback: pid, nativeFocusFixture: true, nativeFocusMode: 'alert-transition',
-    wdaSystemAlerts: [scene], wdaNamedAlertClicked: false, wdaPostNamedAlert: 'timeout', alertClearanceLines: clear, ...fields });
+    wdaSystemAlerts: [scene], wdaNamedAlertClicked: false, wdaPostNamedAlert: 'timeout', alertClearanceLines: clear,
+    permissionLines: [], permissionOcrUnavailable: false, ...fields });
   const assertCleared = result => {
     assert.deepEqual(result.alerts[0].clearance, { state: 'CLEAR', source: 'dvt-frame-and-backboard-focus', pid,
       wdaReason: result.alerts[0].clearance?.wdaReason });
@@ -401,6 +402,13 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
     assert.equal(dispatch.length, 1, 'the launch is never repeated for readback');
     const armed = trace.findIndex(call => call.tool === 'native-focus' && call.args[0] === 'StartActivity');
     assert.ok(armed >= 0 && armed < trace.indexOf(dispatch[0]));
+    if (fields.coreStopStaleReads) {
+      const stops = trace.filter(call => call.tool === 'xcrun' && call.args[3] === 'terminate');
+      assert.equal(stops.length, 1, 'retry only the stop readback, not the signal');
+      assert.ok(trace.slice(trace.indexOf(stops[0]) + 1, armed).some(call => call.tool === 'xcrun'
+        && call.args[3] === 'processes' && call.args.includes('--timeout')));
+      assert.deepEqual(proof.coldStart, { stopped: true, pids: [] });
+    }
     const endpoints = trace.filter(call => call.tool === 'wda').map(call => call.args[1]);
     assert.ok(endpoints.includes('/alert/text'));
     assert.ok(endpoints.every(route => ['/status', '/appium/settings', '/alert/text'].includes(route)), endpoints.join(', '));
@@ -416,26 +424,42 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
     assert.deepEqual(proof.foregroundReadback.frontmost, { bundle, pid, kind: 'target' });
     assert.deepEqual(proof.foregroundReadback.alert, { present: false, source });
   };
-  assertNoAlert(retry(9960, {}, pass, false), 9960, 'wda-alert-text');
+  assertNoAlert(retry(9960, { coreStopStaleReads: 1 }, pass, false), 9960, 'wda-alert-text');
   assertNoAlert(retry(9972, { wdaBusyReadback: 'alert-timeout' }, pass, true), 9972, 'dvt-frame-ocr');
   const unverified = (reason, ...args) => {
     const failure = blocked('ALERT_READBACK_UNVERIFIED', ...args);
     assert.equal(JSON.parse(failure.stdout).details.clearance.nativeReason, reason);
   };
   retry(9977, { nativeFocusMode: 'different-bundle' }, (...args) => unverified('NATIVE_FOCUS_UNVERIFIED', ...args), false);
-  retry(9981, { wdaBusyReadback: 'alert-timeout', alertClearanceLines: [...clear, row('Continue', 0.50, 0.60)] },
-    (...args) => unverified('DVT_CLEAR_SURFACE_UNVERIFIED', ...args), true);
-  // Round 21 timed out on /alert/text and never obtained target focus. A
-  // low-level focus event can recover it; a redacted PID cannot be guessed.
+  const permissionLines = [row('“TikTok M-Staff” would like to', 0.49, 0.29),
+    row('find and connect to devices', 0.50, 0.35), row('on your local network', 0.49, 0.41),
+    row('Don’t Allow', 0.26, 0.63), row('Allow', 0.74, 0.63)];
+  retry(9981, { wdaBusyReadback: 'alert-timeout', alertClearanceLines: permissionLines, permissionLines }, (...args) => {
+    const { stdout } = blocked('OWN_APP_ALERT_PENDING', ...args);
+    assert.equal(JSON.parse(stdout).details.noInput, true);
+  }, true);
+  // Round 21 timed out on /alert/text and never obtained target focus.
+  // Proven focus still yields CLEAR; missing focus can yield only advisory.
   assertNoAlert(retry(10359, { wdaBusyReadback: 'alert-timeout', nativeFocusMode: 'info-target' }, pass, true), 10359, 'dvt-frame-ocr');
-  retry(10365, { wdaBusyReadback: 'alert-timeout', nativeFocusMode: 'unparseable' }, (...args) => {
-    const failure = blocked('ALERT_READBACK_UNVERIFIED', ...args);
-    const { clearance, alertObservation } = JSON.parse(failure.stdout).details;
-    assert.equal(clearance.wdaReason, 'ENDPOINT_TIMEOUT');
-    assert.equal(clearance.nativeReason, 'NATIVE_FOCUS_UNVERIFIED');
-    assert.deepEqual(clearance.nativeFocus, { stream: 'ready', stages: ['record', 'backboard', 'focus-manager', 'focus-message'],
-      lastFocus: 'unparseable' });
-    assert.equal(alertObservation.reasonCode, 'NO_VERIFIED_OWN_APP_PROMPT');
+  const advisory = retry(10365, { wdaBusyReadback: 'alert-timeout', nativeFocusMode: 'unparseable' }, pass, true);
+  assert.equal(advisory.alertReadback, 'NO_PROMPT_SEEN');
+  assert.equal(advisory.foreground, 'UNVERIFIED');
+  assert.equal(advisory.foregroundReadback, undefined);
+  assert.deepEqual(advisory.pids, [10365]);
+  assert.deepEqual(advisory.alerts, []);
+  assert.equal(advisory.noInput, true);
+  assert.equal(advisory.clearance.state, 'UNVERIFIED');
+  assert.equal(advisory.clearance.wdaReason, 'ENDPOINT_TIMEOUT');
+  assert.equal(advisory.clearance.nativeReason, 'NATIVE_FOCUS_UNVERIFIED');
+  assert.equal(advisory.clearance.nativeFocus.lastFocus, 'unparseable');
+  assert.deepEqual(advisory.alertObservation, { source: 'dvt-frame-ocr', reasonCode: 'NO_VERIFIED_OWN_APP_PROMPT' });
+  const journal = JSON.parse(fs.readFileSync(path.join(dir, 'locks/.device-kit-iphone11-last-launch.json')));
+  assert.equal(journal.pid, 10365);
+  assert.equal(journal.alertReadback, advisory.alertReadback);
+  assert.deepEqual(journal.alertObservation, advisory.alertObservation);
+  retry(10366, { nativeFocusMode: 'target', wdaBusyReadback: 'alert-timeout', permissionOcrUnavailable: true }, (...args) => {
+    const { stdout } = blocked('ALERT_READBACK_UNVERIFIED', ...args);
+    assert.equal(JSON.parse(stdout).details.alertObservation.reasonCode, 'DVT_READ_FAILED');
   }, true);
   prepare({ coreLaunchReadback: 9984, wdaBusyReadback: false, wdaSystemAlerts: [{ ...scene, appOwned: true }] });
   const inputs = post().length, fromAppPrompt = calls().length;

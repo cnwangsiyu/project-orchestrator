@@ -1856,11 +1856,23 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           }
         };
         let lastNativeClickAt;
-        const nativeDiagnostic = (fast, clearance) => {
+        const verifyNativeLaunch = () => {
+          const current = recentIosLaunch(app);
+          if (current?.launchedAtMs !== lastLaunch.launchedAtMs || current?.pid !== pid
+            || JSON.stringify(ownPermissionClaim(app)) !== JSON.stringify(testClaim)) {
+            fail('ALERT_READBACK_UNVERIFIED', 'launch or app registration changed during native alert readback', { handled });
+          }
+          return current;
+        };
+        const nativeDiagnostic = async (fast, clearance, allowAdvisory = false) => {
           const lastReadback = fast.lastReadback ?? { stage: 'alert-readback', reasonCode: fast.reasonCode ?? fast.status };
-          // Without target focus, a genuine system overlay may still be visible.
-          // Preserve the existing advisory permission evidence, never input.
-          return readIosLaunchAlertFrame(app, testClaim, pid, { lastReadback, clearance });
+          const observation = await readIosLaunchAlertFrame(app, testClaim, pid, { lastReadback, clearance }, { allowAdvisory, handled });
+          const { app: identity, launchedAtMs } = verifyNativeLaunch();
+          const { alertReadback, alertObservation } = observation;
+          recordIosLaunch({ app: identity, pid, launchedAtMs, alertReadback, alertObservation, clearance });
+          const entry = handled.at(-1);
+          if (entry) entry.clearance = { ...clearance, alertReadback, source: alertObservation.source };
+          return { ...observation, elapsedSinceLaunchMs: Math.max(0, Date.now() - launchedAtMs) };
         };
         const finishNativeClearance = async fast => {
           const requireFrame = fast.status !== 'CLEAR';
@@ -1873,19 +1885,20 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           if (!evidence.foregroundReadback) {
             const { reasonCode: nativeReason, nativeFocus } = evidence;
             const clearance = { state: UNKNOWN, wdaReason, nativeReason, ...(nativeFocus && { nativeFocus }) };
-            if (!handled.length && requireFrame && ['NATIVE_OBSERVER_UNAVAILABLE', 'NATIVE_FOCUS_UNVERIFIED'].includes(nativeReason)) {
-              return nativeDiagnostic(fast, clearance);
+            const focusMissing = ['NATIVE_OBSERVER_UNAVAILABLE', 'NATIVE_FOCUS_UNVERIFIED'].includes(nativeReason);
+            const conflict = ['NATIVE_FOCUS_CHANGED', 'NATIVE_UNLOCK_UNVERIFIED'].includes(nativeReason)
+              || nativeFocus?.lastFocus === 'different-target';
+            // A passive observation can let the launch continue, but does not
+            // certify foreground or clearance, and never authorizes input.
+            if (!conflict && (focusMissing || wdaReason === 'ENDPOINT_TIMEOUT')) {
+              return nativeDiagnostic(fast, clearance, true);
             }
             fail(handled.length ? 'ALERT_UNVERIFIED' : 'ALERT_READBACK_UNVERIFIED',
               'native launch readback did not prove the app is foreground and clear', {
                 handled, alertReadback: UNKNOWN, clearance,
               });
           }
-          const current = recentIosLaunch(app);
-          if (current?.launchedAtMs !== lastLaunch.launchedAtMs || current?.pid !== pid
-            || JSON.stringify(ownPermissionClaim(app)) !== JSON.stringify(testClaim)) {
-            fail('ALERT_READBACK_UNVERIFIED', 'launch or app registration changed during native alert readback', { handled });
-          }
+          verifyNativeLaunch();
           const entry = handled.at(-1);
           if (entry) entry.clearance = requireFrame
             ? { state: 'CLEAR', source: 'dvt-frame-and-backboard-focus', pid, wdaReason }
@@ -1916,7 +1929,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           if (nativeLaunch) {
             const fast = await readFastIosAlert(wda, { ...base, alertTextOnly: true });
             if (fast.status !== 'ALERT_PRESENT') return finishNativeClearance(fast);
-            if (!nativeLaunch.backboardPid) return nativeDiagnostic(fast, 'NATIVE_OBSERVER_UNAVAILABLE');
+            if (!nativeLaunch.backboardPid) return nativeDiagnostic(fast, { state: UNKNOWN, nativeReason: 'NATIVE_OBSERVER_UNAVAILABLE' });
           }
           const probe = await read({ ...base, screenshot: !!paths && handled.length < alertLimit,
             openInTargetVerified: false }, 'alert', nativeLaunch ? 12_000 : undefined);
@@ -2113,7 +2126,20 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         : await device.devicectl(['process', 'terminate', '--device', lease.target, '--pid', String(pid), '--kill'], { operation: true });
       requireResult(result, 'terminate');
     }
-    if ((await device.pids(opts.bundle, app, includeServices)).length) fail('STOP_UNVERIFIED', 'owned app still has a PID');
+    let remaining = await device.pids(opts.bundle, app, includeServices);
+    if (remaining.length && ios && !device.legacy && opts['terminate-existing']) {
+      // CoreDevice can briefly list a killed process. Re-read without issuing
+      // a second signal, and keep the independent pre-dispatch restart check.
+      const deadline = performance.now() + 5000;
+      while (remaining.length && deadline - performance.now() > 350) {
+        await delay(250);
+        checkLease();
+        const timeout = Math.ceil(deadline - performance.now());
+        if (timeout <= 0) break;
+        remaining = await device.pids(opts.bundle, app, includeServices, { timeout });
+      }
+    }
+    if (remaining.length) fail('STOP_UNVERIFIED', 'owned app still has a PID');
     return { pids: [], stopped: before.length > 0 };
   }
 
@@ -2969,7 +2995,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const alerts = iosAlerts(opts, app, launched.pids[0], wda, { native: nativeReadback });
       try {
         const evidence = await alerts.drain();
-        return { ...launched, ...evidence, foreground: true, alerts: alerts.handled, wdaPrelaunchReadiness };
+        return { ...launched, foreground: true, ...evidence, alerts: alerts.handled, wdaPrelaunchReadiness };
       } catch (error) {
         error.details = { ...error.details, pids: launched.pids, wdaPrelaunchReadiness };
         throw error;
@@ -3134,12 +3160,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const read = await invoke('xcrun', ['swift', path.join(here, 'res/device-ocr.swift')],
       { timeout: 10_000, outputLimit: 32_000, onInput: input => input.end(request) });
     if (read.code !== 0 || read.timedOut) return;
-    return iosPermissionFrame(JSON.parse(read.stdout), iosAlertDisplayName(app.name, app.version));
+    const rows = JSON.parse(read.stdout);
+    if (!Array.isArray(rows)) return;
+    return { alert: iosPermissionFrame(rows, iosAlertDisplayName(app.name, app.version)) };
   }
 
-  async function readIosLaunchAlertFrame(app, claim, pid, wdaFailure) {
+  async function readIosLaunchAlertFrame(app, claim, pid, wdaFailure, { allowAdvisory = false, handled = [] } = {}) {
     const source = 'dvt-frame-ocr';
-    const details = { ...wdaFailure, foreground: UNKNOWN, noInput: true };
+    const details = { ...wdaFailure, foreground: UNKNOWN, noInput: handled.length === 0, ...(handled.length && { handled }) };
     const verifyClaim = () => {
       checkLease();
       if (!claim || JSON.stringify(registryRow(app.bundle)) !== JSON.stringify(claim)) {
@@ -3163,8 +3191,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         verifyClaim();
         const frame = await device.screenshot(false, { directDvt: true, retry: false, timeout: 10_000, outputLimit: permissionFrameLimit });
         if (frame.code === 0 && !frame.timedOut && screenCapture(frame.stdout, true).image === 'visible') {
-          observation = 'NO_VERIFIED_OWN_APP_PROMPT';
-          alert = await recognizeIosPermissionFrame(app, frame.stdout);
+          const recognized = await recognizeIosPermissionFrame(app, frame.stdout);
+          if (recognized) {
+            observation = 'NO_VERIFIED_OWN_APP_PROMPT';
+            alert = recognized.alert;
+          }
           if (alert && !await device.hasUniqueIOSDisplayName(app.bundle, app.name, app.version)) {
             alert = undefined;
             observation = 'APP_DISPLAY_NAME_UNVERIFIED';
@@ -3185,8 +3216,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (alert) fail('OWN_APP_ALERT_PENDING', 'DVT observed a matching permission prompt; no alert input was sent', {
       ...details, alertReadback: 'OWN_APP_ALERT_PENDING', alert: { bundle: app.bundle, ...alert, source },
     });
-    fail('ALERT_READBACK_UNVERIFIED', 'WDA alert readback failed and DVT did not verify an own-app prompt; do not assume the screen is clear', {
-      ...details, alertReadback: UNKNOWN, alertObservation: { source, reasonCode: observation },
+    const alertObservation = { source, reasonCode: observation };
+    if (allowAdvisory && observation === 'NO_VERIFIED_OWN_APP_PROMPT') {
+      return { ...details, alertReadback: 'NO_PROMPT_SEEN', alertObservation };
+    }
+    fail('ALERT_READBACK_UNVERIFIED', 'alert readback is unverified; do not assume the screen is clear', {
+      ...details, alertReadback: UNKNOWN, alertObservation,
     });
   }
 
@@ -3243,7 +3278,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (!claim) return;
     let alert;
     try {
-      alert = await recognizeIosPermissionFrame(app, bytes);
+      alert = (await recognizeIosPermissionFrame(app, bytes))?.alert;
       if (!alert || !await device.hasUniqueIOSDisplayName(bundle, name, version)) return;
     } catch (error) {
       if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;

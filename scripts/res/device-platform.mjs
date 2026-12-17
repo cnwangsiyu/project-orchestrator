@@ -916,10 +916,12 @@ export function platform(profile, target, invoke, cache) {
   const shell = async (args, label = 'adb shell', options) => requireResult(
     await shellResult(args, options), label);
   const devicectl = (args, options) => invoke('xcrun', ['devicectl', 'device', ...args], options);
-  const coreInfo = async (kind, more = [], screenshotPid = false, bounded = false) => {
+  const coreInfo = async (kind, more = [], screenshotPid = false, bounded = false, timeout) => {
     const args = ['info', kind, '--device', target, '--quiet', '--json-output', '-', ...more];
     let result;
-    if (screenshotPid) {
+    if (timeout !== undefined) {
+      result = await devicectl([...args, '--timeout', String(Math.max(1, Math.floor(timeout / 1000)))], { timeout });
+    } else if (screenshotPid) {
       // A busy shoot page can delay CoreDevice process enumeration. Leave the
       // CLI time to report its own timeout before the host-side watchdog.
       const read = async () => {
@@ -1084,7 +1086,7 @@ export function platform(profile, target, invoke, cache) {
       ...(typeof app.isDeveloperApp === 'boolean' && { developerSigned: app.isDeveloperApp }) } : null;
   }
 
-  async function pids(bundle, app, includeServices = false, { screenshot = false, bounded = false } = {}) {
+  async function pids(bundle, app, includeServices = false, { screenshot = false, bounded = false, timeout } = {}) {
     if (!ios) {
       if (includeServices) {
         const output = await shell(['ps', '-A', '-o', 'PID,NAME'], 'Android app process inventory');
@@ -1102,7 +1104,7 @@ export function platform(profile, target, invoke, cache) {
       return Number(text) ? [Number(text)] : [];
     }
     if (!app?.url) throw Error('installed CoreDevice app URL missing');
-    const { runningProcesses } = await coreInfo('processes', [], screenshot, bounded);
+    const { runningProcesses } = await coreInfo('processes', [], screenshot, bounded, timeout);
     if (!Array.isArray(runningProcesses)) throw Error('unknown CoreDevice process inventory shape');
     const normalize = value => decodeURI(value.replace(/^file:\/\//, '').replace(/^\/private\/var\//, '/var/')).replace(/\/$/, '');
     const directory = normalize(app.url);

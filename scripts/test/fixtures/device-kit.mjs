@@ -316,9 +316,15 @@ else if (tool === 'xcrun') {
         ...extra,
       ] } });
     } else if (args[3] === 'processes') {
+      let appPid = s.iosPID;
+      if (!appPid && s.coreStopStaleReads > 0 && s.coreStoppedPid) {
+        appPid = s.coreStoppedPid;
+        s.coreStopStaleReads--;
+        save();
+      }
       json({ result: { runningProcesses: [
         ...(s.nativeFocusFixture ? [{ processIdentifier: 99, executable: 'file:///usr/libexec/backboardd' }] : []),
-        ...(s.iosPID ? [{ processIdentifier: s.iosPID, executable: (s.coreAppURL ?? appURL) + 'Fixture' }] : []),
+        ...(appPid ? [{ processIdentifier: appPid, executable: (s.coreAppURL ?? appURL) + 'Fixture' }] : []),
         ...(s.iosExtensionPid ? [{ processIdentifier: s.iosExtensionPid,
           executable: (s.coreAppURL ?? appURL) + 'PlugIns/Fixture.appex/Fixture' }] : []),
         ...(s.iosSiblingPid ? [{ processIdentifier: s.iosSiblingPid,
@@ -333,7 +339,10 @@ else if (tool === 'xcrun') {
       }
       else if (after('--pid') === String(s.iosExtensionPid)) s.iosExtensionPid = 0;
       else if (after('--pid') === String(s.iosSiblingPid)) s.iosSiblingPid = 0;
-      else s.iosPID = 0;
+      else {
+        if (s.coreStopStaleReads > 0) s.coreStoppedPid = s.iosPID;
+        s.iosPID = 0;
+      }
       save();
     } else if (args[2] === 'uninstall') {
       if (args.at(-1) !== bundle) error('unexpected removal');
