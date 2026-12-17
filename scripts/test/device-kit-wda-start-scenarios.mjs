@@ -49,10 +49,15 @@ withWdaFixture(({ lease, register, update, blocked, calls, registryPath, app, bu
     const start = calls().length;
     const { stdout } = blocked(kind, 'launch', id, ...app, '--wda-session', 'FWDA', flag);
     const { details } = JSON.parse(stdout);
-    assert.equal(details.lastReadback.stage, `${phase}-readback`);
-    assert.equal(details.lastReadback.reasonCode, 'WDA_INVALID_RESPONSE');
-    if (flag === '--auto-alerts') assert.equal(details.wdaPrelaunchReadiness.calibrationMs, undefined);
-    else assert.ok(Number.isFinite(details.wdaPrelaunchReadiness.calibrationMs));
+    if (flag === '--auto-alerts') {
+      assert.equal(details.lastReadback, undefined);
+      assert.equal(details.wdaPrelaunchReadiness, undefined);
+      assert.deepEqual(details.clearance, { state: 'UNVERIFIED', reasonCode: 'PASSIVE_ONLY' });
+    } else {
+      assert.equal(details.lastReadback.stage, `${phase}-readback`);
+      assert.equal(details.lastReadback.reasonCode, 'WDA_INVALID_RESPONSE');
+      assert.ok(Number.isFinite(details.wdaPrelaunchReadiness.calibrationMs));
+    }
     assert.deepEqual(details.pids, [200]);
     assert.equal(details.foreground, 'UNVERIFIED');
     assert.equal(details.noInput, true);

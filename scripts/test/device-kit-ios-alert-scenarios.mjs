@@ -301,7 +301,7 @@ withDeviceFixture(({ dir, env, lease, register, update, registryPath, bundle, la
 
 // T430 round13.GoF9S7: the only active app was SpringBoard (PID 35),
 // while the freshly launched M-Staff process was still live (PID 9729).
-withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, command, calls, bundle, app }) => {
+withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, calls, bundle, app }) => {
   const id = 'iphone11', runner = 'org.example.fixture.wda', version = '48.1.0/481000';
   lease(id); register(id, undefined, version);
   const registry = JSON.parse(fs.readFileSync(registryPath));
@@ -337,14 +337,10 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
   assert.deepEqual(receipt.alerts[0].clearance, { state: 'CLEAR', source: 'wda-alert-text' });
   assert.deepEqual(post().map(row => row.body), [{ name: 'Allow' }]);
   assert.ok(calls().slice(before).every(row => row.tool !== 'wda' || !['/source', '/elements', '/window/size'].includes(row.args[1])));
-  update({ nativeFocusFixture: true, nativeFocusMode: 'alert-transition', wdaNamedAlertClicked: false,
-    wdaSystemAlerts: [{ ...scene, title: 'Confirm privacy choices', buttons: ['Agree', 'Continue'] }] });
-  const autoLaunch = command('launch', ...base, '--auto-alerts');
-  assert.equal(autoLaunch.status, 0, autoLaunch.stdout || autoLaunch.stderr);
-  const automatic = JSON.parse(autoLaunch.stdout);
-  assert.equal(automatic.foreground, true);
-  assert.equal(automatic.alerts[0].kind, 'test-prompt');
-  assert.equal(automatic.alerts[0].button, 'Continue');
+  update({ wdaSystemAlerts: [{ ...scene, title: 'Confirm privacy choices', buttons: ['Agree', 'Continue'] }] });
+  const consent = pass('alert', ...base, '--accept');
+  assert.equal(consent.alerts[0].kind, 'test-prompt');
+  assert.equal(consent.alerts[0].button, 'Continue');
   update({ wdaSystemAlerts: [{ ...scene, title: 'Update available', buttons: ['Continue', 'Not Now'], sticky: true }] });
   blocked('ALERT_PRESENT', 'alert', ...base, '--accept');
   assert.equal(post().at(-1).body.name, 'Not Now');
@@ -373,11 +369,6 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
   const focused = trace.findIndex(call => call.tool === 'native-focus' && call.args.join(' ') === 'focus 9788');
   assert.ok(opened >= 0 && opened < accepted && accepted < focused);
   assert.ok(trace.every(call => call.tool !== 'wda' || !['/source', '/elements', '/window/size'].includes(call.args[1])));
-  prepare({ wdaPostNamedAlert: 'error' });
-  const launched = pass('launch', ...base, '--auto-alerts');
-  assertCleared(launched);
-  assert.deepEqual(launched.foregroundReadback.frontmost, { bundle, pid, kind: 'target' });
-  assert.equal(launched.foregroundReadback.alert.present, false);
   const refused = (fields, reason) => {
     prepare(fields);
     const clicks = post().length;
@@ -389,81 +380,58 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
   refused({ alertClearanceLines: [] }, 'DVT_CLEAR_SURFACE_UNVERIFIED');
   refused({ nativeFocusMode: 'different-bundle' }, 'NATIVE_FOCUS_UNVERIFIED');
 
-  // Retry matrix: the cold console launches returned new PIDs (9960, 9972,
-  // 9977, 9981, 9984); WDA foreground settle hung with no Local Network alert.
-  const retry = (nextPid, fields, run, needsFrame) => {
-    prepare({ coreLaunchReadback: nextPid, wdaSystemAlerts: [], nativeFocusMode: 'target', wdaBusyReadback: 'alert-clear', ...fields });
+  // Preserve the exact cold/console launch path; the only extra work is
+  // passive DVT/OCR and the identity readbacks after launch.
+  const launchCase = (flag, nextPid, fields, run, out) => {
+    prepare({ coreLaunchReadback: nextPid, coreStopStaleReads: 1, wdaSystemAlerts: [], ...fields });
     const startAt = calls().length;
-    const args = ['launch', ...base, '--auto-alerts', '--terminate-existing', '--env', 'OS_ACTIVITY_DT_MODE=1',
-      '--arg', 'fixture-case', '--out', path.join(dir, `retry-${nextPid}.log`), '--seconds', '50'];
-    const proof = run(...args);
+    const proof = run('launch', ...base, flag, '--terminate-existing', '--env', 'OS_ACTIVITY_DT_MODE=1',
+      '--arg', 'fixture-case', '--out', out, '--seconds', '50');
     const trace = calls().slice(startAt);
-    const dispatch = trace.filter(call => call.tool === 'xcrun' && call.args.slice(0, 4).join(' ') === 'devicectl device process launch');
-    assert.equal(dispatch.length, 1, 'the launch is never repeated for readback');
-    const armed = trace.findIndex(call => call.tool === 'native-focus' && call.args[0] === 'StartActivity');
-    assert.ok(armed >= 0 && armed < trace.indexOf(dispatch[0]));
-    if (fields.coreStopStaleReads) {
-      const stops = trace.filter(call => call.tool === 'xcrun' && call.args[3] === 'terminate');
-      assert.equal(stops.length, 1, 'retry only the stop readback, not the signal');
-      assert.ok(trace.slice(trace.indexOf(stops[0]) + 1, armed).some(call => call.tool === 'xcrun'
-        && call.args[3] === 'processes' && call.args.includes('--timeout')));
-      assert.deepEqual(proof.coldStart, { stopped: true, pids: [] });
-    }
-    const endpoints = trace.filter(call => call.tool === 'wda').map(call => call.args[1]);
-    assert.ok(endpoints.includes('/alert/text'));
-    assert.ok(endpoints.every(route => ['/status', '/appium/settings', '/alert/text'].includes(route)), endpoints.join(', '));
-    assert.equal(trace.some(call => call.tool === 'pymobiledevice3' && call.args.includes('screenshot')), needsFrame);
-    assert.ok(trace.some(call => call.tool === 'native-focus' && call.args[0] === 'closed'));
-    return proof;
+    const isCore = (call, verb) => call.tool === 'xcrun' && call.args.slice(0, 4).join(' ') === 'devicectl device process ' + verb;
+    const dispatch = trace.filter(call => isCore(call, 'launch'));
+    const stops = trace.filter(call => isCore(call, 'terminate'));
+    const capture = trace.findIndex(call => call.tool === 'pymobiledevice3' && call.args.includes('screenshot'));
+    assert.equal(dispatch.length, 1);
+    assert.equal(stops.length, 1, 'retry only the stop readback, not the signal');
+    assert.ok(trace.slice(trace.indexOf(stops[0]) + 1, trace.indexOf(dispatch[0])).some(call => call.tool === 'xcrun'
+      && call.args[3] === 'processes' && call.args.includes('--timeout')));
+    assert.ok(trace.every(call => !['native-focus', 'wda'].includes(call.tool) && !call.args.includes('xcuitest')));
+    if (flag === '--auto-alerts') {
+      assert.ok(capture > trace.indexOf(dispatch[0]));
+      assert.ok(trace.slice(trace.indexOf(dispatch[0]) + 1, capture).some(call => call.tool === 'xcrun' && call.args[3] === 'processes'));
+    } else assert.equal(capture, -1);
+    return { proof, dispatch: dispatch[0].args, stops: stops.map(call => call.args) };
   };
-  const assertNoAlert = (proof, pid, source) => {
-    assert.equal(proof.foreground, true);
-    assert.equal(proof.alertReadback, 'CLEAR');
-    assert.deepEqual(proof.pids, [pid]);
-    assert.deepEqual(proof.alerts, []);
-    assert.deepEqual(proof.foregroundReadback.frontmost, { bundle, pid, kind: 'target' });
-    assert.deepEqual(proof.foregroundReadback.alert, { present: false, source });
-  };
-  assertNoAlert(retry(9960, { coreStopStaleReads: 1 }, pass, false), 9960, 'wda-alert-text');
-  assertNoAlert(retry(9972, { wdaBusyReadback: 'alert-timeout' }, pass, true), 9972, 'dvt-frame-ocr');
-  const unverified = (reason, ...args) => {
-    const failure = blocked('ALERT_READBACK_UNVERIFIED', ...args);
-    assert.equal(JSON.parse(failure.stdout).details.clearance.nativeReason, reason);
-  };
-  retry(9977, { nativeFocusMode: 'different-bundle' }, (...args) => unverified('NATIVE_FOCUS_UNVERIFIED', ...args), false);
-  const permissionLines = [row('“TikTok M-Staff” would like to', 0.49, 0.29),
-    row('find and connect to devices', 0.50, 0.35), row('on your local network', 0.49, 0.41),
-    row('Don’t Allow', 0.26, 0.63), row('Allow', 0.74, 0.63)];
-  retry(9981, { wdaBusyReadback: 'alert-timeout', alertClearanceLines: permissionLines, permissionLines }, (...args) => {
-    const { stdout } = blocked('OWN_APP_ALERT_PENDING', ...args);
-    assert.equal(JSON.parse(stdout).details.noInput, true);
-  }, true);
-  // Round 21 timed out on /alert/text and never obtained target focus.
-  // Proven focus still yields CLEAR; missing focus can yield only advisory.
-  assertNoAlert(retry(10359, { wdaBusyReadback: 'alert-timeout', nativeFocusMode: 'info-target' }, pass, true), 10359, 'dvt-frame-ocr');
-  const advisory = retry(10365, { wdaBusyReadback: 'alert-timeout', nativeFocusMode: 'unparseable' }, pass, true);
+  const plain = launchCase('--no-auto-alerts', 10359, {}, pass, path.join(dir, 'plain.log'));
+  const observed = launchCase('--auto-alerts', 10365, {}, pass, path.join(dir, 'passive.log'));
+  assert.deepEqual(observed.dispatch, plain.dispatch);
+  assert.deepEqual(observed.stops, plain.stops);
+  const advisory = observed.proof;
+  assert.deepEqual(advisory.coldStart, { stopped: true, pids: [] });
   assert.equal(advisory.alertReadback, 'NO_PROMPT_SEEN');
   assert.equal(advisory.foreground, 'UNVERIFIED');
   assert.equal(advisory.foregroundReadback, undefined);
   assert.deepEqual(advisory.pids, [10365]);
   assert.deepEqual(advisory.alerts, []);
   assert.equal(advisory.noInput, true);
-  assert.equal(advisory.clearance.state, 'UNVERIFIED');
-  assert.equal(advisory.clearance.wdaReason, 'ENDPOINT_TIMEOUT');
-  assert.equal(advisory.clearance.nativeReason, 'NATIVE_FOCUS_UNVERIFIED');
-  assert.equal(advisory.clearance.nativeFocus.lastFocus, 'unparseable');
+  assert.deepEqual(advisory.clearance, { state: 'UNVERIFIED', reasonCode: 'PASSIVE_ONLY' });
   assert.deepEqual(advisory.alertObservation, { source: 'dvt-frame-ocr', reasonCode: 'NO_VERIFIED_OWN_APP_PROMPT' });
   const journal = JSON.parse(fs.readFileSync(path.join(dir, 'locks/.device-kit-iphone11-last-launch.json')));
   assert.equal(journal.pid, 10365);
   assert.equal(journal.alertReadback, advisory.alertReadback);
   assert.deepEqual(journal.alertObservation, advisory.alertObservation);
-  retry(10366, { nativeFocusMode: 'target', wdaBusyReadback: 'alert-timeout', permissionOcrUnavailable: true }, (...args) => {
-    const { stdout } = blocked('ALERT_READBACK_UNVERIFIED', ...args);
-    assert.equal(JSON.parse(stdout).details.alertObservation.reasonCode, 'DVT_READ_FAILED');
-  }, true);
-  prepare({ coreLaunchReadback: 9984, wdaBusyReadback: false, wdaSystemAlerts: [{ ...scene, appOwned: true }] });
-  const inputs = post().length, fromAppPrompt = calls().length;
-  blocked('ALERT_PRESENT', 'launch', ...base, '--auto-alerts');
-  assert.equal(post().length, inputs);
-  assert.ok(calls().slice(fromAppPrompt).every(call => call.tool !== 'wda' || !['/source', '/elements'].includes(call.args[1])));
+  const permissionLines = [row('“TikTok M-Staff” would like to', 0.49, 0.29),
+    row('find and connect to devices', 0.50, 0.35), row('on your local network', 0.49, 0.41),
+    row('Don’t Allow', 0.26, 0.63), row('Allow', 0.74, 0.63)];
+  for (const [nextPid, fields, status, reason] of [
+    [10366, { permissionLines }, 'OWN_APP_ALERT_PENDING'],
+    [10367, { permissionOcrUnavailable: true }, 'ALERT_READBACK_UNVERIFIED', 'DVT_READ_FAILED'],
+    [10368, { dvtPidAfterCapture: 0 }, 'APP_NOT_RUNNING'],
+  ]) launchCase('--auto-alerts', nextPid, fields, (...args) => {
+    const { stdout } = blocked(status, ...args);
+    const { details } = JSON.parse(stdout);
+    assert.equal(details.noInput, true);
+    if (reason) assert.equal(details.alertObservation.reasonCode, reason);
+  }, path.join(dir, `passive-${nextPid}.log`));
 }, { bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok M-Staff', nativeFocus: true });

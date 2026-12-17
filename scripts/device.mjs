@@ -1798,7 +1798,6 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   function iosAlerts(opts, app, pid, wda, launchReadback) {
-    const nativeLaunch = launchReadback?.native;
     const handled = [], handledProofs = new Set();
     const dismiss = opts.dismiss === true;
     const cardId = opts['approved-card'];
@@ -1811,7 +1810,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const testPrompt = !!lastLaunch && (pid === undefined || lastLaunch.pid === pid);
     const name = app.alertName ?? (scoped || testPrompt ? iosAlertDisplayName(app.name, app.version) : app.name);
     const base = { bundle: app.bundle, name, pid: testPrompt ? lastLaunch.pid : pid, button: opts.button, dismiss,
-      verifyForeground: !!launchReadback && !nativeLaunch, ...(nativeLaunch && { namedSystemOnly: true }),
+      verifyForeground: !!launchReadback,
       ...(testPrompt && { testPrompt, ...(id === 'iphone11' && { springboardEndpoint: true }),
         launchedAtMs: lastLaunch.launchedAtMs }),
       ...(launchReadback && !testPrompt && { launchedAtMs: launchReadback.launchedAtMs }),
@@ -1855,58 +1854,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             refuseReadback({ status: error.kind, reasonCode: error.details?.reasonCode }, phase);
           }
         };
-        let lastNativeClickAt;
-        const verifyNativeLaunch = () => {
-          const current = recentIosLaunch(app);
-          if (current?.launchedAtMs !== lastLaunch.launchedAtMs || current?.pid !== pid
-            || JSON.stringify(ownPermissionClaim(app)) !== JSON.stringify(testClaim)) {
-            fail('ALERT_READBACK_UNVERIFIED', 'launch or app registration changed during native alert readback', { handled });
-          }
-          return current;
-        };
-        const nativeDiagnostic = async (fast, clearance, allowAdvisory = false) => {
-          const lastReadback = fast.lastReadback ?? { stage: 'alert-readback', reasonCode: fast.reasonCode ?? fast.status };
-          const observation = await readIosLaunchAlertFrame(app, testClaim, pid, { lastReadback, clearance }, { allowAdvisory, handled });
-          const { app: identity, launchedAtMs } = verifyNativeLaunch();
-          const { alertReadback, alertObservation } = observation;
-          recordIosLaunch({ app: identity, pid, launchedAtMs, alertReadback, alertObservation, clearance });
-          const entry = handled.at(-1);
-          if (entry) entry.clearance = { ...clearance, alertReadback, source: alertObservation.source };
-          return { ...observation, elapsedSinceLaunchMs: Math.max(0, Date.now() - launchedAtMs) };
-        };
-        const finishNativeClearance = async fast => {
-          const requireFrame = fast.status !== 'CLEAR';
-          const wdaReason = fast.lastReadback?.reasonCode ?? fast.reasonCode ?? fast.status;
-          const since = requireFrame ? lastNativeClickAt ?? nativeLaunch.dispatchedAt : nativeLaunch.dispatchedAt;
-          const evidence = nativeLaunch.backboardPid
-            ? await readIosNativeAlertClearance(app, pid, nativeLaunch.observer, nativeLaunch.backboardPid, since,
-              { requireFrame, focusWaitMs: lastNativeClickAt ? 3000 : 8000 })
-            : { reasonCode: 'NATIVE_OBSERVER_UNAVAILABLE' };
-          if (!evidence.foregroundReadback) {
-            const { reasonCode: nativeReason, nativeFocus } = evidence;
-            const clearance = { state: UNKNOWN, wdaReason, nativeReason, ...(nativeFocus && { nativeFocus }) };
-            const focusMissing = ['NATIVE_OBSERVER_UNAVAILABLE', 'NATIVE_FOCUS_UNVERIFIED'].includes(nativeReason);
-            const conflict = ['NATIVE_FOCUS_CHANGED', 'NATIVE_UNLOCK_UNVERIFIED'].includes(nativeReason)
-              || nativeFocus?.lastFocus === 'different-target';
-            // A passive observation can let the launch continue, but does not
-            // certify foreground or clearance, and never authorizes input.
-            if (!conflict && (focusMissing || wdaReason === 'ENDPOINT_TIMEOUT')) {
-              return nativeDiagnostic(fast, clearance, true);
-            }
-            fail(handled.length ? 'ALERT_UNVERIFIED' : 'ALERT_READBACK_UNVERIFIED',
-              'native launch readback did not prove the app is foreground and clear', {
-                handled, alertReadback: UNKNOWN, clearance,
-              });
-          }
-          verifyNativeLaunch();
-          const entry = handled.at(-1);
-          if (entry) entry.clearance = requireFrame
-            ? { state: 'CLEAR', source: 'dvt-frame-and-backboard-focus', pid, wdaReason }
-            : { state: 'CLEAR', source: 'wda-alert-text' };
-          return { ...evidence, alertReadback: 'CLEAR', elapsedSinceLaunchMs: Math.max(0, Date.now() - lastLaunch.launchedAtMs) };
-        };
-        if (nativeLaunch && !testPrompt) fail('ALERT_READBACK_UNVERIFIED', 'no current owned launch proof for native alert readback', { handled });
-        if (launchReadback && !nativeLaunch) {
+        if (launchReadback) {
           let mismatch;
           const expired = () => {
             if (mismatch) refuseForeground(mismatch);
@@ -1926,16 +1874,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           }
         }
         for (let unreadable = 0; ;) {
-          if (nativeLaunch) {
-            const fast = await readFastIosAlert(wda, { ...base, alertTextOnly: true });
-            if (fast.status !== 'ALERT_PRESENT') return finishNativeClearance(fast);
-            if (!nativeLaunch.backboardPid) return nativeDiagnostic(fast, { state: UNKNOWN, nativeReason: 'NATIVE_OBSERVER_UNAVAILABLE' });
-          }
           const probe = await read({ ...base, screenshot: !!paths && handled.length < alertLimit,
-            openInTargetVerified: false }, 'alert', nativeLaunch ? 12_000 : undefined);
+            openInTargetVerified: false }, 'alert');
           // A transient WDA read error gets one fresh probe before refusal.
-          if (!nativeLaunch && probe.status === 'IOS_TAP_UNAVAILABLE' && unreadable++ < 1) { await delay(1000); continue; }
-          if (probe.status === 'CLEAR') return nativeLaunch ? finishNativeClearance(probe) : iosForegroundEvidence(probe);
+          if (probe.status === 'IOS_TAP_UNAVAILABLE' && unreadable++ < 1) { await delay(1000); continue; }
+          if (probe.status === 'CLEAR') return iosForegroundEvidence(probe);
           if (probe.status === 'FOREGROUND_MISMATCH') refuseForeground(probe);
           if (opts['check-alerts-only'] && ['READY', 'ALERT_PRESENT'].includes(probe.status)) refuse(probe);
           if (probe.status === 'ALERT_PRESENT' || probe.status === 'READY'
@@ -1985,7 +1928,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           let status = UNKNOWN, observer, backboardPid, dispatchedAt, after;
           const systemClearance = testPrompt && id === 'iphone11' && probe.springboardEndpoint === true;
           try {
-            if (systemClearance && !nativeLaunch && app.bundle === mStaffBundle && probe.kind === 'local-network') {
+            if (systemClearance && app.bundle === mStaffBundle && probe.kind === 'local-network') {
               // The live native observer must be armed before the focus change;
               // starting it on timeout would miss the post-dismissal event.
               try {
@@ -2011,8 +1954,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             status = 'HANDLED';
             handledProofs.add(probe.proof);
             handled.push(entry);
-            if (nativeLaunch) lastNativeClickAt = dispatchedAt;
-            else if (systemClearance) {
+            if (systemClearance) {
               after = await readFastIosAlert(wda, { ...base, postSystemAlert: true });
               if (after.status !== 'CLEAR' && after.status !== 'ALERT_PRESENT') {
                 const nativeClearance = backboardPid && await readIosNativeAlertClearance(app, base.pid, observer, backboardPid, dispatchedAt);
@@ -2029,7 +1971,6 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             try { logAccountAction('alert', app.bundle, cardId, detail + ' result=' + status, false); }
             finally { await observer?.close(); }
           }
-          if (nativeLaunch) continue;
           if (systemClearance) {
             if (after.status === 'CLEAR') {
               entry.clearance = { state: 'CLEAR', source: 'wda-alert-text' };
@@ -2677,7 +2618,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return receipt;
   }
 
-  async function launch(opts, app, wake = false, beforeDispatch) {
+  async function launch(opts, app, wake = false) {
     const core = !device.legacy;
     if (opts['payload-url']) {
       if (opts.url) fail('USAGE', 'use only one launch URL');
@@ -2726,7 +2667,6 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     const privateValues = [...Object.values(env), ...args, ...(opts.url ? [opts.url] : [])];
     const dvtUrl = opts['dvt-url-argument'];
-    if (beforeDispatch) await beforeDispatch(consoleTimeout);
     const captureStarted = performance.now();
     const expectedPid = opts.expectedCapturePid;
     // Invalidate the previous proof before dispatch, including an uncertain launch.
@@ -2975,32 +2915,21 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return first;
   }
 
-  async function launchNativeAutoAlerts(opts, app, wda, wdaPrelaunchReadiness) {
-    const nativeReadback = {};
-    try {
-      const launched = await launch(opts, app, false, async consoleTimeout => {
-        // Arm after any cold-stop work and before dispatch. Focus can change
-        // while devicectl is still collecting the launch console.
-        try {
-          const backboardPid = await device.backboardPid();
-          nativeReadback.observer = iosFocusObserver(native, lease.target, backboardPid,
-            { timeout: consoleTimeout + 80_000, maxFocusAgeMs: consoleTimeout + 40_000 });
-          if (await nativeReadback.observer.arm()) nativeReadback.backboardPid = backboardPid;
-        } catch (error) {
-          if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;
-        }
-        nativeReadback.dispatchedAt = performance.now();
-      });
-      if (launched.pids.length !== 1) fail('LAUNCH_UNVERIFIED', 'expected one owned app PID', { pids: launched.pids });
-      const alerts = iosAlerts(opts, app, launched.pids[0], wda, { native: nativeReadback });
-      try {
-        const evidence = await alerts.drain();
-        return { ...launched, foreground: true, ...evidence, alerts: alerts.handled, wdaPrelaunchReadiness };
-      } catch (error) {
-        error.details = { ...error.details, pids: launched.pids, wdaPrelaunchReadiness };
-        throw error;
-      }
-    } finally { await nativeReadback.observer?.close(); }
+  async function observeIosAutoAlertLaunch(app, claim, launched) {
+    const { pids } = launched;
+    if (pids.length !== 1) fail('LAUNCH_UNVERIFIED', 'expected one owned app PID', { pids });
+    const [pid] = pids;
+    const current = recentIosLaunch(app);
+    if (current?.pid !== pid) fail('ALERT_READBACK_UNVERIFIED', 'no current owned launch proof for passive alert readback', { pids });
+    const clearance = { state: UNKNOWN, reasonCode: 'PASSIVE_ONLY' };
+    const evidence = await readIosLaunchAlertFrame(app, claim, pid, { clearance, pids }, { allowAdvisory: true });
+    const after = recentIosLaunch(app);
+    if (after?.pid !== pid || after.launchedAtMs !== current.launchedAtMs) {
+      fail('ALERT_READBACK_UNVERIFIED', 'launch changed during passive alert readback', { pids });
+    }
+    const { alertReadback, alertObservation } = evidence;
+    recordIosLaunch({ app: current.app, pid, launchedAtMs: current.launchedAtMs, alertReadback, alertObservation, clearance });
+    return { ...launched, ...evidence, alerts: [] };
   }
 
   async function launchTestAttempt(opts, action, checkStorage, freshReadback = false) {
@@ -3028,20 +2957,22 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       if (!readOnly) return launch(opts, app);
     }
-    if (opts['no-auto-alerts'] || pinnedDvt && !pinnedAlertLaunch) return launch(opts, app);
-    const nativeAutoAlerts = id === 'iphone11' && opts['auto-alerts'] && !borrowed
+    const passiveClaim = id === 'iphone11' && opts['auto-alerts'] && !borrowed
       && app.bundle === mStaffBundle && ownPermissionClaim(app);
+    if (opts['no-auto-alerts'] || pinnedDvt && !pinnedAlertLaunch || passiveClaim) {
+      const launched = await launch(opts, app);
+      return passiveClaim ? observeIosAutoAlertLaunch(app, passiveClaim, launched) : launched;
+    }
     let wda, wdaPrelaunchReadiness;
     let alertsUnavailable = 'no registered WDA runner';
     try {
       const runners = profile.wda ? registeredRunners() : [];
       if (runnerBackend || profile.wda && (runners.length || wdaOptions.some(name => opts[name])) || opts['auto-alerts']) {
         const alreadyBound = !!runnerBackend;
-        const backend = await iosWda(opts, app.bundle, runners, !!app.borrowedAlertProof, { deferCalibration: !!nativeAutoAlerts });
+        const backend = await iosWda(opts, app.bundle, runners, !!app.borrowedAlertProof);
         wdaPrelaunchReadiness = backend.bindingReadiness;
         if (alreadyBound) {
-          const preflight = await backend('tap', { bundle: app.borrowedAlertProof ? 'auto' : app.bundle, checkBinding: true,
-            ...(nativeAutoAlerts && { deferCalibration: true }) });
+          const preflight = await backend('tap', { bundle: app.borrowedAlertProof ? 'auto' : app.bundle, checkBinding: true });
           if (preflight.status !== 'PASS') fail('IOS_TAP_UNAVAILABLE', 'invalid WDA session settings', {
             probeStatus: preflight.status, reasonCode: preflight.reasonCode ?? preflight.status, stage: preflight.stage ?? 'bound-readback',
           });
@@ -3056,7 +2987,6 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     if ((readOnly || borrowed && opts['auto-alerts']) && !wda) fail('WDA_UNAVAILABLE', alertsUnavailable);
     checkLease();
-    if (nativeAutoAlerts) return launchNativeAutoAlerts(opts, app, wda, wdaPrelaunchReadiness);
     const alertClaim = app.launchOnlyClaim ?? app.borrowedSlot ?? app.ownLaunchClaim ?? launchClaim;
     const retryLaunchedAtMs = freshReadback ? Date.now() : undefined;
     const launched = await launch(opts, app);
@@ -3165,9 +3095,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return { alert: iosPermissionFrame(rows, iosAlertDisplayName(app.name, app.version)) };
   }
 
-  async function readIosLaunchAlertFrame(app, claim, pid, wdaFailure, { allowAdvisory = false, handled = [] } = {}) {
+  async function readIosLaunchAlertFrame(app, claim, pid, context, { allowAdvisory = false } = {}) {
     const source = 'dvt-frame-ocr';
-    const details = { ...wdaFailure, foreground: UNKNOWN, noInput: handled.length === 0, ...(handled.length && { handled }) };
+    const details = { ...context, foreground: UNKNOWN, noInput: true };
     const verifyClaim = () => {
       checkLease();
       if (!claim || JSON.stringify(registryRow(app.bundle)) !== JSON.stringify(claim)) {
