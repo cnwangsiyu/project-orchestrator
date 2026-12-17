@@ -172,7 +172,8 @@ export async function doraRunTest(id, args, deps) {
     await checkRegion();
     if (platform === 'ios') await run('get-current-app', { bundle: metadata.bundle });
     if (tap) await run('tap', { bundle: metadata.bundle, ...tap });
-    if (opts.screenshot) await run('screenshot', { bundle: metadata.bundle, out: opts.screenshot });
+    if (opts.screenshot) await run('screenshot', { bundle: metadata.bundle, out: opts.screenshot,
+      ...(platform === 'ios' && { optional: 'true' }) });
     if (capture) await run('record', { bundle: metadata.bundle, seconds: opts.record, out: capture });
     if (platform === 'android' && !exception) await run('terminate', { bundle: metadata.bundle });
     step = 'cleanup';

@@ -159,6 +159,58 @@ try {
       await f.clean();
     }
   }
+  // Optional evidence guards cannot turn a successful combined iOS run into failure.
+  {
+    const f = fixture(), out = path.join(dir, 'optional-run-test.png');
+    const result = await doraRunTest('dora-ios', ['--by', by, '--project', project, '--task', task,
+      '--artifact', '/fixture.ipa', '--screenshot', out], {
+      root, dir, inspect: async () => ({ bundle, name: identity.name, sha256 }),
+      leaseCli: async (_verb, _args, { operate }) => {
+        await operate((verb, options) => {
+          if (verb === 'screenshot') { assert.equal(options.optional, 'true'); f.bdc.foreground = async () => false; }
+          return f.actions[verb](options);
+        });
+        await f.clean(); return { status: 'PASS' };
+      },
+    });
+    assert.equal(result.status, 'PASS');
+    assert.equal(result.actions.find(row => row.action === 'screenshot').outcome, 'EVIDENCE_UNVERIFIED');
+    assert.equal(f.receipt.optionalEvidence[0].reason, 'FOREGROUND_UNVERIFIED');
+    assert.equal(f.receipt.cleanup.apps, 'verified');
+    assert(!fs.existsSync(out));
+  }
+  for (const mode of ['foreground-read-error', 'capture-error', 'malformed', 'changed']) {
+    const f = fixture(), out = path.join(dir, 'optional-' + mode + '.png');
+    await f.actions.install(appOpts); await f.actions.launch({ bundle });
+    let reads = 0;
+    f.bdc.foreground = async () => {
+      if (mode === 'foreground-read-error') throw Error('provider read timeout');
+      return mode !== 'changed' || ++reads === 1;
+    };
+    f.bdc.screenshot = async () => {
+      if (mode === 'capture-error') throw Error('provider capture timeout');
+      return mode === 'malformed' ? Buffer.from('bad PNG') : png;
+    };
+    const result = await f.actions.screenshot({ bundle, out, optional: 'true' });
+    assert.equal(result.advisory, true); assert.equal(result.screenshot.status, 'UNVERIFIED');
+    assert.equal(f.receipt.optionalEvidence.length, 1); assert(!fs.existsSync(out));
+    await f.clean();
+  }
+  {
+    const f = fixture(); await f.actions.install(appOpts); await f.actions.launch({ bundle });
+    f.bdc.foreground = async () => { f.invalidate(); return false; };
+    await assert.rejects(f.actions.screenshot({ bundle, out: path.join(dir, 'optional-lease-lost.png'), optional: 'true' }), /lease lost/);
+    assert.equal(f.receipt.optionalEvidence, undefined);
+  }
+  {
+    const f = fixture(); await f.actions.install(appOpts);
+    f.bdc.alert = async () => ({ text: '"Fixture" Would Like to Access the Camera', buttons: ['Allow'] });
+    f.bdc.screenshot = async () => Buffer.from('bad PNG');
+    const result = await f.actions.launch({ bundle, 'alert-proof': path.join(dir, 'malformed-launch-proof.json') });
+    assert.equal(result.prompt.advisory, true); assert.equal(result.prompt.alertReadback, 'NO_PROMPT_SEEN');
+    assert.equal(f.receipt.optionalEvidence[0].reason, 'CAPTURE_UNAVAILABLE');
+    await f.clean();
+  }
   {
     const f = fixture();
     await f.actions.install(appOpts);
@@ -951,6 +1003,7 @@ with zipfile.ZipFile(filename, 'w') as z:
   const config = { root, profile, call, checkClient: () => {}, lock: async (kind, check, callback) => {
     assert.match(kind, /^dora-ios-[a-f0-9]{24}$/); check(); return callback();
   }, runLease: (lease, controls) => runDoraIosLease(lease, { ...controls, now: () => clock, startBdc: () => ({ ...f.bdc,
+    foreground(...values) { return f.bdc.foreground(...values); },
     async connect() {}, async devices() {}, async info(key) { return key === 'ProductType' ? 'iPhone18,3' : osVersion; },
     async close() { return true; }, async disconnect() { return true; },
   }) }) };
@@ -1217,6 +1270,13 @@ with zipfile.ZipFile(filename, 'w') as z:
   const screen = await send('screenshot', ['--bundle', bundle, '--out', path.join(dir, 'after-wireless.png')]);
   assert.equal(screen.status, 'PASS');
   assert(!fs.existsSync(receiptFile), 'clearance uncertainty must not finish the lease');
+  const ownForeground = f.bdc.foreground;
+  f.bdc.foreground = async () => false;
+  const optionalCapture = await send('screenshot', ['--bundle', bundle, '--out', path.join(dir, 'optional-socket.png'), '--optional', 'true']);
+  assert.equal(optionalCapture.status, 'PASS'); assert.equal(optionalCapture.outcome, 'EVIDENCE_UNVERIFIED');
+  assert(!fs.existsSync(receiptFile), 'optional capture uncertainty must not finish the lease');
+  f.bdc.foreground = ownForeground;
+
   const release = await send('release');
   f.bdc.alert = originalAlert;
   f.bdc.acceptAlert = originalAcceptAlert;

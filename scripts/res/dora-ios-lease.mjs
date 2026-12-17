@@ -104,7 +104,7 @@ export function checkInstallTransport({ transport, url, 'url-file': urlFile, 'ur
 
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !controllerVerbs.includes(verb) ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'idc', 'prefer-idc', 'minutes', 'auto-renew-max-minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'dora-verify-url' ? ['task-dir'] : verb === 'install' ? ['diagnostic-log', 'transport', 'url', 'url-file', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['accept', 'button', 'alert-proof', 'observe-only', 'dismiss-apple-verification', 'system-only', 'ocr-only'] : verb === 'launch' ? [...launchOptions, 'payload-url'] : verb === 'open-url' ? [...launchOptions, 'fallback-url', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : verb === 'region' ? regionOptions : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'idc', 'prefer-idc', 'minutes', 'auto-renew-max-minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'dora-verify-url' ? ['task-dir'] : verb === 'install' ? ['diagnostic-log', 'transport', 'url', 'url-file', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['accept', 'button', 'alert-proof', 'observe-only', 'dismiss-apple-verification', 'system-only', 'ocr-only'] : verb === 'launch' ? [...launchOptions, 'payload-url'] : verb === 'open-url' ? [...launchOptions, 'fallback-url', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport', 'optional'] : verb === 'logs' ? ['seconds'] : verb === 'region' ? regionOptions : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length;) {
     const flag = args[i++], name = typeof flag === 'string' && flag.startsWith('--') && flag.slice(2);
@@ -361,9 +361,12 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
   const verifiedScreens = new Map();
   const terminatedApps = new Map();
   const terminationAttempts = new Map();
+  function completePng(png) {
+    return Buffer.isBuffer(png) && png.length > 33 && png.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
+      && png.subarray(-12).toString('hex') === '0000000049454e44ae426082';
+  }
   function saveScreenshot(out, png) {
-    need(Buffer.isBuffer(png) && png.length > 33 && png.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
-      && png.subarray(-12).toString('hex') === '0000000049454e44ae426082', 'BDC screenshot was not a complete PNG');
+    need(completePng(png), 'BDC screenshot was not a complete PNG');
     assertRunning();
     writeNew(out, png);
     return { path: out, sha256: createHash('sha256').update(png).digest('hex'), bytes: png.length };
@@ -376,16 +379,26 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
     taskOutput(root, context, paths.picture, '.png', taskDir);
     return paths;
   }
+  function recordOptionalCapture(bundle, out, reason) {
+    const evidence = { bundle, out, at: new Date(now()).toISOString(), status: unknown, reason, advisory: true };
+    (receipt.optionalEvidence ??= []).push(evidence);
+  }
   async function captureAlert(bundle, file, before, index, name) {
     timeFor(60_000);
     const { proof, picture } = alertPaths(file, index);
     const png = await observe(async timeout => { try { return await bdc.screenshot(timeout); } catch { return undefined; } });
-    if (!Buffer.isBuffer(png) || png.length < 33) return { advisory: true, alertReadback: 'NO_PROMPT_SEEN', reason: 'CAPTURE_UNAVAILABLE' };
+    if (!completePng(png)) {
+      recordOptionalCapture(bundle, proof, 'CAPTURE_UNAVAILABLE');
+      return { advisory: true, alertReadback: 'NO_PROMPT_SEEN', reason: 'CAPTURE_UNAVAILABLE' };
+    }
     const again = await observe(async timeout => {
       try { return await bdc.alert(bundle, timeout, { name }); }
       catch { return noIosPrompt('OCR_UNAVAILABLE'); }
     });
-    if (JSON.stringify(before) !== JSON.stringify(again)) return { advisory: true, alertReadback: 'NO_PROMPT_SEEN', reason: 'CAPTURE_CHANGED' };
+    if (JSON.stringify(before) !== JSON.stringify(again)) {
+      recordOptionalCapture(bundle, proof, 'CAPTURE_CHANGED');
+      return { advisory: true, alertReadback: 'NO_PROMPT_SEEN', reason: 'CAPTURE_CHANGED' };
+    }
     const mask = value => maskLogText(value).text;
     const title = mask(before.text.split(/\r?\n/, 1)[0]);
     const accountAlert = ['Apple账户验证', 'Apple Account Verification'].includes(title);
@@ -894,9 +907,10 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       need(frontmost, 'the approved app is not in the foreground');
       return { bundle, foreground: true, evidence };
     },
-    async screenshot({ bundle, out, 'verify-viewport': verifyViewport }) {
+    async screenshot({ bundle, out, 'verify-viewport': verifyViewport, optional }) {
       taskOutput(root, context, out, '.png', taskDir);
       need(verifyViewport === undefined || verifyViewport === 'true', 'invalid screenshot viewport option');
+      need(optional === undefined || optional === 'true', 'invalid optional screenshot option');
       timeFor(120_000);
       await own(bundle);
       let viewport;
@@ -904,12 +918,38 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
         try { viewport = await bdc.viewport(bundle, Math.min(timeout, viewportTimeout)); }
         catch { /* Leave fallback unavailable when viewport could not be verified. */ }
       });
-      const png = await observe(async timeout => {
-        need(await bdc.foreground(bundle, timeout), 'the approved app is not in the foreground');
-        await gate();
-        return bdc.screenshot(budget(20_000));
-      });
-      need(await foreground(bundle), 'the approved app left the foreground during capture');
+      let png;
+      if (optional) {
+        let reason = 'FOREGROUND_UNVERIFIED';
+        const advisory = () => {
+          verifiedScreens.delete(bundle);
+          recordOptionalCapture(bundle, out, reason);
+          return { bundle, out, outcome: 'EVIDENCE_UNVERIFIED', advisory: true, screenshot: { status: unknown, reason } };
+        };
+        png = await observe(async timeout => {
+          let frontmost;
+          try { frontmost = await bdc.foreground(bundle, timeout); }
+          catch { return undefined; }
+          if (!frontmost) return undefined;
+          await gate();
+          try { return await bdc.screenshot(budget(20_000)); }
+          catch { reason = 'CAPTURE_UNAVAILABLE'; return undefined; }
+        });
+        if (!png) return advisory();
+        const after = await observe(async timeout => {
+          try { return await bdc.foreground(bundle, timeout); }
+          catch { return false; }
+        });
+        if (!after) { reason = 'FOREGROUND_CHANGED'; return advisory(); }
+        if (!completePng(png)) { reason = 'CAPTURE_UNVERIFIED'; return advisory(); }
+      } else {
+        png = await observe(async timeout => {
+          need(await bdc.foreground(bundle, timeout), 'the approved app is not in the foreground');
+          await gate();
+          return bdc.screenshot(budget(20_000));
+        });
+        need(await foreground(bundle), 'the approved app left the foreground during capture');
+      }
       const screenshot = saveScreenshot(out, png);
       verifiedScreens.delete(bundle);
       if (viewport) {
