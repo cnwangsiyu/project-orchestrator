@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { leaseActions } from '../res/dora-ios-lease.mjs';
+import { doraRunTest } from '../res/dora-run-test.mjs';
 import { edgeTimeoutFor, installTimeoutFor, largeIpaBytes } from '../res/dora-ios.mjs';
 import { doraAutoRenew, nativeAndroidInput, nativeAndroidScreen, readEdgeIos, submitEdgeIos } from '../res/dora-official.mjs';
 
@@ -179,6 +180,32 @@ try {
   assert.deepEqual(preferred.trace, ['journal', 'bdc-url']);
   await preferred.cleanup();
   assert.equal(preferred.receipt.cleanup.apps, 'verified');
+  const runWith = (active, transport) => doraRunTest('dora-ios', [
+    '--by', 'fixture', '--project', 'fixture', '--task', 'fixture', '--artifact', artifact,
+    '--url-file', urlFile, '--url-receipt', urlReceipt, ...(transport ? ['--transport', transport] : []),
+  ], { root, dir: root, inspect: async () => ({ bundle, sha256 }),
+    leaseCli: async (_verb, _args, { operate }) => {
+      try {
+        await operate(async (action, options) => {
+          if (action === 'install') return active.actions.install(options);
+          assert.deepEqual(options, { bundle });
+          active.trace.push(action);
+        });
+        return { status: 'PASS' };
+      } finally { await active.cleanup(); }
+    } });
+  for (const transport of [undefined, 'bdc-url', 'edge', 'edge-fallback']) {
+    const useEdge = transport === 'edge', fallback = transport === 'edge-fallback';
+    const oneShot = fixture(useEdge || fallback ? { requestedSeconds: edgeSeconds, status: fallback ? 'timeout' : 'succeeded' }
+      : { leaseMs: 900_000 });
+    const result = await runWith(oneShot, transport);
+    assert.equal(result.status, 'PASS');
+    assert.equal(result.actions[0].install.transport, useEdge ? 'dora-edge-resign' : 'dora-url-resign');
+    assert.deepEqual(oneShot.trace, ['journal',
+      ...(useEdge ? ['submit', 'task-id', 'status'] : fallback ? ['submit', 'task-id', 'status', 'status', 'fallback-journal', 'bdc-url'] : ['bdc-url']),
+      'launch', 'get-current-app', ...(useEdge ? ['status'] : []), 'uninstall']);
+    assert.equal(oneShot.receipt.cleanup.apps, 'verified');
+  }
   const shortLease = fixture({ requestedSeconds: edgeSeconds, leaseMs: 900_000 });
   await assert.rejects(shortLease.actions.install(fallbackOpts), /not enough verified lease time/);
   assert.deepEqual(shortLease.trace, []);

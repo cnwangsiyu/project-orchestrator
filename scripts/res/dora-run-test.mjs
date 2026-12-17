@@ -9,7 +9,9 @@ import { expectedRegion } from './device-region.mjs';
 import { command, DoraError, need } from './dora-common.mjs';
 import { androidObservationSeconds, checkDoraAndroidAppUrl, coverageReferenceOptions, inspectProjectApk, evidencePath, idPattern } from './dora-project-actions.mjs';
 import { doraProjectCli, taskDirectory } from './dora-project.mjs';
-import { doraLeaseCli } from './dora-ios-lease.mjs';
+import { checkInstallTransport, doraLeaseCli } from './dora-ios-lease.mjs';
+
+const iosInstallOptions = ['transport', 'url-file', 'url-receipt'];
 
 export function doraIdentity(options, env = process.env) {
   const context = Object.fromEntries(['by', 'project', 'task'].map(name =>
@@ -58,7 +60,7 @@ export async function doraRunTest(id, args, deps) {
   const { root, inspect = artifactMetadata } = deps;
   const names = ['by', 'project', 'task', 'artifact', 'bundle', 'sha256', 'name', 'model', 'os', 'sdk', 'idc', 'prefer-idc',
     'minutes', 'task-dir', 'tap', 'screenshot', 'record', 'record-out', 'approved-card', 'coverage-reference', 'coverage-reference-sha',
-    'log-out', 'anr-out', 'observe-seconds', 'cold-starts', 'url', 'region-check', 'expect-region'];
+    'log-out', 'anr-out', 'observe-seconds', 'cold-starts', 'url', 'region-check', 'expect-region', ...iosInstallOptions];
   const opts = {}, urls = [];
   for (let i = 0; i < args.length;) {
     const flag = args[i++], name = flag?.slice(2);
@@ -79,6 +81,9 @@ export async function doraRunTest(id, args, deps) {
   const platform = id === 'dora-android' ? 'android' : 'ios';
   need(platform === 'android' || opts.sdk === undefined, '--sdk is Android only; use --os for iOS');
   checkIosIdcOptions(opts, platform);
+  const iosInstall = Object.fromEntries(iosInstallOptions.filter(name => Object.hasOwn(opts, name)).map(name => [name, opts[name]]));
+  if (platform === 'ios') checkInstallTransport(iosInstall);
+  else need(Object.keys(iosInstall).length === 0, '--transport, --url-file and --url-receipt are Dora iOS only');
   const coverageReference = coverageReferenceOptions(opts);
   need(platform === 'android' || !coverageReference, 'coverage references are Dora Android only');
   const context = doraIdentity(opts);
@@ -126,7 +131,7 @@ export async function doraRunTest(id, args, deps) {
     };
     const card = platform === 'android' && opts['approved-card'];
     const install = await run('install', { bundle: metadata.bundle, artifact: opts.artifact, sha256: metadata.sha256,
-      ...(platform === 'android' ? { name: metadata.name } : {}), ...(card && { 'approved-card': card }),
+      ...(platform === 'android' ? { name: metadata.name } : iosInstall), ...(card && { 'approved-card': card }),
       ...(coverageReference && { 'coverage-reference': coverageReference.artifact, 'coverage-reference-sha': coverageReference.sha256 }) });
     const exception = install?.markerException;
     const checkRegion = async iteration => {

@@ -104,7 +104,15 @@ try {
   await assert.rejects(simulate([...base, ...reference.slice(2)]), /coverage requires/);
   await assert.rejects(simulate([...base, ...reference.slice(0, -1), 'bad-sha']), /coverage requires/);
   await assert.rejects(simulate([...base.slice(0, -1), '/fixture.ipa', ...reference], undefined, 'dora-ios'), /Android only/);
-  const ios = await simulate([...base.slice(0, -1), '/fixture.ipa', '--idc', 'fixture'], undefined, 'dora-ios');
+  const iosBase = [...base.slice(0, -1), '/fixture.ipa'];
+  const ios = await simulate([...iosBase, '--idc', 'fixture'], undefined, 'dora-ios');
+  assert.deepEqual(ios.received[0], { bundle: metadata.bundle, artifact: '/fixture.ipa', sha256: metadata.sha256 });
+  const urlFile = path.join(dir, 'ipa-url'), urlReceipt = path.join(dir, 'ipa-proof.json');
+  const urlArgs = ['--url-file', urlFile, '--url-receipt', urlReceipt];
+  await assert.rejects(simulate([...base, ...urlArgs]), /Dora iOS only/);
+  for (const bad of [urlArgs.slice(0, 2), urlArgs.slice(2), ['--transport', 'edge'], [...urlArgs, '--transport', 'unknown']]) {
+    await assert.rejects(simulate([...iosBase, ...bad], undefined, 'dora-ios'), /Dora (?:install transport|URL install) requires/);
+  }
   assert.deepEqual(ios.selectors, ['--idc', 'fixture']);
   assert.equal(ios.result.idc, 'fixture');
   await assert.rejects(simulate([...base, '--prefer-idc', 'fixture']), /iOS only/);

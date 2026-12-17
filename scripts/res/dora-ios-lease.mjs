@@ -92,7 +92,7 @@ function launchSettings(opts, url) {
   return { env, seconds: out ? logDuration(seconds) : 0, terminate: terminate === 'true' };
 }
 
-function checkInstallTransport({ transport, url, 'url-file': urlFile, 'url-receipt': proof }) {
+export function checkInstallTransport({ transport, url, 'url-file': urlFile, 'url-receipt': proof }) {
   if (urlFile || transport !== undefined) {
     need([undefined, 'edge', 'bdc-url', 'edge-fallback'].includes(transport) && urlFile && proof && !url,
       'Dora install transport requires --url-file and --url-receipt, not --url');
