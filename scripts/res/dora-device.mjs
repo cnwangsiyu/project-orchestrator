@@ -324,19 +324,21 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     }
   };
   const shell = async (...args) => text(await device(['shell', args.map(shellQuote).join(' ')]));
-  const startLogStream = async ({ bundle, uid, dir }) => {
+  const startLogStream = async ({ bundle, uid, dir, filter, byteLimit }) => {
     need(!logStream, 'Dora lease already has a logcat stream');
-    const since = await shell('date', '+%s.%N');
+    const clock = () => shell('date', '+%s.%N');
+    const since = await clock();
     const mark = async (tag, value, stopping) => {
       if (stopping) await checkpoint(cleaningUp);
       const args = ['log', '-p', 'i', '-t', tag, value].map(shellQuote).join(' ');
       const result = await device(['shell', args], 4000, { packageReply: true });
       need(result.code === 0, 'Dora logcat marker could not be written');
     };
-    logStream = createLogStream({ device, mark, dir, bundle, uid, since });
+    logStream = createLogStream({ device, mark, clock, dir, bundle, uid, since, filter, byteLimit });
     logStream.setDeadline(deadline - now());
     return logStream.ready();
   };
+  const markLogPhase = (bundle, action) => logStream?.bundle === bundle ? logStream.phase(action) : undefined;
   const stopLogStream = async reason => {
     need(logStream, 'Dora lease has no active logcat stream');
     const result = await logStream.finish(reason);
@@ -579,7 +581,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       delete receipt.outcomes;
       const remaining = () => deadline - now();
       // Keep a conservative, incremental reserve for cleanup of every dispatched install.
-      const reserve = () => 35_000 + (logStream ? 20_000 : 0) + (screenChanged ? 35_000 : 0) + ownedInstalls.size * 55_000 + ownedStages.size * 25_000;
+      const reserve = () => 35_000 + (logStream ? 55_000 : 0) + (screenChanged ? 35_000 : 0) + ownedInstalls.size * 55_000 + ownedStages.size * 25_000;
       const assertBudget = (extra = 0) => need(remaining() > reserve() + extra,
         'Dora lease has insufficient time for the action and verified cleanup');
       const verify = async bundle => {
@@ -737,7 +739,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       };
       await session.serve({ serial, model, sdk, idc: receipt.idc, idcSelection: receipt.idcSelection, deadline: () => deadline, remaining, reserve, assertBudget, checkpoint,
         checkedUsers, assertAbsent, recover, verify, install, renew, prepareScreen, foreground, shell, device, dump, screenState,
-        nativeInput, nativeScreen, resizeMainLog, restoreMainLog, startLogStream, stopLogStream, hasMarkerException: () => [...ownedInstalls.values()].some(app => app.markerException),
+        nativeInput, nativeScreen, resizeMainLog, restoreMainLog, startLogStream, stopLogStream, markLogPhase, hasMarkerException: () => [...ownedInstalls.values()].some(app => app.markerException),
         markPower: state => { screenBeforeWake ??= state; screenChanged = true; } });
       receipt.status = 'PASS';
     } else {

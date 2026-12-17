@@ -506,11 +506,16 @@ For continuous Android logs, start after the verified install and before launchi
 
 ```sh
 res device logs-stream start dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK --bundle PACKAGE --task-dir /absolute/task
+# Optional: --max-mib 1..64 (default 64), --keep-tags Tag1,Tag2, --keep-uid 10234.
 # Run launch, open-url, screenshot, or other supported actions on GENERATION.
 res device logs-stream stop dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK --task-dir /absolute/task
 ```
 
-Start returns only after the reader sees a fresh device log marker. One unfiltered `logcat -b all` reader (no UID, PID or tag filter) stays open across actions. Stop writes a private masked `.log` and JSON receipt in the lease task directory; release, expiry, or controller shutdown finalize an active stream before device cleanup. A reopened stream is a separate capture; a disconnected reader is never silently replaced by replay. The receipt reports device epochs, line count, package PIDs identified from exclusive UID or process-start records, and observed gap indicators. `PARTIAL` means a marker, continuity or retention was lost; no observed gap does not prove logd never dropped a record. The first 8 MiB at most are retained before masking; when capped the reader continues counting and looking for the end marker, and the saved log has a truncation notice. This does not change the app-only `logs` or early launch capture. Marker-exception installs do not allow all-buffer capture.
+Start returns only after an unfiltered `logcat -b all` reader sees a fresh device marker. Across a long lease the controller overlaps readers briefly, switching at a shared device fence to avoid a stalled ADB stream. An unverified handoff is recorded as a possible gap, not silently presented as continuous capture.
+
+The output is a capped masked tail. Within the cap, the first quarter after the most recent `open-url` is reserved so later screenshots or noise do not evict the launch of the deep link. Device markers identify `launch`, `open-url`, `screenshot`, and `terminate` phases for the captured app. `--keep-tags` and `--keep-uid` apply only to persistence (AND when combined); the reader, PID attribution and counters still see all buffers. Control markers are kept regardless of filters, subject to the cap.
+
+Stop, release, expiry or controller shutdown finalizes the active capture before device cleanup. The private `.log` and JSON receipt record dropped bytes and epoch bounds, `lastReceivedEpoch` and `lastPersistedEpoch`, phase counts, and stop-fence status. The stop fence is consumed before the reader is closed and masked output is written. `PARTIAL` means a fence, reader continuity, or retention was lost; filtered lines are not counted as dropped. A trailing fragment discarded after a stop timeout is reported separately from an unexpected transport EOF. No observed gap does not prove logd never dropped a record. The app-only `logs` and early launch capture are unchanged; marker-exception installs still do not allow all-buffer capture.
 
 For several phones, run the pool controller as a tracked background command. It emits each session in a task-local manifest, stays alive to own cleanup, and stops its children if acquisition fails or its owner exits:
 
