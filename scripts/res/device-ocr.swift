@@ -6,13 +6,54 @@ import ImageIO
 do {
     let input = FileHandle.standardInput.readDataToEndOfFile()
     guard let request = try JSONSerialization.jsonObject(with: input) as? [String: String],
-          let encoded = request["image"], request["text"] != nil || ["permission-lines", "alert-clearance-lines", "classic-lock"].contains(request["mode"] ?? ""),
+          let encoded = request["image"], request["text"] != nil || ["permission-lines", "alert-clearance-lines", "classic-lock", "dora-alert-lines"].contains(request["mode"] ?? ""),
           let bytes = Data(base64Encoded: encoded), bytes.count <= 4 * 1024 * 1024,
           let source = CGImageSourceCreateWithData(bytes as CFData, nil),
           let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { exit(1) }
     let recognition = VNRecognizeTextRequest()
     recognition.recognitionLevel = .accurate
     recognition.usesLanguageCorrection = false
+    if request["mode"] == "dora-alert-lines" {
+        recognition.recognitionLanguages = ["en-US", "zh-Hans"]
+        let labels = (request["labels"].flatMap { $0.data(using: .utf8) }).flatMap {
+            try? JSONSerialization.jsonObject(with: $0) as? [String]
+        } ?? []
+        try VNImageRequestHandler(cgImage: image).perform([recognition])
+        var rows: [[String: Any]] = [], controls: [[String: Any]] = []
+        func record(_ text: String, _ box: CGRect) -> [String: Any] {
+            return ["text": text, "x": box.midX, "y": 1 - box.midY, "width": box.width, "height": box.height]
+        }
+        for row in recognition.results ?? [] {
+            guard let candidate = row.topCandidates(1).first, candidate.confidence >= 0.4,
+                  candidate.string.count <= 256 else { continue }
+            rows.append(record(candidate.string, row.boundingBox))
+            var matches: [(Range<String.Index>, String, CGRect)] = []
+            for label in labels {
+                var search = candidate.string.startIndex..<candidate.string.endIndex
+                while let span = candidate.string.range(of: label, options: [.caseInsensitive], range: search) {
+                    let left = span.lowerBound == candidate.string.startIndex
+                        || !candidate.string[candidate.string.index(before: span.lowerBound)].isLetter
+                    let right = span.upperBound == candidate.string.endIndex
+                        || !candidate.string[span.upperBound].isLetter
+                    if left && right, let rectangle = try candidate.boundingBox(for: span) {
+                        matches.append((span, String(candidate.string[span]), rectangle.boundingBox))
+                    }
+                    search = span.upperBound..<candidate.string.endIndex
+                }
+            }
+            // A shorter grant word inside "Don't Allow" or "Always Allow"
+            // is not a second control. Keep only maximal complete label spans.
+            for match in matches {
+                let contained = matches.contains { other in
+                    other.0 != match.0 && other.0.lowerBound <= match.0.lowerBound && other.0.upperBound >= match.0.upperBound
+                }
+                if !contained { controls.append(record(match.1, match.2)) }
+            }
+        }
+        guard rows.count <= 160, controls.count <= 160 else { exit(1) }
+        FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: ["rows": rows, "controls": controls]))
+        exit(0)
+    }
     if request["mode"] == "permission-lines" || request["mode"] == "alert-clearance-lines" {
         let clearance = request["mode"] == "alert-clearance-lines"
         if !clearance {

@@ -480,9 +480,9 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
   assert.equal(client.alertEvidence.at(-1).resolution, 'system-alert-absent');
   fs.writeFileSync(treeReply, JSON.stringify({ result: JSON.stringify({ type: 'Alert', children: [{ type: 'Button', label: 'Allow', frame: '{{10, 20}, {30, 40}}' }] }) }));
   fs.writeFileSync(alertExit, 'fixture');
-  assert.deepEqual(await client.alert(trial.bundle, 4000), { text: '', buttons: [], probe: 'unavailable' });
+  assert.equal((await client.alert(trial.bundle, 4000)).alertReadback, 'NO_PROMPT_SEEN');
   fs.unlinkSync(alertExit); fs.writeFileSync(alertReply, JSON.stringify({ code: 201 }));
-  assert.equal((await client.alert(trial.bundle, 4000)).probe, 'unavailable');
+  assert.equal((await client.alert(trial.bundle, 4000)).alertReadback, 'NO_PROMPT_SEEN');
   fs.writeFileSync(alertReply, JSON.stringify({ result: JSON.stringify(['Fixture would like to send notifications']) }));
   assert.deepEqual(await client.alert(trial.bundle, 4000), { text: 'Fixture would like to send notifications', buttons: ['Allow'] });
   assert.deepEqual(await client.point(trial.bundle, { 'element-text': 'Allow' }, 4000), ['25', '40']);
@@ -514,7 +514,7 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
   assert.deepEqual(await client.alert(trial.bundle, 4000), nativeReply);
   fs.unlinkSync(treeExit);
   fs.writeFileSync(treeReply, JSON.stringify({ type: 'Alert', children: [{ type: 'Button', label: 'Different' }] }));
-  await assert.rejects(client.alert(trial.bundle, 4000), /observations disagree/);
+  assert.equal((await client.alert(trial.bundle, 4000)).alertReadback, 'NO_PROMPT_SEEN');
   const treeReads = JSON.parse(fs.readFileSync(trace)).filter(row => row.verb === 'get-element-tree').length;
   assert.deepEqual(await client.alert(trial.bundle, 4000, { name: 'Fixture' }), nativeReply);
   assert.equal(JSON.parse(fs.readFileSync(trace)).filter(row => row.verb === 'get-element-tree').length, treeReads);

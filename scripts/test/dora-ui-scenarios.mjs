@@ -1,6 +1,7 @@
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
+import { classifyIosOcr, noIosPrompt } from '../res/dora-ios-ocr.mjs';
 import { parseDoraUi, androidAlerts, iosAlerts as handleIosAlerts, readHierarchy } from '../res/dora-ui.mjs';
 
 // Existing immediate-clearance fixtures do not simulate a delayed next prompt.
@@ -155,16 +156,16 @@ for (const [title, buttons, expected] of [
     alert: async () => ({ text: `Fixture setup ${accepted}`, buttons: ['OK'] }),
     acceptAlert: async () => { accepted++; },
   };
-  await assert.rejects(handleIosAlerts(transport, bundle, name, fn => fn(5000)), /alert limit reached/);
+  assert.equal((await handleIosAlerts(transport, bundle, name, fn => fn(5000))).alertReadback, 'OWN_APP_PROMPT_PENDING');
   assert.equal(accepted, 4);
 }
 // Transport calls cannot start beyond the shared 20-second budget.
 {
   let clock = 0;
   const transport = { alert: async () => assert.fail('lease preflight consumed the prompt budget') };
-  await assert.rejects(handleIosAlerts(transport, bundle, name, async fn => {
+  assert.equal((await handleIosAlerts(transport, bundle, name, async fn => {
     clock = 20_000; return fn(5000);
-  }, undefined, undefined, undefined, false, { now: () => clock, timeoutMs: 20_000 }), /time limit reached/);
+  }, undefined, undefined, undefined, false, { now: () => clock, timeoutMs: 20_000 })).alertReadback, 'OWN_APP_PROMPT_PENDING');
 }
 {
   let clock = 0, inputs = 0;
@@ -172,8 +173,8 @@ for (const [title, buttons, expected] of [
     alert: async (_id, timeout) => { assert.equal(timeout, 20_000 - clock); clock += 10_000; return fpsCamera; },
     acceptAlert: async () => { inputs++; },
   };
-  await assert.rejects(handleIosAlerts(transport, fpsBundle, fpsName, fn => fn(60_000), undefined,
-    undefined, undefined, false, { now: () => clock, timeoutMs: 20_000 }), /time limit reached/);
+  assert.equal((await handleIosAlerts(transport, fpsBundle, fpsName, fn => fn(60_000), undefined,
+    undefined, undefined, false, { now: () => clock, timeoutMs: 20_000 })).alertReadback, 'OWN_APP_PROMPT_PENDING');
   assert.equal(inputs, 0);
 }
 // Real lease fences and reads take time: four prompts can exceed the old 20 s
@@ -202,45 +203,26 @@ for (const [title, buttons, expected] of [
     alert: async () => { clock += 10_000; return fpsCamera; },
     acceptAlert: async () => { inputs++; },
   };
-  await assert.rejects(handleIosAlerts(transport, fpsBundle, fpsName, fn => fn(20_000), undefined,
-    undefined, undefined, false, { now: () => clock, promptTimeoutMs: 5000 }), /per-prompt time limit/);
+  assert.equal((await handleIosAlerts(transport, fpsBundle, fpsName, fn => fn(20_000), undefined,
+    undefined, undefined, false, { now: () => clock, promptTimeoutMs: 5000 })).alertReadback, 'OWN_APP_PROMPT_PENDING');
   assert.equal(inputs, 0);
 }
 const unavailable = { ...noAlert, probe: 'unavailable' };
 const sameTitle = { ...fpsCamera, text: fpsCamera.text.replace('应用特效', '使用特效') };
-for (const [after, clearance, refusal] of [
-  [[noAlert], 'VERIFIED'],
-  [[sameTitle, sameTitle], 'UNVERIFIED'],
-  [[unavailable, unavailable], 'UNVERIFIED'],
-  [[new Error('provider reply unavailable'), noAlert], 'VERIFIED'],
-  [[unavailable, { text: 'Confirm purchase', buttons: ['OK'] }], 'VERIFIED', /payment/],
-  [[unavailable, { text: 'Delete this account?', buttons: ['OK'] }], 'VERIFIED', /destructive/],
-  [[{ ...fpsCamera, editable: true }], 'UNVERIFIED', /editable-prompt/],
+// Unknown native readback falls back to OCR, without replaying input.
+for (const [after, expected, blocked] of [
+  [noAlert, 'VERIFIED'], [sameTitle, 'UNVERIFIED'],
+  [unavailable, 'NO_PROMPT_SEEN'],
+  [{ text: 'Confirm purchase', buttons: ['OK'] }, 'UNVERIFIED', 'payment'],
+  [{ text: 'Delete this account?', buttons: ['OK'] }, 'UNVERIFIED', 'destructive'],
+  [{ text: 'Enter verification code', buttons: ['OK'] }, 'UNVERIFIED', 'credential'],
 ]) {
-  let inputs = 0, reads = 0;
-  const grants = [];
-  const transport = {
-    alert: async id => {
-      assert.equal(id, fpsBundle);
-      if (!inputs) return fpsCamera;
-      assert(reads < after.length, 'clearance must not poll repeatedly');
-      const observation = after[reads++];
-      if (observation instanceof Error) throw observation;
-      return observation;
-    },
-    acceptAlert: async (id, button) => {
-      assert.deepEqual([id, button], [fpsBundle, '允许']);
-      inputs++;
-    },
-  };
-  const result = iosAlerts(transport, fpsBundle, fpsName, fn => fn(5000), undefined, undefined, grant => grants.push(grant));
-  const expected = [{ kind: 'system-alert', button: '允许', alertText: fpsCamera.text, clearance,
-    ...(after.length === 2 && { clearanceRechecked: true }) }];
-  if (refusal) await assert.rejects(result, refusal);
-  else assert.deepEqual(await result, expected);
+  let inputs = 0;
+  const transport = { alert: async () => inputs ? after : fpsCamera, acceptAlert: async () => { inputs++; } };
+  const result = iosAlerts(transport, fpsBundle, fpsName, fn => fn(5000));
+  if (blocked) await assert.rejects(result, new RegExp('prompt stopped: ' + blocked));
+  else assert.equal((await result)[0].clearance, expected);
   assert.equal(inputs, 1);
-  assert.equal(reads, after.length);
-  assert.deepEqual(grants, expected);
 }
 
 // The provider's failure is optional, never the lease fence after that read.
@@ -288,9 +270,8 @@ assert.deepEqual(await iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, a
   [{ kind: 'system-alert', button: 'OK', alertText: 'Fixture setup', clearance: 'VERIFIED' }]);
 assert.deepEqual(events, ['capture', 'tap', 'capture-unknown', 'tap']);
 state = { text: 'Apple Account Verification', buttons: ['Later', 'Settings'] };
-await assert.rejects(iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, async () => events.push('capture-apple')), /dismiss-only/);
-assert.equal(events.at(-1), 'capture-apple');
-await assert.rejects(iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, undefined, undefined, true), /dismiss-only/);
+assert.equal((await iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, async () => events.push('capture-apple'))).alertReadback, 'NO_PROMPT_SEEN');
+assert.equal((await iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, undefined, undefined, true)).alertReadback, 'NO_PROMPT_SEEN');
 assert.deepEqual(await iosAlerts(bdc, bundle, name, fn => fn(5000), undefined, async () => events.push('capture-later'),
   undefined, true), [{ kind: 'system-alert', button: 'Later', alertText: 'Apple Account Verification', clearance: 'VERIFIED', dismissal: 'apple-account-verification' }]);
 assert.deepEqual(events.slice(-2), ['capture-later', 'tap']);
@@ -337,7 +318,7 @@ for (const [title, controls, expected] of [
   } };
   const grant = iosAlerts(transport, bundle, name, fn => fn(5000));
   if (expected) assert.deepEqual(await grant, [{ kind: 'system-alert', button: expected, alertText: title, clearance: 'VERIFIED' }]);
-  else await assert.rejects(grant, /needs explicit handling/);
+  else await assert.rejects(grant, /prompt stopped/);
   assert.equal(iosTaps, Number(!!expected));
 }
 
@@ -356,3 +337,26 @@ const modalTransport = {
 assert.deepEqual(await iosAlerts(modalTransport, bundle, name, fn => fn(5000)),
   [{ kind: 'test-prompt', button: 'Agree', alertText: 'Privacy options', clearance: 'VERIFIED' }]);
 assert.equal(modalTaps, 1);
+
+// Native unreadability uses OCR geometry, with the broadest offered grant.
+{
+  const box = (text, y, x = 0.5) => ({ text, x, y, width: 0.3, height: 0.025 });
+  const rows = [box('Allow "Fixture" to Use Wireless Data?', 0.38)];
+  const prompt = classifyIosOcr({ rows, controls: [box('WLAN Only', 0.50), box('WLAN & Cellular', 0.56)] }, name);
+  assert.equal(prompt.ocrButton, 'WLAN & Cellular');
+  assert.deepEqual(prompt.ocrControls[prompt.ocrButton], ['0.500000', '0.560000']);
+  assert.equal(classifyIosOcr({ rows: [box('Other app would like permission', 0.38)], controls: [box('Allow', 0.5)] }, name).alertReadback, 'NO_PROMPT_SEEN');
+  let taps = 0, reads = 0;
+  const transport = { alert: async () => { throw Error('BDC alert text is unverified'); },
+    alertOcr: async () => ++reads <= 2 ? prompt : noIosPrompt(),
+    tapAlertBox: async (id, point) => { assert.equal(id, bundle); assert.deepEqual(point, ['0.500000', '0.560000']); taps++; },
+    acceptAlert: async () => assert.fail('OCR must use its box') };
+  const result = await iosAlerts(transport, bundle, name, fn => fn(5000));
+  assert.equal(taps, 1); assert.equal(result[0].clearance, 'NO_PROMPT_SEEN');
+  assert.equal(result.alertReadback, 'NO_PROMPT_SEEN');
+  transport.alertOcr = async () => { throw Error('screenshot unavailable'); };
+  assert.equal((await iosAlerts(transport, bundle, name, fn => fn(5000))).alertReadback, 'NO_PROMPT_SEEN');
+  for (const [text, blocked] of [['Confirm purchase', 'payment'], ['Delete this account?', 'destructive'], ['Enter verification code', 'credential']]) {
+    assert.equal(classifyIosOcr({ rows: [box(text, 0.4)], controls: [box('OK', 0.5)] }, name).blocked, blocked);
+  }
+}

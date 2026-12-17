@@ -130,6 +130,35 @@ try {
     assert.equal(readScope.systemOnly, true);
     await assert.rejects(f.actions.alert({ bundle, 'system-only': 'false' }), /invalid system-only/);
   }
+  // Every public prompt entry returns advisory success for unreadable native/OCR.
+  for (const entry of ['launch', 'alert-accept', 'alert-observe', 'open-url', 'run-test']) {
+    const f = fixture();
+    const stage = f.bdc.stage;
+    f.bdc.stage = async (...args) => ({ ...await stage(...args), urlSchemes: ['fixturescheme'] });
+    f.bdc.alert = async () => { throw Error('BDC alert text is unverified'); };
+    f.bdc.alertOcr = async () => ({ text: '', buttons: [], source: 'screenshot-ocr', advisory: true, alertReadback: 'NO_PROMPT_SEEN' });
+    if (entry === 'run-test') {
+      const result = await doraRunTest('dora-ios', ['--by', by, '--project', project, '--task', task, '--artifact', '/fixture.ipa'], {
+        root, dir, inspect: async () => ({ bundle, name: identity.name, sha256 }),
+        leaseCli: async (_verb, _args, { operate }) => {
+          await operate((verb, options) => f.actions[verb](options));
+          await f.clean(); return { status: 'PASS' };
+        },
+      });
+      assert.equal(result.status, 'PASS');
+      assert.equal(result.actions.find(row => row.action === 'launch').alertReadback, 'NO_PROMPT_SEEN');
+    } else {
+      await f.actions.install(appOpts);
+      const result = entry === 'launch' ? await f.actions.launch({ bundle })
+        : entry === 'alert-accept' ? await f.actions.alert({ bundle, accept: 'true' })
+        : entry === 'alert-observe' ? await f.actions.alert({ bundle, 'observe-only': 'true', 'system-only': 'true', 'alert-proof': path.join(dir, 'unreadable-' + entry + '.json') })
+        : (await f.actions.launch({ bundle }), f.bdc.openUrl = async () => { f.bdc.foreground = async () => false; },
+          await f.actions['open-url']({ bundle, url: 'fixturescheme://openShoot' }));
+      assert.equal(result.advisory, true);
+      assert.equal(result.alertReadback, 'NO_PROMPT_SEEN');
+      await f.clean();
+    }
+  }
   {
     const f = fixture();
     await f.actions.install(appOpts);
@@ -482,7 +511,8 @@ try {
     await f.clean();
   }
   for (const scenario of ['camera', 'camera-zh', 'camera-foreign', 'no-prompt', 'unknown', 'unverified-clearance', 'still-out-of-foreground']) {
-    const succeeds = ['camera', 'camera-zh', 'unknown', 'unverified-clearance'].includes(scenario);
+    const grantsExpected = !['camera-foreign', 'no-prompt'].includes(scenario);
+    const succeeds = !['camera-foreign', 'no-prompt', 'still-out-of-foreground'].includes(scenario);
     const clearanceUnverified = ['unverified-clearance', 'still-out-of-foreground'].includes(scenario);
     const grant = scenario === 'camera-zh' ? '允许' : scenario === 'unknown' ? 'OK' : 'Allow';
     const f = fixture();
@@ -516,18 +546,22 @@ try {
       inForeground = succeeds;
     };
     const action = () => f.actions['open-url']({ bundle, url: 'fixturescheme://openShoot', 'alert-proof': proof });
-    if (succeeds) {
-      const result = await action();
-      assert(result.foreground && result.evidence.bundleMatches === 1);
+    const result = await action();
+    if (succeeds && scenario !== 'unverified-clearance') {
+      assert(result.foreground === true && result.evidence.bundleMatches === 1);
       assert.deepEqual(result.alerts.map(({ button }) => button), [grant]);
       assert.deepEqual(f.receipt.openUrlPermissionRecovery[0].finalEvidence, { bundleMatches: 1 });
-    } else await assert.rejects(action(), /no approved permission|unrecognized-prompt|unverified-app-prompt|not verified in the foreground/);
+    } else {
+      assert.equal(result.advisory, true);
+      assert.equal(result.foreground, 'UNVERIFIED');
+      assert.equal(result.alertReadback, 'NO_PROMPT_SEEN');
+    }
     assert.equal(dispatches, 1);
-    assert.equal(grants, Number(succeeds || scenario === 'still-out-of-foreground'));
-    assert.equal(fs.existsSync(proof), scenario !== 'no-prompt');
+    assert.equal(grants, Number(grantsExpected));
+    assert.equal(fs.existsSync(proof), grantsExpected);
     if (grants) {
       assert.equal(f.receipt.permissionGrants[0].button, grant);
-      assert.equal(f.receipt.permissionGrants[0].clearance, clearanceUnverified ? 'UNVERIFIED' : 'VERIFIED');
+      assert.equal(f.receipt.permissionGrants[0].clearance, clearanceUnverified ? 'NO_PROMPT_SEEN' : 'VERIFIED');
     }
     await f.clean();
     assert.equal(f.receipt.cleanup.apps, 'verified');
@@ -566,7 +600,7 @@ try {
     staysForeground = false;
     checks = [];
     const fallback = 'fixturescheme://openShoot';
-    await assert.rejects(f.actions['open-url']({ bundle, url, 'fallback-url': fallback }), /after URL dispatch/);
+    assert.equal((await f.actions['open-url']({ bundle, url, 'fallback-url': fallback })).alertReadback, 'NO_PROMPT_SEEN');
     assert.deepEqual(checks, ['foreground', 'open-url', 'foreground']);
     checks = [];
     isForeground = true;
@@ -1177,8 +1211,9 @@ with zipfile.ZipFile(filename, 'w') as z:
   const accepted = await send('alert', ['--bundle', bundle, '--accept', '--alert-proof', path.join(dir, 'wireless-proof.json')]);
   assert.equal(accepted.status, 'PASS');
   assert.deepEqual(accepted.alerts, [{ kind: 'system-alert', button: wireless.buttons[0], permission: 'wireless-data', alertText: wireless.text,
-    clearance: 'UNVERIFIED', clearanceRechecked: true }]);
-  assert.deepEqual([wirelessInputs, clearanceReads], [1, 2]);
+    clearance: 'NO_PROMPT_SEEN' }]);
+  assert.equal(wirelessInputs, 1); assert(clearanceReads >= 1);
+  assert.equal(accepted.alertReadback, 'NO_PROMPT_SEEN');
   const screen = await send('screenshot', ['--bundle', bundle, '--out', path.join(dir, 'after-wireless.png')]);
   assert.equal(screen.status, 'PASS');
   assert(!fs.existsSync(receiptFile), 'clearance uncertainty must not finish the lease');

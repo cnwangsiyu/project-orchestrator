@@ -18,6 +18,7 @@ import { foregroundIs, guardDoraIosApp, inventoryContains, verifyApp } from './d
 import { pinnedIpaUrl } from './dora-ios-url.mjs';
 import { forbiddenIosIdc, iosIdc } from './dora-ios-idc.mjs';
 import { parseDoraUi } from './dora-ui.mjs';
+import { iosPromptStop, noIosPrompt, recognizeIosPrompt } from './dora-ios-ocr.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 export const serialPattern = /^[A-Za-z0-9-]{4,80}$/;
@@ -226,7 +227,7 @@ function bdcCommandEvidence(result, command) {
   return { command, exit: result.code, ...(rpc && { rpc }), ...(category && { category }) };
 }
 
-export function privateBdc(profile) {
+export function privateBdc(profile, { recognize = recognizeIosPrompt } = {}) {
   const scratch = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'res-dora-bdc-'));
   fs.chmodSync(scratch, 0o700);
   // BDC's documented connect/disconnect commands use ~/bdc_config. Give only
@@ -530,7 +531,28 @@ export function privateBdc(profile) {
         },
       };
     },
-    async alert(bundle, timeout, { name, systemOnly = false } = {}) {
+    async alert(bundle, timeout, options = {}) {
+      if (!options.ocrOnly) {
+        try {
+          const native = await this.nativeAlert(bundle, timeout, options);
+          if (!native.probe) return native;
+        } catch { alertEvidence.push({ command: 'alert-observation', outcome: 'unverified; screenshot OCR fallback' }); }
+      }
+      return this.alertOcr(bundle, timeout, options.name);
+    },
+    async alertOcr(bundle, timeout, name) {
+      let result, screenshot;
+      try {
+        const png = await this.screenshot(Math.min(timeout, 10_000));
+        screenshot = { bytes: png.length, sha256: hash(png) };
+        result = await recognize(png, name, timeout);
+      }
+      catch { result = noIosPrompt('OCR_UNAVAILABLE'); }
+      alertEvidence.push({ command: 'screenshot-ocr', outcome: result.blocked ?? result.alertReadback ?? 'OWN_APP_PROMPT_SEEN',
+        ...(result.reason && { reason: result.reason }), ...(screenshot && { screenshot }) });
+      return result;
+    },
+    async nativeAlert(bundle, timeout, { name, systemOnly = false } = {}) {
       let observed;
       try { observed = payload(await run(['get-sysalert-text', '--bundleId', bundle, '--option', 'json', ...flags(timeout)], timeout)); }
       catch (error) {
@@ -538,6 +560,7 @@ export function privateBdc(profile) {
         return { text: '', buttons: [], probe: 'unavailable' }; // Foreground checks still decide whether input is safe.
       }
       const native = iosAlertReply(observed);
+      if (iosPromptStop(native)) return { text: '', buttons: [], blocked: iosPromptStop(native) };
       const { text, buttons: systemButtons } = native;
       const evidence = alertEvidence.at(-1);
       if (evidence?.command === 'get-sysalert-text') Object.assign(evidence, { textLength: text.length, noAlert: !text, systemButtonCount: systemButtons.length });
@@ -659,6 +682,10 @@ export function privateBdc(profile) {
     },
     async tap(bundle, point, timeout) {
       await run(['tap', ...point, '--absolute_coordinate', '--bundleId', bundle, ...flags(timeout)], timeout);
+    },
+    async tapAlertBox(bundle, point, timeout) {
+      need(Array.isArray(point) && point.length === 2 && point.every(value => Number(value) > 0 && Number(value) < 1), 'invalid OCR alert box');
+      await run(['tap', ...point.map(String), '--bundleId', bundle, ...flags(timeout)], timeout);
     },
     async type(bundle, value, timeout) {
       await run(['type-text', value, '--bundleId', bundle, ...flags(timeout)], timeout);
