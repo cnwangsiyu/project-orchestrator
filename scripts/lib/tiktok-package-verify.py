@@ -292,18 +292,21 @@ def check_coverage_reference(coverage, reference, sha256, bundle):
     return None
 
 
-def inspect(artifact, platform, markers, configs, expected_bundle=None, coverage_reference=None):
+def inspect(artifact, platform, markers, configs, expected_bundle=None, coverage_reference=None, cleanup_capability=False):
     report = {'schema': 1, 'platform': platform, 'artifact': str(artifact), 'passed': False,
               'marker': {'checked': False, 'passed': False, 'required': markers, 'found': {m: [] for m in markers}},
               'coverage': {'checked': False, 'passed': False, 'instrumented': [], 'weakUndefinedHooks': []},
               'androidBuildConfig': {'checked': False, 'passed': False, 'required': configs, 'fields': []}, 'codeFiles': []}
     digest = hashlib.sha256()
-    with artifact.open('rb') as stream:
+    report['sha256'] = None
+    stream = None
+    try:
+        stream = artifact.open('rb')
+        before = os.fstat(stream.fileno())
         for chunk in iter(lambda: stream.read(1 << 20), b''):
             digest.update(chunk)
-    report['sha256'] = digest.hexdigest()
-    try:
-        with zipfile.ZipFile(artifact) as archive:
+        report['sha256'] = digest.hexdigest()
+        with zipfile.ZipFile(stream) as archive:
             names = archive.namelist()
             if len(names) != len(set(names)):
                 raise ValueError('duplicate ZIP paths')
@@ -326,8 +329,8 @@ def inspect(artifact, platform, markers, configs, expected_bundle=None, coverage
                     # Provisioning profiles, certificates and signature directories are never opened.
                     if not name.startswith('Payload/') or '/_CodeSignature/' in name or Path(name).suffix.lower() in ['.mobileprovision', '.provision', '.provisionprofile', '.cer', '.crt', '.der', '.p12', '.pfx', '.p8', '.p7b', '.p7c', '.pem', '.key', '.keystore', '.jks']:
                         continue
-                    with archive.open(info) as stream:
-                        if stream.read(4) not in MACH:
+                    with archive.open(info) as member:
+                        if member.read(4) not in MACH:
                             continue
                     if info.file_size > 1 << 30:
                         raise ValueError('Mach-O exceeds inspection size limit')
@@ -335,7 +338,7 @@ def inspect(artifact, platform, markers, configs, expected_bundle=None, coverage
                     if len(buf) < 28:
                         raise ValueError('truncated Mach-O')
                 else:
-                    if not re.fullmatch(r'classes[0-9]*\.dex', name) and not (name.startswith('lib/') and name.endswith('.so')):
+                    if not re.fullmatch(r'classes[0-9]*\.dex', name) and (cleanup_capability or not (name.startswith('lib/') and name.endswith('.so'))):
                         continue
                     if info.file_size > 1 << 30:
                         raise ValueError('APK code exceeds inspection size limit')
@@ -346,6 +349,8 @@ def inspect(artifact, platform, markers, configs, expected_bundle=None, coverage
                 for marker in markers:
                     if marker.encode() in buf:
                         report['marker']['found'][marker].append(name)
+                if cleanup_capability:
+                    continue
                 if platform == 'android' and name.endswith('.so'):
                     signatures, hooks = elf_coverage(buf)
                     if hooks and not signatures:
@@ -360,7 +365,8 @@ def inspect(artifact, platform, markers, configs, expected_bundle=None, coverage
             if not report['codeFiles']:
                 raise ValueError('package contains no inspected code')
             coverage = report['coverage']
-            coverage.update(checked=True, passed=not coverage['instrumented'])
+            if not cleanup_capability:
+                coverage.update(checked=True, passed=not coverage['instrumented'])
             if coverage_reference:
                 failure = check_coverage_reference(coverage, *coverage_reference, metadata['bundle'])
                 coverage['passed'] = failure is None
@@ -375,9 +381,16 @@ def inspect(artifact, platform, markers, configs, expected_bundle=None, coverage
                 report['androidBuildConfig'].update(checked=True, passed=flag_ok)
                 report['marker'].update(checked=True, passed=not markers or all(report['marker']['found'].values()))
                 flag_ok = flag_ok and report['marker']['passed']
-            report['passed'] = flag_ok and report['coverage']['passed']
-    except (ValueError, zipfile.BadZipFile, KeyError, struct.error, IndexError) as error:
+            report['passed'] = flag_ok and (cleanup_capability or report['coverage']['passed'])
+        after = os.fstat(stream.fileno())
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise ValueError('package changed during inspection')
+    except (OSError, ValueError, zipfile.BadZipFile, KeyError, struct.error, IndexError) as error:
+        report['passed'] = False
         report['error'] = str(error)
+    finally:
+        if stream is not None:
+            stream.close()
     return report
 
 
@@ -387,11 +400,18 @@ if __name__ == '__main__':
     parser.add_argument('--platform', required=True, choices=['ios', 'android'])
     parser.add_argument('--marker', action='append', default=[])
     parser.add_argument('--android-build-config', action='append')
-    parser.add_argument('--report', required=True, type=Path)
+    parser.add_argument('--report', type=Path)
+    parser.add_argument('--cleanup-capability', action='store_true', help='verify only test-only cleanup capability and exact package digest')
     parser.add_argument('--expected-bundle')
     parser.add_argument('--coverage-reference', type=Path)
     parser.add_argument('--coverage-reference-sha')
     args = parser.parse_args()
+    if not args.cleanup_capability and args.report is None:
+        parser.error('--report is required')
+    if args.cleanup_capability and (args.marker or args.coverage_reference is not None or args.coverage_reference_sha is not None):
+        parser.error('--cleanup-capability uses fixed markers and does not inspect coverage')
+    if args.cleanup_capability:
+        args.marker = ['TTK_UNATTENDED_CLEANUP', *(['TTK_UNATTENDED_TEST'] if args.platform == 'ios' else [])]
     reference = None
     if args.coverage_reference is not None or args.coverage_reference_sha is not None:
         if (args.platform != 'android' or args.coverage_reference is None or not args.coverage_reference.is_absolute()
@@ -399,7 +419,8 @@ if __name__ == '__main__':
             parser.error('coverage requires an Android APK reference and its SHA-256')
         reference = (args.coverage_reference, args.coverage_reference_sha)
     result = inspect(args.artifact, args.platform, args.marker, args.android_build_config or [DEFAULT_CONFIG], args.expected_bundle,
-                     reference)
-    with args.report.open('x') as stream:
-        json.dump(result, stream, indent=2); stream.write('\n')
-    print(json.dumps(result))
+                     reference, args.cleanup_capability)
+    if args.report is not None:
+        with args.report.open('x') as stream:
+            json.dump(result, stream, indent=2); stream.write('\n')
+    print(json.dumps({k: result[k] for k in ('passed', 'sha256')} if args.cleanup_capability else result))

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
+import { readCleanupMarker } from '../res/device-unattended-cleanup.mjs';
 
 withDeviceFixture(({ bundle, project, task, by, env, res, dir, app, pass, blocked, register, lease, setupAndroid, update, calls, apk, packageDir }) => {
   setupAndroid();
@@ -137,4 +138,51 @@ console.log('\x1b[33mafc:/\x1b[0m > devinfo --plain\nFSTotalBytes: 68719476736\n
   const invalidStart = calls().length;
   blocked('USAGE', 'launch', id, ...app, '--no-auto-alerts');
   assert.ok(!calls().slice(invalidStart).some(({ args }) => args.includes('launch')));
+});
+
+const cleanupMessage = 'TTK_CLEANUP {"bytesBefore":8100000000,"bytesAfter":500,"buckets":{"caches":8099999500}}';
+const cleanupFrame = (pid, message = cleanupMessage) => JSON.stringify({ pid, message });
+const capture = text => ({ code: 0, stdout: Buffer.from(text + '\n') });
+assert.equal(readCleanupMarker(capture(cleanupFrame(200)), 201, true), undefined);
+assert.equal(readCleanupMarker(capture(cleanupFrame(200, cleanupMessage.replace('"caches"', '"private"'))), 200, true), undefined);
+assert.equal(readCleanupMarker(capture(`1700000000.001 330 331 I TTK_CLEANUP: ${cleanupMessage}`), 330, false, '1700000000.002'), undefined);
+assert.equal(readCleanupMarker(capture(`1700000000.003 330 331 I TTK_CLEANUP: ${cleanupMessage}`), 330, false, '1700000000.002').bytesAfter, 500);
+
+withDeviceFixture(({ id = 'iphone11', bundle, app, dir, plist, register, lease, update, pass, calls, sha256 }) => {
+  const ipa = path.join(dir, 'unattended-cleanup.ipa');
+  const create = spawnSync('python3', ['-B', '-c', `import sys,zipfile
+with zipfile.ZipFile(sys.argv[1], 'w') as z:
+    z.writestr('Payload/Fixture.app/Info.plist', sys.stdin.read())
+    z.writestr('Payload/Fixture.app/Fixture', bytes.fromhex('cffaedfe') + bytes(28) + b'TTK_UNATTENDED_TEST\\0TTK_UNATTENDED_CLEANUP=1')`, ipa],
+  { input: plist.replace('</dict>', '<key>CFBundleExecutable</key><string>Fixture</string></dict>'), encoding: 'utf8' });
+  assert.equal(create.status, 0, create.stderr);
+  register(id);
+  update({ awake: true, locked: false, iOSMode: 'success', coreVersion: '1.0/1', iosPID: 200,
+    cleanupFixture: true, cleanupAfterBytes: 500, cleanupLog: cleanupFrame(200), appDynamicBytes: 8_100_000_000 });
+  const lookup = row => row.tool === 'pymobiledevice3' && row.args[1] === 'query' && row.args.includes('--calculate-sizes');
+  const cleanupLaunch = row => row.tool === 'xcrun' && row.args.includes('launch')
+    && row.args.some(arg => arg.includes('TTK_UNATTENDED_CLEANUP'));
+  const before = calls().length;
+  const oneShot = pass('run-test', id, '--bundle', bundle, '--artifact', ipa, '--no-auto-alerts');
+  assert.equal(oneShot.leaseReturned, true);
+  assert.equal(oneShot.storageGuard.cleanup.status, 'MEASURED');
+  assert.deepEqual([oneShot.storageGuard.cleanup.before.app.dynamicBytes, oneShot.storageGuard.cleanup.after.app.dynamicBytes], [8_100_000_000, 500]);
+  assert.deepEqual(oneShot.storageGuard.cleanup.after.warnings, []);
+  const shotCalls = calls().slice(before);
+  assert.equal(shotCalls.filter(cleanupLaunch).length, 1);
+  assert.equal(shotCalls.filter(lookup).length, 2);
+  assert.ok(shotCalls.findIndex(cleanupLaunch) > shotCalls.findIndex(row => row.args.includes('terminate')));
+  assert.ok(!shotCalls.some(row => row.args.includes('uninstall')));
+  const journal = fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8');
+  assert.match(journal, /action=storage-cleanup-before.*"dynamicBytes":8100000000/);
+  assert.match(journal, /action=storage-cleanup-after.*"dynamicBytes":500/);
+
+  lease(id);
+  pass('install', id, ...app, '--artifact', ipa, '--sha256', sha256(fs.readFileSync(ipa)));
+  update({ cleanupLog: cleanupFrame(201), cleanupAfterBytes: 8_030_000_000, appDynamicBytes: 8_100_000_000 });
+  const standaloneStart = calls().length;
+  const standalone = pass('launch', id, ...app, '--no-auto-alerts');
+  assert.equal(standalone.storageGuard.cleanup.status, 'UNVERIFIED', 'reject another PID even when the app size changes');
+  assert.deepEqual(standalone.storageGuard.cleanup.after.warnings, ['APP_DATA_HIGH']);
+  assert.equal(calls().slice(standaloneStart).filter(cleanupLaunch).length, 1, 'do not loop on persistent storage pressure');
 });

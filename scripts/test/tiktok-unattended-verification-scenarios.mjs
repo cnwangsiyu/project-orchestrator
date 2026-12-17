@@ -21,7 +21,7 @@ const python = (args, input) => {
 };
 // A minimal DEX fixture with a class-data field and encoded static initializer.
 // The decoy variant keeps the flag text without defining that field.
-function dex({ enabled = true, field = true, coverage = false, type = 'Z' } = {}) {
+function dex({ enabled = true, field = true, coverage = false, type = 'Z', cleanup = false } = {}) {
   const strings = [descriptor, type, field ? 'TTK_UNATTENDED_TEST' : 'UNRELATED', 'TTK_UNATTENDED_TEST'];
   const stringsOff = 112, typesOff = stringsOff + strings.length * 4, fieldsOff = typesOff + 8, classesOff = fieldsOff + 8, dataOff = classesOff + 32;
   const chunks = [], offsets = []; let length = dataOff;
@@ -31,6 +31,7 @@ function dex({ enabled = true, field = true, coverage = false, type = 'Z' } = {}
   const staticValues = length; const value = type === 'Z' ? Buffer.from([1, enabled ? 0x3f : 0x1f]) : Buffer.from([1, 4, 1]);
   chunks.push(value); length += value.length;
   if (coverage) { chunks.push(Buffer.from('$jacocoInit\0')); length += chunks.at(-1).length; }
+  if (cleanup) { chunks.push(Buffer.from('TTK_UNATTENDED_CLEANUP\0')); length += chunks.at(-1).length; }
   const buf = Buffer.alloc(dataOff); buf.write('dex\n035\0');
   for (const [at, value] of [[32, length], [36, 112], [40, 0x12345678], [56, strings.length], [60, stringsOff], [64, 2], [68, typesOff],
     [80, 1], [84, fieldsOff], [96, 1], [100, classesOff], [104, length - dataOff], [108, dataOff]]) buf.writeUInt32LE(value, at);
@@ -111,6 +112,14 @@ function verify(file, platform) {
 }
 try {
   const macho = suffix => Buffer.concat([Buffer.from('cffaedfe', 'hex'), Buffer.alloc(28), Buffer.from(suffix)]);
+  const checkCleanup = (file, platform) => JSON.parse(python([script, '--cleanup-capability', '--artifact', file,
+    '--platform', platform, '--expected-bundle', 'org.example.fixture']));
+  const ready = artifact('ios-cleanup', 'ios', macho('TTK_UNATTENDED_TEST\0TTK_UNATTENDED_CLEANUP=1'));
+  assert.deepEqual(checkCleanup(ready, 'ios'), { passed: true, sha256: fileDigest(ready) });
+  assert.equal(checkCleanup(artifact('ios-only-v41', 'ios', macho('TTK_UNATTENDED_TEST')), 'ios').passed, false);
+  assert.equal(checkCleanup(artifact('android-cleanup', 'android', dex({ cleanup: true, coverage: true })), 'android').passed, true);
+  assert.equal(checkCleanup(artifact('android-disabled-cleanup', 'android', dex({ cleanup: true, enabled: false })), 'android').passed, false);
+  assert.equal(checkCleanup(artifact('android-only-v41', 'android', dex()), 'android').passed, false);
   const pass = verify(artifact('ios-good', 'ios', macho('TTK_UNATTENDED_TEST')), 'ios');
   assert.equal(pass.passed, true); assert.equal(pass.version, '1.2.3'); assert.equal(pass.coverage.checked, true);
   const missing = verify(artifact('ios-marker-missing', 'ios', macho('ordinary code'), { resourceMarker: true }), 'ios');

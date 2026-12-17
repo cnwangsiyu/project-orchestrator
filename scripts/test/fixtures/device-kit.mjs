@@ -381,6 +381,10 @@ else if (tool === 'xcrun') {
       if (s.iOSMode === 'contention') { s.iOSMode = 'success'; save(); error('CoreDeviceError 10002: concurrent launch'); }
       if (legacy) { s.legacyBlack = false; s.legacyPID = 120; }
       else s.iosPID = args.includes('--payload-url') && s.dropUrlPid ? 0 : (s.coreLaunchReadback ?? 200);
+      if (s.cleanupFixture && args.includes('--environment-variables')
+        && JSON.parse(after('--environment-variables')).TTK_UNATTENDED_CLEANUP === '1') {
+        s.appDynamicBytes = s.cleanupAfterBytes;
+      }
       if (s.wakeOnLaunch) {
         s.dvtBlack = s.wdaBlack = false;
         s.wdaForeground = bundle;
@@ -511,6 +515,7 @@ else if (tool === 'xcrun') {
     else shot();
   } else if (args[0] === 'crash' && args[1] === 'ls' && s.emptyCrashListing) out('');
   else if (args[1] === 'live' && args.includes('TTK_REGION') && s.regionLog !== undefined) out(s.regionLog);
+  else if (args[1] === 'live' && args.includes('TTK_CLEANUP') && s.cleanupFixture) out(s.cleanupLog ?? '');
   else if (args[1] === 'live') logOutput('fixture app syslog');
   else error('unexpected pymobiledevice3 call');
 } else if (tool === 'adb') {

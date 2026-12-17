@@ -11,6 +11,7 @@ import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagn
 import { iosFocusObserver } from './res/device-ios-focus.mjs';
 import { iosMStaffClearSurface, iosPermissionFrame } from './res/device-ios-permission-frame.mjs';
 import { installerSpaceGap, iosInstallerRefusal, storageInterrupted, storageThresholds, storageWarnings } from './res/device-storage.mjs';
+import { cleanupTrigger, readCleanupMarker } from './res/device-unattended-cleanup.mjs';
 import { waitForReboot } from './res/device-reboot.mjs';
 import { networkRoutes, netrouteSnapshot, routeBaseline, routeLine, routeRemedy, routeVerdict } from './res/device-netroute.mjs';
 import { androidRegionFallbacks, androidRegionLog, androidRegionSince, commandText, expectedRegion, iosRegionFallbacks, lastIosRegionLog, regionSummary } from './res/device-region.mjs';
@@ -112,7 +113,9 @@ const fail = (kind, message, details) => { throw new DeviceError(kind, message, 
 const human = (action, details) => fail('NEEDS_HUMAN', `needs human: ${action}`, details);
 const textLine = value => typeof value === 'string' && value.length > 0 && !/[\r\n\0\t]/.test(value);
 const releaseAlias = 'release-approved-by';
-const storageAlreadyChecked = Symbol('storage already checked for this test session');
+const storageSnapshot = Symbol('storage snapshot for current test session');
+const cleanupLaunch = Symbol('verified unattended cleanup launch');
+const skipStorageCleanup = Symbol('storage guard is observational only');
 
 function parse(verb, args, global = false, warn = console.error) {
   if (!Object.hasOwn(options, verb)) fail('USAGE', `unknown or forbidden verb ${verb}`);
@@ -437,8 +440,9 @@ function installedCache(id, lease, checkLease, ios) {
   const valid = (bundle, app) => app?.bundle === bundle && textLine(app.name)
     && textLine(app.version) && provenancePattern.test(app.sha256);
   const remember = app => {
+    const verified = apks.get(app.sha256)?.cleanupCapable === true;
     apks.delete(app.sha256);
-    apks.set(app.sha256, app);
+    apks.set(app.sha256, verified && !app.cleanupCapable ? { ...app, cleanupCapable: true } : app);
     if (apks.size > 64) apks.delete(apks.keys().next().value);
   };
   return {
@@ -2505,7 +2509,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
   }
 
-  async function launchAndroid(opts, app, env, args) {
+  async function launchAndroid(opts, app, env, args, beforeDispatch) {
     if (opts.activity && !/^[A-Za-z.][A-Za-z0-9_.]*$/.test(opts.activity)) fail('USAGE', 'invalid Android activity');
     const screenReadiness = await androidScreenReady();
     const user = '0', intent = ['-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER'];
@@ -2524,11 +2528,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const extras = [
         ...(Object.keys(env).length ? ['--es', 'res_device_env', JSON.stringify(env)] : []),
         ...(args.length ? ['--es', 'res_device_args', JSON.stringify(args)] : []),
+        ...(opts[cleanupLaunch] === true ? ['--es', cleanupTrigger, '1'] : []),
       ];
       const start = ['am', 'start', '-W', '--user', user, ...intent, '-n', component];
       const command = ['adb', 'shell', ...start, ...(extras.length ? ['[extras redacted]'] : [])].join(' ');
       const privateValues = [...Object.values(env), ...args];
       if (opts.receipt) runClock = await androidRunClock();
+      await beforeDispatch?.();
       startAttempted = true;
       result = await device.shellResult([...start, ...extras], { operation: true, diagnosticCommand: command, privateValues });
       if (opts.out) writeNew(opts.out, commandEvidence(result, command, privateValues).console);
@@ -2619,6 +2625,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   async function launch(opts, app, wake = false) {
+    const guard = opts[storageSnapshot];
+    if (!wake && guard?.warnings.length && !guard.cleanup && !opts[skipStorageCleanup] && !opts['check-alerts-only'] && !opts['wda-idle-free']) {
+      const proof = await cleanupInstallProof(app, false);
+      if (proof) return launchForStorage(opts, app, guard, proof);
+    }
+    return dispatchLaunch(opts, app, wake);
+  }
+
+  async function dispatchLaunch(opts, app, wake, beforeDispatch) {
     const core = !device.legacy;
     if (opts['payload-url']) {
       if (opts.url) fail('USAGE', 'use only one launch URL');
@@ -2635,8 +2650,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (!match || /password|passwd|secret|token|key|credential|auth|cookie/i.test(match[1])) fail('USAGE', 'use non-sensitive test environment assignments');
       return [match[1], match[2]];
     }));
+    if (device.ios && opts[cleanupLaunch] === true) env[cleanupTrigger] = '1';
     const args = opts.arg ?? [];
-    if (!device.ios) return launchAndroid(opts, app, env, args);
+    if (!device.ios) return launchAndroid(opts, app, env, args, beforeDispatch);
     const consoleTimeout = opts.out && !wake ? seconds(opts.seconds,
       app.ownLaunchProof ? Math.min(300, profile.ownBuildLaunch?.maxConsoleSeconds ?? 60)
         : isAccountHost(app.bundle, app.name) ? 60 : 300) : 25_000;
@@ -2667,6 +2683,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     const privateValues = [...Object.values(env), ...args, ...(opts.url ? [opts.url] : [])];
     const dvtUrl = opts['dvt-url-argument'];
+    await beforeDispatch?.();
     const captureStarted = performance.now();
     const expectedPid = opts.expectedCapturePid;
     // Invalidate the previous proof before dispatch, including an uncertain launch.
@@ -2855,17 +2872,17 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   async function launchTest(opts, action) {
-    let storageGuard;
     const checkStorage = async app => {
-      if (action === 'launch' && !opts[storageAlreadyChecked] && !opts['check-alerts-only']) {
-        storageGuard ??= await preTestStorage(app.bundle);
+      if (action === 'launch' && !opts[storageSnapshot] && !opts['check-alerts-only']) {
+        opts[storageSnapshot] = await preTestStorage(app.bundle);
       }
     };
     try {
       const result = await launchTestFlow(opts, action, checkStorage);
+      const storageGuard = opts[storageSnapshot];
       return storageGuard ? { ...result, storageGuard } : result;
     } catch (error) {
-      if (storageGuard) error.details = { ...error.details, storageGuard };
+      if (opts[storageSnapshot]) error.details = { ...error.details, storageGuard: opts[storageSnapshot] };
       throw error;
     }
   }
@@ -3858,9 +3875,123 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const { app: { dynamicBytes }, storage: { installerUsableBytes } } = view;
     const warnings = storageWarnings(view.app, view.storage, limits);
     if (warnings.length) {
-      console.error(`res device: ${id} ${bundle}: ${warnings.join(', ')} (app data ${dynamicBytes} B; installer usable ${installerUsableBytes} B). No cleanup performed; recheck with res device app-storage ${id} --bundle ${bundle}.`);
+      console.error(`res device: ${id} ${bundle}: ${warnings.join(', ')} (app data ${dynamicBytes} B; installer usable ${installerUsableBytes} B). Recheck with res device app-storage ${id} --bundle ${bundle}.`);
     }
     return { ...view, limits, warnings };
+  }
+
+  async function cleanupPackage(artifact, bundle, sha256) {
+    if (path.extname(artifact) !== (device.ios ? '.ipa' : '.apk')) return false;
+    const result = await capture('python3', ['-B', path.join(here, 'lib/tiktok-package-verify.py'),
+      '--cleanup-capability', '--platform', device.ios ? 'ios' : 'android', '--expected-bundle', bundle,
+      '--artifact', artifact], { checkLease, timeout: 30_000, outputLimit: 4096 });
+    checkLease();
+    if (result.code !== 0 || result.timedOut || result.truncated) return false;
+    try {
+      const checked = JSON.parse(result.stdout);
+      return checked.passed === true && checked.sha256 === sha256;
+    } catch { return false; }
+  }
+
+  async function cleanupInstallProof(app, androidRecheck = true) {
+    const { bundle } = app;
+    const row = registryRow(bundle);
+    if (row?.project !== context.project || row.task !== context.task || row.replacement || row.reclaim
+      || row.iosInstallPending || row.returnedLoan || /^com\.apple\./i.test(bundle)) return;
+    if (device.ios) {
+      const fingerprint = iosInstallIdentity(app);
+      const installed = fingerprint && cache.get(bundle, fingerprint);
+      if (installed?.cleanupCapable !== true) return;
+      // An account slot needs its scoped signed install proof as well as the lease cache.
+      const proof = row.unattendedInstallProof ?? row.installProof;
+      if (protectedIdentity(bundle, app.name) && (!proof || proof.sha256 !== installed.sha256
+        || proof.project !== context.project || proof.task !== context.task
+        || !matchesInstallProof(proof, installedProofIdentity(app, await device.signingIdentity(app))))) return;
+      return { row, fingerprint, sha256: installed.sha256 };
+    }
+    if (!app.sha256 || app.split || cache.getBySha(bundle, app.sha256)?.cleanupCapable !== true) return;
+    if (androidRecheck) {
+      const live = await device.androidInstalledIdentity(bundle);
+      if (live.split || live.deviceSha256 !== app.sha256) return;
+    }
+    return { row, sha256: app.sha256 };
+  }
+
+  async function launchForStorage(opts, app, guard, proof) {
+    const { bundle } = app;
+    const verifyClaim = () => {
+      checkLease();
+      if (JSON.stringify(registryRow(bundle)) !== JSON.stringify(proof.row)) {
+        fail('OWNER_UNVERIFIED', 'app registration changed during storage cleanup');
+      }
+    };
+    const before = { observedAt: guard.observedAt, app: guard.app, storage: guard.storage, warnings: guard.warnings };
+    const cleanup = guard.cleanup = { status: UNKNOWN, attempts: 1, sha256: proof.sha256, before };
+    const journal = (action, fields) => logAccountAction(action, bundle, undefined, ` ${JSON.stringify(fields)}`);
+    let captureIos, since, launchError;
+    const abort = new AbortController();
+    const observed = promise => promise.catch(error => {
+      if (storageInterrupted(error)) return { interrupted: error };
+    });
+    try {
+      verifyClaim();
+      if (app.name !== proof.row.name) fail('ARTIFACT_MISMATCH', 'installed label does not match the cleanup registration');
+      runLocal('bash', [path.join(here, 'device-app-guard.sh'), '--device', id, '--bundle', bundle,
+        '--project', context.project, '--expect-name', proof.row.name, '--actual-name', app.name,
+        '--actual-version', app.version], { env: { ...process.env, DEVICE_APP_RES: res } });
+      if (!(await cleanupInstallProof(app))) fail('ARTIFACT_MISMATCH', 'installed cleanup build is no longer verified');
+      verifyClaim();
+      journal('storage-cleanup-before', before);
+      cleanup.stopped = await stop(opts, app);
+      verifyClaim();
+      const installed = device.ios ? await device.installed(bundle, { targetedIOS: true }) : app;
+      if (!installed || (await cleanupInstallProof(installed))?.sha256 !== proof.sha256) {
+        fail('ARTIFACT_MISMATCH', 'owned install changed before storage cleanup relaunch');
+      }
+      const launched = await dispatchLaunch({ ...opts, 'terminate-existing': false, [cleanupLaunch]: true }, app, false,
+        async () => {
+          verifyClaim();
+          if (device.ios) {
+            captureIos = observed(device.iosCleanupLog({ timeout: 15_000, abortSignal: abort.signal,
+              outputLimit: 64 * 1024, truncateLogs: true }));
+          } else {
+            since = await observed(androidClock());
+            if (since?.interrupted) throw since.interrupted;
+          }
+        });
+      const livePids = launched.pids?.length ? launched.pids : await device.pids(bundle, app);
+      const pid = livePids?.length === 1 ? livePids[0] : undefined;
+      const captured = device.ios ? await captureIos : pid && since && await observed(device.adb(
+        ['logcat', `--pid=${pid}`, '-T', since, '-v', 'threadtime', '-v', 'epoch', '-v', 'usec', 'TTK_CLEANUP:I', '*:S'],
+        { timeout: 12_000, outputLimit: 64 * 1024, truncateLogs: true }));
+      if (captured?.interrupted) throw captured.interrupted;
+      verifyClaim();
+      const current = await device.pids(bundle, app);
+      const marker = current.length === 1 && current[0] === pid && readCleanupMarker(captured, pid, device.ios, since);
+      if (marker) cleanup.marker = marker;
+      return launched;
+    } catch (error) {
+      launchError = error;
+      throw error;
+    } finally {
+      abort.abort();
+      await captureIos;
+      // Always try the same app-storage readback after a dispatched cleanup. No repeat on missing proof.
+      try {
+        verifyClaim();
+        const after = await appStorageView(bundle);
+        cleanup.after = { observedAt: after.observedAt, app: after.app, storage: after.storage,
+          warnings: storageWarnings(after.app, after.storage, guard.limits) };
+        const measured = after.app.installed === true
+          && (!before.warnings.includes('APP_DATA_HIGH') || Number.isSafeInteger(after.app.dynamicBytes))
+          && (!before.warnings.includes('INSTALLER_SPACE_LOW') || Number.isSafeInteger(after.storage.installerUsableBytes));
+        if (cleanup.marker && measured) cleanup.status = 'MEASURED';
+        journal('storage-cleanup-after', { status: cleanup.status, ...cleanup.after, ...(cleanup.marker && { marker: cleanup.marker }) });
+      } catch (error) {
+        if (!launchError && (storageInterrupted(error) || error.kind === 'OWNER_UNVERIFIED')) throw error;
+        cleanup.readbackError = error.kind ?? 'UNVERIFIED';
+      }
+    }
   }
 
   async function storageInventory() {
@@ -4030,7 +4161,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           // marker at the relay and accept only the subsequently verified PID.
           capture = iosRegionLog(undefined, 15_000, abort.signal).catch(() => ({ code: null }));
         }
-        const launched = await record('launch', { ...app, ...alerts, [storageAlreadyChecked]: true });
+        const launched = await record('launch', { ...app, ...alerts, [storageSnapshot]: storageGuard, [skipStorageCleanup]: reclaim });
         if (opts['region-check']) {
           step = 'region';
           checkLease();
@@ -5392,6 +5523,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
       }
       const identity = device.ios && iosInstallIdentity(actual);
+      const cleanupCapable = !replacement && !actual.split && await cleanupPackage(opts.artifact, actual.bundle, sha256);
       const appSha256 = artifactEquivalence?.find(match => match.source === 'verified-ipa' && match.ipaSha256 === sha256)?.appSha256;
       if (device.ios && (opts['approved-card'] || opts['unattended-proof'])) {
         const proof = { schema: 1, sha256, cardId: opts['approved-card'] ?? 'unattended-branch', project: recipient, task: recipientTask,
@@ -5408,7 +5540,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (JSON.stringify(registryRow(actual.bundle)?.[proofField]) !== JSON.stringify(proof)) fail('INSTALL_UNVERIFIED', 'install proof registry readback failed', receipt);
         receipt.installProof = proof;
       }
-      if (identity) cache.put(actual.bundle, identity, { ...actual, sha256, ...(appSha256 && { appSha256 }), developerSigned: candidate.developerSigned });
+      if (identity) cache.put(actual.bundle, identity, { ...actual, sha256, ...(appSha256 && { appSha256 }),
+        developerSigned: candidate.developerSigned, ...(cleanupCapable && { cleanupCapable }) });
+      if (!device.ios && cleanupCapable) cache.remember({ ...actual, sha256, cleanupCapable });
       if (opts.receipt) writeNew(opts.receipt, json(receipt));
       return receipt;
     }),
