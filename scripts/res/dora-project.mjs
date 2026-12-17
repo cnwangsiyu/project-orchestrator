@@ -11,6 +11,8 @@ import { doraDeviceLock, leaseIdentity, matchesLeaseIdentity, withLeaseOwner, wr
 import { checkCandidateVendor, doraModelPattern, runDoraLease } from './dora-device.mjs';
 import { actionOptions, bundlePattern, evidencePath, grant, idPattern, inspectProjectApk, isFixture, projectActions, requireMarkerCard, shaPattern } from './dora-project-actions.mjs';
 import { beginAndroidQuarantine, openAndroidQuarantine, requireNoQuarantine } from './dora-android-quarantine.mjs';
+import { idcInstallHistory, deviceIdc, idcSelection, compareIdcSelection } from './dora-idc-health.mjs';
+import { checkIosIdcOptions } from './dora-ios-idc.mjs';
 import { assertSame, snapshot } from './dora-journal.mjs';
 
 import { doraObserveGeneration, doraObserveOptions, doraObserveRecord } from '../lib/device-observe-dora.mjs';
@@ -27,7 +29,7 @@ const clean = value => String(value).trim();
 const writeJson = (file, data) => writeNew(file, JSON.stringify(data, null, 2) + '\n');
 const boundedModel = model => typeof model === 'string' && model.length >= 2 && model.length <= 40 && doraModelPattern.test(model);
 
-const leaseOptions = ['model', 'sdk', 'os', 'task-dir', 'minutes', 'auto-renew-max-minutes', 'approved-card', 'bundle', 'sha256'];
+const leaseOptions = ['idc', 'prefer-idc', 'model', 'sdk', 'os', 'task-dir', 'minutes', 'auto-renew-max-minutes', 'approved-card', 'bundle', 'sha256'];
 const allowedOptions = {
   'dora-lease': leaseOptions,
   'dora-reconcile': ['prior', 'receipt', 'task-dir', 'read-only'],
@@ -76,7 +78,8 @@ export function candidateGuard(root, row) {
   'Dora excludes registered devices, S21, iPhones and iPads');
 }
 
-export async function discover(profile, opts, checkCandidate, call = dora) {
+export async function discover(profile, opts, checkCandidate, call = dora, health = { summary: () => ({ poor: false, largeTimeouts: 0, largeSuccessAt: 0 }) }) {
+  checkIosIdcOptions(opts, 'android');
   const minSdk = profile.fixture.minSdk;
   const sdk = opts.sdk === undefined ? undefined : Number(opts.sdk);
   need(!opts.os || /^\d{1,2}(?:\.\d{1,2}){0,2}$/.test(opts.os), 'invalid Android OS filter');
@@ -99,13 +102,15 @@ export async function discover(profile, opts, checkCandidate, call = dora) {
         if (!(error instanceof DoraError)) throw error;
         continue;
       }
-      candidates.push(row);
+      const idc = deviceIdc(row.idc), selection = idcSelection(idc, health, opts);
+      if (opts.idc ? idc !== opts.idc : selection.poor) continue;
+      candidates.push({ ...row, idc, idcSelection: selection });
     }
-    if (candidates.length || page * size >= total) break;
+    if (page * size >= total) break;
   }
   need(candidates.length, 'no eligible idle public Dora Android matches the requested filters');
   const preferred = row => /^(samsung|google|motorola|sony)$/i.test(row.manufacturer) ? 0 : 1;
-  return candidates.sort((a, b) => preferred(a) - preferred(b) || a.serial.localeCompare(b.serial))[0];
+  return candidates.sort((a, b) => compareIdcSelection(a.idcSelection, b.idcSelection, opts['prefer-idc']) || preferred(a) - preferred(b) || a.serial.localeCompare(b.serial))[0];
 }
 
 export async function stageApk(artifact, sha256, inspect = inspectProjectApk) {
@@ -241,7 +246,7 @@ export async function serveProjectLease({ socketFile, context, ops, execute, aut
 
 function leaseEvidence(context, ops) {
   return { device: label, by: context.by, task: context.task, project: context.project,
-    generation: context.generation, serial: ops.serial, model: ops.model, sdk: ops.sdk,
+    generation: context.generation, serial: ops.serial, model: ops.model, sdk: ops.sdk, idc: ops.idc, idcSelection: ops.idcSelection,
     expiresAt: new Date(ops.deadline()).toISOString(), leaseVerified: true };
 }
 
@@ -465,17 +470,22 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
   const approveInstall = androidInstallGuard(profiles);
   return withLeaseOwner('Dora lease owner stopped or exited', async assertRunning => {
     const checkCandidate = row => candidateGuard(root, row);
-    const { serial, model, sdk } = await select(profile, opts, row => { checkCandidate(row); requireNoQuarantine(root, row.serial); });
+    checkIosIdcOptions(opts, 'android');
+    const health = idcInstallHistory(root, 'android');
+    const { serial, model, sdk, idc } = await select(profile, opts,
+      row => { checkCandidate(row); requireNoQuarantine(root, row.serial); }, dora, health);
+    const selection = idcSelection(idc, health, opts);
     const deviceLock = doraDeviceLock('android', serial);
     return await lock(deviceLock, assertRunning, async () => {
       requireNoQuarantine(root, serial);
+      need(opts.idc || !health.summary(idc).poor, 'Dora Android IDC install health changed before admission');
       await checkCard();
       const guard = doraAndroidAppGuard(root, serial, context.project);
       if (bundle) await guard(bundle);
       const pending = beginAndroidQuarantine(root, receiptPath, owner, { serial, model, sdk }, { scoped: true });
       let finish;
       const finalized = new Promise(resolve => { finish = resolve; });
-      const session = { checkCandidate, guard, osVersion: opts.os, recordInstall: pending.record, recordStage: pending.recordStage,
+      const session = { checkCandidate, guard, idc, idcSelection: selection, recordInstallHealth: event => health.record(idc, event), osVersion: opts.os, recordInstall: pending.record, recordStage: pending.recordStage,
         recordLease: pending.recordLease, serve: async ops => {
         await ops.checkedUsers();
         await ops.checkpoint();
@@ -493,7 +503,7 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
       let result = { status: 'UNVERIFIED', failure: 'Dora lifecycle did not return verified cleanup' };
       try {
         result = await runDoraLease({ profile, serial, model, sdk, seconds, session }, { assertRunning });
-        result = { ...result, ...owner, receipt: receiptPath };
+        result = { ...result, idc: deviceIdc(idc), idcSelection: selection, ...owner, receipt: receiptPath };
         writeJson(receiptPath, result);
         if (result.status !== 'UNVERIFIED') {
           need(!fs.lstatSync(socketFile, { throwIfNoEntry: false }), 'Dora lease control socket was not deregistered');

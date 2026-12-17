@@ -2,6 +2,7 @@ import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { idcInstallHistory, installHealthWindowMs, installSizeBucket } from '../res/dora-idc-health.mjs';
 import path from 'node:path';
 import { androidInstallGuard, candidateGuard, discover, doraAndroidAppGuard, requestProjectLease, requireProjectRenewal, serveProjectLease, taskDirectory } from '../res/dora-project.mjs';
 import { grant, projectActions } from '../res/dora-project-actions.mjs';
@@ -60,6 +61,53 @@ try {
   assert.equal(selected.serial, row.serial);
   await assert.rejects(discover(profile, { os: '15' }, () => {}, async () => ({ page: 1, page_size: 24, total: 1, devices: [{ ...row, version: '14' }] })), /no eligible idle/);
   fs.mkdirSync(path.join(root, 'locks'));
+  {
+    let clock = 1_800_000_000_000;
+    const health = idcInstallHistory(root, 'android', () => clock), large = 512 * 2 ** 20;
+    const event = { bytes: large, transport: 'adb-install', durationMs: 792_000 };
+    assert.equal(installSizeBucket(large - 1), 'medium');
+    assert.equal(installSizeBucket(large), 'large');
+    assert.equal(health.record('../escape', { ...event, outcome: 'timeout' }), null);
+    health.record('fixture-bad', { ...event, outcome: 'timeout' });
+    assert(!health.summary('fixture-bad').poor);
+    health.record('fixture-bad', { ...event, bytes: large - 1, outcome: 'timeout' });
+    assert(!health.summary('fixture-bad').poor);
+    health.record('fixture-bad', { ...event, outcome: 'timeout' });
+    assert(health.summary('fixture-bad').poor);
+    for (let i = 0; i < 40; i++) health.record('fixture-bad', { ...event, outcome: 'success' });
+    assert(health.summary('fixture-bad').poor); // Success cannot erase two recent timeouts.
+    const cache = path.join(root, 'locks', '.dora-android-install-health-fixture-bad');
+    assert.equal(fs.readdirSync(cache).length, 5);
+    for (const name of fs.readdirSync(cache)) {
+      const record = JSON.parse(fs.readFileSync(path.join(cache, name)));
+      assert.deepEqual(Object.keys(record), ['at', 'outcome', 'bucket', 'transport', 'durationMs']);
+      assert.equal(fs.statSync(path.join(cache, name)).mode & 0o777, 0o600);
+    }
+    assert(!idcInstallHistory(root, 'ios', () => clock).summary('fixture-bad').poor);
+    clock++;
+    health.record('fixture-good', { ...event, outcome: 'success' });
+    const rows = [{ ...row, idc: 'fixture-bad' }, { ...row, serial: 'DORA-ZZZ', idc: 'fixture-good' },
+      { ...row, serial: 'DORA-AAA', idc: 'fixture-new' }];
+    const choose = (opts = {}, inventory = rows) => discover(profile, opts, () => {}, async (_verb, ...args) => {
+      const page = Number(args[args.indexOf('--page') + 1]);
+      return { page, page_size: 1, total: inventory.length, devices: inventory.slice(page - 1, page) };
+    }, health);
+    const selected = await choose({ 'prefer-idc': 'fixture-bad' });
+    assert.equal(selected.idc, 'fixture-good');
+    assert.equal(selected.idcSelection.reason, 'recent large-artifact install success');
+    const pinned = await choose({ idc: 'fixture-bad' });
+    assert.equal(pinned.idc, 'fixture-bad');
+    assert.match(pinned.idcSelection.warning, /honoring --idc/);
+    await assert.rejects(choose({}, rows.slice(0, 1)), /no eligible idle/);
+    await assert.rejects(choose({ idc: '../escape' }), /invalid/);
+    await assert.rejects(choose({ idc: 'fixture-good', 'prefer-idc': 'fixture-bad' }), /use either/);
+    clock += installHealthWindowMs - 1;
+    assert(!health.summary('fixture-bad').poor);
+    assert.equal((await choose({}, rows.slice(0, 1))).idc, 'fixture-bad');
+    fs.rmSync(path.join(root, 'locks', '.dora-android-install-health-fixture-good'), { recursive: true });
+    fs.rmSync(cache, { recursive: true });
+  }
+
   fs.writeFileSync(path.join(root, 'project-aliases.json'), JSON.stringify({ 'old-project': 'project' }));
   const generation = 'c'.repeat(32);
   fs.writeFileSync(path.join(root, 'locks', `.device-kit-dora-android-${generation}-quarantine.json`), JSON.stringify({ generation, project: 'old-project', task: context.task }), { mode: 0o600 });

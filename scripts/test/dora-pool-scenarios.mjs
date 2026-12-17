@@ -53,15 +53,14 @@ try {
   await assert.rejects(occupiedCount(async () => ({ page: 1, page_size: 100, total: 2, devices: [{ serial: 'same' }, { serial: 'same' }] })), /ambiguous/);
   const quota = await doraPool([...identity, '--count', '3', '--platform', 'android'], { dir, call: count(8), start: assert.fail });
   assert.deepEqual(quota, { status: 'QUOTA', current: 8, limit: 10, requested: 3 });
-  await assert.rejects(doraPool([...identity, '--count', '1', '--platform', 'android', '--idc', 'fixture'],
-    { dir, call: assert.fail }), /iOS only/);
+
   for (const platform of ['android', 'ios']) {
     const requested = platform === 'ios' ? 10 : 3;
     const active = new Map(), releases = [], stops = [];
     const deps = { dir, call: count(0), start(id, args, publish) {
       const index = active.size, handle = String(index).repeat(32);
       assert.equal(args[args.indexOf('--minutes') + 1], '240');
-      if (platform === 'ios') assert.equal(args[args.indexOf('--prefer-idc') + 1], 'fixture');
+      assert.equal(args[args.indexOf('--prefer-idc') + 1], 'fixture');
       const row = { ...(platform === 'ios' && { idc: 'fixture' }), status: id === 'dora-ios' ? 'READY' : 'LEASED', generation: handle, session: handle, receipt: '/unused' };
       let settle;
       const done = new Promise(resolve => { settle = resolve; });
@@ -80,7 +79,7 @@ try {
       void doraPool([...identity, '--release-all'], deps).then(result => assert.equal(result.status, 'PASS'));
     } };
     const result = await doraPool([...identity, '--count', String(requested), '--platform', platform, '--minutes', '240',
-      ...(platform === 'ios' ? ['--prefer-idc', 'fixture'] : [])], deps);
+      ...['--prefer-idc', 'fixture']], deps);
     assert.equal(result.status, 'PASS');
     assert.equal(releases.length, requested);
     assert.equal(new Set(releases).size, requested);
