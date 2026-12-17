@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { snapshot } from './dora-journal.mjs';
 import { writeNew } from './dora-lease-common.mjs';
 
@@ -38,8 +38,9 @@ export function idcInstallHistory(root, platform, now = Date.now) {
     return { largeTimeouts: timeouts, largeSuccessAt: Math.max(0, ...large.filter(row => row.outcome === 'success').map(row => row.at)),
       poor: timeouts >= 2 };
   };
-  const record = (idc, { outcome, bytes, transport, durationMs }) => {
-    const bucket = installSizeBucket(bytes), at = now();
+  const record = (idc, { outcome, bytes, transport, durationMs, at: observedAt }, source) => {
+    const bucket = installSizeBucket(bytes), at = source ? observedAt : now();
+    if (source && (!/^[a-z0-9.-]{1,160}$/.test(source) || !Number.isSafeInteger(at) || at > now() || now() - at >= installHealthWindowMs)) return null;
     if (!['ios', 'android'].includes(platform) || !deviceIdc(idc) || !bucket
       || !['success', 'timeout'].includes(outcome) || !transports.includes(transport)
       || !Number.isSafeInteger(at) || at <= 0 || !Number.isFinite(durationMs) || durationMs < 0) return null;
@@ -49,7 +50,12 @@ export function idcInstallHistory(root, platform, now = Date.now) {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const stat = fs.lstatSync(dir);
       if (!stat.isDirectory() || stat.uid !== process.getuid() || stat.mode & 0o077) return null;
-      writeNew(path.join(dir, `${at}-${randomUUID()}.json`), JSON.stringify(event) + '\n');
+      const digest = source && createHash('sha256').update(source).digest('hex').slice(0, 32);
+      const id = digest ? digest.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5') : randomUUID();
+      const file = path.join(dir, `${at}-${id}.json`), text = JSON.stringify(event) + '\n';
+      try { writeNew(file, text); } catch (error) {
+        if (!source || error.code !== 'EEXIST' || snapshot(file).text !== text) throw error;
+      }
       // Two newest events per outcome/size/transport preserve the skip threshold
       // even after many successes. At most 60 recent records remain per IDC.
       const counts = new Map();
@@ -62,7 +68,7 @@ export function idcInstallHistory(root, platform, now = Date.now) {
       return event;
     } catch { return null; } // Health hints must never interrupt device cleanup.
   };
-  return { record, summary };
+  return { record, summary, recordHistorical: (idc, event, source) => record(idc, event, source) };
 }
 
 export function idcSelection(idc, health, opts = {}) {
