@@ -39,17 +39,21 @@ export async function runningWorkers({ rows = readEvents(), profiles = {}, alive
   } } = {}) {
   rows = reconcileTurnEvents(rows, { alive: row => alive(row.pid) });
   const ordered = [...rows].sort((a, b) => a.t - b.t || (a.seq ?? 0) - (b.seq ?? 0));
-  const latestRuns = new Map(), latest = new Map(), starts = new Map(), activity = new Map();
+  const latestRuns = new Map(), latest = new Map(), starts = new Map(), turnStarts = new Map(), activity = new Map();
+  const turnKey = row => JSON.stringify([row.account, row.runId, row.turn]);
   for (const row of ordered) {
     if (!row.account) continue;
     activity.set(workerKey(row), row.t);
     if (['message', 'question', 'answered'].includes(row.event)) continue;
     if (row.event === 'running' && !starts.has(row.runId)) starts.set(row.runId, row.t);
+    if (row.event === 'running' && row.turn && !turnStarts.has(turnKey(row))) turnStarts.set(turnKey(row), row.t);
   }
   for (const [key, { row }] of workerRunStates(ordered))
     if (row.account) latestRuns.set(key, row);
   // Resolve provisional run IDs before deduplicating registered hub threads.
-  for (const row of [...latestRuns.values()].sort((a, b) => a.t - b.t || (a.seq ?? 0) - (b.seq ?? 0))) latest.set(workerKey(row), row);
+  const startOf = row => turnStarts.get(turnKey(row)) ?? starts.get(row.runId) ?? row.t;
+  // An older follower can finish after a newer turn attaches to this thread.
+  for (const row of [...latestRuns.values()].sort((a, b) => startOf(a) - startOf(b) || a.t - b.t || (a.seq ?? 0) - (b.seq ?? 0))) latest.set(workerKey(row), row);
   const unresolved = [];
   const now = Date.now();
   const candidates = [...latest.values()].filter(row => row.event === 'running' && !row.settled);
@@ -63,8 +67,8 @@ export async function runningWorkers({ rows = readEvents(), profiles = {}, alive
       effort: row.effort ?? null, project: canonicalProject(row.project) ?? null, task: row.task ?? row.name ?? null,
       runId: row.runId, followerCommand: row.followerCommand ?? null, pid: row.pid,
       queue, queueStalled: queueStallLabel(queue, now, row),
-      name: row.name ?? null, startedAt: starts.get(row.runId) ?? row.t,
-      lastActivityAt: Math.max(row.lastActivityAt ?? activity.get(workerKey(row)) ?? row.t,
+      name: row.name ?? null, startedAt: startOf(row),
+      lastActivityAt: Math.max(startOf(row), row.lastActivityAt ?? 0, activity.get(workerKey(row)) ?? row.t,
         Math.floor(processWorker(row) ? 0 : activityOf(row.account, row.thread) ?? 0)),
       taskDir: row.taskDir ?? null, outFile: row.outFile ?? null, basis };
     const finished = finishedNotExited(worker, { now });

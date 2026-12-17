@@ -38,9 +38,15 @@ const evidenceFiles = (row) => {
 
 // A final artifact is authoritative only when it is the latest worker activity.
 // This keeps a report retained from an earlier continuation from retiring a live run.
+const time = value => typeof value === 'string' ? Date.parse(value) : value;
+const activityAt = row => Math.max(...[row.startedAt, row.lastActivityAt, row.t].map(time).filter(Number.isFinite));
+export const completionAfterActivity = (row, completedAt) => {
+  const activity = activityAt(row);
+  return Number.isFinite(activity) && Number.isFinite(time(completedAt)) && time(completedAt) >= activity;
+};
+
 export const finishedNotExited = (row, { now = Date.now(), minutes = finishedNotExitedMinutes() } = {}) => {
-  const rawActivity = row.lastActivityAt ?? row.t;
-  const lastActivityAt = typeof rawActivity === 'string' ? Date.parse(rawActivity) : Number(rawActivity);
+  const lastActivityAt = activityAt(row);
   if (!Number.isFinite(lastActivityAt) || !Number.isFinite(now) || !Number.isFinite(minutes) || minutes < 0) return null;
   for (const file of evidenceFiles(row)) {
     const stat = regularFile(file);
