@@ -84,22 +84,31 @@ export function parseHeavyCheck(text, exitCode = 0) {
   // documented suffix; the preceding verdict and exit code still have to agree.
   const metricText = '[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:e[+-]?\\d+)?';
   const cpuSummary = new RegExp(` \\(idle_cores=${metricText} requested_cores=${metricText} margin_cores=${metricText}(?: available_cores=${metricText} reserved_cores=${metricText} starting_cores=${metricText} admitted_builds=\\d+)?(?: holders=\\[[^\\r\\n]*\\])?\\)$`, 'i');
+  const summary = source.match(cpuSummary)?.[0] ?? '';
+  const cpu = Object.fromEntries(['idle_cores', 'requested_cores', 'margin_cores', 'available_cores', 'reserved_cores', 'starting_cores', 'admitted_builds'].flatMap(name => {
+    const value = summary.match(new RegExp(`${name}=(${metricText})`))?.[1];
+    return value != null && finite(Number(value)) ? [[name, Number(value)]] : [];
+  }));
   source = source.replace(cpuSummary, '');
   const weighted = source.match(/^dynamic_gate=(OPEN|CLOSED) dynamic_reason=([a-z0-9-]+) dynamic_claims=(\d+) dynamic_reserved=(\S+) dynamic_memory_floor_gib=(\S+) dynamic_load5=(\S+) dynamic_available_gib=(\S+)$/);
   if (weighted) {
-    const [, verdict, reason, claims, , floor, load, avail] = weighted;
+    const [, verdict, reason, claims, reservedText, floor, load, avail] = weighted;
+    let reserved = null;
+    try { const parsed = JSON.parse(reservedText); if (Array.isArray(parsed) && parsed.length === 3 && parsed.every(n => finite(n) && n >= 0)) reserved = parsed; } catch {}
     const metric = (v) => v !== 'None' && finite(Number(v)) && Number(v) >= 0 ? Number(v) : null;
     const dynamic = { state: verdict, reason, claims: Number(claims) };
     if ((verdict === 'OPEN' ? 0 : 5) !== exitCode) return unknown('heavy-check exit/state mismatch');
     return { ...unknown(), state: verdict === 'OPEN' ? 'OK' : 'OVERLOADED', authoritative: true, dynamic,
       load5: metric(load), availableBytes: metric(avail) === null ? null : metric(avail) * GIB,
-      memoryGateGiB: metric(floor), availableBasis: 'weighted local headroom', controllerPolicy: 'dynamic-local' };
+      reserved, cpu, memoryGateGiB: metric(floor), availableBasis: 'weighted local headroom', controllerPolicy: 'dynamic-local' };
   }
   // An older weighted controller appended its verdict after the legacy reading.
   let dynamic = null;
+  let reserved = null;
   const dynamicLine = source.match(/\ndynamic_gate=(OPEN|CLOSED) dynamic_reason=([a-z0-9-]+) dynamic_claims=(\d+) dynamic_reserved=(\S+) dynamic_memory_floor_gib=(None|\d+(?:\.\d+)?)$/);
   if (dynamicLine) {
     dynamic = { state: dynamicLine[1], reason: dynamicLine[2], claims: Number(dynamicLine[3]) };
+    try { const parsed = JSON.parse(dynamicLine[4]); if (Array.isArray(parsed) && parsed.length === 3 && parsed.every(n => finite(n) && n >= 0)) reserved = parsed; } catch {}
     source = source.slice(0, dynamicLine.index);
   }
   let thresholds = null;
@@ -139,7 +148,7 @@ export function parseHeavyCheck(text, exitCode = 0) {
   const level = darwin?.[3].match(/memorystatus (\d+)%/)?.[1];
   if (level !== undefined && +level > 100) return unknown('invalid memorystatus percentage');
   return { state, authoritative: true, exitCode, load1m: +m[1], availableBytes: +m[2] * GIB,
-    availableBasis: darwin ? level !== undefined ? 'memorystatus-level' : 'pages-fallback (sysctl explicitly missing)' : 'Linux MemAvailable',
+    ...(dynamic ? { reserved, cpu } : {}), availableBasis: darwin ? level !== undefined ? 'memorystatus-level' : 'pages-fallback (sysctl explicitly missing)' : 'Linux MemAvailable',
     memorystatusPct: level === undefined ? null : +level, pageHeadroomBytes: darwin ? +m[4] * GIB : null,
     swapUsedBytes: darwin ? +m[5] * GIB : null, limit: loadGate, lanes_held: lanesHeld,
     loadGate, lanesHeld, lane3, ...(dynamic ? { legacyState, dynamic } : {}), memoryGateGiB: thresholds?.MIN_AVAIL_GIB ?? 16, thresholds,

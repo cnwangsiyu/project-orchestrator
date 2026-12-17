@@ -19,15 +19,23 @@ export function resourceLogMetrics(logText, registryText, now = Date.now()) {
   const registryRows = registryText.split('\n').filter(l => l.trim() && !l.startsWith('#')).map(l => l.split('\t'));
   if (registryRows.some(r => r.length < 4 || !r[0] || !r[1]) || new Set(registryRows.map(r => r[0])).size !== registryRows.length) return null;
   const registry = new Map(registryRows.map(r => [r[0], r[1]]));
+  const hosts = registryRows.filter(r => r[1] === 'remote' && /^devbox-host-/.test(r[0]));
+  const historicalAliases = hosts.flatMap(r => (r[4]?.match(/(?:^|\s)aliases=([^\s]+)/)?.[1] ?? '').split(',')).filter(id => /^devbox-cn-\d+$/.test(id));
+  for (const id of historicalAliases) registry.set(id, 'remote');
   const dynamicLocal = registryRows.some(row => row[0] === 'heavy-build' && row[4]?.split(/\s+/).includes('dynamic-local'));
   const localId = (id) => /^heavy-(?:build(?:-[1-9][0-9]*)?|lane-[1-9][0-9]*)$/.test(id);
   const active = new Map(), occupied = new Map([...registry.keys()].filter(id => !dynamicLocal || !localId(id)).map(id => [id, 0])), projects = new Map(), pending = new Map(), waits = new Map();
-  let invalidLines = 0, localClaimMinutes = 0;
+  let invalidLines = 0, ignoredDetailLines = 0, localClaimMinutes = 0, previousRecord = false;
   const rows = logText.split('\n').filter(l => l.trim() && !l.startsWith('#')).flatMap(line => {
     const [time, event, resource, holder, detail] = line.split('\t');
     // res timestamps without an offset are in the collector machine's local timezone.
     const t = Date.parse(time?.replace(' ', 'T'));
-    if (!finite(t) || !event || !resource || holder == null) { invalidLines++; return []; }
+    if (!finite(t) || !event || !resource || holder == null) {
+      // Multiline detail output has no TSV event fields and cannot alter pairing.
+      if (event == null && previousRecord) ignoredDetailLines++; else invalidLines++;
+      return [];
+    }
+    previousRecord = true;
     return t <= now ? [{ t, event, resource, holder, weighted: /^profile=(?:heavy|medium|light)$/.test(detail ?? '') }] : [];
   }).sort((a, b) => a.t - b.t);
   const close = (id, end) => {
@@ -63,21 +71,30 @@ export function resourceLogMetrics(logText, registryText, now = Date.now()) {
   for (const id of active.keys()) close(id, now);
   const queue = Object.fromEntries(['heavy-lane-any', 'devbox-cn-any'].map(id => {
     const minutes = (waits.get(id) ?? []).sort((a, b) => a - b);
-    return [id, { count: minutes.length, p90Minutes: minutes.length ? minutes[Math.ceil(minutes.length * .9) - 1] : 0 }];
+    return [id, { count: minutes.length, p90Minutes: minutes.length ? minutes[Math.ceil(minutes.length * .9) - 1] : null }];
   }));
-  const heavyPool = [...registry].filter(([id, kind]) => kind === 'remote' && /^devbox-cn-[0-9]+$/.test(id)).map(([id]) => id);
-  return { since, until: now, invalidLines, localClaimMinutes,
+  const legacyPool = [...registry].filter(([id, kind]) => kind === 'remote' && /^devbox-cn-[0-9]+$/.test(id)).map(([id]) => id);
+  const observedPool = [...occupied.keys()].filter(id => /^devbox-cn-(?:[0-9]+|(?:\d+\.){3}\d+-\d+)$/.test(id));
+  const heavyPool = [...new Set([...legacyPool, ...(hosts.length ? observedPool : [])])];
+  const hostCores = hosts.map(r => Number(r[4]?.match(/(?:^|\s)cores=(\d+)/)?.[1]));
+  const capacityCores = hosts.length && hostCores.every(n => n > 0) ? hostCores.reduce((a, b) => a + b, 0) : null;
+  const occupiedMinutes = heavyPool.reduce((n, id) => n + (occupied.get(id) ?? 0), 0) / 60000;
+  return { since, until: now, invalidLines, ignoredDetailLines, localClaimMinutes,
     occupancy: Object.fromEntries([...occupied].map(([id, ms]) => [id, { occupiedMinutes: ms / 60000, occupancyPct: ms / span * 100 }])),
-    queues: queue, devboxHeavyPool: { ids: heavyPool, occupancyPct: heavyPool.length ? heavyPool.reduce((n, id) => n + (occupied.get(id) ?? 0), 0) / (span * heavyPool.length) * 100 : null },
+    queues: queue, devboxHeavyPool: { ids: heavyPool, hosts: hosts.map(r => r[0]), capacityCores, occupiedMinutes,
+      capacityBasis: hosts.length ? 'migrated host cores from frozen registry; historical aliases are not slot capacity' : 'fixed registered heavy slots',
+      coverageBasis: hosts.length ? 'hold minutes only; per-claim reserved cores and fresh host capacity absent from TSV' : 'full frozen take/return history over registered slots',
+      occupancyPct: !hosts.length && heavyPool.length ? occupiedMinutes / (1440 * heavyPool.length) * 100 : null },
     topMiniProjects: [...projects].filter(([, ms]) => ms > 0).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([project, ms]) => ({ project, occupiedMinutes: ms / 60000 })) };
 }
 
 export function computeNightly({ day, review, resources, usage, agents, roster, resourceLog, resourceRegistry, previousUnknownClasses = [], evidence = {}, config = thresholds, now = Date.now() }) {
   const metrics = [], findings = [], unknown = new Set();
   const pointer = (source, field) => `${evidence[source] ?? source}#${field}`;
+  const historyPointer = field => pointer('metrics', `resourceHistory.${field}`);
   const add = (id, value, limit, source, field, { project = null, owner = null, ownerResolution, comparison = 'observe', unknownClass = id } = {}) => {
     const missing = value == null;
-    if (missing) unknown.add(unknownClass);
+    if (missing && unknownClass) unknown.add(unknownClass);
     const triggered = !missing && (comparison === 'above' ? value > limit : comparison === 'below' ? value < limit : comparison === 'at-or-below' ? value <= limit : false);
     const row = { id, project, owner, value, threshold: limit, comparison, status: missing ? 'UNKNOWN' : triggered ? 'FINDING' : 'OK', evidence: [pointer(source, field)] };
     if (ownerResolution) row.ownerResolution = ownerResolution;
@@ -139,19 +156,22 @@ export function computeNightly({ day, review, resources, usage, agents, roster, 
     ['ttadk-unused-reset-tokens', u?.quota?.ttadk?.tokensUnusedAtReset, 'quota.ttadk.tokensUnusedAtReset']])
     add(id, value ?? null, null, 'resources', `utilisation.${field}`);
   for (const [model, value] of entries(u?.quota?.trae?.highPriorityUnitsUnusedAtResetByModel))
-    add(`trae-unused-reset-units/${model}`, value, null, 'resources', 'utilisation.quota.trae', { unknownClass: 'trae-unused-reset-units' });
+    add(`trae-unused-reset-units/${model}`, value, null, 'resources', `utilisation.quota.trae.highPriorityUnitsUnusedAtResetByModel.${model}`, { unknownClass: 'trae-unused-reset-units' });
   add('resource-over-gate-hours', u?.cpu?.hoursOverGate ?? null, config.overGateHoursMax, 'resources', 'utilisation.cpu.hoursOverGate', { comparison: 'above' });
   add('resource-coverage-pct', resources?.coverage?.coveragePct ?? null, config.resourceCoveragePctMin, 'resources', 'coverage', { comparison: 'below' });
   for (const [field, value] of entries(resources?.coverage).filter(([k]) => /Minutes$/.test(k))) add(`coverage/${field}`, value, null, 'resources', `coverage.${field}`);
   const resourceHistory = resourceLogMetrics(resourceLog, resourceRegistry, now);
   const historyKnown = resourceHistory && resourceHistory.invalidLines === 0;
   for (const [id, r] of entries(resourceHistory?.occupancy))
-    add(`resource-log-occupancy-pct/${id}`, historyKnown ? r.occupancyPct : null, null, 'resourceLog', `occupancy.${id}`, { unknownClass: 'resource-log' });
+    add(`resource-log-occupancy-pct/${id}`, historyKnown ? r.occupancyPct : null, null, 'metrics', `resourceHistory.occupancy.${id}.occupancyPct`, { unknownClass: 'resource-log' });
   const laneP90 = historyKnown ? resourceHistory.queues['heavy-lane-any'].p90Minutes : null;
   const devboxPct = historyKnown ? resourceHistory.devboxHeavyPool.occupancyPct : null;
-  add('lane-wait-p90-minutes', laneP90, config.laneWaitP90MinutesMax, 'resourceLog', 'queues.heavy-lane-any', { unknownClass: 'resource-log' });
-  add('devbox-wait-p90-minutes', historyKnown ? resourceHistory.queues['devbox-cn-any'].p90Minutes : null, null, 'resourceLog', 'queues.devbox-cn-any', { unknownClass: 'resource-log' });
-  add('devbox-heavy-pool-occupancy-pct', devboxPct, config.devboxIdlePctMin, 'resourceLog', 'devboxHeavyPool', { unknownClass: 'resource-log' });
+  add('lane-wait-p90-minutes', laneP90, config.laneWaitP90MinutesMax, 'metrics', 'resourceHistory.queues.heavy-lane-any.p90Minutes', { unknownClass: historyKnown && resourceHistory.queues['heavy-lane-any'].count === 0 ? null : 'resource-log' });
+  if (historyKnown && resourceHistory.queues['heavy-lane-any'].count === 0) metrics.at(-1).basis = 'no acquired wait samples in the window';
+  add('devbox-wait-p90-minutes', historyKnown ? resourceHistory.queues['devbox-cn-any'].p90Minutes : null, null, 'metrics', 'resourceHistory.queues.devbox-cn-any.p90Minutes', { unknownClass: historyKnown && resourceHistory.queues['devbox-cn-any'].count === 0 ? null : 'resource-log' });
+  if (historyKnown && resourceHistory.queues['devbox-cn-any'].count === 0) metrics.at(-1).basis = 'no acquired wait samples in the window';
+  add('devbox-heavy-pool-occupancy-pct', devboxPct, config.devboxIdlePctMin, 'metrics', 'resourceHistory.devboxHeavyPool.occupancyPct', { unknownClass: historyKnown && resourceHistory.devboxHeavyPool.hosts.length ? 'devbox-capacity' : 'resource-log' });
+  if (resourceHistory) metrics.at(-1).basis = resourceHistory.devboxHeavyPool.coverageBasis;
   if (laneP90 > (config.laneWaitP90MinutesMax ?? 15) && devboxPct != null && devboxPct < (config.devboxIdlePctMin ?? 50)) {
     const top = resourceHistory.topMiniProjects;
     const recommendation = 'Move portable (non-macOS) build/test/render steps to res wait-pool devbox-cn; remote steps take no mini locks or heavy-check. Keep macOS-only steps local.';
@@ -159,16 +179,21 @@ export function computeNightly({ day, review, resources, usage, agents, roster, 
       value: `mini lane wait p90 ${round(laneP90)} min; devbox heavy-pool occupancy ${round(devboxPct)}%; top mini holders: ${top.map(p => `${p.project} (${round(p.occupiedMinutes)} claim-min)`).join(', ') || 'UNKNOWN'}; ${recommendation}`,
       threshold: `p90 > ${config.laneWaitP90MinutesMax ?? 15} min AND occupancy < ${config.devboxIdlePctMin ?? 50}%`, comparison: 'combined', status: 'FINDING',
       laneWaitP90Minutes: laneP90, devboxOccupancyPct: devboxPct,
-      evidence: [pointer('resourceLog', 'queues.heavy-lane-any'), pointer('resourceLog', 'topMiniProjects'), pointer('resourceRegistry', 'devboxHeavyPool')], recommendation,
+      evidence: [pointer('metrics', 'resourceHistory.queues.heavy-lane-any.p90Minutes'), historyPointer('topMiniProjects'), historyPointer('devboxHeavyPool'), pointer('resourceRegistry', '')], recommendation,
       items: top.map(p => ({ name: `${p.project} (${round(p.occupiedMinutes)} claim-min)`, project: p.project, owner: ownerFor(p.project) })) };
     findings.push(finding); metrics.push(finding);
   }
   const accounts = review?.companyHealth;
   if (!Array.isArray(accounts) || !accounts.length) unknown.add('company-expiry');
-  for (const a of accounts ?? []) {
-    add(`sso-expiry-hours/${a.name}`, finite(a.ssoExpiresAt) ? (a.ssoExpiresAt - now) / 3600000 : null, config.expiryWarningHours, 'review', 'companyHealth', { comparison: 'at-or-below', unknownClass: 'company-sso-expiry' });
+  for (const [index, a] of (accounts ?? []).entries()) {
+    add(`sso-expiry-hours/${a.name}`, finite(a.ssoExpiresAt) ? (a.ssoExpiresAt - now) / 3600000 : null, config.expiryWarningHours, 'review', `companyHealth.${index}.ssoExpiresAt`, { comparison: 'at-or-below', unknownClass: 'company-sso-expiry' });
+    metrics.at(-1).item = { name: a.name, kind: a.kind ?? null, sampledAt: a.sampledAt ?? null, expiresAt: a.ssoExpiresAt ?? null };
     // Daily reset is routine replenishment. Only nonrenewing quota entitlement expiry is actionable.
-    add(`quota-expiry-hours/${a.name}`, finite(a.quotaExpiresAt) ? (a.quotaExpiresAt - now) / 3600000 : null, config.expiryWarningHours, 'review', 'companyHealth', { comparison: 'at-or-below', unknownClass: 'company-quota-expiry' });
+    add(`quota-expiry-hours/${a.name}`, finite(a.quotaExpiresAt) ? (a.quotaExpiresAt - now) / 3600000 : null, config.expiryWarningHours, 'review', `companyHealth.${index}.quotaExpiresAt`, { comparison: 'at-or-below', unknownClass: 'company-quota-expiry' });
+    metrics.at(-1).item = { name: a.name, kind: a.kind ?? null, sampledAt: a.sampledAt ?? null, expiresAt: a.quotaExpiresAt ?? null };
+  }
+  for (const metric of metrics.filter(m => m.item)) {
+    const finding = findings.find(f => f.id === metric.id); if (finding) finding.item = metric.item;
   }
   if (review?.quota?.traeReconciliation?.status === 'UNKNOWN') unknown.add('trae-cost-reconciliation');
   if (Array.isArray(review?.overdueQuestions)) {

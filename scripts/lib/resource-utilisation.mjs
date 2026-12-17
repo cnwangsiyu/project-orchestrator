@@ -1,4 +1,5 @@
 // Sampled interval estimates, never extrapolated through missing telemetry or resets.
+import { traeDailyReadings } from './trae-quota-aliases.mjs';
 import { GIB, isRunnableTask } from './resource-data.mjs';
 const finite = (v) => typeof v === 'number' && Number.isFinite(v);
 const round = (v) => +v.toFixed(4);
@@ -12,14 +13,15 @@ export function quotaUtilisation(records, { since = -Infinity, now = Date.now(),
   for (const s of captures.filter((s) => finite(s.t) && s.t <= now).sort((a, b) => a.t - b.t)) {
     const entries = [];
     if (s.ttadk?.name) entries.push({ vendor: 'ttadk', account: s.ttadk.name, model: null, q: s.ttadk, sampledAt: s.t });
-    if (s.trae?.name) for (const [model, q] of Object.entries(s.trae.daily ?? {}))
-      entries.push({ vendor: 'trae', account: s.trae.name, model, q, sampledAt: s.trae.sampledAt ?? s.t });
+    if (s.trae?.name) for (const { model, q, rawModels } of traeDailyReadings(s.trae.daily ?? s.trae.quota?.daily))
+      entries.push({ vendor: 'trae', account: s.trae.name, model, q, rawModels, sampledAt: s.trae.sampledAt ?? s.t });
     for (const row of entries) {
       if (!validBucket(row.q) || !finite(row.sampledAt) || row.sampledAt > s.t) continue;
       const key = `${row.vendor}/${row.account}/${row.model ?? ''}`, prev = buckets.get(key);
+      row.rawModels = [...new Set([...(prev?.rawModels ?? []), ...(row.rawModels ?? [])])];
       if (prev && row.q.resetsAt - prev.q.resetsAt >= 3600000 && s.t >= prev.q.resetsAt && prev.q.resetsAt >= since) {
         const known = prev.sampledAt <= prev.q.resetsAt && prev.q.resetsAt - prev.sampledAt <= maxResetDistanceMs;
-        resets.push({ vendor: row.vendor, account: row.account, model: row.model, at: new Date(prev.q.resetsAt).toISOString(),
+        resets.push({ vendor: row.vendor, account: row.account, model: row.model, rawModels: [...new Set([...(prev.rawModels ?? []), ...(row.rawModels ?? [])])], at: new Date(prev.q.resetsAt).toISOString(),
           lastObservedAt: new Date(prev.sampledAt).toISOString(), limit: prev.q.limit, usedBefore: prev.q.used,
           unused: known ? Math.max(0, prev.q.limit - prev.q.used) : null,
           basis: known ? 'last pre-reset reading <=30 min from reset; unused upper-bound estimate' : 'UNKNOWN: no near-reset reading' });
@@ -31,7 +33,7 @@ export function quotaUtilisation(records, { since = -Infinity, now = Date.now(),
   const tt = resets.filter((r) => r.vendor === 'ttadk'), trae = resets.filter((r) => r.vendor === 'trae');
   const sum = (rows) => rows.length && rows.every((r) => r.unused !== null) ? rows.reduce((n, r) => n + r.unused, 0) : null;
   return { ttadk: { tokensUnusedAtReset: sum(tt), resets: tt },
-    trae: { highPriorityUnitsUnusedAtResetByModel: Object.fromEntries([...new Set([...buckets.values()].filter((r) => r.vendor === 'trae').map((r) => r.model))].map((model) => [model, sum(trae.filter((r) => r.model === model))])), resets: trae },
+    trae: { highPriorityUnitsUnusedAtResetByModel: Object.fromEntries([...new Set([...buckets.values()].filter((r) => r.vendor === 'trae').map((r) => r.model))].map((model) => [model, sum(trae.filter((r) => r.model === model))])), resets: trae, modelAliases: Object.fromEntries([...buckets.values()].filter(r => r.vendor === 'trae').map(r => [r.model, r.rawModels])) },
     note: 'No observed rollover is UNKNOWN, not zero waste. Unused quota uses the last near-reset counter, not exact reset-time usage; never mixes tokens, model units or personal weekly percentages. Missing daily windows between snapshots are not reconstructed.' };
 }
 

@@ -3,10 +3,12 @@ import { readProjectAliases } from './lib/project-aliases.mjs';
 import {mandatoryReview, requestedReview, reviewYield} from './lib/review-policy-data.mjs';
 // review-data: the facts the nightly routing review starts from, for the last N hours (default 24).
 //
-//   review-data [--hours N] [--json] [--save-catalog]
+//   review-data [--hours N] [--until epoch-ms|ISO] [--json] [--save-catalog]
 //
 // Sections: routing decisions (route-log.jsonl), quota and reset-card waste (quota-log.jsonl), the current lean, and the
 // model catalog compared with the last saved snapshot (--save-catalog stores today's as the new baseline).
+import { canonicalTraeModel, traeDailyReadings } from './lib/trae-quota-aliases.mjs';
+import { extrema, collectReviewSection } from './lib/review-collection.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,7 +35,12 @@ import { terminalWorker } from './lib/worker-running.mjs';
 
 const argv = process.argv.slice(2);
 const opt = (k) => { const i = argv.indexOf(`--${k}`); return i < 0 ? null : argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : true; };
-const H = Number(opt('hours') ?? 24), since = Date.now() - H * 3600000;
+const untilOption = opt('until');
+const reportNow = untilOption == null ? Date.now() : /^\d+$/.test(String(untilOption)) ? Number(untilOption) : Date.parse(untilOption);
+const H = Number(opt('hours') ?? 24), since = reportNow - H * 3600000;
+if (!Number.isFinite(reportNow) || !(H > 0 && H <= 336)) throw Error('invalid --until or --hours');
+const sectionErrors = {};
+const section = (name, collect) => collectReviewSection(name, sectionErrors, collect);
 const lines = (f) => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch { return []; } };
 const count = (xs, key) => xs.reduce((m, x) => { const k = key(x); m[k] = (m[k] ?? 0) + 1; return m; }, {});
 const pct = (n, d) => d ? Math.round(n / d * 1000) / 10 : null;
@@ -51,7 +58,7 @@ const recordedYield = (outcomes, evidence) => outcomes.some(o => o.autoRecords >
   && !outcomes.some(o => ['blocking', 'none'].includes(o.reviewResult)) ? 'UNKNOWN' : yieldFrom(evidence);
 
 // ---- routing ----
-const rawRoutes = lines(ROUTE_LOG);
+const rawRoutes = lines(ROUTE_LOG).filter(r => r.t <= reportNow);
 const all = rawRoutes.map(row => {
   const project = aliases.resolve(row.project);
   return row.project === project ? row : { ...row, project };
@@ -126,7 +133,7 @@ const outcomes = {
   unjoined: outs.filter((o) => !effectiveFirst(o) && !all.some((r) => r.kind !== 'outcome' && isReviewDecision(r) && outcomeOwns(o.project, o.name, r))).map((o) => `${o.project}/${o.name}`),
   // Finished-looking tasks with routing decisions but no outcome yet (named, older than a day): remind the orchestrator.
   // Uses outcome.mjs's join; reviews need no outcome, and fix rounds (NAME-fix1, NAME-r2) fold into their task.
-  missing: [...new Set(all.filter((r) => isRouteDecision(r) && r.name && r.project && !isReviewDecision(r) && r.t < Date.now() - 86400000 && r.t >= since - 6 * 86400000)
+  missing: [...new Set(all.filter((r) => isRouteDecision(r) && r.name && r.project && !isReviewDecision(r) && r.t < reportNow - 86400000 && r.t >= since - 6 * 86400000)
     .filter((r) => !all.some((o) => o.kind === 'outcome' && outcomeOwns(o.project, o.name, r)))
     .map((r) => `${r.project}/${r.name.replace(/-(fix|r)\d+$/, '')}`))].slice(0, 30),
 };
@@ -208,8 +215,8 @@ const reviewWindow = (windowSince) => {
 };
 const reviewStats = {
   window: { hours: H, ...reviewWindow(since) },
-  rolling24h: reviewWindow(Date.now() - 24 * 3600000),
-  rolling7d: reviewWindow(Date.now() - 7 * 86400000),
+  rolling24h: reviewWindow(reportNow - 24 * 3600000),
+  rolling7d: reviewWindow(reportNow - 7 * 86400000),
   evidenceBasis: 'routing decisions (planned dispatches), not proven worker launches',
   note: 'Each primary, second reviewer and re-review decision is one planned dispatch. UTC project-days; UNKNOWN review yield means no explicit P0/P1 result was recorded.',
 };
@@ -264,7 +271,7 @@ const routing = {
 };
 
 // ---- quota: what each week reset threw away, and which cards expired unused ----
-const snaps = lines(QUOTA_LOG).sort((a, b) => a.t - b.t);
+const snaps = lines(QUOTA_LOG).filter(s => s.t <= reportNow).sort((a, b) => a.t - b.t);
 const resets = [], cardsExpired = [], cardsRedeemed = [];
 const track = (key, get) => {
   let prev = null;
@@ -314,7 +321,7 @@ const TRAE_PUBLIC_PRICES = {
   'gpt-6.1-sol': { input: 2, cachedInput: .1, output: 10 },
   'gpt-5.6-sol': { input: 4, cachedInput: .4, output: 20 },
 };
-const canonicalModel = (model) => String(model ?? '').trim().toLowerCase();
+const canonicalModel = canonicalTraeModel;
 const tokenNumbers = (u) => u && ({ input: Number(u.input_tokens ?? u.inputTokens ?? 0),
   cached: Number(u.cached_input_tokens ?? u.cachedInputTokens ?? 0), output: Number(u.output_tokens ?? u.outputTokens ?? 0) });
 const validTokens = (u) => u && [u.input, u.cached, u.output].every((n) => Number.isFinite(n) && n >= 0);
@@ -365,15 +372,15 @@ const traeReconciliation = async () => {
   for (const s of snaps) {
     const daily = s.trae?.daily ?? s.trae?.quota?.daily;
     if (!daily || typeof daily !== 'object') continue;
-    for (const [rawModel, q] of Object.entries(daily)) {
+    for (const { model, q, rawModels } of traeDailyReadings(daily)) {
       let reset = Number(q?.resetsAt ?? q?.resetTime); if (reset > 0 && reset < 1e12) reset *= 1000;
       const used = Number(q?.used ?? q?.quotaUsed), sampledAt = Number(s.trae?.sampledAt ?? s.t);
-      if (!Number.isFinite(reset) || !Number.isFinite(used) || !Number.isFinite(sampledAt)) continue;
-      readings.push({ model: canonicalModel(rawModel), reset, used, t: sampledAt });
+      if (!Number.isFinite(reset) || !Number.isFinite(used) || !Number.isFinite(sampledAt) || sampledAt > reportNow) continue;
+      readings.push({ model, rawModels, reset, used, t: sampledAt });
     }
   }
   if (!readings.length) return { windows: [], status: 'UNKNOWN', reason: 'no TRAE per-model quota readings', prices: TRAE_PUBLIC_PRICES };
-  const earliest = Math.min(...readings.map((r) => r.reset - 86400000), since) - 3600000;
+  const earliest = Math.min(extrema(readings, r => r.reset - 86400000).min, since) - 3600000;
   const profiles = readProfiles(), traeHome = profiles.trae?.home ?? path.join(os.homedir(), '.trae', 'cli');
   const sessionRoot = process.env.TRAE_SESSIONS_DIR || path.join(traeHome, 'sessions');
   const telemetry = await readTraeTokenEvents(sessionRoot, earliest);
@@ -383,9 +390,9 @@ const traeReconciliation = async () => {
   for (const rs of groups.values()) {
     rs.sort((a, b) => a.t - b.t);
     const model = rs[0].model, resetAt = rs[0].reset, startAt = resetAt - 86400000;
-    if (resetAt < since || startAt > Date.now()) continue;
-    const endAt = Math.min(resetAt, Date.now()), duration = Math.max(1, endAt - startAt);
-    const units = Math.max(...rs.map((r) => r.used));
+    if (resetAt < since || startAt > reportNow) continue;
+    const endAt = Math.min(resetAt, reportNow), duration = Math.max(1, endAt - startAt);
+    const units = extrema(rs, r => r.used).max;
     const tokenRows = telemetry.events.filter((e) => e.model === model && e.t >= startAt && e.t <= endAt);
     const tokens = tokenRows.reduce((a, e) => ({ input: a.input + e.input, cached: a.cached + e.cached, output: a.output + e.output }), { input: 0, cached: 0, output: 0 });
     const baseline = { astra: 'gpt-6-astra', sol: 'gpt-6.1-sol' }[policyModel(model)];
@@ -396,8 +403,9 @@ const traeReconciliation = async () => {
     const ratio = dollars != null && units > 0 ? dollars / units : null;
     const quotaSpan = Math.max(0, Math.min(endAt, rs.at(-1).t) - Math.max(startAt, rs[0].t));
     const allWindowEvents = telemetry.events.filter((e) => e.t >= startAt && e.t <= endAt);
-    const sessionSpan = allWindowEvents.length > 1 ? Math.max(...allWindowEvents.map((e) => e.t)) - Math.min(...allWindowEvents.map((e) => e.t)) : 0;
-    windows.push({ model, startAt, resetAt, complete: resetAt <= Date.now(), unitsUsed: units,
+    const sessionRange = extrema(allWindowEvents, e => e.t);
+    const sessionSpan = allWindowEvents.length > 1 ? sessionRange.max - sessionRange.min : 0;
+    windows.push({ model, rawModels: [...new Set(rs.flatMap(r => r.rawModels))], startAt, resetAt, complete: resetAt <= reportNow, unitsUsed: units,
       tokens, publicListCostUsd: dollars == null ? null : Math.round(dollars * 100) / 100,
       dollarsPerUnit: ratio == null ? null : Math.round(ratio * 1000) / 1000,
       coveragePct: ratio == null ? null : Math.round(Math.min(1, ratio) * 1000) / 10,
@@ -411,7 +419,8 @@ const traeReconciliation = async () => {
     readErrors: telemetry.errors, prices: TRAE_PUBLIC_PRICES,
     note: 'Coverage is public-list dollars explained per bucket unit, capped at 100%; it is not proof that a TRAE unit equals $1. Span percentages show retained telemetry coverage. Missing quota, price or tokens is UNKNOWN.' };
 };
-quota.traeReconciliation = await traeReconciliation();
+quota.traeReconciliation = await section('quota.traeReconciliation', traeReconciliation);
+if (quota.traeReconciliation == null) quota.traeReconciliation = { status: 'UNKNOWN', windows: [], reason: sectionErrors['quota.traeReconciliation'] };
 
 // ---- now ----
 const data = opt('cached') ? (() => { try { return JSON.parse(fs.readFileSync(CACHE, 'utf8')); } catch { return { claude: null, codexAccounts: [], errors: {}, history: {} }; } })() : readState();
@@ -439,14 +448,18 @@ const catalog = {
 if (opt('save-catalog')) saveCodexCatalog(CATALOG, catalogNow);
 
 catalog.harnessDrift = harnessDrift();
-const globalRules = auditGlobalRules({ records: rawRoutes, version: loadDigest().version, since, profiles: readProfiles(),
-  ledgerRoot: process.env.RULES_LEDGER_ROOT || path.dirname(SHARED) });
-const resourceFiles = [RESOURCE_LOG, ...Array.from({ length: 6 }, (_, i) => `${RESOURCE_LOG}.${i + 1}`)].filter((f) => fs.existsSync(f));
-const resourceRows = await readJsonl(resourceFiles, since - 600000);
-const resources = resourceReview(resourceRows.rows, { hours: H, quotaRecords: snaps });
-const utilisation = { ...resources.utilisation, coverage: resources.coverage, readErrors: resourceRows.errors };
-const currentEvents = readEvents(), events = readEventHistory();
-const workerInbox = auditWorkerEvents(events, since);
+const globalRules = await section('globalRules', () => auditGlobalRules({ records: rawRoutes, version: loadDigest().version, since, profiles: readProfiles(),
+  ledgerRoot: process.env.RULES_LEDGER_ROOT || path.dirname(SHARED) }));
+const resourceFile = process.env.RESOURCE_LOG_FILE || RESOURCE_LOG;
+const resourceFiles = [resourceFile, ...Array.from({ length: 6 }, (_, i) => `${resourceFile}.${i + 1}`)].filter((f) => fs.existsSync(f));
+const utilisation = await section('utilisation', async () => {
+  const resourceRows = await readJsonl(resourceFiles, since - 600000);
+  const resources = resourceReview(resourceRows.rows.filter(r => r.t <= reportNow), { hours: H, now: reportNow, quotaRecords: snaps });
+  return { ...resources.utilisation, coverage: resources.coverage, readErrors: resourceRows.errors };
+});
+const currentEvents = (await section('currentEvents', () => readEvents()))?.filter(r => r.t <= reportNow) ?? [];
+const events = (await section('events', () => readEventHistory()))?.filter(r => r.t <= reportNow) ?? [];
+const workerInbox = sectionErrors.events ? null : await section('workerInbox', () => auditWorkerEvents(events, since));
 const overdueQuestionRows = async now => {
   const ownedItem = (row, id = workerQuestionItemId(row)) => JSON.stringify([row.owner, id]);
   const answered = new Set(events.filter(row => row.event === 'answered').map(row => ownedItem(row)));
@@ -468,7 +481,8 @@ const overdueQuestionRows = async now => {
     .filter(row => row.event === 'question' && row.disposition).map(row => ownedItem(row, row.id)));
   return open.filter(row => !disposed.has(ownedItem(row)));
 };
-const cardNow = Date.now();
+const overdueQuestions = await section('overdueQuestions', async () => {
+const cardNow = reportNow;
 const overdueQuestions = (await overdueQuestionRows(cardNow)).map(row => ({ owner: row.owner, account: row.account,
   thread: row.thread, name: row.name ?? null, questionId: row.questionId, askedAt: row.t, expiresAt: row.expiresAt, default: null }));
 if (!isNightMode(cardNow)) {
@@ -481,7 +495,9 @@ if (!isNightMode(cardNow)) {
       questionId: item.id, askedAt: item.cardedAt, expiresAt, default: oneLine(item.default), kind: 'user-card' });
   }
 }
-const residents = checkResidents();
+return overdueQuestions;
+});
+const residents = await section('residents', () => checkResidents());
 // A completed task without an outcome stays in the denominator. Follower-ended/stalled is not completion.
 const terminalEvents = events.filter(row => ['finished', 'failed'].includes(row.event) && !row.mayRun && row.t >= since).map(row => {
   // Older lifecycle events omitted project/category. Attribute only an unambiguous recorded route name.
@@ -494,19 +510,23 @@ const terminalEvents = events.filter(row => ['finished', 'failed'].includes(row.
 const terminal = [...new Map(terminalEvents.filter(row => row.project && row.name && !isReviewDecision(row))
   .map(row => [`${row.project}/${bareName(row.project, row.name).replace(/-(fix|r)\d+$/, '')}`, row])).values()];
 outcomes.autoCoverage = {
-  completed: fs.existsSync(eventFile()) || events.length ? terminal.length : null,
+  completed: sectionErrors.events ? null : fs.existsSync(eventFile()) || events.length ? terminal.length : null,
   autoCompleted: terminal.filter(row => all.some(o => o.kind === 'outcome' && o.auto === true && outcomeOwns(o.project, o.name, row))).length,
   unknownTerminalIdentity: terminalEvents.filter(row => !row.project || !row.name).length,
   basis: 'named finished/failed worker-event tasks in the window; missing terminal identity is UNKNOWN'
 };
 const companyHealth = data.codexAccounts.filter(a => ['ttadk', 'trae'].includes(a.kind)).map(a => ({ name: a.name, kind: a.kind,
-  sampledAt: data.checkedAt, healthy: a.healthy ?? null, ssoExpiresAt: a.ssoExpiresAt ?? null, quotaExpiresAt: a.quotaExpiresAt ?? null }));
+  sampledAt: data.checkedAt,
+  observationStatus: untilOption != null && (!Number.isFinite(data.checkedAt) || data.checkedAt > reportNow) ? 'UNKNOWN: cache observation is not inside the pinned window' : 'OBSERVED',
+  healthy: untilOption != null && !(data.checkedAt <= reportNow) ? null : a.healthy ?? null,
+  ssoExpiresAt: untilOption != null && !(data.checkedAt <= reportNow) ? null : a.ssoExpiresAt ?? null,
+  quotaExpiresAt: untilOption != null && !(data.checkedAt <= reportNow) ? null : a.quotaExpiresAt ?? null }));
 const digestChangedAt = (() => { try { return fs.statSync(process.env.RULES_DIGEST || new URL('../references/global-rules.md', import.meta.url)).mtimeMs; } catch { return null; } })();
-const result = { collectedAt: Date.now(), digestChangedAt, companyHealth, overdueQuestions, residents, hours: H, routing, reviews: reviewStats, outcomes, background, quota, utilisation, now, catalog, globalRules, workerInbox };
+const result = { collectedAt: reportNow, window: { since, until: reportNow }, sectionErrors, digestChangedAt, companyHealth, overdueQuestions, residents, hours: H, routing, reviews: reviewStats, outcomes, background, quota, utilisation, now, catalog, globalRules, workerInbox };
 // Exit only after the pipe has drained; process.exit right after console.log truncates piped output at ~64 KB.
 if (opt('json')) { await new Promise((done) => process.stdout.write(JSON.stringify(result, null, 1) + '\n', done)); process.exit(0); }
 const show = (title, v) => console.log(`\n## ${title}\n${typeof v === 'string' ? v : JSON.stringify(v, null, 1)}`);
-console.log(`# routing review data — last ${H}h (to ${fmt(Date.now())})`);
+console.log(`# routing review data — last ${H}h (to ${fmt(reportNow)})`);
 show('routing', routing);
 show('reviews', reviewStats);
 show('outcomes (first attempt\'s vendor/model/category)', outcomes);

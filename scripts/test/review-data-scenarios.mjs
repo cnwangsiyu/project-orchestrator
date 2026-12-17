@@ -2,6 +2,9 @@
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 // Review-budget and TRAE points↔tokens telemetry against isolated route/quota/session fixtures.
+import { extrema, collectReviewSection } from '../lib/review-collection.mjs';
+import { canonicalTraeModel, normalizeTraeDaily } from '../lib/trae-quota-aliases.mjs';
+import { quotaUtilisation } from '../lib/resource-utilisation.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -106,6 +109,54 @@ try {
   assert.equal(byModel('gpt-6.1-sol').status, 'UNKNOWN'); assert.equal(byModel('gpt-6.1-sol').coveragePct, null);
   assert.ok(byModel('gpt-5.6-sol').quotaLogSpanPct > 90); assert.ok(byModel('gpt-5.6-sol').sessionTelemetrySpanPct > 90);
   console.log('PASS TRAE reset-window units, token pricing, ratio, coverage and UNKNOWN gaps');
+
+
+  const historySize = 150_000;
+  const large = Array.from({ length: historySize }, (_, i) => ({ t: i }));
+  assert.deepEqual(extrema(large, r => r.t), { min: 0, max: historySize - 1 });
+  assert.deepEqual(extrema([], r => r.t), { min: null, max: null });
+  const errors = {};
+  assert.equal(await collectReviewSection('quota', errors, () => { throw Error('fixture collector failure'); }), null);
+  assert.deepEqual(await collectReviewSection('reviews', errors, () => ({ total: 4 })), { total: 4 });
+  assert.deepEqual(errors, { quota: 'fixture collector failure' });
+  const hugeQuota = Array.from({ length: historySize }, (_, i) => ({ t: now - 25 * h + i / historySize,
+    trae: { sampledAt: now - 25 * h + i / historySize, daily: { gpt_56_sol: { used: 80, limit: 80, resetsAt: reset } } } }));
+  fs.writeFileSync(quotaLog, hugeQuota.map(JSON.stringify).join('\n') + '\n');
+  const hugeResult = JSON.parse(execFileSync(process.execPath, [review, '--cached', '--hours', '24', '--until', String(now), '--json'], { env, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 }));
+  assert.equal(hugeResult.quota.traeReconciliation.windows.length, 1);
+  assert.equal(hugeResult.quota.traeReconciliation.windows[0].model, 'gpt-5.6-sol');
+  assert.equal(hugeResult.quota.traeReconciliation.windows[0].unitsUsed, 80);
+  for (const name of ['reviews', 'globalRules', 'workerInbox', 'outcomes']) assert.ok(hugeResult[name], name);
+  assert.deepEqual(hugeResult.window, { since: now - 24 * h, until: now });
+  fs.writeFileSync(quotaLog, '');
+  fs.writeFileSync(cache, JSON.stringify({ checkedAt: now + h, claude: null, codexAccounts: [{ name: 'trae', kind: 'trae', ssoExpiresAt: now + 10 * h, healthy: true }], errors: {}, history: {} }));
+  const emptyResult = JSON.parse(execFileSync(process.execPath, [review, '--cached', '--until', String(now), '--json'], { env, encoding: 'utf8' }));
+  assert.equal(emptyResult.quota.traeReconciliation.status, 'UNKNOWN');
+  assert.deepEqual(emptyResult.quota.traeReconciliation.windows, []);
+  assert.equal(emptyResult.companyHealth[0].ssoExpiresAt, null);
+  assert.equal(emptyResult.companyHealth[0].healthy, null);
+  assert.match(emptyResult.companyHealth[0].observationStatus, /UNKNOWN/);
+  fs.writeFileSync(cache, JSON.stringify({ checkedAt: now, claude: null, codexAccounts: [], errors: {}, history: {} }));
+  fs.writeFileSync(quotaLog, quotaRows.map(JSON.stringify).join('\n') + '\n');
+  console.log('PASS 150k quota readings, empty input, pinned window, and isolated collector failure');
+
+  const resetAt = now - h;
+  const bucket = { used: 10, limit: 80, resetsAt: resetAt };
+  const canonical = { ...bucket, used: 20 };
+  assert.equal(canonicalTraeModel('GPT_56_SOL'), 'gpt-5.6-sol');
+  assert.deepEqual(normalizeTraeDaily({ gpt_56_sol: bucket }), { 'gpt-5.6-sol': bucket });
+  for (const daily of [{ gpt_56_sol: bucket, 'gpt-5.6-sol': canonical }, { 'gpt-5.6-sol': canonical, gpt_56_sol: bucket }]) {
+    const stats = quotaUtilisation([
+      { t: resetAt - 1000, trae: { name: 'trae', sampledAt: resetAt - 1000, daily } },
+      { t: resetAt + 1000, trae: { name: 'trae', sampledAt: resetAt + 1000, daily: { 'gpt-5.6-sol': { ...bucket, used: 0, resetsAt: resetAt + 24 * h } } } }
+    ], { now, since: now - 24 * h });
+    assert.deepEqual(stats.trae.highPriorityUnitsUnusedAtResetByModel, { 'gpt-5.6-sol': 60 });
+    assert.equal(stats.trae.resets.length, 1);
+    assert.deepEqual(stats.trae.resets[0].rawModels.sort(), ['gpt-5.6-sol', 'gpt_56_sol']);
+  }
+  const missingReadings = quotaUtilisation([{ t: now, trae: { name: 'trae', daily: { gpt_56_sol: {} } } }], { now });
+  assert.deepEqual(missingReadings.trae.highPriorityUnitsUnusedAtResetByModel, {});
+  console.log('PASS quota alias normalization, raw-name provenance, canonical precedence and missing readings');
 
   const text = execFileSync(process.execPath, [review, '--hours', '24'], { env, encoding: 'utf8' });
   assert.match(text, /## reviews/); assert.match(text, /traeReconciliation/);

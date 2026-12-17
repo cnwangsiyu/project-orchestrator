@@ -32,6 +32,21 @@ const runReview = (logs, extra = {}) => review(logs, { now: logs.at(-1).t, ...ex
 const journalEvent = (action, resource, t, extra = {}) => ({ eventId: `${resource}:${action}:${t}`, action, resource, t, precisionMs: 60000, holder: 'wrapper', project: action === 'take' ? 'p' : null, task: action === 'take' ? 'T1' : null, ...extra });
 const withEvents = (i, events, extra = {}) => sample(i, { heavyLocks: { ...freeLocks(), journal: { complete: true, events }, ...extra } });
 try {
+
+  await test('weighted admission preserves reservations and short-idle CPU evidence', () => {
+    const text = 'dynamic_gate=CLOSED dynamic_reason=load dynamic_claims=1 dynamic_reserved=[4,8,16] dynamic_memory_floor_gib=8 dynamic_load5=3.95 dynamic_available_gib=53.76 (idle_cores=3.5 requested_cores=4 margin_cores=1 available_cores=2.500 reserved_cores=4 starting_cores=0 admitted_builds=1 holders=[])';
+    const captured = parseHeavyCheck(text, 5);
+    assert.equal(captured.controllerPolicy, 'dynamic-local');
+    assert.deepEqual(captured.reserved, [4, 8, 16]);
+    assert.equal(captured.cpu.available_cores, 2.5);
+    assert.equal(captured.cpu.requested_cores, 4);
+    const r = runReview([sample(0, { heavyGate: captured }), sample(1, { heavyGate: captured })]);
+    const closed = r.badCases.find(c => c.type === 'admission_gate_closed');
+    assert.match(closed.evidence, /reserved=\[4,8,16\]/);
+    assert.match(closed.evidence, /short-idle headroom/);
+    assert.match(closed.evidence, /requested_cores/);
+  });
+
   await test('captured res status parses holder/project/task/STALE without purpose', () => {
     const held = 'a very long wrapper session name exceeding column width';
     const r = parseHeavyStatus(`ID KIND POLICY LINK HOLDER SINCE\nheavy-build      slot open - STALE ${held} (p/T1) 2026-11-13 10:28 \u2192 ? \u00b7 PRIVATE_PURPOSE\nheavy-lane-1 slot open - wrapper (p) 2026-11-13 10:29 \u2192 ?\nheavy-lane-2 slot open - FREE description\n`);

@@ -83,6 +83,31 @@ assert.equal(history.occupancy['heavy-lane-2'].occupancyPct, 75);
 assert.equal(history.occupancy['devbox-cn-light'].occupancyPct, 100);
 assert.equal(history.devboxHeavyPool.occupancyPct, 6.25);
 assert.equal(resourceLogMetrics(historyLog.replace('\treturn\tdevbox-cn-1\td\t', '\treturn\tdevbox-cn-1\td (video-agent/remote)\t'), registry, now).devboxHeavyPool.occupancyPct, 6.25);
+
+const multiline = historyLog + '2026-11-01 10:00:00 diagnostic detail\n; old detail continuation\n';
+const withDetails = computeNightly({ ...base, resourceLog: multiline, evidence: { ...evidence, metrics: '/fixtures/metrics.json' } });
+assert.equal(withDetails.resourceHistory.invalidLines, 0);
+assert.equal(withDetails.resourceHistory.ignoredDetailLines, 2);
+const occupancyMetric = withDetails.metrics.find(m => m.id === 'resource-log-occupancy-pct/devbox-cn-1');
+assert.equal(occupancyMetric.value, withDetails.resourceHistory.occupancy['devbox-cn-1'].occupancyPct);
+assert.deepEqual(occupancyMetric.evidence, ['/fixtures/metrics.json#resourceHistory.occupancy.devbox-cn-1.occupancyPct']);
+assert.deepEqual(resourceLogMetrics('', registry, now).queues['heavy-lane-any'], { count: 0, p90Minutes: null });
+const hostRegistry = 'devbox-host-10.0.0.1\tremote\topen\t-\tcores=8 aliases=devbox-cn-1,devbox-cn-2,devbox-cn-light\n';
+const hostPool = resourceLogMetrics(historyLog, hostRegistry, now).devboxHeavyPool;
+assert.ok(hostPool.ids.includes('devbox-cn-1'));
+assert.deepEqual(hostPool.hosts, ['devbox-host-10.0.0.1']);
+assert.equal(hostPool.capacityCores, 8);
+assert.equal(hostPool.occupancyPct, null, 'dynamic handle count is not capacity');
+assert.match(hostPool.coverageBasis, /reserved cores.*absent/);
+const itemExpiry = computeNightly({ ...base, review: { ...review, companyHealth: [
+  { name: 'trae', kind: 'trae', sampledAt: now, ssoExpiresAt: now + 3600000, quotaExpiresAt: null },
+  { name: 'ttadk', kind: 'ttadk', sampledAt: now, ssoExpiresAt: null, quotaExpiresAt: now + 3600000 }
+] } });
+assert.deepEqual(itemExpiry.metrics.find(m => m.id === 'sso-expiry-hours/trae').evidence, ['/fixtures/review.json#companyHealth.0.ssoExpiresAt']);
+assert.equal(itemExpiry.metrics.find(m => m.id === 'quota-expiry-hours/trae').status, 'UNKNOWN');
+assert.equal(itemExpiry.findings.find(m => m.id === 'quota-expiry-hours/ttadk').item.name, 'ttadk');
+console.log('PASS multiline log details, computed occupancy pointers, empty waits, migrated host capacity and per-item expiry');
+
 const duplicateTake = '2026-11-16T12:00:00Z\ttake\tdevbox-cn-1\tx (routing/task)\tfixture\n' +
   '2026-11-16T13:00:00Z\ttake\tdevbox-cn-1\tx (routing/task)\tduplicate\n' +
   '2026-11-16T14:00:00Z\treclaim\tdevbox-cn-1\towner\tfixture\n';
