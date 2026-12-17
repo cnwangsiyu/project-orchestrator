@@ -11,9 +11,11 @@ import { execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { probeHub, hubRPC } from '../lib/hub-state.mjs';
+import { processIdentity } from '../lib/process-identity.mjs';
 const scripts = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-monitor-'));
-const sockets = new Set();
+const sockets = new Set(), replies = new Map(), requests = [];
+const turn = (id, status) => ({ id, status });
 const server = http.createServer((req, res) => { res.end('healthy'); });
 server.on('upgrade', (req, socket) => {
   sockets.add(socket); socket.once('close', () => sockets.delete(socket));
@@ -36,9 +38,16 @@ server.on('upgrade', (req, socket) => {
       if (masked) for (let n = 0; n < payload.length; n++) payload[n] ^= mask[n % 4];
       let row; try { row = JSON.parse(payload.toString()); } catch { continue; }
       if (row.id === undefined) continue;
-      const result = row.method === 'thread/read' ? { thread: { turns: [{ status: 'inProgress' }] } } : { server: 'fixture' };
-      const response = Buffer.from(JSON.stringify({ id: row.id, result }));
-      socket.write(Buffer.concat([Buffer.from([0x81, response.length]), response]));
+      requests.push(row);
+      let result = { server: 'fixture' };
+      if (row.method === 'thread/read') {
+        const id = row.params.threadId;
+        const reply = replies.get(id);
+        result = { thread: { id, ...(typeof reply === 'function' ? reply() : reply ?? { turns: [turn('active-turn', 'inProgress')] }) } };
+      }
+      const response = Buffer.from(JSON.stringify(result.thread?.unavailable ? { id: row.id, error: { code: -1 } } : { id: row.id, result }));
+      const header = response.length < 126 ? Buffer.from([0x81, response.length]) : Buffer.from([0x81, 126, response.length >> 8, response.length & 255]);
+      socket.write(Buffer.concat([header, response]));
     }
   });
 });
@@ -80,7 +89,7 @@ try {
   const fiveHour = { label: '5h', used: 17, windowMins: 300, resetsAt: Date.now() + 3600000, scoped: false };
   fs.writeFileSync(profiles, JSON.stringify({ main: { home: path.join(tmp, 'account'), hub, windows: [fiveHour, stale], seenAt: Date.now() - 2 * 86400000 } }));
   fs.writeFileSync(cache, JSON.stringify({ checkedAt: Date.now(), claude: [], codexAccounts: [{ name: 'main', live: false, windows: [fiveHour, stale] }], errors: {}, history: {} }));
-  const liveEvent = { id: 'active', runId: 'active', event: 'running', t: Date.now(), account: 'main', thread: 'active-thread', pid: process.pid, owner: 'quota-owner', model: 'fixture-model' };
+  const liveEvent = { id: 'active', runId: 'active', event: 'running', t: Date.now(), account: 'main', thread: 'active-thread', turn: 'active-turn', pid: process.pid, owner: 'quota-owner', model: 'fixture-model' };
   fs.writeFileSync(path.join(shared, 'worker-events.jsonl'), JSON.stringify(liveEvent) + '\n');
   const panel = JSON.parse((await promisify(execFile)(process.execPath, [path.join(skill, 'scripts/quota.mjs'), '--json'], { env: { ...env, USAGE_FAIL: '1' }, encoding: 'utf8' })).stdout);
   assert.equal(panel.hubs[0].state, 'up'); assert.equal(panel.codex[0].live, true); assert.equal(panel.codex[0].usageLive, false);
@@ -109,6 +118,58 @@ try {
   assert.ok(textPanel.stderr.includes(truncatedEvent.reason), 'diagnostics also flush completely to stderr');
   fs.writeFileSync(path.join(shared, 'worker-events.jsonl'), JSON.stringify(liveEvent) + '\n');
   console.log('PASS quota worker JSON flushes beyond 64 KiB and text diagnostics use stderr');
+
+  const eventFile = path.join(shared, 'worker-events.jsonl');
+  const run = (id, thread, extra = {}) => ({ ...liveEvent, id, runId: id, turn: id, thread, ...extra });
+  const identity = processIdentity(process.pid);
+  assert.ok(identity);
+  const ghost = run('ghost', 'ghost-thread', { t: now + 2, pidIdentity: { ...identity, started: 'previous follower' }, reporting: true, status: 'completed' });
+  const failed = run('failed', ghost.thread, { t: now + 1, pid: null });
+  const interrupted = run('interrupted', 'interrupted-thread', { pid: null });
+  const reporting = run('reporting', 'reporting-thread', { pidIdentity: identity, reporting: true });
+  const resumed = run('resumed', 'resumed-thread', { pid: null });
+  const unavailable = run('unavailable', 'unavailable-thread', { pid: null });
+  const unconfirmed = run('unconfirmed', 'unconfirmed-thread', { pid: null });
+  const attached = run('attached', 'attached-thread', { pidIdentity: identity });
+  const exec = run('exec', 'exec-thread', { followerCommand: 'exec' });
+  const race = run('race', 'race-thread', { pid: null });
+  const successor = run('successor', race.thread, { t: race.t + 1, owner: 'new-owner' });
+  replies.set(liveEvent.thread, { currentTurn: turn(liveEvent.turn, 'inProgress'), turns: [turn(liveEvent.turn, 'completed')] });
+  replies.set(ghost.thread, { status: { type: 'notLoaded' }, turns: [turn(failed.turn, 'failed'), turn(ghost.turn, 'completed'), turn('final-summary', 'completed')] });
+  replies.set(interrupted.thread, { turns: [turn(interrupted.turn, 'interrupted')] });
+  replies.set(reporting.thread, { turns: [turn(reporting.turn, 'completed')] });
+  replies.set(resumed.thread, { activeTurn: turn('newer-turn', 'inProgress'), turns: [turn(resumed.turn, 'completed')] });
+  replies.set(unavailable.thread, { unavailable: true });
+  replies.set(attached.thread, { unavailable: true });
+  replies.set(unconfirmed.thread, { turns: [turn('different-turn', 'completed')] });
+  replies.set(race.thread, () => {
+    fs.appendFileSync(eventFile, JSON.stringify(successor) + '\n');
+    replies.set(race.thread, { turns: [turn(race.turn, 'completed'), turn(successor.turn, 'inProgress')] });
+    return { turns: [turn(race.turn, 'completed')] };
+  });
+  fs.writeFileSync(eventFile, [liveEvent, failed, ghost, interrupted, reporting, resumed, unavailable, unconfirmed, attached, exec, race]
+    .map(JSON.stringify).join('\n') + '\n');
+  const startRequest = requests.length;
+  const listRunning = async () => JSON.parse((await promisify(execFile)(process.execPath,
+    [path.join(skill, 'scripts/quota.mjs'), '--running', '--json'], { env, encoding: 'utf8' })).stdout);
+  const reconcile = await listRunning();
+  assert.deepEqual(reconcile.threads.map(row => row.turn).sort(), [liveEvent.turn, attached.turn, exec.turn].sort());
+  assert.equal(reconcile.threads.find(row => row.turn === liveEvent.turn).basis, 'hub-thread');
+  assert.equal(reconcile.threads.find(row => row.turn === attached.turn).basis, 'follower-pid');
+  assert.deepEqual(reconcile.unresolved.map(row => row.thread).sort(), [resumed.thread, unavailable.thread, unconfirmed.thread].sort());
+  const observed = () => fs.readFileSync(eventFile, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.event === 'observed');
+  const observations = observed();
+  assert.deepEqual(observations.map(row => [row.turn, row.status]).sort(), [['failed', 'failed'], ['ghost', 'completed'], ['interrupted', 'interrupted']]);
+  assert.ok(observations.every(row => row.settled && !row.mayRun && !row.dispositionId && row.reason === 'hub-terminal-reconciliation'));
+  assert.equal(observations.find(row => row.turn === ghost.turn).runId, ghost.runId);
+  const again = await listRunning();
+  assert.ok(again.threads.some(row => row.turn === successor.turn && row.owner === successor.owner));
+  assert.deepEqual(observed(), observations, 'subsequent reads must not reappend observations or settle active work');
+  const probes = requests.slice(startRequest);
+  assert.ok(probes.every(row => row.method === 'initialize' || row.method === 'thread/read'));
+  assert.ok(!probes.some(row => row.params?.threadId === exec.thread), 'exec sessions are not hub threads');
+  fs.writeFileSync(eventFile, JSON.stringify(liveEvent) + '\n');
+  console.log('PASS quota reconciles exact terminal turns despite recycled PIDs; preserves live, unknown and racing runs');
 
   const priorityFile = path.join(shared, 'personal-priority-window.json');
   const priority = { account: 'main', mode: 'exclusive', from: '2026-11-21T00:00:00Z', until: null,

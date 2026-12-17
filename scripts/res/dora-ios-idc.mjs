@@ -9,7 +9,7 @@ export const forbiddenIosIdc = body => body?.operation === 'bdc' && body.message
 
 export function checkIosIdcOptions(opts, platform = 'ios') {
   const preferred = opts['prefer-idc'];
-  need(platform === 'ios' || opts.idc === undefined && preferred === undefined, 'Dora IDC selectors are iOS only');
+  need(['ios', 'android'].includes(platform), 'invalid Dora platform for IDC selectors');
   need(opts.idc === undefined || iosIdc(opts.idc), 'invalid Dora iOS --idc');
   need(preferred === undefined || iosIdc(preferred), 'invalid Dora iOS --prefer-idc');
   need(opts.idc === undefined || preferred === undefined, 'use either --idc or --prefer-idc for Dora iOS');

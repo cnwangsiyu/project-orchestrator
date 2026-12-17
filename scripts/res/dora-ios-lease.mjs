@@ -17,6 +17,7 @@ import { cancelEdgeIos, doraAutoRenew, edgeTerminal, officialDora, readEdgeIos, 
 import { pinnedIpaUrl, preparePinnedIpa, readPinnedIpaReceipt } from './dora-ios-url.mjs';
 import { expectedRegion, iosLaunchMarkers, iosRegionFallbacks, lastIosRegionLog, regionOptions, regionSummary } from './device-region.mjs';
 import { snapshot } from './dora-journal.mjs';
+import { idcInstallHistory, idcSelection, compareIdcSelection } from './dora-idc-health.mjs';
 import { checkIosIdcOptions, forbiddenIosIdc, iosIdc, iosIdcHistory } from './dora-ios-idc.mjs';
 
 export const leaseUsage = `res device dora-lease dora-ios --minutes 1..240 [--auto-renew-max-minutes N] --by HOLDER --project PROJECT --task TASK --ready /task/ready.json --receipt /task/release.json [--serial SERIAL] [--model MODEL] [--os VERSION] [--idc IDC | --prefer-idc IDC]
@@ -171,6 +172,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
   authorize = approveInstall, guard = guardDoraIosApp, submitEdge = submitEdgeIos, readEdge = readEdgeIos,
   cancelEdge = cancelEdgeIos, official = officialDora, pause = delay, assertCaptureClient = () => {} } = {}) {
   const { bdc, phone, gate, budget, renew, deadline, receipt, setCleanup } = io;
+  const installHealth = idcInstallHistory(root, 'ios', now);
   const installed = new Map(), freshInstalls = new Set();
   let tapApp;
   const guardApp = app => guard(root, serial, { ...app, project: context.project });
@@ -466,13 +468,26 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
   async function preGrant(app, value) {
     const services = iosPreGrants(value);
     if (!services.length) return;
+    const grants = [];
+    const record = row => {
+      const grant = { bundle: app.bundle, at: new Date(now()).toISOString(), ...row };
+      (receipt.preGrants ??= []).push(grant);
+      grants.push(grant);
+      return grant;
+    };
+    const os = receipt.observed?.os;
+    const major = versionPattern.test(os ?? '') ? Number(os.split('.')[0]) : undefined;
+    if (major !== 17) {
+      const reason = major === undefined ? 'Dora iOS version is unverified; BDC grant-privacy was not called'
+        : 'BDC 1.0.0.44 grant-privacy is not supported by the kit on physical iOS 18 and later; use system prompts';
+      for (const service of services) record({ service, status: 'UNSUPPORTED', readback: 'UNVERIFIED', reason });
+      return grants;
+    }
     timeFor(services.length * 30_000 + 60_000);
     for (const service of services) {
       await guardApp(app);
       await observe(timeout => bdc.app(app, timeout));
-      const grant = { bundle: app.bundle, service, at: new Date(now()).toISOString(),
-        status: 'UNVERIFIED', readback: 'UNVERIFIED' };
-      (receipt.preGrants ??= []).push(grant);
+      const grant = record({ service, status: 'UNVERIFIED', readback: 'UNVERIFIED' });
       // The physical companion exposes grant-privacy, but no permission-state
       // readback. A command acknowledgment never substitutes for prompt checks.
       await observe(async timeout => {
@@ -488,6 +503,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       });
       await guardApp(app);
     }
+    return grants;
   }
   const observeEdge = async app => {
     const { status, evidence } = await readEdge(serial, app.edge);
@@ -652,7 +668,13 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
               ? error.evidence : { categories: [error.code === 'TIMEOUT' ? 'timeout' : 'transport-error'] };
           }
           throw error;
-        } finally { app.installElapsedMs = now() - startedAt; }
+        } finally {
+          app.installElapsedMs = now() - startedAt;
+          if (app.edgeStatus === 'timeout' || app.edgeEvidence?.pollDeadlineReached || app.evidence?.categories?.includes('timeout')) {
+            app.installHealth = installHealth.record(receipt.idc, { outcome: 'timeout', bytes,
+              transport: useEdge ? 'edge' : url ? 'bdc-url' : 'bdc-local', durationMs: app.installElapsedMs });
+          }
+        }
       }
       try {
         need(metadata.bundle === bundle, 'the IPA bundle does not match the requested bundle');
@@ -684,6 +706,8 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       record.reported = await observe(timeout => bdc.app(record, timeout));
       need(!rejected(record), 'BDC reported a failed install; later actions cancelled');
       record.verified = true;
+      if (!record.installHealth) record.installHealth = installHealth.record(receipt.idc, { outcome: 'success', bytes,
+        transport: record.transport === 'dora-edge-resign' ? 'edge' : url ? 'bdc-url' : 'bdc-local', durationMs: record.installElapsedMs });
       freshInstalls.add(bundle);
       tapApp = bundle;
       return { install: record };
@@ -707,14 +731,15 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
         ? ['OS_ACTIVITY_DT_MODE=1'] : requestedEnv;
       const ownBuild = custom || unattended ? await customLaunchProof(app, card) : undefined;
       need(!retryRegion || unattended && terminatedApps.has(bundle), 'region retry requires a verified stop of the unattended build');
-      await preGrant(app, opts['pre-grant']);
+      const preGrants = await preGrant(app, opts['pre-grant']);
       launchRegions.delete(bundle);
       terminatedApps.delete(bundle);
       terminationAttempts.delete(bundle);
       verifiedScreens.delete(bundle);
       freshInstalls.delete(bundle);
       tapApp = undefined;
-      const diagnostics = ownBuild ? { bundle, ownBuild, ...(env.length && { environment: env }) } : { bundle };
+      const diagnostics = { bundle, ...(ownBuild && { ownBuild, ...(env.length && { environment: env }) }),
+        ...(preGrants && { preGrants }) };
       if (ownBuild) receipt.lastDiagnosticLaunch = diagnostics;
       else receipt.lastPlainLaunch = diagnostics;
       let regionCapture, regionArmed, regionDispatched;
@@ -802,8 +827,8 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
         && app.urlSchemes?.includes(scheme), 'Dora open-url requires a custom URL scheme declared by the verified IPA');
       if (fallback) need(parsed.search && fallback === url.split('?')[0],
         'Dora fallback must be the same custom URL route without its query');
-      await preGrant(app, opts['pre-grant']);
-      const diagnostics = { bundle, ...(ownBuild && { ownBuild }) };
+      const preGrants = await preGrant(app, opts['pre-grant']);
+      const diagnostics = { bundle, ...(ownBuild && { ownBuild }), ...(preGrants && { preGrants }) };
       if (ownBuild) receipt.lastDiagnosticLaunch = diagnostics;
       return withLaunchCapture(app, out, seconds, diagnostics, async (markDispatch, startWatch) => {
         let cold;
@@ -1245,7 +1270,7 @@ async function serve(io, { root, serial, context, stop, assertRunning, taskDir, 
     fs.chmodSync(endpoint, 0o600);
     assertRunning();
     const ready = { status: 'READY', session, deadline: new Date(io.deadline()).toISOString(),
-      model: io.receipt.model, os: io.receipt.os, idc: io.receipt.idc, receipt: receiptFile, ...context };
+      model: io.receipt.model, os: io.receipt.os, idc: io.receipt.idc, idcSelection: io.receipt.idcSelection, receipt: receiptFile, ...context };
     writeNew(readyFile, json(ready));
     emit(ready);
     timer = setInterval(async () => {
@@ -1275,7 +1300,7 @@ async function serve(io, { root, serial, context, stop, assertRunning, taskDir, 
   }
 }
 
-async function selectPhones(profile, opts, root, call, history) {
+async function selectPhones(profile, opts, root, call, history, health) {
   const localIds = fs.readFileSync(path.join(root, 'resources.tsv'), 'utf8').split(/\r?\n/)
     .map(line => line.split('\t')).filter(row => row[1] === 'device').map(row => row[3]?.toUpperCase());
   const phones = new Map();
@@ -1285,19 +1310,20 @@ async function selectPhones(profile, opts, root, call, history) {
       ...(opts.serial ? ['--keyword', opts.serial] : []));
     for (const row of (result.devices ?? []).slice(0, 100)) {
       const idc = iosIdc(row?.idc);
+      const selection = idcSelection(idc, health, opts);
       if (!serialPattern.test(row?.serial ?? '') || localIds.includes(row.serial.toUpperCase()) || row.type !== 1
         || row.os !== 2 || row.sessionUsage !== 1 || row.country !== profile.country || !validModel(row.model)
         || !versionPattern.test(row.version ?? '') || opts.serial && opts.serial !== row.serial
         || opts.model && opts.model !== row.model || opts.os && opts.os !== row.version
-        || opts.idc && opts.idc !== idc || history.denied(idc) || phones.has(row.serial)) continue;
+        || opts.idc && opts.idc !== idc || !opts.idc && selection.poor || history.denied(idc) || phones.has(row.serial)) continue;
       try { requireNoIosQuarantine(root, row.serial); } catch { continue; }
-      phones.set(row.serial, { serial: row.serial, model: row.model, osVersion: row.version, idc, readyAt: history.readyAt(idc) });
+      phones.set(row.serial, { serial: row.serial, model: row.model, osVersion: row.version, idc, idcSelection: selection, readyAt: history.readyAt(idc) });
     }
     if (!(result.total > page * 100) || opts.serial && phones.has(opts.serial)) break;
   }
   need(phones.size, 'no eligible idle public Dora iPhone matched');
   const preferred = opts['prefer-idc'];
-  return [...phones.values()].sort((a, b) => Number(b.idc === preferred) - Number(a.idc === preferred) || b.readyAt - a.readyAt)
+  return [...phones.values()].sort((a, b) => compareIdcSelection(a.idcSelection, b.idcSelection, preferred) || b.readyAt - a.readyAt)
     .map(({ readyAt, ...phone }) => phone);
 }
 
@@ -1364,9 +1390,10 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
       recovery = openIosQuarantine(root, context, opts.prior);
       need(serialPattern.test(recovery.state.serial ?? '') && validModel(recovery.state.model) && versionPattern.test(recovery.state.osVersion ?? ''), 'Dora cleanup target is unverified');
     } else checkClient(profile);
+    const health = idcInstallHistory(root, 'ios', now);
     const history = iosIdcHistory(root, now), deniedHere = new Set();
-    const canSelect = target => recovery || !deniedHere.has(target.idc) && !history.denied(target.idc);
-    const targets = recovery ? [recovery.state] : await selectPhones(profile, opts, root, call, history);
+    const canSelect = target => recovery || !deniedHere.has(target.idc) && !history.denied(target.idc) && (opts.idc || !health.summary(target.idc).poor);
+    const targets = recovery ? [recovery.state] : await selectPhones(profile, opts, root, call, history, health);
     let firstAttempt, busy;
     const archive = receiptFile.replace(/\.json$/, '.attempt-1.json');
     const runTarget = (target, canFailover, onLock) => lock(doraDeviceLock('ios', target.serial), running, async () => {
@@ -1441,6 +1468,7 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
         } catch { receipt.partialReceiptStatus = unknown; }
       };
       const operate = async io => {
+        if (!recovery) io.receipt.idcSelection = idcSelection(io.receipt.idc, health, opts);
         if (recovery) {
           const { recover } = leaseActions(io, { root, serial: target.serial, context, stop, assertRunning });
           await recover(recovery.state.installs);
@@ -1475,7 +1503,7 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
         const retry = (receipt.admissionFailure || receipt.admissionSkip === 'IDC_UNAVAILABLE')
           && receipt.status === 'FAILED' && !uncertain && released && canFailover();
         const destination = retry ? archive : receiptFile;
-        const result = { ...receipt, ...(firstAttempt && { previousAttempt: archive }) };
+        const result = { ...receipt, ...(!recovery && { idcSelection: receipt.idcSelection ?? idcSelection(receipt.idc, health, opts) }), ...(firstAttempt && { previousAttempt: archive }) };
         writeNew(destination, json({ ...result, ...context, client: profile.bdc.version }));
         if (retry) stop.archiveReleased(archive);
         else stop.finish(uncertain);

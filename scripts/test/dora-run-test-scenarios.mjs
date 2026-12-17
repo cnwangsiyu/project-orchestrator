@@ -122,7 +122,8 @@ try {
   }
   assert.deepEqual(ios.selectors, ['--idc', 'fixture']);
   assert.equal(ios.result.idc, 'fixture');
-  await assert.rejects(simulate([...base, '--prefer-idc', 'fixture']), /iOS only/);
+  assert.equal((await simulate([...base, '--prefer-idc', 'fixture'])).result.status, 'PASS');
+  assert.deepEqual((await simulate([...base, '--idc', 'fixture'])).selectors, ['--idc', 'fixture']);
   assert.deepEqual(ios.trace, ['occupy', 'install', 'launch', 'get-current-app', 'uninstall', 'release', 'readback']);
   const iosArgs = [...base.slice(0, -1), '/fixture.ipa'];
   const observedIos = await simulate([...iosArgs, '--observe-seconds', '30', '--tap', '5,6'], undefined, 'dora-ios');
