@@ -101,7 +101,10 @@ export async function doraRunTest(id, args, deps) {
     need(urls.length <= 3, 'Dora cold starts allow up to three --url values');
     for (const url of urls) checkDoraAndroidAppUrl(url);
   }
-  const evidence = Object.fromEntries(['log-out', 'anr-out', 'observe-seconds'].filter(key => opts[key]).map(key => [key, opts[key]]));
+  const iosObserve = platform === 'ios' && opts['observe-seconds'];
+  if (iosObserve) need(/^(?:[1-9]\d?|[12]\d\d|300)$/.test(iosObserve), 'Dora iOS observation requires 1..300 seconds');
+  need(platform === 'android' || !opts['log-out'] && !opts['anr-out'], 'Dora launch evidence requires an Android output path');
+  const evidence = Object.fromEntries((platform === 'ios' ? [] : ['log-out', 'anr-out', 'observe-seconds']).filter(key => opts[key]).map(key => [key, opts[key]]));
   if (cold === undefined && Object.keys(evidence).length) {
     need(platform === 'android' && (evidence['log-out'] || evidence['anr-out']) && !opts.tap && !opts.screenshot && !opts.record,
       'Dora launch evidence requires an Android output path and no input or recording options');
@@ -160,7 +163,7 @@ export async function doraRunTest(id, args, deps) {
     const iosRegion = platform === 'ios' && opts['region-check'];
     const launch = { bundle: metadata.bundle, ...(exception && { 'approved-card': card }), ...evidence,
       ...(opts['pre-grant'] && { 'pre-grant': opts['pre-grant'] }),
-      ...(iosRegion && { 'region-check': true }) };
+      ...(iosRegion && { 'region-check': true }), ...(iosObserve && { 'observe-seconds': iosObserve }) };
     const first = await run('launch', launch);
     if (iosRegion && install?.install?.unattendedMarker === 'TTK_UNATTENDED_TEST'
         && first.capture?.markers?.region?.loggedIn === false
@@ -172,6 +175,7 @@ export async function doraRunTest(id, args, deps) {
     await checkRegion();
     if (platform === 'ios') await run('get-current-app', { bundle: metadata.bundle });
     if (tap) await run('tap', { bundle: metadata.bundle, ...tap });
+    if (tap && iosObserve) await run('alert', { bundle: metadata.bundle, accept: 'true', 'observe-seconds': iosObserve });
     if (opts.screenshot) await run('screenshot', { bundle: metadata.bundle, out: opts.screenshot,
       ...(platform === 'ios' && { optional: 'true' }) });
     if (capture) await run('record', { bundle: metadata.bundle, seconds: opts.record, out: capture });

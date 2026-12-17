@@ -40,7 +40,7 @@ for (const reply of [{ unknown: 'permission alert' }, { result: false }, { resul
 // Captured BDC format: result encodes an array of typed alert objects.
 const nativeAlert = { type: 'XCUIElementTypeAlert', label: 'Fixture would like to send notifications', message: 'Alerts, sounds and badges',
   buttons: ['不允许', '允许'].map(label => ({ type: 'XCUIElementTypeButton', label, frame: '{{10, 20}, {30, 40}}' })) };
-const nativeReply = { text: nativeAlert.label + '\n' + nativeAlert.message, buttons: ['不允许', '允许'] };
+const nativeReply = { text: nativeAlert.label + '\n' + nativeAlert.message, buttons: ['不允许', '允许'], controls: { 不允许: ['25', '40'], 允许: ['25', '40'] } };
 assert.deepEqual(iosAlertReply({ result: JSON.stringify([nativeAlert]) }), nativeReply);
 assert.equal(iosAlertReply({ result: JSON.stringify([{ ...nativeAlert,
   children: [{ type: 'XCUIElementTypeSecureTextField' }] }]) }).editable, true);

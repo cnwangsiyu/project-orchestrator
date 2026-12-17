@@ -125,6 +125,15 @@ try {
   assert.equal((await simulate([...base, '--prefer-idc', 'fixture'])).result.status, 'PASS');
   assert.deepEqual((await simulate([...base, '--idc', 'fixture'])).selectors, ['--idc', 'fixture']);
   assert.deepEqual(ios.trace, ['occupy', 'install', 'launch', 'get-current-app', 'uninstall', 'release', 'readback']);
+  const iosArgs = [...base.slice(0, -1), '/fixture.ipa'];
+  const observedIos = await simulate([...iosArgs, '--observe-seconds', '30', '--tap', '5,6'], undefined, 'dora-ios');
+  assert.equal(observedIos.result.status, 'PASS');
+  assert.equal(observedIos.received[1]['observe-seconds'], '30');
+  assert.deepEqual(observedIos.trace, ['occupy', 'install', 'launch', 'get-current-app', 'tap', 'alert', 'uninstall', 'release', 'readback']);
+  assert.deepEqual(observedIos.received[4], { bundle: metadata.bundle, accept: 'true', 'observe-seconds': '30' });
+  const failedTapIos = await simulate([...iosArgs, '--observe-seconds', '30', '--tap', '5,6'], 'tap', 'dora-ios');
+  assert(!failedTapIos.trace.includes('alert'));
+  for (const seconds of ['0', '301', 'bad']) await assert.rejects(simulate([...iosArgs, '--observe-seconds', seconds], undefined, 'dora-ios'), /1..300/);
   const iosRegion = await simulate([...base.slice(0, -1), '/fixture.ipa', '--region-check', '--expect-region', 'sg'], undefined, 'dora-ios');
   assert.deepEqual(iosRegion.trace, ['occupy', 'install', 'launch', 'region', 'get-current-app', 'uninstall', 'release', 'readback']);
   assert.equal(iosRegion.received[1]['region-check'], true);

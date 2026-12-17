@@ -76,20 +76,17 @@ export async function androidAlerts(ops, bundle, name, retry = { available: true
 }
 
 export async function iosAlerts(bdc, bundle, name, observe, button, capture, onGrant, allowDismiss = false,
-  { now = Date.now, pause = delay, timeoutMs = 180_000, promptTimeoutMs = 60_000, quietMs = 2000, limit = 4,
-    onStep = () => {}, systemOnly = false, ocrOnly = false } = {}) {
-  const handled = [], sent = new Set();
-  const startedAt = now(), deadline = startedAt + timeoutMs;
+  { now = Date.now, pause = delay, timeoutMs = 180_000, promptTimeoutMs = 90_000, quietMs = 2000, limit = 4,
+    onStep = () => {}, systemOnly = false, ocrOnly = false, sent = new Set(), attempts = new Map(), signal } = {}) {
+  const handled = [], deadline = now() + timeoutMs, startedAt = now();
   let promptDeadline = deadline, prompt = 0;
-  const step = phase => onStep({ prompt, phase, elapsedMs: now() - startedAt });
+  const step = (phase, fields = {}) => onStep({ prompt, phase, elapsedMs: now() - startedAt, ...fields });
   const advisory = (code = 'NO_PROMPT_SEEN') => {
-    Object.defineProperty(handled, 'alertReadback', { value: code, configurable: true });
-    step(code); return handled;
+    Object.defineProperty(handled, 'alertReadback', { value: code, configurable: true }); step(code); return handled;
   };
   const boundary = () => {
-    if (now() >= deadline || now() >= promptDeadline) {
-      const error = new DoraError('Dora iOS bounded prompt observation ended');
-      error.alertBoundary = true; throw error;
+    if (signal?.aborted || now() >= deadline || now() >= promptDeadline) {
+      const error = new DoraError('Dora iOS bounded prompt observation ended'); error.alertBoundary = true; throw error;
     }
   };
   const bounded = fn => { boundary(); return observe(timeout => {
@@ -98,8 +95,7 @@ export async function iosAlerts(bdc, bundle, name, observe, button, capture, onG
   const stop = alert => {
     const reason = alert.blocked ?? iosPromptStop(alert);
     if (['payment', 'destructive', 'credential'].includes(reason)) {
-      const error = new DoraError('Dora iOS prompt stopped: ' + reason);
-      error.promptStop = reason; throw error;
+      const error = new DoraError('Dora iOS prompt stopped: ' + reason); error.promptStop = reason; throw error;
     }
   };
   const ocr = async timeout => {
@@ -120,64 +116,162 @@ export async function iosAlerts(bdc, bundle, name, observe, button, capture, onG
     catch { return { blocked: 'unverified' }; }
   };
   const fingerprint = alert => JSON.stringify([alert.text, alert.buttons]);
+  // Native and OCR may split a permission title into different lines. The own
+  // permission identifies recovery state; each input still verifies fresh text.
+  const identity = (alert, choice = classify(alert)) => {
+    const resource = choice.permission ?? (/本地网络|local network/i.test(alert.text) ? 'local-network'
+      : /无线数据|wireless data|WLAN/i.test(alert.text) ? 'wireless-data' : undefined) ?? ['microphone', 'camera', 'photos', 'location', 'notifications', 'tracking']
+      .find((_, i) => [/麦克风|microphone/i, /相机|camera/i, /照片|photos/i, /位置|location/i,
+        /通知|notifications/i, /跟踪|tracking/i][i].test(alert.text));
+    return resource ? bundle + ':' + resource : JSON.stringify([alert.text.split(/\r?\n/, 1)[0], [...alert.buttons].sort()]);
+  };
+  const settle = after => {
+    stop(after);
+    const key = after.text && !after.probe && !after.advisory ? identity(after) : undefined;
+    for (const [pending, state] of attempts) if (state.grant && pending !== key && !after.probe) {
+      // Later unreadable observations do not erase an earlier verified clearance.
+      if (state.grant.clearance !== 'VERIFIED') state.grant.clearance = after.advisory ? 'NO_PROMPT_SEEN' : 'VERIFIED';
+      if (state.records.length) state.records.at(-1).clearance = state.grant.clearance;
+      if (typeof state.notify === 'function') state.notify();
+    }
+    return key;
+  };
   try {
-    let before = await read();
-    for (let count = 0; ; count++) {
+    let before = await read(); settle(before);
+    for (;;) {
       let choice = classify(before, button);
       if (choice.blocked || choice.dismissOnly && !(allowDismiss && capture)) {
-        before = await bounded(ocr); choice = classify(before);
+        before = await bounded(ocr); choice = classify(before); settle(before);
       }
       if (choice.none || !before.text) return before.advisory ? advisory() : handled;
       if (choice.blocked || !choice.button) return advisory();
-      if (count >= limit || sent.has(fingerprint(before))) return advisory('OWN_APP_PROMPT_PENDING');
-      prompt = count; promptDeadline = Math.min(deadline, now() + promptTimeoutMs); step('observed');
-      try { if (capture) await capture(before, choice, count); }
-      catch { step('capture-unavailable'); }
-      step('capture-complete');
-      const again = await read(); stop(again);
-      if (fingerprint(before) !== fingerprint(again)) { before = again; button = undefined; continue; }
-      step('freshness-verified'); step('input-start');
-      sent.add(fingerprint(before));
-      let acknowledged = true;
-      await bounded(async timeout => {
-        try {
-          if (before.source === 'screenshot-ocr') await bdc.tapAlertBox(bundle, again.ocrControls?.[choice.button], timeout);
-          else if (before.appModal) {
-            if (!await bdc.foreground(bundle, timeout) || !before.controls?.[choice.button]) { acknowledged = false; return; }
-            await bdc.tap(bundle, before.controls[choice.button], timeout);
-          } else await bdc.acceptAlert(bundle, choice.button, timeout);
-        } catch { acknowledged = false; }
-      });
-      step(acknowledged ? 'input-acknowledged' : 'input-unverified');
-      const grant = { kind: before.appModal ? 'test-prompt' : 'system-alert', button: choice.button,
-        ...(choice.permission && { permission: choice.permission }), ...(before.source && { source: before.source }),
-        alertText: maskLogText(choice.dismissOnly ? before.text.split(/\r?\n/, 1)[0] : before.text).text,
-        clearance: 'UNVERIFIED', ...(choice.dismissOnly && { dismissal: choice.dismissOnly }) };
-      let after;
-      try {
-        after = await read(true, before); stop(after);
-        if (fingerprint(before) === fingerprint(after)) {
-          await pause(Math.min(500, Math.max(0, deadline - now())));
-          grant.clearanceRechecked = true; after = await read(true, before); stop(after);
-        }
-        if (after.advisory) grant.clearance = 'NO_PROMPT_SEEN';
-        else if (!after.probe && before.text.split(/\r?\n/, 1)[0] !== after.text.split(/\r?\n/, 1)[0]) grant.clearance = 'VERIFIED';
-        step(grant.clearance === 'VERIFIED' ? 'clearance-verified' : grant.clearance);
-      } finally { handled.push(grant); if (onGrant) onGrant(grant); }
-      if (grant.clearance === 'UNVERIFIED') return advisory('OWN_APP_PROMPT_PENDING');
-      promptDeadline = deadline;
-      const quietDeadline = Math.min(deadline, now() + quietMs);
-      while (!after.text && now() < quietDeadline) {
-        await pause(Math.min(500, quietDeadline - now()));
-        if (now() >= deadline) break;
-        after = await read(true, before); stop(after);
+      const key = identity(before, choice);
+      if (!sent.has(key) && sent.size >= limit) return advisory('OWN_APP_PROMPT_PENDING');
+      let state = attempts.get(key);
+      if (!state) { state = { firstAt: now(), tried: new Set(), records: [] }; attempts.set(key, state); }
+      prompt = [...attempts.keys()].indexOf(key);
+      promptDeadline = Math.min(deadline, state.firstAt + promptTimeoutMs);
+      boundary(); step('observed');
+      let again = before;
+      if (!state.captured) {
+        state.captured = true;
+        try { if (capture) await capture(before, choice, prompt); } catch { step('capture-unavailable'); }
+        step('capture-complete');
       }
-      if (after.advisory) return advisory();
-      if (!after.text) return handled;
-      before = after; button = undefined;
+      again = await read(); settle(again);
+      if (fingerprint(before) !== fingerprint(again)) { before = again; button = undefined; promptDeadline = deadline; continue; }
+      for (;;) {
+        const strategies = again.source === 'screenshot-ocr' ? ['ocr'] : again.appModal ? ['app-box', 'ocr'] : ['button', 'native-box', 'ocr'];
+        const strategy = strategies.find(kind => !state.tried.has(kind)
+          && (kind === 'button' ? typeof bdc.acceptAlert === 'function' : kind === 'ocr' ? typeof bdc.tapAlertBox === 'function' : typeof bdc.tap === 'function')
+          && (kind !== 'native-box' && kind !== 'app-box' || Array.isArray(again.controls?.[choice.button]) && Object.values(again.controls).filter(point =>
+            JSON.stringify(point) === JSON.stringify(again.controls[choice.button])).length === 1));
+        if (!strategy) return advisory('OWN_APP_PROMPT_PENDING');
+        let target = again;
+        if (strategy === 'ocr' && again.source !== 'screenshot-ocr') {
+          target = await bounded(ocr); const ocrChoice = classify(target);
+          if (!target.text || !target.ocrButton) return advisory('OWN_APP_PROMPT_PENDING');
+          settle(target);
+          if (identity(target, ocrChoice) !== key) { before = target; break; }
+          const fresh = await bounded(ocr); stop(fresh);
+          if (fingerprint(target) !== fingerprint(fresh)
+              || JSON.stringify(target.ocrControls) !== JSON.stringify(fresh.ocrControls)) { before = fresh; break; }
+          target = fresh; choice = ocrChoice;
+        }
+        let dispatched = false, acknowledged = true;
+        try {
+          await bounded(async timeout => {
+            if (strategy === 'app-box' && !await bdc.foreground(bundle, timeout)) return;
+            boundary(); step('freshness-verified', { strategy }); step('input-start', { strategy });
+            // Count only a command that passed the final boundary and guard.
+            sent.add(key); state.tried.add(strategy); dispatched = true;
+            try {
+              if (strategy === 'ocr') await bdc.tapAlertBox(bundle, target.ocrControls?.[target.ocrButton], timeout);
+              else if (strategy === 'native-box' || strategy === 'app-box') await bdc.tap(bundle, target.controls[choice.button], timeout);
+              else await bdc.acceptAlert(bundle, choice.button, timeout);
+            } catch { acknowledged = false; }
+          });
+        } finally {
+          if (dispatched) {
+            step(acknowledged ? 'input-acknowledged' : 'input-unverified', { strategy });
+            state.records.push({ strategy, acknowledged, clearance: 'UNVERIFIED' });
+            if (!state.grant) {
+              state.grant = { kind: before.appModal ? 'test-prompt' : 'system-alert', button: choice.button,
+                ...(choice.permission && { permission: choice.permission }), ...(target.source && { source: target.source }),
+                alertText: maskLogText(choice.dismissOnly ? before.text.split(/\r?\n/, 1)[0] : before.text).text,
+                clearance: 'UNVERIFIED', ...(choice.dismissOnly && { dismissal: choice.dismissOnly }) };
+              handled.push(state.grant); if (onGrant) state.notify = onGrant(state.grant);
+            }
+            if (state.records.length > 1) state.grant.attempts = state.records;
+            if (typeof state.notify === 'function') state.notify();
+          }
+        }
+        if (!dispatched) return advisory('OWN_APP_PROMPT_PENDING');
+        let after = await read(true, target); let afterKey = settle(after);
+        if (afterKey === key) {
+          await pause(Math.min(500, Math.max(0, promptDeadline - now())));
+          state.grant.clearanceRechecked = true;
+          if (typeof state.notify === 'function') state.notify();
+          const rechecked = await read(true, target); afterKey = settle(rechecked); after = rechecked;
+          if (afterKey === key) {
+            step('prompt-persists', { strategy }); again = after; choice = classify(again); continue;
+          }
+        }
+        step(state.grant.clearance === 'VERIFIED' ? 'clearance-verified' : state.grant.clearance);
+        promptDeadline = deadline;
+        const quietDeadline = Math.min(deadline, now() + quietMs);
+        while (!after.text && now() < quietDeadline) {
+          await pause(Math.min(500, quietDeadline - now()));
+          if (now() >= deadline) break;
+          after = await read(true, target); settle(after);
+        }
+        if (after.advisory) return advisory();
+        if (!after.text) return handled;
+        before = after; button = undefined; break;
+      }
+      promptDeadline = deadline;
     }
   } catch (error) {
-    if (error.alertBoundary) return advisory('OWN_APP_PROMPT_PENDING');
-    throw error; // Lease, UDID and ownership checks are independent of alert readability.
+    if (error.alertBoundary) return advisory(attempts.size && [...attempts.values()].every(state => state.grant?.clearance === 'VERIFIED')
+      ? 'NO_PROMPT_SEEN' : 'OWN_APP_PROMPT_PENDING');
+    throw error;
   }
+}
+
+// One action owns the watcher. Scans share prompt identities and attempted
+// strategies; fresh persistent readback permits only the next strategy.
+export function watchIosAlerts(scan, { durationMs, now = Date.now,
+  pause = (ms, signal) => delay(ms, undefined, { signal }), intervalMs = 1000, onStep = () => {} } = {}) {
+  need(Number.isFinite(durationMs) && durationMs > 0 && durationMs <= 300_000, 'iOS prompt observation requires 1..300 seconds');
+  const controller = new AbortController(), startedAt = now(), deadline = startedAt + durationMs;
+  const sent = new Set(), attempts = new Map(), alerts = [];
+  const hardDeadline = startedAt + Math.max(durationMs, 180_000);
+  const metrics = { durationMs, elapsedMs: 0, scans: 0, inputs: 0, status: 'ACTIVE' };
+  const activeDeadline = () => attempts.size || metrics.scans < 2 ? hardDeadline : deadline;
+  const step = phase => { metrics.elapsedMs = now() - startedAt; metrics.inputs = [...attempts.values()].reduce((n, row) => n + row.tried.size, 0);
+    metrics.prompts = sent.size; metrics.budgetMs = attempts.size || metrics.elapsedMs > durationMs ? Math.max(durationMs, 180_000) : durationMs; onStep({ ...metrics, phase }); };
+  const done = (async () => {
+    step('started');
+    try {
+      // A slow first probe can return an old empty screen after the requested
+      // window. Rescan once within the hard bound before deciding it is quiet.
+      while (!controller.signal.aborted && now() < activeDeadline()) {
+        metrics.scans++;
+        const rows = await scan(hardDeadline - now(), controller.signal, sent, attempts);
+        if (rows.alertReadback) metrics.alertReadback = rows.alertReadback;
+        else delete metrics.alertReadback;
+        alerts.push(...rows); step('scanned');
+        if (!controller.signal.aborted && now() < activeDeadline()) {
+          try { await pause(Math.min(intervalMs, activeDeadline() - now()), controller.signal); }
+          catch (error) { if (!controller.signal.aborted) throw error; }
+        }
+      }
+      metrics.status = controller.signal.aborted ? 'STOPPED' : 'COMPLETED';
+      step('finished'); return { alerts, promptWatch: { ...metrics } };
+    } catch (error) { metrics.status = 'FAILED'; step('failed'); throw error; }
+  })();
+  // A failure is collected by the owning action after its bounded collector;
+  // it must not become an unhandled rejection while the collector is active.
+  done.catch(() => {});
+  return { done, async close() { controller.abort(); try { await done; } catch { /* The owner retains the original failure. */ } } };
 }
