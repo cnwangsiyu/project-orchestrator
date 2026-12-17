@@ -759,9 +759,9 @@ else if (tool === 'xcrun') {
   else if (words[0] === 'cmd' && words[1] === 'package' && words[2] === 'dump') {
     if (s.cmdDumpFailure) error('fixture cmd package dump unavailable');
     out(packageDump());
-  } else if (words[0] === 'input' && words[1] === 'keyevent' && /^KEYCODE_(?:HOME|POWER|BACK)$/.test(words[2])) {
+  } else if (words[0] === 'input' && words[1] === 'keyevent' && /^KEYCODE_(?:HOME|SLEEP|BACK)$/.test(words[2])) {
     if (words[2] === 'KEYCODE_HOME' || words[2] === 'KEYCODE_BACK' && s.backLeavesApp) s.background = true;
-    if (words[2] === 'KEYCODE_POWER') { s.awake = false; s.locked = true; }
+    if (words[2] === 'KEYCODE_SLEEP' && !s.sleepNoEffect) { s.awake = false; s.locked = true; }
     save();
   } else if (words[0] === 'input' && words[1] === 'text' && s.uiXml) {
     if (words.length !== 3) error('unexpected text arguments');
