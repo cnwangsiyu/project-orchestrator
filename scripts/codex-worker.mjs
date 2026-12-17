@@ -129,7 +129,7 @@ import { acquireWorkerStart } from './lib/worker-start-guard.mjs';
 import { compactWorkerThread } from './lib/worker-compaction.mjs';
 import { requestBoardRefresh } from './lib/board-refresh.mjs';
 import { processAlive, sameProcessIdentity } from './lib/process-identity.mjs';
-import { lifecycle, resolveOwner, validOwner, inbox, readEvents, eventFile, readAck, acknowledgeNote, eventLine, watch, signalExit, appendEvent, appendNote, setEventObserver,
+import { lifecycle, resolveOwner, validOwner, inbox, readEvents, eventFile, readAck, acknowledgeNote, acknowledgeDisposedResult, eventLine, watch, signalExit, appendEvent, appendNote, setEventObserver,
   saveWorkerContext, workerContext, answerQuestion, followerAlive, retiredWorkers, workerKey, retireWorker, validWorkerIdentifier, workerRunStates, processWorker } from './lib/worker-events.mjs';
 import { runningWorker, trackedWorkers } from './lib/worker-running.mjs';
 import { pollWorkerQuota } from './lib/worker-quota-refresh.mjs';
@@ -695,7 +695,11 @@ if (cmd === 'rules-push') {
     const bulk = opts.task !== undefined;
     if (bulk ? pos.length || !opts.project : pos.length !== 1 || opts.project)
       usageError('dispose needs one item id or --task NAME --project SLUG; find IDs with codex-worker mine');
-    try { console.log(JSON.stringify(bulk ? disposeWorkerTask(opts.project, opts.task, opts, { owner }) : disposeWorkerItem(owner, pos[0], opts))); }
+    try {
+      const result = bulk ? disposeWorkerTask(opts.project, opts.task, opts, { owner }) : disposeWorkerItem(owner, pos[0], opts);
+      if (!bulk) acknowledgeDisposedResult(result);
+      console.log(JSON.stringify(result));
+    }
     catch (error) { die(error.message); }
     process.exit(0);
   }

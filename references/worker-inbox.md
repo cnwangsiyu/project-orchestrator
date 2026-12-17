@@ -230,7 +230,11 @@ Hook/watcher redelivery is harmless: receipt sequences and event IDs make acknow
 On wake read outputs and handle finished workers first. Re-arm watch for asks/risk notes or workers lacking
 verified live tracked start/turn followers; completion coverage itself does not deliver mid-turn risks.
 `mine --owner <session-id>` prints pending deliveries and hub-confirmed running/unknown statuses without acknowledging.
-An acknowledgement means delivered to context, not that the orchestrator read/integrated/accepted the result.
+An acknowledgement means delivered to context, not that the orchestrator integrated or accepted the result.
+After a native background-task wake, read the result before disposing its exact item with
+`codex-worker dispose ITEM --owner SESSION --as ...`. A successful exact result disposition also acknowledges that
+result's inbox notice; it does not advance the inbox high-water mark or clear other notes, results or replays.
+Bulk disposition, automatic supersession and question handling do not use this post-read ACK path.
 
 The Stop hook checks `stop_hook_active` before delivery or any block. It blocks at most once per stop cycle,
 on up to ten pending events or to arm a missing watcher; a continuation leaves newly arrived/remaining events pending.

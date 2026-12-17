@@ -1,5 +1,5 @@
 import { readProjectAliases } from './project-aliases.mjs';
-import { nightlyRecipients } from './nightly-delivery.mjs';
+import { nightlyRecipients, weeklyReviewFindings } from './nightly-delivery.mjs';
 import { retiredOrchestratorTitle } from './hook-context.mjs';
 import { normalizeOwners } from './worker-events.mjs';
 // Pure calculations over frozen collector output. No CLI, shared writes or model calls.
@@ -229,7 +229,7 @@ export function computeNightly({ day, review, resources, usage, agents, roster, 
       .concat([pointer('review', 'reviews'), pointer('review', 'workerInbox'), pointer('review', 'globalRules.coverage')]))];
   }
   const weekly = new Date(`${day}T12:00:00`).getDay() === config.weeklyDay;
-  if (weekly) findings.push({ id: 'weekly-full-review', class: 'weekly', value: day, evidence: Object.values(evidence) });
+  if (weekly) findings.push(...weeklyReviewFindings(day, Object.values(evidence), nightlyRecipients(review, agents, roster)));
   return { schema: 1, day, collectedAt: now, metrics, findings, resourceHistory, unknownClasses: [...unknown].sort(), newUnknownClasses, weekly, needsModel: findings.some(f => !f.scriptOnly) };
 }
 
@@ -243,7 +243,7 @@ export function metricTable(result) {
 
 export function nightlyBrief(result, attemptDir) {
   result = { ...result, findings: result.findings.filter(f => !f.scriptOnly) };
-  return `Nightly review ${result.day}. Analyze only the following triggered findings and their evidence paths. Explain causes and propose concrete owner actions. Missing evidence remains UNKNOWN. Use full owner IDs from the findings when available. Except for the weekly-full-review evidence, findings with no owner, project, items or ownerResolution are global: propose their actions only to 全局规则主对话. Do not propose actions for unresolved ownership (ownerResolution), or mix rules-wide and project work in a single action. No source edits, commits, push, policy changes, cleanup, logins, messaging or delegation. Write a concise analysis to ${attemptDir}/report.md and ${attemptDir}/notify.json as {"actions":[{"orchestrator":"<exact name or owner>","findingIds":["<id>"],"text":"<action>"}],"decisions":[{"id":"<id>","question":"<Chinese question>","options":[{"label":"<label>","description":"<effect>"}],"recommended":0,"default":"不回答则保持现状"}]}. Weekly actions also require project and evidence fields identifying only that recipient's project and one of the weekly evidence paths. Decisions require 2–4 options, recommendation, and an explicit default. No action is authorized by a proposal.\n${JSON.stringify(result.findings, null, 2)}\n`;
+  return `Nightly review ${result.day}. Analyze only the following triggered findings and their evidence paths. Explain causes and propose concrete owner actions. Missing evidence remains UNKNOWN. Use full owner IDs from the findings when available. Findings without owner, project, items or ownerResolution are global: propose their actions only to 全局规则主对话. Do not propose actions for analysisOnly findings or unresolved ownership (ownerResolution), or mix rules-wide and project work in a single action. No source edits, commits, push, policy changes, cleanup, logins, messaging or delegation. Write a concise analysis to ${attemptDir}/report.md and ${attemptDir}/notify.json as {"actions":[{"orchestrator":"<exact name or owner>","findingIds":["<id>"],"text":"<action>"}],"decisions":[{"id":"<id>","question":"<Chinese question>","options":[{"label":"<label>","description":"<effect>"}],"recommended":0,"default":"不回答则保持现状"}]}. For a weekly action, copy the scoped finding ID and use its exact owner as orchestrator. Cite an evidence path listed for that finding (optionally with #field). Use a project from its projects list; if that list is empty, omit project and propose only work attributable to the exact owner from the evidence. Decisions require 2–4 options, recommendation, and an explicit default. No action is authorized by a proposal.\n${JSON.stringify(result.findings, null, 2)}\n`;
 }
 
 export function nightlyReport(result, analysis = '') {

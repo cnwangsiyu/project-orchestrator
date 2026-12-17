@@ -102,8 +102,9 @@ const parseAck = (text, owner) => {
   } catch { return emptyAck(owner); }
 };
 export const readAck = (owner) => {if(shortOwner(owner)) owner=eventOwner(owner,readEvents());return parseAck(readText(ackFile(owner)),owner);};
+const exactAckAt = (row, ack) => row.ackAt ?? ack.noteAcks?.[row.id] ?? ack.delivered?.[row.id]?.t;
 const acknowledged = (row, ack) => (Number.isSafeInteger(row.seq) && row.seq <= (ack.highWater ?? 0))
-  || Number.isFinite(row.ackAt) || Number.isFinite(ack.delivered?.[row.id]?.t) || Number.isFinite(ack.noteAcks?.[row.id]);
+  || Number.isFinite(exactAckAt(row, ack));
 const nextAck = (ack, rows, transaction = ack.transaction) => {
   const t = Date.now(), delivered = Object.fromEntries(Object.entries(ack.delivered).filter(([, receipt]) => receipt?.t >= t - RETENTION_MS).slice(-ACK_RECEIPTS));
   for (const row of rows) delivered[row.id] = { t, seq: row.seq, name: row.name, event: row.event, outFile: row.outFile,
@@ -311,7 +312,7 @@ const compactLocked = (state, now = Date.now()) => {
       }
       const receipts = file ? readReceipts(owner) : [];
       for (const row of rows.filter((row) => row.owner === owner && notification(row) && acknowledged(row, ack)))
-        row.ackAt ??= ack.delivered[row.id]?.t ?? receipts.findLast((r) => row.seq >= r.from && row.seq <= r.through)?.t;
+        row.ackAt ??= exactAckAt(row, ack) ?? receipts.findLast((r) => row.seq >= r.from && row.seq <= r.through)?.t;
       // A delivered ask still needs to be answerable until its deadline.
       for (const row of [...snapshot.pending, ...snapshot.questions, ...snapshot.running.filter((row) => !row.stale || row.t >= now - RETENTION_MS)]) keep.add(row.id);
       if (file) {
@@ -438,19 +439,30 @@ const noteLocked = (metadata, kind, text, wake = false) => {
   return row;
 };
 export const appendNote = (metadata, kind, text, wake = false) => withEventLock(() => noteLocked(metadata, kind, text, wake));
-export function acknowledgeNote(owner, id) {
-  if(!fullOwner(owner))throw Error('ack needs the launching owner session id');
-  const row=readEvents().find(row=>row.id===id && row.event==='message' && row.owner===owner);
-  if(!row)throw Error('no such note for this owner');
-  const release=acquireAckLock(owner);
-  if(!release)throw Error('note acknowledgement is busy; retry');
+function acknowledgeOne(row) {
+  const { owner, id } = row;
+  const release = acquireAckLock(owner);
+  if (!release) throw Error('targeted acknowledgement is busy; retry');
   try {
-    const ack=readAck(owner), now=Date.now();
-    if(acknowledged(row,ack))return;
-    const noteAcks=Object.fromEntries(Object.entries(ack.noteAcks??{}).filter(([,at])=>at>=now-RETENTION_MS));
-    // A targeted acknowledgement must not advance the delivery high-water mark.
-    atomicSync(ackFile(owner),JSON.stringify({...ack,noteAcks:{...noteAcks,[id]:now}}));
+    const ack = readAck(owner), now = Date.now();
+    if (acknowledged(row, ack)) return;
+    const noteAcks = Object.fromEntries(Object.entries(ack.noteAcks ?? {}).filter(([, at]) => at >= now - RETENTION_MS));
+    // Legacy field name: both individual note and result ACKs are sparse, never a high-water advance.
+    atomicSync(ackFile(owner), JSON.stringify({ ...ack, noteAcks: { ...noteAcks, [id]: now } }));
   } finally { release(); }
+}
+export function acknowledgeNote(owner, id) {
+  if (!fullOwner(owner)) throw Error('ack needs the launching owner session id');
+  const row = readEvents().find(row => row.id === id && row.event === 'message' && row.owner === owner);
+  if (!row) throw Error('no such note for this owner');
+  acknowledgeOne(row);
+}
+export function acknowledgeDisposedResult(item) {
+  if (!item.disposition || item.event === 'question' || !Number.isSafeInteger(item.seq)) return;
+  // An exact owner disposition follows consumption via the tracked background task.
+  // Do not clear other notifications for the same task, or even a later replay of this turn.
+  const row = readEvents().find(r => r.owner === item.owner && r.seq === item.seq && r.dispositionId === item.id && r.event === item.event);
+  if (row) acknowledgeOne(row);
 }
 export const appendTalkback = (metadata, request) => withEventLock(() => {
   const prior = readEvents().find((row) => row.account === metadata.account && row.thread === metadata.thread
@@ -914,7 +926,7 @@ export const auditWorkerEvents = (rows = auditRows(), since = 0) => {
       if (!acked) a.unacknowledged++;
       else {
         a.acknowledgedCount++;
-        const at = row.ackAt ?? a.ack.delivered[row.id]?.t ?? a.receipts.findLast((r) => (row.seq >= r.from && row.seq <= r.through) || r.ids?.includes(row.id))?.t;
+        const at = exactAckAt(row, a.ack) ?? a.receipts.findLast((r) => (row.seq >= r.from && row.seq <= r.through) || r.ids?.includes(row.id))?.t;
         if (Number.isFinite(at)) a.delays.push(Math.max(0, at - row.t));
         else a.latencyUnknown++;
       }
