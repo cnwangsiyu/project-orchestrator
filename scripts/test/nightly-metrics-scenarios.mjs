@@ -174,7 +174,7 @@ const unknownActions = deliveryPlan(result, {actions: [
 assert.deepEqual(unknownActions.droppedActions.map(a => a.reason), ['unknown recipient', 'unknown recipient']);
 assert.equal(unknownActions.messages.length, 2, 'unknown recipients do not stop valid deterministic messages');
 const weeklyResult = computeNightly({...base, day: '2026-11-16'});
-const weeklyPlan = deliveryPlan(weeklyResult, {actions: [{orchestrator: 'Video 主对话', findingIds: ['weekly-full-review'], project: 'video-agent', evidence: ['/fixtures/week.json#video-agent'], text: 'own weekly proposal'}]}, recipients, '/report');
+const weeklyPlan = deliveryPlan(weeklyResult, {actions: [{orchestrator: 'Video 主对话', findingIds: ['weekly-full-review/video-session'], project: 'video-agent', evidence: ['/fixtures/week.json#video-agent'], text: 'own weekly proposal'}]}, recipients, '/report');
 assert.equal(weeklyPlan.messages.length, 1); assert.equal(weeklyPlan.messages[0].owner, 'video-session');
 console.log('PASS recipient isolation, one direct rules-owner decision bundle, validated defaults and model action scope');
 
@@ -214,16 +214,40 @@ const overduePlan = deliveryPlan(overdueResult, {actions: [
 assert.equal(overduePlan.droppedActions.length, 0);
 assert.match(overduePlan.messages.find(m => m.owner === 'new-video-session').text, /video-question.*resolve video question/);
 assert.doesNotMatch(overduePlan.messages.find(m => m.owner === 'new-video-session').text, /routing-question/);
-const multiProjectWeekly = deliveryPlan(weeklyResult, {actions: [
-  {orchestrator: '全局规则主对话', findingIds: ['weekly-full-review'], project: 'orchestrator', evidence: '/fixtures/week.json', text: 'own orchestrator weekly'},
-  {orchestrator: 'Dora Android 主对话', findingIds: ['weekly-full-review'], project: 'dora-android', evidence: ['/fixtures/week.json'], text: 'own Android weekly'},
-  {orchestrator: 'Dora iOS 主对话', findingIds: ['weekly-full-review'], project: 'dora-ios', evidence: '/fixtures/week.json', text: 'own iOS weekly'},
-  {orchestrator: 'Video 主对话', findingIds: ['weekly-full-review'], project: 'dora-android', evidence: '/fixtures/week.json', text: 'wrong project'},
-  {orchestrator: 'Dora Android 主对话', findingIds: ['weekly-full-review'], project: 'dora-android', evidence: '/fixtures/other.json', text: 'wrong evidence'}
-]}, migratedRows, '/report');
-assert.equal(multiProjectWeekly.messages.length, 3);
-assert.equal(multiProjectWeekly.droppedActions.length, 2);
-assert.ok(multiProjectWeekly.messages.every(m => !/wrong project|wrong evidence/.test(m.text)));
+// The Dec 14 shape: exact rules and VAK sessions with no project metadata, alongside known projects.
+const weeklyAgents = [{name: '全局规则主对话', sessionId: 'exact-rules'}, {name: 'VAK 主对话', sessionId: 'exact-vak'},
+  {name: 'Dora Android 主对话', sessionId: 'dora-session', project: 'dora-android'},
+  {name: 'Dora iOS 主对话', sessionId: 'dora-ios-session', project: 'dora-ios'}];
+const weeklyReview = {...review, globalRules: {...review.globalRules, acknowledgements: []}};
+const weeklyInput = {...base, review: weeklyReview, day: '2026-11-16', agents: weeklyAgents, roster: 'Missing 主对话'};
+const multiWeeklyResult = computeNightly(weeklyInput);
+const scopes = multiWeeklyResult.findings.filter(f => f.class === 'weekly');
+assert.deepEqual(scopes, computeNightly({...weeklyInput, agents: weeklyAgents.toReversed()}).findings.filter(f => f.class === 'weekly'));
+assert.deepEqual(scopes.map(f => f.owner), ['dora-ios-session', 'dora-session', 'exact-rules', 'exact-vak']);
+const weeklyPrompt = nightlyBrief(multiWeeklyResult, '/fixture/attempt');
+for (const f of scopes) assert.ok(weeklyPrompt.includes(`"id": "${f.id}"`));
+const week = (orchestrator, scope, text, extra = {}) => ({orchestrator, findingIds: [`weekly-full-review/${scope}`],
+  evidence: ['/fixtures/week.json#evidence'], text, ...extra});
+const multiProjectWeekly = deliveryPlan(multiWeeklyResult, {actions: [
+  week('exact-rules', 'exact-rules', 'own rules weekly'),
+  week('exact-vak', 'exact-vak', 'own VAK weekly'),
+  week('Dora Android 主对话', 'dora-session', 'own Android weekly', {project: 'dora-android'}),
+  week('Dora iOS 主对话', 'dora-ios-session', 'own iOS weekly', {project: 'dora-ios'}),
+  week('exact-vak', 'exact-rules', 'foreign scope'),
+  week('exact-rules', 'exact-rules', 'legacy scope', {findingIds: ['weekly-full-review']}),
+  week('exact-rules', 'exact-rules', 'mixed scope', {findingIds: ['weekly-full-review/exact-rules', 'weekly-full-review/exact-vak']}),
+  week('exact-vak', 'exact-vak', 'unknown project', {project: 'dora-android'}),
+  week('Dora Android 主对话', 'dora-session', 'wrong project', {project: 'dora-ios'}),
+  week('Dora Android 主对话', 'dora-session', 'wrong evidence', {project: 'dora-android', evidence: ['/fixtures/other.json']})
+]}, nightlyRecipients(weeklyReview, weeklyAgents), '/report');
+const weeklyOwners = {'exact-rules': 'rules', 'exact-vak': 'VAK', 'dora-session': 'Android', 'dora-ios-session': 'iOS'};
+assert.equal(multiProjectWeekly.messages.length, 4);
+for (const m of multiProjectWeekly.messages) assert.equal(m.text, `夜间复盘 2026-11-16：own ${weeklyOwners[m.owner]} weekly。报告 /report。无需回复。`);
+assert.equal(multiProjectWeekly.droppedActions.length, 6);
+const changed = deliveryPlan(multiWeeklyResult, {actions: [week('VAK 主对话', 'exact-vak', 'old scope')]},
+  nightlyRecipients(weeklyReview, [{name: 'VAK 主对话', sessionId: 'new-vak'}]), '/report');
+assert.equal(changed.messages.length, 0);
+assert.equal(changed.droppedActions.length, 1);
 console.log('PASS historical session aliases, renamed owners, retired mini secretary, own overdue questions and evidenced multi-project weekly scope');
 
 const sharedTitle = 'Shared 主对话';

@@ -55,6 +55,17 @@ export function nightlyRecipients(review, agents = [], roster = '') {
   return rows.map(({ at, ...row }) => row);
 }
 
+const recipientProjects = r => [...new Set([r.project, ...(r.projects ?? [])].filter(Boolean))].sort();
+
+export function weeklyReviewFindings(day, evidence, recipients) {
+  const source = { class: 'weekly', value: day, evidence };
+  const eligible = recipients.filter(r => validOwner(r.owner) && !retiredOrchestratorTitle(r.name));
+  const scoped = eligible.filter(r => unique(eligible.filter(other => other.owner === r.owner)))
+    .map(r => ({ ...source, id: `weekly-full-review/${r.owner}`, owner: r.owner, recipient: r.name, projects: recipientProjects(r) }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  return scoped.length ? scoped : [{ ...source, id: 'weekly-full-review', analysisOnly: true }];
+}
+
 export function rulesOwner(recipients) {
   recipients = recipients.filter(r => !retiredOrchestratorTitle(r.name));
   for (const matches of [recipients.filter(r => r.name === '全局规则主对话'),
@@ -115,9 +126,13 @@ export function deliveryPlan(result, notify, recipients, reportPath) {
     if (!recipient || !validOwner(recipient.owner)) { drop('unknown recipient'); continue; }
     const ownedFindings = result.findings.filter(f => f.class !== 'weekly' && !f.scriptOnly &&
       (f.items?.length ? f.items : [f]).some(row => ownerOf(row)?.owner === recipient.owner));
-    const weekly = result.findings.find(f => f.id === 'weekly-full-review');
+    const weekly = result.findings.find(f => f.class === 'weekly' && f.id === `weekly-full-review/${recipient.owner}` && f.owner === recipient.owner);
     const evidence = typeof a.evidence === 'string' ? [a.evidence] : a.evidence;
-    if (weekly && a.project && (sameProject(a.project, recipient?.project) || recipient?.projects?.some(slug => sameProject(slug, a.project))) && Array.isArray(evidence) && evidence.length
+    // A title or alias may resolve the address, but must not transfer the weekly scope to another session.
+    const matchingProject = weekly?.projects.length
+      ? weekly.projects.some(slug => sameProject(slug, a.project)) && recipientProjects(recipient).some(slug => sameProject(slug, a.project))
+      : a.project == null;
+    if (weekly && matchingProject && Array.isArray(evidence) && evidence.length
       && evidence.every(p => typeof p === 'string' && weekly.evidence.some(e => p === e || p.startsWith(e + '#')))) ownedFindings.push(weekly);
     if (!Array.isArray(a.findingIds) || !a.findingIds.length) { drop('model action requires findingIds'); continue; }
     const rejected = a.findingIds.filter(id => !ownedFindings.some(f => f.id === id));

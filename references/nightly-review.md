@@ -118,8 +118,11 @@ The brief requests a concise causal analysis and this `notify.json` shape:
 Actions must reference findings owned by the named recipient. Prefer the full session ID when shown. Global
 findings must name the rules owner. The launcher rejects ambiguous or retired recipients and entire actions
 that reference unrelated finding IDs; these are recorded separately from inbox delivery in `delivery.json`.
-For a Monday `weekly-full-review` action, supply `project` matching the recipient and `evidence` containing a
-weekly evidence path (optionally followed by `#field`).
+Monday reviews list `weekly-full-review/<owner>` findings with an exact recipient session ID before the
+model proposes actions. Use that ID and session, and cite a listed evidence path (optionally followed by
+`#field`). If `projects` is nonempty, also supply one of those projects; otherwise omit `project` and only
+propose work attributable to the exact recipient in the evidence. Weekly findings do not transfer across
+sessions, and the unscoped analysis-only finding cannot be used in an action.
 Decisions have 2–4 options, a valid recommendation index and one explicit default: `不回答则保持现状`, or
 `不回答则 <明确日期时间和时区> 起按推荐项执行`. A deadline does not authorize actions requiring a separate explicit
 approval. The global-rules owner handles cards, responses and follow-up; the nightly launcher never waits for answers.

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { appendEvent, appendTalkback, answerQuestion, compactWorkerEvents, deliver, lifecycle, readEvents } from '../lib/worker-events.mjs';
+import { appendEvent, appendTalkback, answerQuestion, compactWorkerEvents, deliver, lifecycle, readEvents, readAck, inbox, auditWorkerEvents, readEventHistory } from '../lib/worker-events.mjs';
 import { recordWorkerItem, readWorkerItems } from '../lib/worker-disposition.mjs';
 import { nudgeContinuation, readContinuation, continuationCounts } from '../lib/continuation.mjs';
 import { boardFile, readBoard, setTask } from '../lib/task-board.mjs';
@@ -58,6 +58,35 @@ try {
   appendEvent({ ...meta, turn: 'turn-1', event: 'finished', name: 'late-follow' });
   assert.equal((await readWorkerItems({ owner })).length, 1, 'replay never reopens a disposed item');
   assert.ok(readEvents().filter(row => row.event === 'running').length <= 1, 'delivery and disposition do not dispatch');
+
+  // Native background completion already delivered the artifact, but no inbox hook ran.
+  const consumer = '8e016094-27f3-48e2-b45d-3d96f8493b4a';
+  const owned = { ...meta, owner: consumer };
+  const unrelated = appendEvent({ ...owned, runId: 'note', event: 'message', kind: 'info', text: 'unread' });
+  const outFile = path.join(tmp, 'native-result.md'); fs.writeFileSync(outFile, 'Fixture result\n');
+  Date.now = () => clock() - 5 * 60_000;
+  let result;
+  try { result = appendEvent({ ...owned, runId: 'native-first', event: 'finished', turn: 'native', outFile }); }
+  finally { Date.now = clock; }
+  const duplicate = appendEvent({ ...owned, runId: 'native-replay', event: 'finished', turn: 'native', outFile });
+  const consumed = () => run('codex-worker', 'dispose', result.dispositionId, '--owner', consumer, '--as', 'parked', '--reason', 'result consumed');
+  assert.equal(inbox(readEvents(), consumer, readAck(consumer)).pending.length, 3);
+  assert.notEqual(run('codex-worker', 'dispose', result.dispositionId, '--owner', owner, '--as', 'cancelled').status, 0);
+  assert.equal(readAck(consumer).noteAcks, undefined);
+  assert.equal(fs.readFileSync(outFile, 'utf8'), 'Fixture result\n');
+  assert.equal(consumed().status, 0);
+  const receipt = readAck(consumer);
+  assert.equal(receipt.highWater, 0, 'targeted ACK does not sweep older notices');
+  assert.deepEqual(inbox(readEvents(), consumer, receipt).pending.map(r => r.id), [unrelated.id, duplicate.id]);
+  assert.equal(consumed().status, 0);
+  assert.deepEqual(readAck(consumer).noteAcks, receipt.noteAcks);
+  compactWorkerEvents();
+  const archived = readEventHistory().find(r => r.id === result.id);
+  assert.equal(archived.ackAt, receipt.noteAcks[result.id]);
+  const timing = auditWorkerEvents([archived])[0];
+  assert.equal(timing.latencyUnknown, 0);
+  assert.ok(timing.finishToAckMs.p90 >= 5 * 60_000 && timing.finishToAckMs.p90 < 30 * 60_000);
+  console.log('PASS native result disposition promptly ACKs only the exact notice and retains its timestamp');
 
   const base = { ...meta, task: 'retry', name: 'retry', t: 100 };
   const provisional = recordWorkerItem({ ...base, event: 'failed', runId: 'pre-thread', thread: null });
