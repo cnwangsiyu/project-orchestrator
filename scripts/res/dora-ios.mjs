@@ -460,6 +460,14 @@ export function privateBdc(profile, { recognize = recognizeIosPrompt } = {}) {
           const stat = logStat(file);
           diagnostics.fileOpened ||= !!stat;
           diagnostics.fileBytes = stat?.size ?? 0;
+          if (stat?.size && stat.size <= 64 * 1024) {
+            // Retain record counts, never raw relay banners or other app logs.
+            const lines = readLog(file, stat.size).toString('utf8').split('\n').slice(0, -1);
+            diagnostics.completeLines = lines.length;
+            diagnostics.pidHeaderRecords = lines.filter(line => syslogHeader.test(line)).length;
+            diagnostics.appRecords = lines.filter(line => syslogPid(line, app.executable)).length;
+            diagnostics.unifiedLogRecords = lines.filter(line => /^\d{4}-\d\d-\d\d.*\[\d+:\d+\]/.test(line)).length;
+          }
           if (!liveRequired || readiness) return;
           const elapsed = performance.now() - started;
           const record = hasRelayRecord(file, stat?.size, app.executable);
@@ -837,6 +845,8 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, idc, 
       issued = true; outcomes.occupy = unknown;
       let result;
       const attemptedAt = now();
+      recordLease?.({ occupyStartedAt: new Date(attemptedAt).toISOString(),
+        requestedExpiresAt: new Date(attemptedAt + seconds * 1000).toISOString() });
       try {
         result = await call('occupy', '--serial', serial, '--time-sec', String(seconds));
         need(typeof result.session_id === 'string' && result.session_id.length > 0, 'Dora occupy did not identify a lease generation');

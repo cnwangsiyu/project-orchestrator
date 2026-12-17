@@ -8,7 +8,7 @@ import net from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
-import { dora, DoraError, need, safeMessage, detail, findOccupied, matchGeneration } from './dora-common.mjs';
+import { dora, DoraError, need, safeMessage, detail, findOccupied, matchGeneration, epoch } from './dora-common.mjs';
 import { beginIosQuarantine, requireNoIosQuarantine, openIosQuarantine, foreignIosOccupation } from './dora-ios-quarantine.mjs';
 import { doraDeviceLock, leaseIdentity, matchesLeaseIdentity, readDoraGrant, withLeaseOwner, writeNew } from './dora-lease-common.mjs';
 import { bundlePattern, guardDoraIosApp } from './dora-ios-app.mjs';
@@ -297,59 +297,69 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
   }
   async function withLaunchCapture(app, out, seconds, diagnostic, run, armQuiet = false) {
     if (!out) return run(() => {});
-    // The pinned BDC exposes a live GetSysLog stream, not a time/PID-filtered archive.
     const archiveFallback = { status: unknown, code: 'BDC_LOG_ARCHIVE_UNAVAILABLE' };
     const timing = { captureStartAt: null, dispatchAt: null };
     Object.assign(diagnostic, timing);
-    const captureFailure = (fallback = false) => {
-      const dispatched = timing.dispatchAt !== null;
-      const code = dispatched ? 'LOG_CAPTURE_FAILED' : 'LOG_CAPTURE_NOT_READY';
-      const message = fallback ? 'Dora iOS syslog was no longer live; fallback not dispatched'
-        : dispatched ? 'Dora iOS syslog did not cover the requested dispatch window'
-          : 'Dora iOS syslog was not verified live; launch not dispatched';
-      Object.assign(diagnostic, { captureFailure: code });
-      return Object.assign(new DoraError(message), { code, captureTiming: { ...timing, dispatched } });
+    let stream, text, pid, captureFailure;
+    const unavailable = () => {
+      captureFailure ??= timing.dispatchAt === null ? 'LOG_CAPTURE_NOT_READY' : 'LOG_CAPTURE_FAILED';
+      diagnostic.captureFailure = captureFailure;
     };
-    let stream, text, pid;
+    const partial = async () => {
+      try { text ??= await stream?.readPartial?.(Number.isInteger(pid) ? pid : undefined); }
+      catch { /* Optional scoped evidence cannot replace dispatch or lease errors. */ }
+      return diagnostic.capture = { ...savePartialLogs(app, out, seconds, text), status: unknown,
+        advisory: true, markers: unknown, code: captureFailure, archiveFallback,
+        ...(stream?.diagnostics && { relay: stream.diagnostics }),
+        ...(Number.isInteger(pid) && { candidatePid: pid }) };
+    };
     capturing = true;
     try {
       await observe(async timeout => {
-        try { stream = bdc.startLogs(app, seconds, timeout, { assertRunning: captureCheck, clock: now, armQuiet }); }
-        catch { throw captureFailure(); }
-        const ready = await stream.ready;
-        if (stream.diagnostics) diagnostic.relay = stream.diagnostics;
-        if (!ready) throw captureFailure();
-        if (typeof ready === 'string') diagnostic.captureStartAt = timing.captureStartAt = ready;
-        else if (armQuiet && ready.armedAt) diagnostic.captureArmedAt = timing.captureArmedAt = ready.armedAt;
-        else throw captureFailure();
+        try {
+          stream = bdc.startLogs(app, seconds, timeout, { assertRunning: captureCheck, clock: now, armQuiet });
+          const ready = await stream.ready;
+          if (stream.diagnostics) diagnostic.relay = stream.diagnostics;
+          if (typeof ready === 'string' && ready) diagnostic.captureStartAt = timing.captureStartAt = ready;
+          else if (armQuiet && ready?.armedAt) diagnostic.captureArmedAt = timing.captureArmedAt = ready.armedAt;
+          else unavailable();
+        } catch { unavailable(); }
       }, false, seconds * 1000 + 60_000);
+      // Dispatch still passes the original app and lease fences. A missing
+      // syslog subscription only changes the evidence attached to the result.
       const result = await run(() => {
         captureCheck();
-        if (!stream.startWindow()) throw captureFailure(timing.dispatchAt !== null);
+        if (!captureFailure) {
+          try { if (!stream.startWindow()) unavailable(); } catch { unavailable(); }
+        }
         const field = timing.dispatchAt === null ? 'dispatchAt' : 'fallbackDispatchAt';
         diagnostic[field] = timing[field] = new Date(now()).toISOString();
       });
-      pid = await observe(timeout => bdc.process(app.bundle, timeout));
-      if (!Number.isInteger(pid) || pid <= 0) throw captureFailure();
-      try { text = await stream.finish(pid); } catch { throw captureFailure(); }
-      await observe(timeout => bdc.app(app, timeout));
-      if (!text || await observe(timeout => bdc.process(app.bundle, timeout)) !== pid) throw captureFailure();
+      if (!captureFailure) {
+        try {
+          pid = await observe(timeout => bdc.process(app.bundle, timeout));
+          if (!Number.isInteger(pid) || pid <= 0) unavailable();
+          else {
+            text = await stream.finish(pid);
+            if (!text || await observe(timeout => bdc.process(app.bundle, timeout)) !== pid) unavailable();
+          }
+        } catch { unavailable(); }
+        // Recheck ownership outside the advisory collector, including when a
+        // failed BDC process probe concealed a lost registration or lease.
+        captureCheck(); await gate();
+        await observe(timeout => bdc.app(app, timeout));
+      }
+      if (captureFailure) return { ...result, ...timing, capture: await partial() };
       diagnostic.capture = { ...saveLogs(app.bundle, out, seconds, text), status: 'VERIFIED', pid };
       return { ...result, ...timing, capture: diagnostic.capture };
     } catch (error) {
-      if (stream) {
-        // This is a local read of an already owned, scoped stream, not a new
-        // device command. It must work even when the lease fence is closed.
-        text ??= await stream.readPartial?.(Number.isInteger(pid) ? pid : undefined);
-      }
-      error.captureEvidence = diagnostic.capture = { ...savePartialLogs(app, out, seconds, text),
-        archiveFallback, ...(stream?.diagnostics && { relay: stream.diagnostics }),
-        ...(Number.isInteger(pid) && { candidatePid: pid }) };
+      unavailable();
+      error.captureEvidence = await partial();
       error.captureTiming ??= { ...timing, dispatched: timing.dispatchAt !== null };
       throw error;
     } finally {
       capturing = false;
-      await stream?.close();
+      try { await stream?.close(); } catch { /* Capture cleanup is advisory. */ }
     }
   }
   const diagnosticLaunchFailure = (error, diagnostic) => {
@@ -658,7 +668,8 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
         + (regionSeconds ? regionSeconds * 1000 + 35_000 : 0));
       const app = await own(bundle, custom || checkRegion);
       const unattended = checkRegion && app.unattendedMarker === 'TTK_UNATTENDED_TEST';
-      const env = unattended ? ['OS_ACTIVITY_DT_MODE=1'] : requestedEnv;
+      const env = unattended || out && app.unattendedMarker === 'TTK_UNATTENDED_TEST' && !requestedEnv.length
+        ? ['OS_ACTIVITY_DT_MODE=1'] : requestedEnv;
       const ownBuild = custom || unattended ? await customLaunchProof(app, card) : undefined;
       need(!retryRegion || unattended && terminatedApps.has(bundle), 'region retry requires a verified stop of the unattended build');
       await preGrant(app, opts['pre-grant']);
@@ -1312,6 +1323,46 @@ export async function doraLeaseCli(verb, args, { profile, root, lock, call = dor
     const runTarget = (target, canFailover, onLock) => lock(doraDeviceLock('ios', target.serial), running, async () => {
       onLock();
       if (!canSelect(target)) return { skipped: true };
+      const admission = recovery?.admissionReceipt();
+      if (admission) {
+        const read = async () => {
+          running(); recovery.check();
+          return { current: detail(await call('get', '--serial', target.serial), target.serial),
+            occupied: await findOccupied(call, target.serial) };
+        };
+        let { current, occupied } = await read();
+        let generation = recovery.state.providerGeneration;
+        if (!generation && occupied) {
+          const started = Date.parse(recovery.state.occupyStartedAt);
+          const expires = Date.parse(recovery.state.requestedExpiresAt);
+          need(Number.isFinite(started) && Number.isFinite(expires)
+            && Math.abs(epoch(current.session.occupied_at) - started) <= 5000
+            && Math.abs(epoch(current.session.to_release_at) - expires) <= 5000
+            && matchGeneration(current, occupied, current.session.session_id),
+          'unused admission occupation cannot be matched to the original request');
+          generation = current.session.session_id;
+        }
+        const absent = () => !occupied && (current.session.usage === 1
+          || current.session.usage === 2 && typeof current.session.occupier === 'string'
+            && current.session.occupier.trim() && current.session.session_id !== generation);
+        let released = false;
+        if (generation && matchGeneration(current, occupied, generation)) {
+          running(); recovery.check();
+          // Dora only exposes serial release. Fence it with the exact generation
+          // and OUR account's occupation immediately before this single dispatch.
+          try { await call('release', '--serial', target.serial); } catch { /* Read back even a lost reply. */ }
+          released = true;
+          ({ current, occupied } = await read());
+        }
+        need(absent(), 'unused admission generation release is unverified');
+        running(); recovery.check();
+        return { result: recovery.reconcileAdmission(admission, receiptFile, context, {
+          release: generation ? 'generation absent' : 'RELEASED-NO-ALLOCATION',
+          priorGeneration: generation, releaseDispatched: released, idc: iosIdc(current.device.idc) ?? iosIdc(target.idc),
+          readback: { observedAt: new Date(now()).toISOString(), usage: current.session.usage,
+            accountOccupationAbsent: true, generationAbsent: true },
+        }) };
+      }
       let resume;
       if (recovery?.state.providerGeneration) {
         recovery.check();

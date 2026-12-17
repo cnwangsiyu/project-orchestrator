@@ -111,6 +111,27 @@ export function openIosQuarantine(root, context, prior) {
   const check = () => { assertSame(file, initial); assertSame(journal, saved); };
   return {
     state, check, mark: check,
+    admissionReceipt() {
+      const original = snapshot(prior), receipt = JSON.parse(original.text);
+      if (receipt.leaseVerified !== false || state.installs.length !== 0) return;
+      need(receipt.kind === state.kind && receipt.serial === state.serial && receipt.model === state.model
+        && receipt.os === state.osVersion && receipt.project === state.project && receipt.task === state.task
+        && receipt.by === state.by && context.by === state.by && receipt.outcomes?.bdc === 'NOT_DISPATCHED'
+        && receipt.outcomes?.connect === 'NOT_DISPATCHED' && !(receipt.installs?.length),
+      'prior Dora iOS receipt does not verify an unused admission lease');
+      check();
+      return original;
+    },
+    reconcileAdmission(original, receiptFile, context, evidence) {
+      check(); assertSame(prior, original);
+      const result = { ...context, status: 'PASS', kind: state.kind, model: state.model, os: state.osVersion,
+        idc: evidence.idc, installs: [], cleanup: { release: evidence.release },
+        reconciliation: { prior, ...evidence } };
+      writeNew(receiptFile, JSON.stringify(result, null, 2) + '\n');
+      check(); assertSame(prior, original);
+      clearJournalMarker(file, initial);
+      return result;
+    },
     reconcileReleased(occupation, receiptFile, context, idc) {
       const original = snapshot(prior), receipt = JSON.parse(original.text);
       need(receipt.kind === state.kind && receipt.serial === state.serial && receipt.model === state.model

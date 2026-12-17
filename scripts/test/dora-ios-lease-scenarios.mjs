@@ -426,15 +426,13 @@ try {
         async finish(pid) { assert.equal(pid, 7); return ''; }, async close() {} };
     };
     const quiet = path.join(dir, 'armed-without-logs.log');
-    await assert.rejects(f.actions['open-url']({ bundle, url, out: quiet, 'allow-quiet-relay': 'true' }), error => {
-      assert.equal(error.code, 'LOG_CAPTURE_FAILED');
-      assert.equal(error.captureTiming.captureArmedAt, firstLine);
-      assert.equal(error.captureTiming.captureStartAt, null);
-      assert.equal(error.captureTiming.dispatched, true);
-      assert.equal(error.captureEvidence.status, 'UNVERIFIED');
-      assert.equal(error.captureEvidence.archiveFallback.code, 'BDC_LOG_ARCHIVE_UNAVAILABLE');
-      return true;
-    });
+    const quietResult = await f.actions['open-url']({ bundle, url, out: quiet, 'allow-quiet-relay': 'true' });
+    assert.equal(quietResult.capture.code, 'LOG_CAPTURE_FAILED');
+    assert.equal(quietResult.captureArmedAt, firstLine);
+    assert.equal(quietResult.captureStartAt, null);
+    assert.equal(quietResult.capture.status, 'UNVERIFIED');
+    assert.equal(quietResult.capture.markers, 'UNVERIFIED');
+    assert.equal(quietResult.capture.archiveFallback.code, 'BDC_LOG_ARCHIVE_UNAVAILABLE');
     assert(!fs.existsSync(quiet));
     for (const [verb, options, captureStartAt] of [
       ['launch', {}, null], ['open-url', { url }, firstLine],
@@ -443,12 +441,12 @@ try {
       f.bdc.startLogs = () => ({ ready: Promise.resolve(captureStartAt), startWindow: () => false,
         async close() { f.trace.push('capture-close'); } });
       const before = f.trace.filter(value => ['open-url', 'launch'].includes(value)).length;
-      await assert.rejects(f.actions[verb]({ bundle, ...options, out }), error => {
-        assert.equal(error.code, 'LOG_CAPTURE_NOT_READY');
-        assert.deepEqual(error.captureTiming, { captureStartAt, dispatchAt: null, dispatched: false });
-        return true;
-      });
-      assert.equal(f.trace.filter(value => ['open-url', 'launch'].includes(value)).length, before);
+      const launched = await f.actions[verb]({ bundle, ...options, out });
+      assert.equal(launched.capture.code, 'LOG_CAPTURE_NOT_READY');
+      assert.equal(launched.captureStartAt, captureStartAt);
+      assert.equal(launched.capture.status, 'UNVERIFIED');
+      assert.equal(launched.capture.advisory, true);
+      assert.equal(f.trace.filter(value => ['open-url', 'launch'].includes(value)).length, before + (verb === 'open-url' ? 2 : 1));
       assert.equal(f.trace.at(-1), 'capture-close');
       assert(!fs.existsSync(out));
     }
@@ -458,16 +456,47 @@ try {
       async close() { f.trace.push('capture-close'); } });
     f.bdc.openUrl = async () => { attempts++; throw Error('BDC command did not confirm success'); };
     await assert.rejects(f.actions['open-url']({ bundle, url, out: fallbackOut, 'fallback-url': url.split('?')[0] }), error => {
-      assert.equal(error.code, 'LOG_CAPTURE_FAILED');
+      assert.equal(error.message, 'BDC command did not confirm success');
       assert.equal(error.captureTiming.dispatched, true);
-      assert.equal(error.captureTiming.dispatchAt, new Date(clock).toISOString());
-      assert.equal(error.captureTiming.fallbackDispatchAt, undefined);
+      assert.equal(error.captureEvidence.status, 'UNVERIFIED');
+      assert.equal(error.captureTiming.fallbackDispatchAt, new Date(clock).toISOString());
       return true;
     });
-    assert.equal(attempts, 1);
+    assert.equal(attempts, 2);
     assert.equal(windows, 2);
     assert(!fs.existsSync(fallbackOut));
     await f.clean();
+  }
+  for (const mode of ['start-error', 'ready-error', 'finish-error', 'lost-lease']) {
+    const f = fixture();
+    f.bdc.stage = async () => ({ ...f.stage(bundle), unattendedMarker: 'TTK_UNATTENDED_TEST' });
+    await f.actions.install(appOpts);
+    const launch = f.bdc.launch;
+    f.bdc.launch = async (...args) => {
+      assert.deepEqual(args[2], ['OS_ACTIVITY_DT_MODE=1']);
+      return launch(...args);
+    };
+    f.bdc.startLogs = () => {
+      if (mode === 'start-error') throw Error('relay unavailable');
+      if (mode === 'lost-lease') f.invalidate();
+      return { ready: mode === 'ready-error' ? Promise.reject(Error('relay exited'))
+        : Promise.resolve('2026-12-17T00:00:00Z'), startWindow: () => true,
+        async finish() { throw Error('relay disconnected'); },
+        async readPartial() { throw Error('no partial file'); },
+        async close() { throw Error('relay already closed'); } };
+    };
+    const options = { bundle, out: path.join(dir, `capture-${mode}.log`) };
+    if (mode === 'lost-lease') {
+      await assert.rejects(f.actions.launch(options), /lease lost/);
+      assert(!f.trace.includes('launch'));
+    } else {
+      const result = await f.actions.launch(options);
+      assert.equal(result.dispatchAcknowledged, true);
+      assert.equal(result.capture.status, 'UNVERIFIED');
+      assert.equal(result.capture.markers, 'UNVERIFIED');
+      assert.equal(f.trace.filter(value => value === 'launch').length, 1);
+      await f.clean();
+    }
   }
   {
     const f = fixture();
@@ -1438,6 +1467,52 @@ with zipfile.ZipFile(filename, 'w') as z:
   assert.equal(long.status, 'PASS'); assert.equal(durationSeen, 14400);
   await assert.rejects(doraLeaseCli('dora-lease', [...args, '--minutes', '241'], config), /1..240/);
 
+  // R17a: no READY, no app, and no BDC. Cleanup must never allocate a replacement.
+  for (const mode of ['idle', 'offline', 'foreign', 'owned', 'lost-reply', 'unmatched', 'release-failed']) {
+    const prior = path.join(dir, `admission-${mode}.json`), output = path.join(dir, `admission-${mode}-cleanup.json`);
+    const target = { serial, model, osVersion, idc: row.idc };
+    const journal = beginIosQuarantine(root, target, prior, context);
+    const known = ['owned', 'release-failed'].includes(mode);
+    if (known) journal.recordLease({ providerGeneration: 'admission-generation' });
+    if (mode === 'lost-reply') journal.recordLease({ occupyStartedAt: new Date(clock).toISOString(),
+      requestedExpiresAt: new Date(clock + 900_000).toISOString() });
+    fs.writeFileSync(prior, JSON.stringify({ ...context, kind: 'dora-ios', serial, model, os: osVersion,
+      leaseVerified: false, outcomes: { bdc: 'NOT_DISPATCHED', connect: 'NOT_DISPATCHED' },
+      cleanup: { release: 'UNVERIFIED' }, status: 'UNVERIFIED' }), { mode: 0o600 });
+    let own = ['owned', 'lost-reply', 'unmatched', 'release-failed'].includes(mode), releases = 0;
+    const cleanup = () => doraLeaseCli('dora-cleanup', ['--prior', prior, '--receipt', output, ...args], {
+      ...config, checkClient: () => assert.fail('unused cleanup must not need BDC'),
+      runLease: () => assert.fail('unused cleanup must not start a lease'),
+      call: async (verb, ...argv) => {
+        if (verb === 'get') return { device_info: { device: row, device_state: { state: mode === 'offline' ? 1 : 2 },
+          device_usage_session: { usage: own || mode === 'foreign' ? 2 : 1,
+            session_id: own ? 'admission-generation' : mode === 'foreign' ? '' : undefined,
+            occupier: own ? 'fixture-owner' : mode === 'foreign' ? 'other-owner' : undefined,
+            occupied_at: clock / 1000, to_release_at: clock / 1000 + 900 } } };
+        if (verb === 'list') {
+          assert(argv.includes('occupied')); // No idle-device admission query.
+          return { devices: own ? [{ serial, sessionUsage: 2, sessionOccupier: 'fixture-owner' }] : [],
+            total: +own, page: 1, page_size: 24 };
+        }
+        assert.equal(verb, 'release'); releases++;
+        if (mode !== 'release-failed') own = false;
+        return {};
+      },
+    });
+    if (['unmatched', 'release-failed'].includes(mode)) {
+      await assert.rejects(cleanup(), /cannot be matched|release is unverified/);
+      assert(iosQuarantines(root).some(file => JSON.parse(fs.readFileSync(file)).receipt === prior));
+      journal.finish(false); // Fixture disposal only.
+    } else {
+      const result = await cleanup();
+      assert.equal(result.status, 'PASS');
+      assert.equal(result.cleanup.release, known || mode === 'lost-reply' ? 'generation absent' : 'RELEASED-NO-ALLOCATION');
+      assert.equal(result.reconciliation.readback.accountOccupationAbsent, true);
+      assert(!iosQuarantines(root).some(file => JSON.parse(fs.readFileSync(file)).receipt === prior));
+    }
+    assert.equal(releases, known || mode === 'lost-reply' ? 1 : 0);
+  }
+
   occupied = false; foreign = false; releaseUnverified = false; generation = 'quiet-generation';
   const quietReady = path.join(dir, 'quiet-ready.json'), quietReceipt = path.join(dir, 'quiet-release.json');
   const quiet = doraLeaseCli('dora-lease', ['--minutes', '15', '--ready', quietReady, '--receipt', quietReceipt, ...args], config);
@@ -1446,17 +1521,19 @@ with zipfile.ZipFile(filename, 'w') as z:
   const sendQuiet = (verb, opts) => doraLeaseCli(verb, ['--session', quietSession, ...args, ...opts], config);
   assert.equal((await sendQuiet('install', installArgs)).status, 'PASS');
   const quietOut = path.join(dir, 'quiet.log');
-  const refused = await sendQuiet('launch', [...launchArgs, '--out', quietOut]);
-  assert.deepEqual(refused, { status: 'FAILED', failure: 'Dora iOS syslog was not verified live; launch not dispatched',
-    code: 'LOG_CAPTURE_NOT_READY', captureStartAt: null, dispatchAt: null, dispatched: false,
-    capture: { status: 'UNVERIFIED', bytes: 0, reason: 'no bounded syslog records retained',
-      archiveFallback: { status: 'UNVERIFIED', code: 'BDC_LOG_ARCHIVE_UNAVAILABLE' } },
-    action: 'launch', releaseReceipt: quietReceipt, partialReceipt: quietReceipt + '.partial.json' });
+  const advisory = await sendQuiet('launch', [...launchArgs, '--out', quietOut]);
+  assert.equal(advisory.status, 'PASS');
+  assert.equal(advisory.dispatchAcknowledged, true);
+  assert.equal(advisory.capture.status, 'UNVERIFIED');
+  assert.equal(advisory.capture.markers, 'UNVERIFIED');
+  assert.equal(advisory.capture.code, 'LOG_CAPTURE_NOT_READY');
+  assert.equal((await sendQuiet('get-current-app', ['--bundle', bundle])).status, 'PASS');
+  assert.equal((await sendQuiet('release', [])).status, 'PASS');
   await quiet;
   assert(!fs.existsSync(quietOut));
   const quietReadback = JSON.parse(fs.readFileSync(quietReceipt));
   assert.equal(quietReadback.lastDiagnosticLaunch.captureFailure, 'LOG_CAPTURE_NOT_READY');
-  assert.equal(quietReadback.lastDiagnosticLaunch.dispatchAt, null);
+  assert(Number.isFinite(Date.parse(quietReadback.lastDiagnosticLaunch.dispatchAt)));
   assert.equal(quietReadback.installs[0].cleanup, 'uninstalled; absence verified');
   assert.equal(quietReadback.cleanup.release, 'generation absent');
 
@@ -1512,7 +1589,7 @@ with zipfile.ZipFile(filename, 'w') as z:
     if (mode === 'abort') assert.match(result.failure, /payment/);
     assert.equal(result.status, 'FAILED');
     assert.equal(result.dispatched, true);
-    assert.equal(result.capture.status, 'PARTIAL');
+    assert.equal(result.capture.status, 'UNVERIFIED');
     assert.equal(result.partialReceipt, partialFile);
     assert.equal(fs.readFileSync(out, 'utf8'), firstRecord);
     assert.equal(fs.statSync(out).mode & 0o777, 0o600);
