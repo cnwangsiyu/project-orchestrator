@@ -7,8 +7,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { appendEvent, saveWorkerContext, readEvents, openQuestions } from '../lib/worker-events.mjs';
+import { appendEvent, appendTalkback, saveWorkerContext, readEvents, openQuestions,
+  acknowledgeNote, readAck, inbox, compactWorkerEvents, eventFile } from '../lib/worker-events.mjs';
 import { createTalkbackRelay, TALKBACK_MARKER, resolveTalkbackIdentity } from '../lib/worker-talkback.mjs';
+import { readNoteSource } from '../lib/worker-note-source.mjs';
 
 const scripts = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const worker = path.join(scripts, 'codex-worker.mjs'), fixture = path.join(scripts, 'test/fixtures/worker-events-transport.mjs');
@@ -211,6 +213,96 @@ try {
     items: [{ id: 'wait-command', type: 'commandExecution', aggregatedOutput: waitMarker }] });
   await until(() => openQuestions(readEvents(), { owner: waitOwner }).length === 1, 'wait relayed retained command output');
   waiting.child.kill('SIGTERM'); await waiting.done;
+
+  // A stale completion watcher creates new request IDs on every invocation.
+  // Its one source event must remain one note after delivery, restart and expiry.
+  const replay = seed('replay-thread', project, 5, 'running', { owner: randomUUID() });
+  const completion = path.join(project, 'runner.exit'); fs.writeFileSync(completion, '0\n');
+  const note = { version: 1, account: replay.account, thread: replay.thread, type: 'message',
+    kind: 'info', wake: true, text: 'R29 finished (runner exit 0): fixture evidence' };
+  const messages = () => readEvents().filter(row => row.event === 'message' && row.owner === replay.owner);
+  const first = appendTalkback(replay, { ...note, id: 'replay-first' });
+  for (let n = 0; n < 50; n++) assert.equal(appendTalkback(replay, { ...note, id: `replay-${n}` }).id, first.id);
+  assert.equal(messages().length, 1, 'fresh request IDs do not remint an identical note');
+  acknowledgeNote(replay.owner, first.id);
+  const invocations = [0, 1].map(() => start(['--account', replay.account, 'note', '--thread', replay.thread,
+    '--kind', 'info', '--wake', note.text]));
+  for (const invocation of invocations) assert.equal((await invocation.done).code, 0);
+  assert.equal(messages().length, 1, 'separate concurrent CLI processes reuse the receipt');
+  assert.equal(inbox(readEvents(), replay.owner, readAck(replay.owner)).pending.length, 0);
+  assert.equal(appendTalkback({ ...replay, turn: 'next-turn' }, { ...note, id: 'next-turn' }).id === first.id, false);
+  assert.equal(appendTalkback(replay, { ...note, id: 'changed-text', text: note.text + ' corrected' }).id === first.id, false);
+  assert.equal(appendTalkback(replay, { ...note, id: 'changed-kind', kind: 'risk' }).id === first.id, false);
+  const longText = 'x'.repeat(500);
+  assert.notEqual(appendTalkback(replay, { ...note, id: 'long-a', text: longText + 'a' }).id,
+    appendTalkback(replay, { ...note, id: 'long-b', text: longText + 'b' }).id, 'identity uses the full text before truncation');
+
+  const source = readNoteSource(completion, 'finished');
+  const sourced = appendTalkback(replay, { ...note, id: 'source-first', source });
+  const sourceCount = messages().length;
+  const alias = path.join(project, 'runner-alias.exit'); fs.symlinkSync(completion, alias);
+  for (const file of [completion, alias]) {
+    const result = run(['--account', replay.account, 'note', '--thread', replay.thread, '--source', file,
+      '--event', 'finished', '--kind', 'info', 'Same source, newer presentation']);
+    assert.equal(result.status, 0, result.stderr);
+  }
+  assert.equal(messages().length, sourceCount, 'canonical source identity ignores presentation and request IDs');
+  const replacement = { ...replay, thread: 'replacement-thread', runId: 'replacement-run', turn: 'replacement-turn' };
+  assert.equal(appendTalkback(replacement, { ...note, id: 'replacement-note', source }).id, sourced.id);
+  assert.notEqual(appendTalkback({ ...replacement, owner: randomUUID() }, { ...note, id: 'other-owner', source }).id, sourced.id);
+  assert.notEqual(appendTalkback(replay, { ...note, id: 'other-event', source: readNoteSource(completion, 'verified') }).id, sourced.id);
+  const otherSource = path.join(project, 'other.exit'); fs.writeFileSync(otherSource, '0\n');
+  assert.notEqual(appendTalkback(replay, { ...note, id: 'other-source', source: readNoteSource(otherSource, 'finished') }).id, sourced.id);
+  const stat = fs.statSync(completion); fs.utimesSync(completion, stat.atime, new Date(stat.mtimeMs + 2000));
+  assert.notEqual(appendTalkback(replay, { ...note, id: 'new-mtime', source: readNoteSource(completion, 'finished') }).id, sourced.id);
+  fs.writeFileSync(completion, '12\n'); fs.utimesSync(completion, stat.atime, stat.mtime);
+  assert.notEqual(appendTalkback(replay, { ...note, id: 'new-size', source: readNoteSource(completion, 'finished') }).id, sourced.id);
+  for (const flags of [['--source', completion], ['--event', 'finished'], ['--source', completion, '--event', '../bad'],
+    ['--source', project, '--event', 'finished'], ['--source', path.join(project, 'missing.exit'), '--event', 'finished']]) {
+    const before = messages().length;
+    const invalid = run(['--account', replay.account, 'note', '--thread', replay.thread, ...flags, 'Invalid source']);
+    assert.equal(invalid.status, 2, invalid.stderr); assert.equal(messages().length, before);
+  }
+  const replayRelay = createTalkbackRelay(replacement);
+  const relayNote = { ...note, account: replacement.account, thread: replacement.thread, source };
+  for (const id of ['relay-restart-1', 'relay-restart-2']) replayRelay({ method: 'item/completed', params: {
+    threadId: replacement.thread, turnId: replacement.turn,
+    item: { type: 'commandExecution', id, aggregatedOutput: TALKBACK_MARKER + JSON.stringify({ ...relayNote, id }) } } });
+  assert.equal(messages().filter(row => row.noteId === sourced.noteId).length, 1, 'denied-write relay uses the same durable source receipt');
+  const beforeInvalidRelay = messages().length;
+  replayRelay({ method: 'item/completed', params: { threadId: replacement.thread, turnId: replacement.turn,
+    item: { type: 'commandExecution', id: 'invalid-source', aggregatedOutput: TALKBACK_MARKER + JSON.stringify({
+      ...relayNote, id: 'invalid-source', source: { ...source, size: 'invalid' } }) } } });
+  assert.equal(messages().length, beforeInvalidRelay, 'malformed source markers never append a note');
+
+  // Repair the append/receipt crash window from history, then retain the receipt
+  // even when all replay event rows are past the seven-day audit retention.
+  for (const row of messages()) acknowledgeNote(replay.owner, row.id);
+  compactWorkerEvents();
+  const receiptFile = path.join(tmp, 'worker-note-receipts', `${sourced.noteId}.json`);
+  fs.writeFileSync(receiptFile, JSON.stringify({ owner: sourced.owner, noteId: sourced.noteId, pending: true }));
+  fs.writeFileSync(eventFile(), readEvents().filter(row => row.id !== sourced.id).map(row => JSON.stringify(row)).join('\n') + '\n');
+  const history = path.join(tmp, 'worker-event-history'); fs.mkdirSync(history, { recursive: true });
+  const recovery = path.join(history, 'replay-crash.jsonl'); fs.writeFileSync(recovery, JSON.stringify(sourced) + '\n');
+  assert.equal(appendTalkback(replacement, { ...note, id: 'recover-crash', source }).id, sourced.id);
+  assert.ok(fs.existsSync(receiptFile)); fs.unlinkSync(recovery);
+  fs.writeFileSync(eventFile(), readEvents().filter(row => row.owner !== replay.owner).map(row => JSON.stringify(row)).join('\n') + '\n');
+  assert.equal(appendTalkback(replacement, { ...note, id: 'after-expiry', source }).id, sourced.id);
+  assert.equal(messages().length, 0, 'a consumed source stays consumed after event-history expiry');
+  const legacy = appendEvent({ ...replay, ...note, id: undefined, event: 'message', text: 'Legacy completion', truncated: false });
+  acknowledgeNote(replay.owner, legacy.id);
+  assert.equal(appendTalkback(replay, { ...note, id: 'legacy-retry', text: legacy.text }).id, legacy.id);
+  assert.equal(inbox(readEvents(), replay.owner, readAck(replay.owner)).pending.length, 0, 'legacy consumed note is not re-minted');
+  const coldArchive = path.join(history, 'unreadable-cold-history.jsonl'); fs.mkdirSync(coldArchive);
+  const ordinary = appendTalkback(replay, { ...note, id: 'ordinary-new', text: 'New note without archive scan' });
+  assert.equal(ordinary.text, 'New note without archive scan'); fs.rmdirSync(coldArchive);
+  const interruptedReceipt = path.join(tmp, 'worker-note-receipts', `${ordinary.noteId}.json`);
+  fs.writeFileSync(interruptedReceipt, JSON.stringify({ owner: ordinary.owner, noteId: ordinary.noteId, pending: true }));
+  fs.writeFileSync(eventFile(), readEvents().filter(row => row.id !== ordinary.id).map(row => JSON.stringify(row)).join('\n') + '\n');
+  const retried = appendTalkback(replay, { ...note, id: 'intent-before-append', text: ordinary.text });
+  assert.notEqual(retried.id, ordinary.id, 'an intent without an appended event can be completed');
+  assert.equal(appendTalkback(replay, { ...note, id: 'intent-completed', text: ordinary.text }).id, retried.id);
+  console.log('PASS note replay: fresh IDs, concurrent CLI, consumed legacy notes, full-text identity, canonical sources, changed files/events/owners, replacement relays, invalid markers, crash recovery and history expiry');
   console.log('PASS talkback fixes: native runtime older-worker identity, ambiguous/missing/conflicting IDs refuse, explicit/env precedence, context lifecycle, fake-hub native env, denied-write markers, streaming/await replies, scope/dedup/rate limit, wait reattachment');
 } finally {
   const exits = [...children].map((child) => new Promise((resolve) => { child.once('close', resolve); child.kill('SIGTERM'); }));

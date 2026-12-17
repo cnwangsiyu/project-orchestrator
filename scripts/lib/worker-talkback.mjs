@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { rulesShared } from './global-rules.mjs';
 import { validOwner, resolveOwner, workerContext, readEvents, inbox, appendTalkback, replyFile } from './worker-events.mjs';
+import { readNoteSource, validNoteSource } from './worker-note-source.mjs';
 
 export const TALKBACK_MARKER = '@@codex-worker-talkback ';
 export const RELAY_WAIT_MS = 2000;
@@ -106,11 +107,16 @@ export const runWorkerTalkback = async ({ cmd, opts, text, account, cwd, output,
     return waitForAnswer(metadata, question, output);
   }
   if (!text.trim()) fail(`${cmd} needs text`);
+  if (cmd !== 'note' && (opts.source !== undefined || opts.event !== undefined)) fail('--source and --event are note-only options');
   const request = { version: 1, account: metadata.account, thread: metadata.thread, id: randomUUID().replaceAll('-', '').slice(0, 16), text };
   if (cmd === 'note') {
     request.type = 'message'; request.kind = opts.kind ?? 'info'; request.wake = opts.wake === true;
     if (opts.wake !== undefined && opts.wake !== true) fail('--wake is a flag');
     if (!['progress', 'risk', 'scope', 'info'].includes(request.kind)) fail('--kind takes progress, risk, scope or info');
+    if (opts.source !== undefined || opts.event !== undefined) {
+      try { request.source = readNoteSource(opts.source, opts.event); }
+      catch (error) { fail(error.message); }
+    }
   } else {
     request.type = 'question'; request.timeoutMin = Number(opts['timeout-min'] ?? 20);
     request.expiresAt = Date.now() + request.timeoutMin * 60000;
@@ -147,7 +153,8 @@ export const createTalkbackRelay = (metadata, report = () => {}) => {
     if (request.version !== 1 || request.account !== metadata.account || request.thread !== metadata.thread
       || !validOwner(request.id) || typeof request.text !== 'string') return;
     if (request.type === 'message' && (!['progress', 'risk', 'scope', 'info'].includes(request.kind)
-      || request.wake !== undefined && typeof request.wake !== 'boolean')) return;
+      || request.wake !== undefined && typeof request.wake !== 'boolean'
+      || request.source !== undefined && !validNoteSource(request.source))) return;
     if (request.type === 'question' && (!Number.isFinite(request.timeoutMin) || request.timeoutMin <= 0
       || !Number.isFinite(request.expiresAt) || request.default !== undefined && typeof request.default !== 'string')) return;
     if (!['message', 'question'].includes(request.type)) return;

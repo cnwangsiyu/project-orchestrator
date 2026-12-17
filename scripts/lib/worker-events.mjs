@@ -9,6 +9,7 @@ import { currentQueueNotice } from './worker-queue.mjs';
 import { processIdentity, processIsZombie } from './process-identity.mjs';
 import { recordWorkerItem } from './worker-disposition.mjs';
 import { classifyWorkerReport } from './worker-report.mjs';
+import { validNoteSource } from './worker-note-source.mjs';
 
 export const RETENTION_MS = 7 * 86400000;
 export const ROTATE_BYTES = 1024 * 1024;
@@ -399,10 +400,42 @@ export const openQuestions = (rows, { owner, account, thread, now = Date.now() }
     .sort((a, b) => a.seq - b.seq);
 };
 const noteLocked = (metadata, kind, text, wake = false) => {
+  const source = metadata.noteSource;
+  if (source !== undefined && !validNoteSource(source)) throw Error('invalid note source identity');
+  const noteId = createHash('sha256').update(JSON.stringify(source
+    ? ['source-note-v1', metadata.owner, source.path, source.event, source.mtimeNs, source.size]
+    : ['worker-note-v1', metadata.owner, metadata.account, metadata.thread, metadata.runId, metadata.turn, kind, text])).digest('hex');
+  const file = path.join(rulesShared(), 'worker-note-receipts', `${noteId}.json`);
+  const saved = readText(file);
+  let recovering = false;
+  if (saved) {
+    const prior = JSON.parse(saved);
+    if (prior.noteId !== noteId || prior.owner !== metadata.owner
+      || prior.event !== 'message' && prior.pending !== true)
+      throw Error('invalid note receipt');
+    if (prior.event === 'message') return prior;
+    recovering = true;
+  }
+  // Only an unfinished receipt needs the cold archive to recover a crash.
+  // Legacy untruncated notes can also be consumed without re-minting an ID.
+  const prior = (recovering ? auditRows() : readEvents()).find(row => row.event === 'message' && (row.noteId === noteId
+    || !source && !row.noteSource && !row.noteId && text.length <= 500 && !row.truncated
+      && row.owner === metadata.owner && row.account === metadata.account && row.thread === metadata.thread
+      && row.runId === metadata.runId && row.turn === metadata.turn && row.kind === kind && row.text === text));
+  if (prior) {
+    const receipt = { ...prior, noteId };
+    atomicSync(file, JSON.stringify(receipt));
+    return receipt;
+  }
+  // Persist intent before append so a crash cannot turn a retry into a new note,
+  // even if another writer rotates the appended event before recovery.
+  atomicSync(file, JSON.stringify({ owner: metadata.owner, noteId, pending: true }));
   const count = readEvents().filter((row) => row.event === 'message' && row.account === metadata.account
     && row.thread === metadata.thread && row.t > Date.now() - 3600000 && row.wake !== false).length;
-  return appendLocked({ ...metadata, event: 'message', kind, text: text.slice(0, 500),
+  const row = appendLocked({ ...metadata, noteId, event: 'message', kind, text: text.slice(0, 500),
     truncated: text.length > 500, wake: (wake || ['risk', 'scope'].includes(kind)) && count < 6 && text.length <= 500 });
+  atomicSync(file, JSON.stringify(row));
+  return row;
 };
 export const appendNote = (metadata, kind, text, wake = false) => withEventLock(() => noteLocked(metadata, kind, text, wake));
 export function acknowledgeNote(owner, id) {
@@ -423,7 +456,8 @@ export const appendTalkback = (metadata, request) => withEventLock(() => {
   const prior = readEvents().find((row) => row.account === metadata.account && row.thread === metadata.thread
     && row.talkbackId === request.id && ['message', 'question'].includes(row.event));
   if (prior) return prior;
-  const fields = { ...metadata, talkbackId: request.id };
+  const fields = { ...metadata, talkbackId: request.id,
+    ...(request.source !== undefined ? { noteSource: request.source } : {}) };
   return request.type === 'message' ? noteLocked(fields, request.kind, request.text, request.wake === true)
     : appendLocked({ ...fields, event: 'question', questionId: request.id, text: request.text,
       timeoutMin: request.timeoutMin, expiresAt: request.expiresAt,

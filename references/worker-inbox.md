@@ -9,7 +9,7 @@ Workers can notify or ask their launching orchestrator without ending a turn. Th
 
 | Command | Result / exit |
 | --- | --- |
-| `codex-worker note [--kind progress\|risk\|scope\|info] [--wake] "<text>"` | Records a `message` and returns 0; info/progress wait for a natural wake, risk/scope wake, `--wake` requests an immediate wake (subject to debounce). |
+| `codex-worker note [--kind progress\|risk\|scope\|info] [--wake] [--source FILE --event NAME] "<text>"` | Records a `message` and returns 0; info/progress wait for a natural wake, risk/scope wake, `--wake` requests an immediate wake (subject to debounce). Replays return the original note. |
 | `codex-worker ask [--timeout-min N] [--default "<next action>"] "<question>"` | Records a `question` with a short ID and waits; answer on stdout, exit 0. Default timeout: 20 minutes. |
 | Ask timeout with default | Default on stdout, exit 3; proceed as stated. |
 | Ask timeout without default | `no answer` on stdout, exit 4; worker ends its turn BLOCKED. |
@@ -50,7 +50,15 @@ Note/ask first try the normal event append. On EACCES, EPERM or EROFS they emit 
 `@@codex-worker-talkback <JSON>` line on stdout. The outside-sandbox start/turn/wait follower accepts
 it only from command output on its exact account/thread/turn and supplies the launching owner/name.
 It records the same message/question events, with the same note limits and question deadline.
-Stable request IDs deduplicate streamed and completed output. The worker never changes sandbox
+Stable request IDs deduplicate streamed and completed output. Notes also have durable receipts:
+identical full text and kind within the same owner/account/thread/run/turn reuse the original note,
+including after acknowledgement and event-history expiry. A different turn or changed text creates a new note.
+Completion watchers should pass `--source /absolute/path/runner.exit --event finished`.
+The source's canonical path, event name, nanosecond mtime and size identify one note for that owner,
+across watcher restarts and worker replacements; source contents are never read. A changed file or
+event name identifies a new completion. Receipts survive event-log rotation; retrying a consumed source
+does not wake or reappear in the inbox. The first note's text, kind and wake decision are retained.
+The worker never changes sandbox
 permissions or needs to write a shared reply file.
 
 The follower consumes `item/commandExecution/outputDelta` chunks, including fragmented marker
