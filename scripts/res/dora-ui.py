@@ -5,6 +5,7 @@ import pathlib
 import re
 import runpy
 import sys
+import unicodedata
 
 
 def main():
@@ -28,6 +29,26 @@ def main():
         '始终允许', '允许完全访问', '使用App时允许', '允许粘贴', '允许', '打开', '好', '确定'))
     mode, bundle, name = sys.argv[1:4]
     if mode == 'ios-alert':
+        def normalized(value):
+            return unicodedata.normalize('NFKC', policy['normalize_title'](value)).casefold().rstrip('?.。')
+
+        def exact_kind(title, app, eligible=None):
+            # Dora iOS 26 uses full-width punctuation and shorter Chinese titles.
+            kinds = policy['titles']
+            for kind, variants in kinds.items():
+                if eligible is not None and kind not in eligible:
+                    continue
+                if any(normalized(title) == normalized(template.format(app=app)) for _, template in variants):
+                    return kind
+            for kind, resource in (('photos', '照片'), ('notifications', '通知')):
+                if eligible is not None and kind not in eligible:
+                    continue
+                for verb in ('想访问', '想要访问', '想向你发送', '想要向您发送'):
+                    for owner in ('', '你的', '您的'):
+                        if normalized(title) == normalized(f'“{app}”{verb}{owner}{resource}'):
+                            return kind
+            return None
+
         observation = json.load(sys.stdin)
         text, buttons = observation['text'], observation['buttons']
         if not text:
@@ -69,18 +90,19 @@ def main():
         if observation.get('testPrompt') and policy['promo_prompt'](title, body):
             selected = policy['test_prompt_button'](title, body, buttons, observation.get('button'))
             return {'button': selected} if selected else {'blocked': 'unverified-button'}
-        if (not observation.get('testPrompt') or policy['exact_permission_kind'](title, name)) and (kind := blocked(text)):
+        if (not observation.get('testPrompt') or exact_kind(title, name)) and (kind := blocked(text)):
             return {'blocked': kind}
         fallback = lambda: policy['test_prompt_button'](title, body, buttons, observation.get('button')) if observation.get('testPrompt') else None
         if not re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', title):
             return {'button': selected} if (selected := fallback()) else {'blocked': 'unverified-app-prompt'}
         kind, _ = policy['classify_alert'](title, buttons, name, body=body)
+        kind = exact_kind(title, name) or kind
         permission_kinds = {'notifications', 'location', 'local-network', 'tracking', 'camera', 'microphone', 'photos'}
         name_pattern = r'(?<!\w)' + re.escape(name) + r'(?!\w)'
         action = r'(?:would like|wants? to|is requesting)'
         normal_prompt = re.match(r'^"?' + name_pattern + r'"?\s+' + action + r'\b', normalized_title, re.I)
         ask_prompt = re.match(r'^Allow\s+"?' + name_pattern + r'"?\s+to\b', normalized_title, re.I)
-        exact_title = policy['exact_permission_kind'](title, name, permission_kinds) == kind
+        exact_title = exact_kind(title, name, permission_kinds) == kind
         if kind not in permission_kinds or not (exact_title or normal_prompt or ask_prompt):
             return {'button': selected} if (selected := fallback()) else {'blocked': 'unrecognized-prompt'}
         if kind in ('camera', 'microphone', 'local-network'):
@@ -91,11 +113,14 @@ def main():
             if len(buttons) == 1 and buttons[0] in ('OK', '好', '确定'):
                 selected = buttons[0]
             else:
-                _, selected = policy['classify_scoped_permission'](title, buttons, name, body, None, pair_only=True)
+                # Keep the shared exact-pair controls, using its canonical title
+                # after Dora-only punctuation/case normalization.
+                canonical = policy['titles'][kind][0][1].format(app=name)
+                _, selected = policy['classify_scoped_permission'](canonical, buttons, name, body, None, pair_only=True)
             if not selected or observation.get('button') not in (None, selected):
                 return {'blocked': 'unverified-button'}
             return {'button': selected, 'permission': kind} if kind == 'local-network' else {'button': selected}
-        grant_choices = tuple(choice for choice in choices if choice not in
+        grant_choices = ('Allow Tracking', '允许跟踪', '允许所有照片') + tuple(choice for choice in choices if choice not in
                               ('Allow Paste', 'Allow Paste…', '允许粘贴', 'Open', '打开', 'Got It', '知道了',
                                'Allow Access to All Contacts', 'Allow Full Calendar Access', 'Allow Add Events Only'))
         selected = observation.get('button')

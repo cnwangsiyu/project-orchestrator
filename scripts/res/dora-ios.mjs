@@ -594,6 +594,10 @@ export function privateBdc(profile) {
     async acceptAlert(bundle, button, timeout) {
       await run(['accept-alert', '--argument', button, '--bundleId', bundle, ...flags(timeout)], timeout);
     },
+    async grantPrivacy(bundle, service, timeout) {
+      need(['camera', 'microphone', 'photos'].includes(service), 'unsupported Dora iOS privacy service');
+      await run(['grant-privacy', '--service', service, '--bundleId', bundle, ...flags(timeout)], timeout);
+    },
     viewport,
     async point(bundle, opts, timeout, verifiedScreenshot, evidence = () => {}, preferCached = false) {
       if (opts['x-fraction'] !== undefined || opts['y-fraction'] !== undefined) {
@@ -937,13 +941,22 @@ export async function runDoraIosLease({ profile, serial, model, osVersion, idc, 
             || (device.session.usage === 2 && typeof device.session.session_id === 'string' && device.session.session_id.length > 0
               && device.session.session_id !== sessionId && typeof device.session.occupier === 'string' && device.session.occupier.length > 0
               && (!occupied || occupied.sessionUsage === 2 && occupied.sessionOccupier === device.session.occupier));
-          if (gone(observed, row)) { cleanup.release = 'generation absent'; return; }
-          if (!owned(observed, row)
-            || now() + 15_000 >= Math.min(requestedDeadline, epoch(observed.session.to_release_at))) return;
-          try { await call('release', '--serial', serial); } catch { /* Read back once per observation, never resend. */ }
-          for (let attempt = 0; attempt < 3; attempt++) {
-            if (attempt) await pause(500);
-            if (gone(await get(), await findOccupied(call, serial))) { cleanup.release = 'generation absent'; return; }
+          let current = observed, occupied = row;
+          for (let dispatch = 0; dispatch < 2; dispatch++) {
+            if (dispatch) { current = await get(); occupied = await findOccupied(call, serial); }
+            if (gone(current, occupied)) { cleanup.release = 'generation absent'; return; }
+            if (!owned(current, occupied)
+              || now() + 15_000 >= Math.min(requestedDeadline, epoch(current.session.to_release_at))) return;
+            receipt.releaseAttempts = dispatch + 1;
+            try { await call('release', '--serial', serial); } catch { /* Verify before considering one retry. */ }
+            for (let attempt = 0; attempt < 3; attempt++) {
+              if (attempt) await pause(500);
+              current = await get(); occupied = await findOccupied(call, serial);
+              if (gone(current, occupied)) { cleanup.release = 'generation absent'; return; }
+              // A missing/conflicting generation or a reassigned phone stops
+              // cleanup. Never send a serial-based retry into another lease.
+              if (!owned(current, occupied)) return;
+            }
           }
         });
       } catch { /* No cleanup command without ownership proof. */ }

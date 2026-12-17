@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { iosAlerts } from './dora-ui.mjs';
+import { iosAlerts, iosPreGrants } from './dora-ui.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
 import { taskDirectory } from './dora-lease-common.mjs';
 import os from 'node:os';
@@ -27,9 +27,11 @@ res device VERB dora-ios --session SESSION --by HOLDER --project PROJECT --task 
   cert-info
   terminate --bundle BUNDLE --diagnostic true
   launch --bundle BUNDLE [--terminate-existing] [--env WEBVIEW_STDOUT_LOG=1] [--env OS_ACTIVITY_DT_MODE=1] [--out /task/launch.log --seconds 1..300]
+  launch --bundle BUNDLE [--pre-grant camera,microphone,photos]
   launch --bundle BUNDLE --payload-url APP_DECLARED_CUSTOM_URL [--out /task/launch.log --seconds 1..300]
   launch/open-url capture may opt in to --allow-quiet-relay true; the resulting logs must still verify the launch PID.
   launch | alert --bundle BUNDLE --alert-proof /task/prompt.json
+  alert --bundle BUNDLE --accept [--alert-proof /task/prompt.json]
   alert --bundle BUNDLE --alert-proof /task/prompt.json --dismiss-apple-verification true
   tap --bundle BUNDLE --x-fraction 0.X --y-fraction 0.Y --alert-proof /task/prompt.json
   open-url --bundle BUNDLE --url APP_DECLARED_CUSTOM_URL [--terminate-existing | --cold-start true|diagnostic] [--fallback-url SAME_ROUTE_WITHOUT_QUERY] [--alert-proof /task/prompt.json] [--out /task/launch.log --seconds 1..300]
@@ -72,7 +74,7 @@ const validSession = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f
 // use the short system temp path; the random directory and socket are private.
 const socketDir = session => path.join(fs.realpathSync('/tmp'), `dios-${session}`);
 
-const launchOptions = ['alert-proof', 'terminate-existing', 'out', 'seconds', 'env', 'allow-quiet-relay'];
+const launchOptions = ['alert-proof', 'terminate-existing', 'out', 'seconds', 'env', 'allow-quiet-relay', 'pre-grant'];
 const launchEnv = new Set(['WEBVIEW_STDOUT_LOG=1', 'OS_ACTIVITY_DT_MODE=1']);
 const regionExpectation = value => {
   try { return expectedRegion(value); } catch (error) { throw new DoraError(error.message); }
@@ -101,18 +103,21 @@ export function checkInstallTransport({ transport, url, 'url-file': urlFile, 'ur
 
 function parse(verb, args, client = true) {
   const required = [...leaseIdentity, ...requiredOptions[verb], ...(client && !controllerVerbs.includes(verb) ? ['session'] : [])];
-  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'idc', 'prefer-idc', 'minutes', 'auto-renew-max-minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'dora-verify-url' ? ['task-dir'] : verb === 'install' ? ['diagnostic-log', 'transport', 'url', 'url-file', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['button', 'alert-proof', 'observe-only', 'dismiss-apple-verification'] : verb === 'launch' ? [...launchOptions, 'payload-url'] : verb === 'open-url' ? [...launchOptions, 'fallback-url', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : verb === 'region' ? regionOptions : [])];
+  const optional = ['approved-card', ...(verb === 'dora-lease' ? ['serial', 'model', 'os', 'idc', 'prefer-idc', 'minutes', 'auto-renew-max-minutes', 'ready', 'receipt', 'task-dir'] : verb === 'dora-cleanup' ? ['receipt', 'task-dir'] : verb === 'dora-verify-url' ? ['task-dir'] : verb === 'install' ? ['diagnostic-log', 'transport', 'url', 'url-file', 'url-receipt'] : verb === 'tap' ? ['x', 'y', 'element-id', 'element-text', 'element-desc', 'x-fraction', 'y-fraction', 'alert-proof', 'diagnostic'] : verb === 'swipe' ? ['duration-ms'] : verb === 'alert' ? ['accept', 'button', 'alert-proof', 'observe-only', 'dismiss-apple-verification'] : verb === 'launch' ? [...launchOptions, 'payload-url'] : verb === 'open-url' ? [...launchOptions, 'fallback-url', 'cold-start'] : verb === 'terminate' ? ['diagnostic'] : verb === 'screenshot' ? ['verify-viewport'] : verb === 'logs' ? ['seconds'] : verb === 'region' ? regionOptions : [])];
   const opts = Object.create(null);
   for (let i = 0; i < args.length;) {
     const flag = args[i++], name = typeof flag === 'string' && flag.startsWith('--') && flag.slice(2);
     need([...required, ...optional].includes(name) && (name === 'env' || !Object.hasOwn(opts, name)), leaseUsage);
     const next = args[i];
-    const value = name === 'terminate-existing' && (next === undefined || typeof next === 'string' && next.startsWith('--')) ? 'true' : args[i++];
+    const value = ['terminate-existing', 'accept'].includes(name) && (next === undefined || typeof next === 'string' && next.startsWith('--')) ? 'true' : args[i++];
     need(typeof value === 'string' && value.length > 0 && value.length <= 4096 && !/[\x00-\x1f\x7f]/.test(value), leaseUsage);
     if (name === 'env') (opts.env ??= []).push(value);
     else opts[name] = value;
   }
-  if (['launch', 'open-url'].includes(verb)) launchSettings(opts, opts.url ?? opts['payload-url']);
+  if (['launch', 'open-url'].includes(verb)) {
+    launchSettings(opts, opts.url ?? opts['payload-url']);
+    iosPreGrants(opts['pre-grant']);
+  }
   need(required.every(name => opts[name]) && leaseIdentity.every(name => idPattern.test(opts[name])) && opts.task !== '.' && opts.task !== '..', leaseUsage);
   if (opts.session) need(validSession(opts.session), leaseUsage);
   if (opts.minutes) duration(opts.minutes ?? '30');
@@ -392,6 +397,23 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
         const field = grant.dismissal ? 'alertDismissals' : 'permissionGrants';
         (receipt[field] ??= []).push({ bundle: app.bundle, at: new Date(now()).toISOString(), ...grant });
       }, allowDismiss);
+  async function preGrant(app, value) {
+    const services = iosPreGrants(value);
+    if (!services.length) return;
+    timeFor(services.length * 30_000 + 60_000);
+    for (const service of services) {
+      await guardApp(app);
+      await observe(timeout => bdc.app(app, timeout));
+      const grant = { bundle: app.bundle, service, at: new Date(now()).toISOString(),
+        status: 'UNVERIFIED', readback: 'UNVERIFIED' };
+      (receipt.preGrants ??= []).push(grant);
+      // The physical companion exposes grant-privacy, but no permission-state
+      // readback. A command acknowledgment never substitutes for prompt checks.
+      await observe(timeout => bdc.grantPrivacy(app.bundle, service, timeout));
+      grant.status = 'ACKNOWLEDGED';
+      await guardApp(app);
+    }
+  }
   const observeEdge = async app => {
     const { status, evidence } = await readEdge(serial, app.edge);
     app.edgeStatus = status;
@@ -592,6 +614,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       return { install: record };
     },
     async launch(opts) {
+      iosPreGrants(opts['pre-grant']);
       const { bundle, 'alert-proof': proof, 'payload-url': url, 'approved-card': card, out,
         'region-check': checkRegion, 'region-retry': retryRegion } = opts;
       const { env: requestedEnv, seconds, terminate } = launchSettings(opts, url);
@@ -608,6 +631,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       const env = unattended ? ['OS_ACTIVITY_DT_MODE=1'] : requestedEnv;
       const ownBuild = custom || unattended ? await customLaunchProof(app, card) : undefined;
       need(!retryRegion || unattended && terminatedApps.has(bundle), 'region retry requires a verified stop of the unattended build');
+      await preGrant(app, opts['pre-grant']);
       launchRegions.delete(bundle);
       terminatedApps.delete(bundle);
       terminationAttempts.delete(bundle);
@@ -673,6 +697,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       } finally { await regionCapture?.close(); }
     },
     async 'open-url'(opts) {
+      iosPreGrants(opts['pre-grant']);
       const { bundle, url, 'fallback-url': fallback, 'alert-proof': proof, 'cold-start': coldStart, 'approved-card': card, out } = opts;
       const { seconds, terminate } = launchSettings(opts, url);
       need(!terminate || !fallback && coldStart === undefined, '--terminate-existing cannot be combined with --cold-start or --fallback-url');
@@ -695,6 +720,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
         && app.urlSchemes?.includes(scheme), 'Dora open-url requires a custom URL scheme declared by the verified IPA');
       if (fallback) need(parsed.search && fallback === url.split('?')[0],
         'Dora fallback must be the same custom URL route without its query');
+      await preGrant(app, opts['pre-grant']);
       const diagnostics = { bundle, ...(ownBuild && { ownBuild }) };
       if (ownBuild) receipt.lastDiagnosticLaunch = diagnostics;
       return withLaunchCapture(app, out, seconds, diagnostics, async markDispatch => {
@@ -894,7 +920,9 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       timeFor(duration * 1000 + 60_000);
       return collectLogs(await ownedApp(bundle), out, duration);
     },
-    async alert({ bundle, button, 'alert-proof': proof, 'observe-only': observeOnly, 'dismiss-apple-verification': dismissApple }) {
+    async alert({ bundle, button, accept, 'alert-proof': proof, 'observe-only': observeOnly, 'dismiss-apple-verification': dismissApple }) {
+      need(accept === undefined || accept === 'true' && !button && observeOnly === undefined && dismissApple === undefined,
+        'Dora iOS --accept cannot be combined with a named button, observation or dismissal');
       const app = await own(bundle);
       timeFor(120_000);
       if (proof) alertPaths(proof);

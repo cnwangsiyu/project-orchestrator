@@ -15,6 +15,7 @@ import { verifyApp } from '../res/dora-ios-app.mjs';
 import { urlFetchMs } from '../res/dora-ios-url.mjs';
 import { parseDoraResult } from '../res/dora-common.mjs';
 import { iosIdcHistory, iosIdcTtlMs } from '../res/dora-ios-idc.mjs';
+import { doraRunTest } from '../res/dora-run-test.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dora-ios-lease-test-')));
 const context = { project: 'fixture-project', task: 'fixture-task', by: 'fixture-holder' };
@@ -104,6 +105,59 @@ try {
   fs.mkdirSync(path.dirname(cardLog));
   fs.mkdirSync(path.dirname(marker));
   fs.writeFileSync(path.join(root, 'resources.tsv'), 'iphone11\tdevice\topen\tFAKE-LOCAL-001\tfixture\n');
+  {
+    const f = fixture();
+    await f.actions.install(appOpts);
+    let accepted = 0;
+    const prompts = [
+      { text: '“Fixture”想访问相机。', buttons: ['不允许', '允许'] },
+      { text: '“Fixture”想访问麦克风。', buttons: ['不允许', '好'] },
+    ];
+    f.bdc.alert = async () => prompts[accepted] ?? { text: '', buttons: [] };
+    f.bdc.acceptAlert = async (id, button) => {
+      assert.deepEqual([id, button], [bundle, ['允许', '好'][accepted++]]);
+    };
+    const result = await f.actions.alert({ bundle, accept: 'true' });
+    assert.deepEqual(result.alerts.map(row => row.button), ['允许', '好']);
+    assert.equal(f.receipt.permissionGrants.length, 2);
+    assert(f.receipt.permissionGrants.every(row => row.clearance === 'VERIFIED'));
+    await assert.rejects(f.actions.alert({ bundle, accept: 'true', button: 'Allow' }), /cannot be combined/);
+    await assert.rejects(f.actions.alert({ bundle, accept: 'false' }), /cannot be combined/);
+  }
+  {
+    const f = fixture();
+    await f.actions.install(appOpts);
+    f.bdc.grantPrivacy = async (id, service) => {
+      assert.equal(id, bundle); f.trace.push('grant:' + service);
+    };
+    await f.actions.launch({ bundle, 'pre-grant': 'camera,microphone,photos' });
+    const commands = f.trace.filter(step => step.startsWith('grant:') || step === 'launch');
+    assert.deepEqual(commands, ['grant:camera', 'grant:microphone', 'grant:photos', 'launch']);
+    assert.deepEqual(f.receipt.preGrants.map(row => [row.service, row.status, row.readback]),
+      ['camera', 'microphone', 'photos'].map(service => [service, 'ACKNOWLEDGED', 'UNVERIFIED']));
+    const launches = commands.length;
+    for (const value of ['', 'camera,camera', 'all', 'camera, microphone'])
+      await assert.rejects(f.actions.launch({ bundle, 'pre-grant': value }), /--pre-grant/);
+    assert.equal(f.trace.filter(step => step.startsWith('grant:') || step === 'launch').length, launches);
+    f.bdc.grantPrivacy = async () => { throw Error('provider grant unsupported'); };
+    await assert.rejects(f.actions.launch({ bundle, 'pre-grant': 'camera' }), /provider grant unsupported/);
+    assert.equal(f.receipt.preGrants.at(-1).status, 'UNVERIFIED');
+    assert.equal(f.trace.filter(step => step === 'launch').length, 1);
+  }
+  {
+    const options = ['--by', by, '--project', project, '--task', task, '--artifact', '/fixture.ipa',
+      '--pre-grant', 'camera,microphone,photos'];
+    const received = [];
+    const deps = { root, dir, inspect: async () => ({ bundle, name: identity.name, sha256 }),
+      leaseCli: async (_verb, _args, { operate }) => {
+        await operate(async (action, opts) => { received.push([action, opts]); return {}; });
+        return { status: 'PASS', cleanup: { release: 'generation absent' } };
+      } };
+    assert.equal((await doraRunTest('dora-ios', options, deps)).status, 'PASS');
+    assert.equal(received.find(([action]) => action === 'launch')[1]['pre-grant'], 'camera,microphone,photos');
+    assert(!received.find(([action]) => action === 'install')[1]['pre-grant']);
+    await assert.rejects(doraRunTest('dora-android', options, deps), /iOS only/);
+  }
   {
     const f = fixture(), out = path.join(dir, 'region.json');
     assert.equal(routesDoraIos('region', 'dora-ios'), true);
@@ -1109,7 +1163,7 @@ with zipfile.ZipFile(filename, 'w') as z:
   assert.deepEqual(socketLaunch.environment, ['WEBVIEW_STDOUT_LOG=1', 'OS_ACTIVITY_DT_MODE=1']);
   assert.deepEqual(socketLaunch.coldStart, { terminateSent: false, processAbsent: true });
   wirelessVisible = true;
-  const accepted = await send('alert', ['--bundle', bundle, '--alert-proof', path.join(dir, 'wireless-proof.json')]);
+  const accepted = await send('alert', ['--bundle', bundle, '--accept', '--alert-proof', path.join(dir, 'wireless-proof.json')]);
   assert.equal(accepted.status, 'PASS');
   assert.deepEqual(accepted.alerts, [{ kind: 'system-alert', button: wireless.buttons[0], permission: 'wireless-data', alertText: wireless.text,
     clearance: 'UNVERIFIED', clearanceRechecked: true }]);

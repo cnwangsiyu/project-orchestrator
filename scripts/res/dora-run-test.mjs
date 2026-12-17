@@ -10,6 +10,7 @@ import { command, DoraError, need } from './dora-common.mjs';
 import { androidObservationSeconds, checkDoraAndroidAppUrl, coverageReferenceOptions, inspectProjectApk, evidencePath, idPattern } from './dora-project-actions.mjs';
 import { doraProjectCli, taskDirectory } from './dora-project.mjs';
 import { checkInstallTransport, doraLeaseCli } from './dora-ios-lease.mjs';
+import { iosPreGrants } from './dora-ui.mjs';
 
 const iosInstallOptions = ['transport', 'url-file', 'url-receipt'];
 
@@ -60,7 +61,7 @@ export async function doraRunTest(id, args, deps) {
   const { root, inspect = artifactMetadata } = deps;
   const names = ['by', 'project', 'task', 'artifact', 'bundle', 'sha256', 'name', 'model', 'os', 'sdk', 'idc', 'prefer-idc',
     'minutes', 'task-dir', 'tap', 'screenshot', 'record', 'record-out', 'approved-card', 'coverage-reference', 'coverage-reference-sha',
-    'log-out', 'anr-out', 'observe-seconds', 'cold-starts', 'url', 'region-check', 'expect-region', ...iosInstallOptions];
+    'log-out', 'anr-out', 'observe-seconds', 'cold-starts', 'url', 'region-check', 'expect-region', 'pre-grant', ...iosInstallOptions];
   const opts = {}, urls = [];
   for (let i = 0; i < args.length;) {
     const flag = args[i++], name = flag?.slice(2);
@@ -79,6 +80,8 @@ export async function doraRunTest(id, args, deps) {
   let expected;
   try { expected = expectedRegion(opts['expect-region']); } catch (error) { throw new DoraError(error.message); }
   const platform = id === 'dora-android' ? 'android' : 'ios';
+  need(platform === 'ios' || opts['pre-grant'] === undefined, '--pre-grant is Dora iOS only');
+  iosPreGrants(opts['pre-grant']);
   need(platform === 'android' || opts.sdk === undefined, '--sdk is Android only; use --os for iOS');
   checkIosIdcOptions(opts, platform);
   const iosInstall = Object.fromEntries(iosInstallOptions.filter(name => Object.hasOwn(opts, name)).map(name => [name, opts[name]]));
@@ -156,6 +159,7 @@ export async function doraRunTest(id, args, deps) {
     need(!exception || (!tap && !opts.screenshot && !capture), 'Dora marker exception run-test allows only install and launch');
     const iosRegion = platform === 'ios' && opts['region-check'];
     const launch = { bundle: metadata.bundle, ...(exception && { 'approved-card': card }), ...evidence,
+      ...(opts['pre-grant'] && { 'pre-grant': opts['pre-grant'] }),
       ...(iosRegion && { 'region-check': true }) };
     const first = await run('launch', launch);
     if (iosRegion && install?.install?.unattendedMarker === 'TTK_UNATTENDED_TEST'

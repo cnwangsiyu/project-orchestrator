@@ -6,6 +6,15 @@ import { maskLogText } from '../lib/nightly-audit.mjs';
 import { androidCommandRejected, shellQuote } from './device-platform.mjs';
 
 const parser = fileURLToPath(new URL('./dora-ui.py', import.meta.url));
+export function iosPreGrants(value) {
+  if (value === undefined) return [];
+  need(typeof value === 'string', 'Dora iOS --pre-grant needs camera,microphone,photos');
+  const services = value.split(',');
+  need(services.length > 0 && new Set(services).size === services.length
+    && services.every(service => ['camera', 'microphone', 'photos'].includes(service)),
+    'Dora iOS --pre-grant supports unique camera,microphone,photos only');
+  return services;
+}
 export function parseDoraUi(mode, bundle, name, input) {
   const result = spawnSync('python3', ['-I', '-B', parser, mode, bundle, name],
     // Large apps (TikTok) produce multi-MB hierarchies; size the parser for them.
@@ -65,33 +74,43 @@ export async function androidAlerts(ops, bundle, name, retry = { available: true
   need(false, 'Dora automatic alert limit reached');
 }
 
-export async function iosAlerts(bdc, bundle, name, observe, button, capture, onGrant, allowDismiss = false) {
+export async function iosAlerts(bdc, bundle, name, observe, button, capture, onGrant, allowDismiss = false,
+  { now = Date.now, pause = delay, timeoutMs = 20_000, quietMs = 2000, limit = 4 } = {}) {
   const handled = [];
+  const deadline = now() + timeoutMs;
+  const bounded = fn => {
+    need(now() < deadline, 'Dora iOS automatic alert time limit reached');
+    return observe(timeout => {
+      need(now() < deadline, 'Dora iOS automatic alert time limit reached');
+      return fn(Math.min(timeout, deadline - now()));
+    });
+  };
   const classify = (alert, requested) => parseDoraUi('ios-alert', bundle, name,
     JSON.stringify({ ...alert, button: requested, testPrompt: true }));
   const title = alert => alert.text.split(/\r?\n/, 1)[0];
-  const read = () => observe(timeout => bdc.alert(bundle, timeout));
-  const readClearance = () => observe(async timeout => {
+  const read = () => bounded(timeout => bdc.alert(bundle, timeout));
+  const readClearance = () => bounded(async timeout => {
     // An optional provider read can fail; the surrounding lease/UDID checks cannot.
     try { return await bdc.alert(bundle, timeout); }
     catch { return { probe: 'unavailable' }; }
   });
   let before = await read();
-  for (let count = 0; count < 10; count++) {
+  for (let count = 0; ; count++) {
     const choice = classify(before, button);
     if (choice.none) return handled;
+    need(count < limit, 'Dora iOS automatic alert limit reached');
     if (capture && !['credential-entry', 'editable-prompt'].includes(choice.blocked)) await capture(before, choice, count);
     need(!choice.dismissOnly || allowDismiss && capture, 'Dora iOS dismiss-only prompt is not enabled for this action');
     need(!choice.blocked && choice.button, 'Dora iOS prompt needs explicit handling: ' + (choice.blocked ?? 'unverified'));
-    if (before.appModal) need(await observe(timeout => bdc.foreground(bundle, timeout)), 'Dora iOS prompt owner is not frontmost');
+    if (before.appModal) need(await bounded(timeout => bdc.foreground(bundle, timeout)), 'Dora iOS prompt owner is not frontmost');
     const again = await read();
     need(JSON.stringify(before) === JSON.stringify(again), 'Dora iOS alert changed before input');
     if (before.appModal) {
       const point = before.controls?.[choice.button];
       need(point, 'Dora iOS prompt button has no unique bounds');
-      need(await observe(timeout => bdc.foreground(bundle, timeout)), 'Dora iOS prompt owner changed before input');
-      await observe(timeout => bdc.tap(bundle, point, timeout));
-    } else await observe(timeout => bdc.acceptAlert(bundle, choice.button, timeout));
+      need(await bounded(timeout => bdc.foreground(bundle, timeout)), 'Dora iOS prompt owner changed before input');
+      await bounded(timeout => bdc.tap(bundle, point, timeout));
+    } else await bounded(timeout => bdc.acceptAlert(bundle, choice.button, timeout));
     const grant = { kind: before.appModal ? 'test-prompt' : 'system-alert', button: choice.button,
       ...(choice.permission && { permission: choice.permission }),
       alertText: maskLogText(choice.dismissOnly ? title(before) : before.text).text,
@@ -110,7 +129,7 @@ export async function iosAlerts(bdc, bundle, name, observe, button, capture, onG
       after = await readClearance();
       let verified = cleared(after);
       if (!verified) {
-        await delay(500);
+        await pause(Math.min(500, Math.max(0, deadline - now())));
         grant.clearanceRechecked = true;
         after = await readClearance();
         verified = cleared(after);
@@ -122,9 +141,17 @@ export async function iosAlerts(bdc, bundle, name, observe, button, capture, onG
     }
     // No retry of the input. A distinct observed prompt still gets normal
     // classification and freshness checks; otherwise the next action is gated as usual.
-    if (grant.clearance === 'UNVERIFIED' || !after.text) return handled;
+    if (grant.clearance === 'UNVERIFIED') return handled;
+    // SpringBoard can briefly report no alert between camera and microphone.
+    // Wait for a quiet interval after each accepted prompt, within one budget.
+    const quietDeadline = Math.min(deadline, now() + quietMs);
+    while (!after.text && !after.probe && now() < quietDeadline) {
+      await pause(Math.min(500, quietDeadline - now()));
+      if (now() >= deadline) break;
+      after = await readClearance();
+    }
+    if (!after.text || after.probe) return handled;
     before = after;
     button = undefined;
   }
-  need(false, 'Dora iOS automatic alert limit reached');
 }

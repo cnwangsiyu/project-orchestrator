@@ -166,6 +166,10 @@ async function scenario(options = {}) {
     if (args.includes('--serial')) assert.equal(args[args.indexOf('--serial') + 1], selected);
     if (verb === 'get') {
       if (occupied && options.readbackFails) throw Error('private provider response');
+      if (calls.includes('release') && options.releaseReadbackFails) throw Error('private provider response');
+      if (calls.includes('release') && options.releaseMissingGeneration) return { device_info: {
+        device: { serial: selected, model: selectedModel, version: selectedOs, os: 2, device_type: 1, country: 'CN' },
+        device_state: { state: 2 }, device_usage_session: { usage: 2, occupier: owner, to_release_at: expires / 1000 } } };
       return device();
     }
     if (verb === 'list') {
@@ -191,7 +195,10 @@ async function scenario(options = {}) {
       return { address: options.invalidAddress ? '127.0.0.1:9999' : 'fixture.example.test:9999' };
     }
     if (verb === 'release') {
-      if (!options.releaseFails) occupied = false;
+      const attempts = calls.filter(step => step === 'release').length;
+      if (options.releaseReassigned) { generation = 'replacement-generation'; owner = 'replacement-owner'; }
+      else if (!(options.releaseFails || options.releaseReadbackFails || options.releaseMissingGeneration)
+        && (!options.releaseRetry || attempts === 2)) occupied = false;
       if (options.releaseLostReply) throw Error('private release response');
       return {};
     }
@@ -340,13 +347,16 @@ for (const [option, status, skipped] of [
   ['expired', 'UNVERIFIED', ['ProductVersion', 'screenshot', 'release']], ['interrupted', 'FAILED', ['ProductVersion', 'screenshot']],
   ['screenFails', 'FAILED', []], ['badPng', 'FAILED', []], ['noScreenPath', 'UNVERIFIED', ['screenshot']],
   ['disconnectFails', 'UNVERIFIED', []], ['closeFails', 'UNVERIFIED', []], ['releaseFails', 'UNVERIFIED', []],
-  ['releaseLostReply', 'PASS', []],
+  ['releaseLostReply', 'PASS', []], ['releaseRetry', 'PASS', []],
+  ['releaseReassigned', 'PASS', []], ['releaseReadbackFails', 'UNVERIFIED', []],
+  ['releaseMissingGeneration', 'UNVERIFIED', []],
 ]) {
   const { result, calls, image } = await scenario({ [option]: true });
   assert.equal(result.status, status, option);
   assert(skipped.every(step => !calls.includes(step)), `${option}: unexpected ${calls}`);
   if (skipped.includes('screenshot') || ['screenFails', 'badPng', 'noScreenPath'].includes(option)) assert(!image, option);
-  assert(calls.filter(step => step === 'release').length <= 1);
+  assert.equal(calls.filter(step => step === 'release').length,
+    ['releaseFails', 'releaseRetry'].includes(option) ? 2 : calls.includes('release') ? 1 : 0, option);
 }
 
 // Exercise the real client wrapper with a fake executable; no companion is contacted.
@@ -448,6 +458,12 @@ const data=verb==='get-boot-time'&&args.includes('time')?1800000000:verb==='chec
   checkBdc(pinned);
   const client = privateBdc(pinned);
   await client.connect('fixture.example.test:9999', serial, 4000);
+  await client.grantPrivacy(trial.bundle, 'microphone', 4000);
+  const privacyArgs = JSON.parse(fs.readFileSync(trace)).at(-1).args;
+  assert.equal(privacyArgs[0], 'grant-privacy');
+  assert(privacyArgs.includes('--service') && privacyArgs.includes('microphone'));
+  assert(privacyArgs.includes('--bundleId') && privacyArgs.includes(trial.bundle));
+  await assert.rejects(client.grantPrivacy(trial.bundle, 'all', 4000), /unsupported/);
   fs.writeFileSync(treeReply, JSON.stringify({ result: { type: 'XCUIElementTypeApplication' } }));
   fs.writeFileSync(alertReply, JSON.stringify({ result: '' }));
   assert.deepEqual(await client.alert(trial.bundle, 4000), { text: '', buttons: [] });

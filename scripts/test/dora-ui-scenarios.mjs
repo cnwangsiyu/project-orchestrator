@@ -1,7 +1,11 @@
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
-import { parseDoraUi, androidAlerts, iosAlerts, readHierarchy } from '../res/dora-ui.mjs';
+import { parseDoraUi, androidAlerts, iosAlerts as handleIosAlerts, readHierarchy } from '../res/dora-ui.mjs';
+
+// Existing immediate-clearance fixtures do not simulate a delayed next prompt.
+const iosAlerts = (...args) => handleIosAlerts(...Array.from({ length: 8 }, (_, i) => args[i]),
+  { quietMs: 0, ...args[8] });
 
 const bundle = 'org.example.fixture', name = 'Fixture';
 const ios = (text, buttons) => parseDoraUi('ios-alert', bundle, name, JSON.stringify({ text, buttons }));
@@ -85,6 +89,75 @@ assert.deepEqual(ios('Allow “Fixture” to find devices on local networks?', [
 assert.deepEqual(ios('“Fixture” would like to access the microphone', ['Don’t Allow', 'Allow']), { button: 'Allow' });
 
 const noAlert = { text: '', buttons: [] };
+// All requested permissions, including iOS 26 Chinese punctuation and 好.
+for (const [title, buttons, expected] of [
+  ['“Fixture”想访问麦克风。', ['不允许', '好'], '好'],
+  ['“Fixture”想访问麦克风？', ['拒绝', '允许'], '允许'],
+  ['“Fixture”想访问照片。', ['选择照片', '允许完全访问'], '允许完全访问'],
+  ['“Fixture”想向你发送通知。', ['不允许', '允许'], '允许'],
+  ['允许“Fixture”跟踪你在其他公司的App和网站上的活动吗？', ['要求App不跟踪', '允许跟踪'], '允许跟踪'],
+  ['“Fixture”想访问相机。', ['不允许', '允许'], '允许'],
+  ['“Fixture”想访问本地网络。', ['不允许', '允许'], '允许'],
+  ['允许“Fixture”使用无线数据？', wirelessZh, wirelessZh[0]],
+  ['"Fixture" WOULD LIKE TO ACCESS THE MICROPHONE.', ['Don’t Allow', 'Allow'], 'Allow'],
+  ['"Fixture" Would Like to Access Your Photos', ['Select Photos', 'Allow Full Access'], 'Allow Full Access'],
+  ['"Fixture" Would Like to Send You Notifications', ['Don’t Allow', 'Allow'], 'Allow'],
+  ['Allow "Fixture" to track your activity across other companies’ apps and websites?', ['Ask App Not to Track', 'Allow'], 'Allow'],
+]) assert.equal(ios(title, buttons).button, expected, title);
+
+// Camera clears into a transient empty frame, then mic appears without a
+// second launch or alert invocation. Every input gets its own fresh readback.
+{
+  let clock = 0, accepted = 0, emptyReads = 0;
+  const microphone = { text: '“TikTok M-Staff”想访问麦克风。', buttons: ['不允许', '好'] };
+  const network = { text: '“TikTok M-Staff”想访问本地网络。', buttons: ['不允许', '允许'] };
+  const grants = [], captures = [];
+  const transport = {
+    alert: async () => accepted === 0 ? fpsCamera : accepted === 1
+      ? ++emptyReads <= 2 ? noAlert : microphone : accepted === 2 ? network : noAlert,
+    acceptAlert: async (id, button) => {
+      assert.equal(id, fpsBundle);
+      assert.equal(button, ['允许', '好', '允许'][accepted++]);
+    },
+  };
+  const result = await handleIosAlerts(transport, fpsBundle, fpsName, fn => fn(5000), undefined,
+    async (before, _choice, index) => captures.push([before.text, index]), grant => grants.push(grant), false,
+    { now: () => clock, pause: async ms => { clock += ms; } });
+  assert.equal(accepted, 3);
+  assert.equal(clock, 3000);
+  assert.deepEqual(result.map(row => row.button), ['允许', '好', '允许']);
+  assert(result.every(row => row.clearance === 'VERIFIED'));
+  assert.deepEqual(grants, result);
+  assert.deepEqual(captures, [fpsCamera, microphone, network].map((row, i) => [row.text, i]));
+}
+// The fifth prompt is refused; input remains bounded to four.
+{
+  let accepted = 0;
+  const transport = {
+    alert: async () => ({ text: `Fixture setup ${accepted}`, buttons: ['OK'] }),
+    acceptAlert: async () => { accepted++; },
+  };
+  await assert.rejects(handleIosAlerts(transport, bundle, name, fn => fn(5000)), /alert limit reached/);
+  assert.equal(accepted, 4);
+}
+// Transport calls cannot start beyond the shared 20-second budget.
+{
+  let clock = 0;
+  const transport = { alert: async () => assert.fail('lease preflight consumed the prompt budget') };
+  await assert.rejects(handleIosAlerts(transport, bundle, name, async fn => {
+    clock = 20_000; return fn(5000);
+  }, undefined, undefined, undefined, false, { now: () => clock }), /time limit reached/);
+}
+{
+  let clock = 0, inputs = 0;
+  const transport = {
+    alert: async (_id, timeout) => { assert.equal(timeout, 20_000 - clock); clock += 10_000; return fpsCamera; },
+    acceptAlert: async () => { inputs++; },
+  };
+  await assert.rejects(handleIosAlerts(transport, fpsBundle, fpsName, fn => fn(60_000), undefined,
+    undefined, undefined, false, { now: () => clock }), /time limit reached/);
+  assert.equal(inputs, 0);
+}
 const unavailable = { ...noAlert, probe: 'unavailable' };
 const sameTitle = { ...fpsCamera, text: fpsCamera.text.replace('应用特效', '使用特效') };
 for (const [after, clearance, refusal] of [
