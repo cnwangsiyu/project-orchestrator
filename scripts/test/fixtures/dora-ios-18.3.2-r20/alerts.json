@@ -1,0 +1,51 @@
+[
+  {
+    "image": "before.png",
+    "permission": "local-network",
+    "grant": "允许",
+    "alert": {
+      "text": "允许“TikTok M-Staff”查找本地网络中的设备？\nTikTok 应用将能发现并连接已安装 TikTok 应用的设备，以使用相机和屏幕共享。",
+      "buttons": [
+        "不允许",
+        "允许"
+      ]
+    }
+  },
+  {
+    "image": "accepted.png",
+    "permission": "local-network",
+    "grant": "允许",
+    "alert": {
+      "text": "允许“TikTok M-Staff”查找本地网络中的设备？\nTikTok 应用将能发现并连接已安装 TikTok 应用的设备，以使用相机和屏幕共享。",
+      "buttons": [
+        "不允许",
+        "允许"
+      ]
+    }
+  },
+  {
+    "image": "accepted-2.png",
+    "permission": "wireless-data",
+    "grant": "无线局域网与蜂窝网络",
+    "alert": {
+      "text": "允许“TikTok M-Staff”使用无线数据？\n关闭无线数据时，部分功能可能无法使用。",
+      "buttons": [
+        "无线局域网与蜂窝网络",
+        "仅限无线局域网",
+        "不允许"
+      ]
+    }
+  },
+  {
+    "image": "url-prompt-2.png",
+    "permission": "microphone",
+    "grant": "允许",
+    "alert": {
+      "text": "“TikTok M-Staff”想访问你的麦克风\n若要录制音频，请允许我们访问你的麦克风。",
+      "buttons": [
+        "不允许",
+        "允许"
+      ]
+    }
+  }
+]

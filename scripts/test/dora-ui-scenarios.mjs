@@ -362,6 +362,35 @@ assert.equal(modalTaps, 1);
   }
 }
 
+// Real iPhone 16 / iOS 18.3.2: replay the provider text that accompanied each screenshot.
+{
+  const dir = new URL('./fixtures/dora-ios-18.3.2-r20/', import.meta.url);
+  const fixtures = JSON.parse(fs.readFileSync(new URL('alerts.json', dir)));
+  for (const { image, alert, permission, grant } of fixtures) {
+    const png = fs.readFileSync(new URL(image, dir));
+    assert.equal(png.toString('hex', 0, 8), '89504e470d0a1a0a', image);
+    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [1178, 2556], image);
+    const choice = fpsAlert(alert);
+    assert.equal(choice.button, grant, image);
+    if (permission !== 'microphone') assert.equal(choice.permission, permission, image);
+    assert(fpsAlert(alert, 'Different app').blocked, image);
+  }
+
+  const microphone = fixtures.find(row => row.permission === 'microphone');
+  let micCleared = false;
+  const transport = {
+    alert: async () => micCleared ? noAlert : microphone.alert,
+    acceptAlert: async (id, button) => {
+      assert.equal(id, fpsBundle);
+      assert.equal(button, microphone.grant);
+      assert(!micCleared);
+      micCleared = true;
+    },
+  };
+  const [grant] = await iosAlerts(transport, fpsBundle, fpsName, fn => fn(5000));
+  assert.equal(grant.clearance, 'VERIFIED');
+}
+
 // Derived iOS 18.5 layout: the owner confirmed R19b has no mic screenshot.
 {
   const derived = JSON.parse(fs.readFileSync(new URL('./fixtures/dora-ios-18-mic-derived.json', import.meta.url)));
