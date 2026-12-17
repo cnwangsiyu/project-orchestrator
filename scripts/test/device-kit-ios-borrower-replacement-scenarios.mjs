@@ -357,7 +357,7 @@ withDeviceFixture(({ res, dir, env, context, project, task, lease, register, upd
 
 
 withDeviceFixture(({ dir, env, project, task, lease, register, update, calls, pass, blocked, command,
-  packageDir, plist, sha256, addCard, appendCards, registryPath }) => {
+  fastForegroundCommand, packageDir, plist, sha256, addCard, appendCards, registryPath }) => {
   const bundle = 'com.ss.iphone.ugc.TrillInhouse1', owner = 'video-agent';
   env.FIXTURE_BUNDLE = bundle;
   env.FIXTURE_NAME = 'TikTok';
@@ -478,7 +478,13 @@ withDeviceFixture(({ dir, env, project, task, lease, register, update, calls, pa
   const retryStart = calls().length;
   const launchFlags = ['--bundle', bundle, '--approved-card', card, '--check-alerts-only',
     '--env', 'OS_ACTIVITY_DT_MODE=1', '--wda-bundle', runner, '--wda-session', 'FWDA'];
-  const recoveredLaunch = pass('launch', 'iphone11', ...launchFlags);
+  // After a real unlocked mismatch, advance the logical settle window in one
+  // tick. Do not race a final native WDA probe against a sliver of wall time.
+  env.FIXTURE_FOREGROUND_TICK = '40000';
+  const recovered = fastForegroundCommand('launch', 'iphone11', ...launchFlags);
+  delete env.FIXTURE_FOREGROUND_TICK;
+  assert.equal(recovered.status, 0, recovered.stderr || recovered.error?.message);
+  const recoveredLaunch = JSON.parse(recovered.stdout);
   assert.equal(recoveredLaunch.foregroundRetry.attempts, 2);
   assert.equal(recoveredLaunch.foreground, true);
   assert.equal(row().freshLaunchPending, undefined);
