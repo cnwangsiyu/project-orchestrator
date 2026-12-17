@@ -33,6 +33,9 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // in isolation and reached the 600s watchdog in a loaded landing shard.
       // Budget the full matrix separately; the fixture still bounds each child.
       ...(f === 'reroute-scenarios.mjs' ? { timeout: 900_000 } : {}),
+      // The split queue contracts hit the generic 300s watchdog under gate
+      // load. Inherit the queue budget in each split; case deadlines stay intact.
+      ...(f === 'queue-decision-scenarios.mjs' ? { timeout: 600_000 } : {}),
       // The native suite passes alone in 186-188s, but shared Mini2 load hit
       // the 300s outer watchdog before the snapshot and isolation checks finished.
       ...(f === 'mini2-scenarios.mjs' ? { timeout: 600_000 } : {}),

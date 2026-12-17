@@ -486,6 +486,11 @@ assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-scenari
 assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-android-replacement-scenarios.mjs').timeout, 600_000);
 assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-alert-scenarios.mjs').timeout, 540_000,
   'the expanded iOS alert and stop replays need headroom over 420s on Mini2');
+const queueSuite = 'queue-decision-scenarios.mjs';
+for (const name of [queueSuite, `${queueSuite}:contracts`, ...[1, 2, 3, 4].map(index => `${queueSuite}:part-${index}`)]) {
+  assert.equal(nativeRegistry.find(suite => suite.name === name).timeout, 600_000,
+    `${name} must not fall back to the 300s gate watchdog`);
+}
 const placementsReport = path.join(tmp, 'placements.json');
 result = run(['--on', 'devbox', '--files', [...formerLocal, 'mini2-scenarios.mjs'].join(','), '--report', placementsReport], {
   SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_PASSES: formerLocal.join(','),
