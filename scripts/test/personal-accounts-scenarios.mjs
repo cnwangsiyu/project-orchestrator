@@ -10,11 +10,11 @@ import { fileURLToPath } from 'node:url';
 import { configuredPersonalAccounts } from '../lib/personal-accounts.mjs';
 import { readHubDiagnostics } from '../lib/hub-state.mjs';
 import { parseQuota } from '../board/sources.mjs';
-import { clockArgs, DAYTIME, realTime, setFixtureClock } from './fixtures/fixture-clock.mjs';
+import { DAYTIME, fixtureClock } from './fixtures/fixture-clock.mjs';
 
-const startedAt = realTime();
-setFixtureClock(DAYTIME, startedAt);
-const clock = clockArgs(DAYTIME, startedAt);
+const timeline = fixtureClock(DAYTIME, { advance: 'shared' });
+timeline.install();
+const clock = timeline.args;
 const scripts = fileURLToPath(new URL('../', import.meta.url));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'personal-accounts-'));
 const registry = path.join(tmp, 'codex-accounts.json'), cache = path.join(tmp, 'quota.json');

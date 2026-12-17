@@ -15,7 +15,7 @@ import { CONTINUATION_POLL_MS, CONTINUATION_NUDGE_MS, continuationIssues, nudgeC
 import { readBoard, setTask } from '../lib/task-board.mjs';
 import { typedBlocker } from '../lib/board-blocker.mjs';
 import { statusMismatches } from '../lib/task-status.mjs';
-import { clockArgs } from './fixtures/fixture-clock.mjs';
+import { clockArgs, FIXTURE_EPOCHS } from './fixtures/fixture-clock.mjs';
 
 const at = Date.parse, iso = time => new Date(time).toISOString();
 const night = at('2026-12-09T07:00:00Z'), morning = at('2026-12-09T15:00:00Z');
@@ -142,6 +142,16 @@ fs.open = async (file, ...args) => {
   let clock = morning - 1000;
   assert.deepEqual(await waitForContinuation({ clock: () => clock, queueTick: async () => Infinity,
     check: async () => { assert.equal(clock, morning); return 'morning'; }, sleep: async ms => { clock += ms; } }), { reason: 'morning' });
+  const variant = process.env.SUITE_FIXTURE_CLOCK;
+  if (variant) {
+    assert.ok(Object.hasOwn(FIXTURE_EPOCHS, variant));
+    const probe = { ...card, tool_use_id: 'matrix-card', tool_input: { questions: [{ ...card.tool_input.questions[0],
+      question: '现在继续验证吗？不回复则继续暂缓。' }] } };
+    const result = hook(probe, FIXTURE_EPOCHS[variant]);
+    assert.equal(result.status, variant === 'night' ? 2 : 0, result.stderr);
+    if (variant === 'night') assert.match(result.stderr, /defer-night/);
+    console.log(`PASS fixture-clock ${variant} card guard`);
+  }
   console.log('PASS night boundaries and DST, card guard, typed deferrals, per-project morning batch, unchanged independent work, and card health');
 } finally {
   fs.rmSync(temp, { recursive: true, force: true });

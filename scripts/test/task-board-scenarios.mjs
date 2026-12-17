@@ -18,19 +18,17 @@ import { iso, maskSecrets } from '../lib/task-storage.mjs';
 import { saveLaunch, inheritedLaunch } from '../lib/worker-launch.mjs';
 import { appendEvent } from '../lib/worker-events.mjs';
 import { parseTaskSpec } from '../lib/pipeline/taskspec.mjs';
-import { clockArgs, DAYTIME, realTime, setFixtureClock } from './fixtures/fixture-clock.mjs';
+import { clockArgs, DAYTIME, fixtureClock } from './fixtures/fixture-clock.mjs';
 
 const scripts = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'task-board-scenarios-'));
 const root = path.join(tmp, 'orchestrator'), shared = path.join(root, '_shared'), owner = '36f5a9fd-1a0a-49b7-8baa-165a6cba0995';
 const previous = { ...process.env };
 // The board, hooks and concurrent CLI writers share one logical timeline.
-const clockStart = realTime();
-const [, clockImport] = clockArgs(DAYTIME, clockStart);
-setFixtureClock(DAYTIME, clockStart);
-Object.assign(process.env, { HOME: tmp, ORCH_ROOT: root, RULES_SHARED: shared, RES_DIR: shared,
-  NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${clockImport}`].filter(Boolean).join(' '),
-  CODEX_ACCOUNTS: path.join(shared, 'accounts.json'), ORCHESTRATOR_OWNER: owner, ORCHESTRATOR_PROJECT: '' });
+const boardClock = fixtureClock(DAYTIME, { advance: 'shared' });
+boardClock.install();
+Object.assign(process.env, boardClock.env({ NODE_OPTIONS: process.env.NODE_OPTIONS, HOME: tmp, ORCH_ROOT: root, RULES_SHARED: shared, RES_DIR: shared,
+  CODEX_ACCOUNTS: path.join(shared, 'accounts.json'), ORCHESTRATOR_OWNER: owner, ORCHESTRATOR_PROJECT: '' }));
 fs.mkdirSync(shared, { recursive: true }); fs.writeFileSync(process.env.CODEX_ACCOUNTS, '{}');
 const env = { ...process.env, CODEX_WORKER_THREAD: '', CODEX_WORKER_ACCOUNT: '', CODEX_WORKER_OWNER: '', CLAUDECODE: '',
   CLAUDE_JOB_DIR: '', CLAUDE_SESSION_ID: '', WORKER_EVENTS_FIXTURE: '{}' };

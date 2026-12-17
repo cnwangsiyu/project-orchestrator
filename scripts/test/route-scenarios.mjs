@@ -13,10 +13,11 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { routeFixture, parseRouteJSON } from './helpers/route-fixture.mjs';
 import { loadDigest } from '../lib/global-rules.mjs';
-import { clockArgs, DAYTIME, setFixtureClock } from './fixtures/fixture-clock.mjs';
+import { fixtureClock } from './fixtures/fixture-clock.mjs';
 
-setFixtureClock(DAYTIME);
-const clock = clockArgs(DAYTIME);
+const timeline = fixtureClock();
+timeline.install();
+const clock = timeline.args;
 const ROUTE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'route.mjs');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'route-test-'));
 // Legacy route expectations predate the standing personal-fallback policy; personal-fallback-scenarios covers it.
@@ -296,7 +297,7 @@ const run = (sc, args0, overrides = {}) => {
     else if (category) args.push('--user-requested-review', 'fixture:user-review');
   }
   const env = { ...process.env, RULES_SHARED: tmp, QUOTA_CACHE: cache, CODEX_ACCOUNTS: path.join(tmp, 'none.json'), ROUTE_LOG: '0', ROUTE_NOW: String(now), ROUTE_LOG_FILE: path.join(tmp, 'empty-route-history.jsonl'), QUOTA_LOG: '0', TRAE_PROBE: '0', ROUTE_RR: path.join(tmp, 'rr.txt'), QUOTA_LOG_FILE: path.join(tmp, 'empty-company-history'), PLAYWRIGHT_EXTENSION_TOKEN_FILE: absentPlaywrightToken, ...overrides };
-  return routeFixture(ROUTE,[...args,'--artifact-ref','fixture-artifact','--json'],{env:{...env,NODE_OPTIONS:[env.NODE_OPTIONS,...clock].filter(Boolean).join(' ')},dir:tmp,approve:overrides.TEST_APPROVE===true||args0.includes('--user-ok')});
+  return routeFixture(ROUTE,[...args,'--artifact-ref','fixture-artifact','--json'],{env:timeline.env(env),dir:tmp,approve:overrides.TEST_APPROVE===true||args0.includes('--user-ok')});
 };
 {
   const file = path.join(tmp,'exclusion-guard-quota.json'), log = path.join(tmp,'exclusion-guard-log.jsonl');
