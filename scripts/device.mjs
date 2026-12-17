@@ -5817,7 +5817,9 @@ async function netrouteLease(id, [phase, by, project, task]) {
 }
 
 async function main() {
-  const [verb, id, ...args] = process.argv.slice(2);
+  const argv = process.argv.slice(2);
+  if (argv[0] === 'logs-stream' && ['start', 'stop'].includes(argv[1])) argv.splice(0, 2, `logs-stream-${argv[1]}`);
+  const [verb, id, ...args] = argv;
   if (verb === 'netroute-lease') return netrouteLease(id, args);
   if (!verb || verb === '--help' || id === '--help' || args.length === 1 && args[0] === '--help'
     && (id === 'dora-ios' || id === 'dora-android')) {

@@ -5,9 +5,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { DoraError, quotaError } from '../res/dora-common.mjs';
+import { command, DoraError, quotaError } from '../res/dora-common.mjs';
+import { createLogStream } from '../res/dora-android-log-stream.mjs';
+import { serveProjectLease } from '../res/dora-project.mjs';
 import { androidInstallTimeoutFor, doraCli, runDoraLease } from '../res/dora-device.mjs';
 import { androidTransferTimeoutFor, stagedPackageTimeoutFor } from '../res/dora-android-transfer.mjs';
 import { leaseProfiles, profiles } from '../res/device-host.mjs';
@@ -41,7 +43,7 @@ const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
 const res = fileURLToPath(new URL('../res/res', import.meta.url));
 
 async function scenario(options = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fixture-dora-'));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fixture-dora-')));
   const screenshot = path.join(root, 'dora.png'), log = path.join(root, 'dora.log');
   const calls = [], fixtureReads = [], profileReads = [];
   const largeBytes = 16 * 2 ** 20 + 1, largeApk = path.join(root, 'large.apk');
@@ -68,7 +70,9 @@ async function scenario(options = {}) {
   let expiry = now / 1000 + (options.nearExpiry ? 20 : options.projectLease ? 480 : 180);
   const expires = () => expiry;
   const second = 'org.example.second';
-  let secondInstalled = false;
+  let secondInstalled = false, streamOut;
+  const streamClock = '1796389000.000000000';
+  const streamRow = (suffix, uid, pid, tag, msg) => streamOut?.('stdout', Buffer.from(`1796389000.${suffix} ${uid} ${pid} ${pid} I ${tag}: ${msg}\n`));
   const duration = options.duration ?? (options.projectLease ? 480 : 180);
   if (options.duration) expiry = now / 1000 + options.duration;
   const healthEvents = [];
@@ -116,7 +120,7 @@ async function scenario(options = {}) {
     }
   };
   const startAdb = () => ({
-    async run(args, _timeout, { packageReply = false } = {}) {
+    async run(args, _timeout, { packageReply = false, stream } = {}) {
       const answer = message => Buffer.from(message);
       const reply = ({ stdout = 'Success', stderr = '', code = 0, timeout = false } = {}) => {
         assert(packageReply, 'package commands must request status and both streams');
@@ -162,6 +166,17 @@ async function scenario(options = {}) {
         logSize = size;
         return reply({ stdout: '' });
       }
+      if (stream) {
+        assert(packageReply && stream.leaseLong && _timeout > expiry * 1000 - clock);
+        assert.deepEqual(command.slice(0, 5), ['logcat', '-b', 'all', '-T', streamClock]);
+        assert(!command.some(arg => /^--(?:uid|pid)|^-d$/.test(arg)));
+        add('stream-spawn');
+        streamOut = stream.onOutput;
+        return new Promise((resolve, reject) => stream.signal.addEventListener('abort', () => {
+          add('stream-abort');
+          reject(Object.assign(new DoraError('cancelled'), { code: 'ABORTED' }));
+        }, { once: true }));
+      }
       if (command[0] === 'logcat') {
         assert.deepEqual(command, ['logcat', '-d', '--pid', '1234', '-v', 'brief', '-s', `${tag}:I`, '*:S']);
         add('logs');
@@ -170,6 +185,14 @@ async function scenario(options = {}) {
       const boundedDump = command[1]?.startsWith("'dumpsys' '-t' '5' ");
       if (boundedDump) assert.equal(_timeout, 12_000);
       const shell = command[1]?.replaceAll("'", '').replace(/^dumpsys -t 5 /, 'dumpsys ');
+      if (options.stream && shell === 'date +%s.%N') return answer(streamClock);
+      if (options.stream && shell?.startsWith('log -p i -t ResDoraLogcat ')) {
+        const value = shell.split(' ').at(-1), start = value.endsWith(':start');
+        assert.match(value, /^[a-f0-9-]{36}:(?:start|stop)$/);
+        add(start ? 'stream-start-marker' : 'stream-stop-marker');
+        streamRow(start ? '000010' : '000050', 'shell', 4000, 'ResDoraLogcat', value);
+        return reply();
+      }
       if (options.large) {
         if (command[0] === 'push') {
           assert(stagePresent && command[3].startsWith(`${stageDir}/part.`));
@@ -342,6 +365,31 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
           ...(options.coverage && { coverage, coverageEvidence }), ...(options.markerException && { markerException: 'C-marker-fixture' }) },
           options.markerException ? async () => add('markerCardRechecked') : undefined);
         await ops.verify(bundle);
+        if (options.stream) {
+          const started = await ops.startLogStream({ bundle, uid: '10234', dir: root });
+          assert.equal(started.readyEpoch, '1796389000.000010');
+          assert(!fs.existsSync(started.log), 'no raw output on disk while streaming');
+          await ops.device(['shell', `'am' 'start' '-W' '--user' '0' '-n' '${bundle}/${activity}'`], 6000, { operation: true });
+          streamOut('stdout', Buffer.from('--------- beginning of system\n'));
+          streamRow('000020', 1000, 600, 'ActivityManager', `Start proc 1234:${bundle}/u0a234 for activity`);
+          streamRow('000030', 'u0_a234', 1240, 'Fixture', 'app marker');
+          await ops.device(['exec-out', 'screencap', '-p'], 6000, { operation: true });
+          streamOut('stdout', Buffer.from('--------- beginning of crash\n'));
+          streamRow('000040', 1001, 1241, 'AndroidRuntime', 'renderer marker');
+          if (options.stream === 'explicit') {
+            await ops.renew(60);
+            const stopped = await ops.stopLogStream('requested');
+            assert.equal(stopped.captureStatus, 'COMPLETE');
+          } else if (options.stream === 'expiry') {
+            const ready = Promise.withResolvers();
+            const controller = serveProjectLease({ socketFile: `/tmp/res-dora-expiry-${randomUUID()}.sock`, context: {}, ops,
+              assertRunning() {}, execute() { assert.fail('Unexpected action'); }, publish: ready.resolve });
+            await ready.promise;
+            clock = expiry * 1000 - ops.reserve() + 1;
+            await controller;
+          }
+          return;
+        }
         if (options.buffer) {
           const status = await ops.resizeMainLog();
           assert.equal(status, options.buffer === 'no-read' ? 'UNAVAILABLE' : options.buffer === 'denied' ? 'UNCHANGED' : 'ENLARGED');
@@ -380,7 +428,9 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
     for (const unavailable of [target, 'our-generation', 'other-generation', 'test account', 'Private Owner', 'Private Clone', 'Private Work', 'Private Human', 'Private Account', 'Private Window Title', 'Private Activity Extras', 'PRIVATE_DEVICE_DETAIL']) {
       assert(!JSON.stringify(result).includes(unavailable), 'receipt should not encode remote identifiers or raw replies');
     }
-    return { result, calls, healthEvents, fixtureReads, profileReads, hasScreenshot: fs.existsSync(screenshot), log: fs.existsSync(log) && fs.readFileSync(log, 'utf8') };
+    const streamFiles = fs.readdirSync(root).filter(file => /^dora-logcat-.*\.log$/.test(file));
+    const streamLog = streamFiles.length && fs.readFileSync(path.join(root, streamFiles[0]), 'utf8');
+    return { result, calls, healthEvents, fixtureReads, profileReads, streamLog, hasScreenshot: fs.existsSync(screenshot), log: fs.existsSync(log) && fs.readFileSync(log, 'utf8') };
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
 
@@ -409,6 +459,24 @@ for (const [buffer, cleanup, changes] of [
   assert.deepEqual(run.calls.filter(step => step.startsWith('ring:')), changes, buffer);
   assert.equal(run.result.status, buffer === 'interrupted' ? 'FAILED' : buffer === 'restore-fails' ? 'UNVERIFIED' : 'PASS', buffer);
   assert.equal(run.result.cleanup.release, 'generation absent', buffer);
+}
+
+for (const stream of ['explicit', 'release', 'expiry']) {
+  const run = await scenario({ projectLease: true, stream });
+  assert.equal(run.result.status, 'PASS');
+  assert.equal(run.result.cleanup.release, 'generation absent');
+  if (stream === 'explicit') assert.equal(run.result.logStream, undefined);
+  else {
+    assert.equal(run.result.cleanup.logStream, 'stopped and masked');
+    assert.equal(run.result.logStream.captureStatus, 'COMPLETE');
+    assert.equal(run.result.logStream.endEpoch, '1796389000.000050');
+    assert.deepEqual(run.result.logStream.pidsSeen, [1234, 1240]);
+    assert.equal(run.result.logStream.lineCount, 7);
+  }
+  assert.match(run.streamLog, /beginning of system[\s\S]*app marker[\s\S]*beginning of crash[\s\S]*renderer marker/);
+  assert.deepEqual(run.calls.filter(step => /stream|launch|screenshot|uninstall|release/.test(step)), [
+    'stream-spawn', 'stream-start-marker', 'launch', 'screenshot', 'stream-stop-marker', 'stream-abort', 'uninstall', 'release',
+  ]);
 }
 
 const markerException = await scenario({ projectLease: true, checkJournal: true, markerException: true });
@@ -852,5 +920,69 @@ assert.doesNotMatch(ordinary.stderr, new RegExp(notLoaded));
 const dora = dispatch('dora-run', 'dora-android');
 assert.notEqual(dora.status, 0);
 assert.match(dora.stderr, new RegExp(notLoaded));
+
+// Exercise capture failures and retained output independently of the lease transport.
+const streamDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fixture-logcat-')));
+try {
+  for (const mode of ['not-ready', 'chatty', 'capped', 'disconnected', 'expired']) {
+    let stream, disconnect, deviceClosed = false;
+    const line = (tag, msg) => stream.onOutput('stdout', Buffer.from(`1796389000.000001 0 301 301 I ${tag}: ${msg}\r\n`));
+    const capture = createLogStream({ dir: streamDir, bundle, since: '1796389000.000000000',
+      byteLimit: mode === 'capped' ? 300 : 8 * 1024 * 1024, markerWait: 5,
+      device: async (_args, _timeout, opts) => {
+        stream = opts.stream;
+        opts.onDispatch();
+        return new Promise((resolve, reject) => {
+          disconnect = result => { deviceClosed = true; resolve(result); };
+          stream.signal.addEventListener('abort', () => reject(Object.assign(new DoraError('cancelled'), { code: 'ABORTED' })), { once: true });
+        });
+      },
+      mark: async (tag, nonce) => {
+        if (mode !== 'not-ready' && !deviceClosed && !stream.signal.aborted) {
+          stream.onOutput('stdout', Buffer.from('1796389000.000001 0 301 301 I '));
+          stream.onOutput('stdout', Buffer.from(`${tag}: ${nonce}\r\n`));
+        }
+      },
+    });
+    if (mode === 'not-ready') await assert.rejects(capture.ready(), /did not read its start marker/);
+    else {
+      const started = await capture.ready();
+      assert.equal(started.readyEpoch, '1796389000.000001');
+      assert(!fs.existsSync(started.log));
+      line('Fixture', ['pass', 'word=fixture-do-not-persist'].join(''));
+      if (mode === 'chatty') {
+        line('chatty', 'uid=10234 identical 5 lines');
+        stream.onOutput('stderr', Buffer.from('logcat: unexpected EOF\n'));
+      }
+      if (mode === 'capped') line('Fixture', 'x'.repeat(400));
+      if (mode === 'disconnected') disconnect({ code: 1 });
+      if (mode === 'expired') {
+        capture.setDeadline(0);
+        await new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => reject(Error('reader expiry timer did not abort')), 1000);
+          stream.signal.addEventListener('abort', () => { clearTimeout(timeout); resolve(); }, { once: true });
+        });
+      }
+    }
+    const result = await capture.finish('requested');
+    assert.equal(result.captureStatus, mode === 'not-ready' ? 'UNVERIFIED' : 'PARTIAL');
+    assert.equal(result.gapDetected, mode !== 'capped');
+    assert.equal(result.truncated, mode === 'capped');
+    if (mode === 'capped') assert.equal(result.lineCount, 4);
+    if (mode === 'chatty') assert.deepEqual({ ...result.gaps }, { chatty: 1, 'overrun-or-transport-marker': 1 });
+    assert.equal(result.endEpoch, ['chatty', 'capped'].includes(mode) ? '1796389000.000001' : null, mode);
+    assert.equal(fs.statSync(result.log).mode & 0o777, 0o600);
+    const masked = fs.readFileSync(result.log, 'utf8');
+    assert.doesNotMatch(masked, /fixture-do-not-persist/);
+    if (mode === 'capped') assert.match(masked, /TRUNCATED/);
+    assert.equal(JSON.parse(fs.readFileSync(result.receipt, 'utf8')).lineCount, result.lineCount);
+  }
+  let observedBytes = 0;
+  const bytes = 25 * 1024 * 1024;
+  await command(process.execPath, ['-e', `process.stdout.write(Buffer.alloc(${bytes}))`], 'fixture reader', {
+    discardStdout: true, continuousStdout: true, onOutput: (_, chunk) => { observedBytes += chunk.length; },
+  });
+  assert.equal(observedBytes, bytes);
+} finally { fs.rmSync(streamDir, { recursive: true, force: true }); }
 
 console.log('Dora lifecycle, provenance, cancellation and cleanup scenarios passed');

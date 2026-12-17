@@ -7,7 +7,7 @@ export class DoraError extends Error {}
 export const need = (condition, message) => { if (!condition) throw new DoraError(message); };
 export const safeMessage = error => error instanceof DoraError ? error.message : 'Dora operation could not be verified';
 
-export function command(exe, args, label, { env, timeout = 15_000, captureStderr = false, input, timeoutEvidence, onOutput, signal, onExit, discardStdout = false } = {}) {
+export function command(exe, args, label, { env, timeout = 15_000, captureStderr = false, input, timeoutEvidence, onOutput, signal, onExit, discardStdout = false, continuousStdout = false } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(exe, args, { env, detached: true, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
     if (input !== undefined) {
@@ -24,7 +24,7 @@ export function command(exe, args, label, { env, timeout = 15_000, captureStderr
     };
     const timer = setTimeout(() => stop(`${label}: timed out`, 'TIMEOUT'), timeout);
     const collect = (stream, chunks) => chunk => {
-      size += chunk.length;
+      if (!(stream === 'stdout' && discardStdout && continuousStdout)) size += chunk.length;
       if (size > 24 * 1024 * 1024) stop(`${label}: output limit`);
       else {
         if (chunks) chunks.push(chunk);

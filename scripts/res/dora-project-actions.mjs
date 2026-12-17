@@ -32,6 +32,8 @@ export const actionOptions = {
   alert: ['bundle', 'name', 'approved-card', 'button'],
   screenshot: ['bundle', 'name', 'approved-card', 'out', 'transport'],
   logs: ['bundle', 'name', 'approved-card', 'out', 'tag'],
+  'logs-stream-start': ['bundle', 'task-dir'],
+  'logs-stream-stop': ['task-dir'],
   region: ['bundle', 'approved-card', ...regionOptions],
   'anr-traces': ['bundle', 'approved-card', 'out'],
   dumpsys: ['bundle', 'name', 'approved-card', 'out', 'service'],
@@ -413,6 +415,17 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     const allowed = cold ? ['bundle', 'approved-card', 'out', 'observe-seconds'] : actionOptions[action];
     need(Array.isArray(allowed) && Object.entries(opts).every(([k, value]) => allowed.includes(k)
       && typeof value === 'string' && value.length > 0 && value.length <= 4096 && !/[\r\n\t\0]/.test(value)), 'invalid or forbidden Dora action options');
+    if (opts['task-dir']) need(fs.realpathSync(opts['task-dir']) === dir, 'Dora evidence directory does not match the lease task');
+    if (action === 'logs-stream-stop') return { ...base(action), ...await ops.stopLogStream('requested') };
+    if (action === 'logs-stream-start') {
+      await grant(board, context, bundle, undefined);
+      ops.assertBudget(45_000);
+      need(!ops.hasMarkerException(), 'Dora marker exception does not permit all-buffer capture');
+      await ops.verify(bundle);
+      let uid;
+      try { uid = await ownerUid(bundle); } catch { /* System process-start records can still identify app PIDs. */ }
+      return { ...base(action, bundle), ...await ops.startLogStream({ bundle, uid, dir }) };
+    }
     let expected;
     if (action === 'region') {
       try { expected = expectedRegion(opts['expect-region']); } catch (error) { throw new DoraError(error.message); }
@@ -427,7 +440,6 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     const dispatch = native ? (args, before) => probe(`dora-native-${args[0]}`, () => ops.nativeInput(args, before)) : input;
     const delivery = native ? { transport: 'native', deliveryStatus: 'sent', inputAcknowledged: false } : {};
     need(bundlePattern.test(bundle ?? '') && (!name || name.length <= 240), 'Dora requires a valid app package');
-    if (opts['task-dir']) need(fs.realpathSync(opts['task-dir']) === dir, 'Dora evidence directory does not match the lease task');
     const out = opts.out ? evidencePath(dir, opts.out) : undefined;
     const receiptPath = opts.receipt ? evidencePath(dir, opts.receipt) : undefined;
     const writeReceipt = result => {

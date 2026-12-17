@@ -14,6 +14,7 @@ import { doraDeviceLock, readDoraGrant, writeNew } from './dora-lease-common.mjs
 import { deviceTool } from './device-tools.mjs';
 import { doraUsage } from './dora-usage.mjs';
 import { nativeAndroidInput, nativeAndroidScreen } from './dora-official.mjs';
+import { createLogStream } from './dora-android-log-stream.mjs';
 import { launchMainLogSize, parseMainLogSize, readMainLogSize } from './dora-android-logcat.mjs';
 import { command, checked, dora, detail, findOccupied, matchGeneration, settleOccupy, DoraError, need, safeMessage, epoch } from './dora-common.mjs';
 
@@ -73,7 +74,7 @@ export function privateAdb() {
       const argv = ['-H', '127.0.0.1', '-P', String(port), ...args];
       return packageReply
         ? command(adb, argv, 'private ADB', { env, timeout, captureStderr: true,
-          ...(stream && { ...stream, discardStdout: true }) })
+          ...(stream && { ...stream, discardStdout: true, continuousStdout: stream.leaseLong }) })
         : checked(adb, argv, 'private ADB', { env, timeout });
     },
     async close() {
@@ -212,7 +213,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
   };
   let issued = false, sessionId, registered, adb, target, transport, installIssued = false, removed = false;
   let deadline, suspectConfirmation = false, removeAttempted = false, cleaningUp = false;
-  let screenBeforeWake, screenChanged = false, mainLogBefore;
+  let screenBeforeWake, screenChanged = false, mainLogBefore, logStream;
   const { bundle, activity, sha256 } = fixture ?? {};
   const ownedInstalls = new Map(), ownedStages = new Set();
   let uncertainStagedInstall = false;
@@ -264,7 +265,10 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     }
     if (stream?.signal.aborted) throw Object.assign(new DoraError('private ADB: cancelled'), { code: 'ABORTED' });
     onDispatch?.();
-    const result = await adb.run(['-t', transport, ...args], Math.min(timeout, deadline - now() - 4000), { packageReply, ...(stream && { stream }) });
+    // A live controller can renew its lease. For this reader use the absolute
+    // lease cap; normal release/expiry aborts it before any device cleanup.
+    const limit = stream?.leaseLong ? hardDeadline - now() : Math.min(timeout, deadline - now() - 4000);
+    const result = await adb.run(['-t', transport, ...args], limit, { packageReply, ...(stream && { stream }) });
     if (session && operation) await dispatchCheckpoint('after-dispatch');
     return result;
   };
@@ -320,6 +324,25 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     }
   };
   const shell = async (...args) => text(await device(['shell', args.map(shellQuote).join(' ')]));
+  const startLogStream = async ({ bundle, uid, dir }) => {
+    need(!logStream, 'Dora lease already has a logcat stream');
+    const since = await shell('date', '+%s.%N');
+    const mark = async (tag, value, stopping) => {
+      if (stopping) await checkpoint(cleaningUp);
+      const args = ['log', '-p', 'i', '-t', tag, value].map(shellQuote).join(' ');
+      const result = await device(['shell', args], 4000, { packageReply: true });
+      need(result.code === 0, 'Dora logcat marker could not be written');
+    };
+    logStream = createLogStream({ device, mark, dir, bundle, uid, since });
+    logStream.setDeadline(deadline - now());
+    return logStream.ready();
+  };
+  const stopLogStream = async reason => {
+    need(logStream, 'Dora lease has no active logcat stream');
+    const result = await logStream.finish(reason);
+    logStream = undefined;
+    return result;
+  };
   let lastUserInventory;
   const checkedUsers = async () => {
     lastUserInventory = [];
@@ -556,7 +579,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       delete receipt.outcomes;
       const remaining = () => deadline - now();
       // Keep a conservative, incremental reserve for cleanup of every dispatched install.
-      const reserve = () => 35_000 + (screenChanged ? 35_000 : 0) + ownedInstalls.size * 55_000 + ownedStages.size * 25_000;
+      const reserve = () => 35_000 + (logStream ? 20_000 : 0) + (screenChanged ? 35_000 : 0) + ownedInstalls.size * 55_000 + ownedStages.size * 25_000;
       const assertBudget = (extra = 0) => need(remaining() > reserve() + extra,
         'Dora lease has insufficient time for the action and verified cleanup');
       const verify = async bundle => {
@@ -592,6 +615,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         const required = 70_000 + transferTimeout + (parallel ? packageTimeout + 75_000 : 0);
         assertBudget(required);
         need(!ownedInstalls.has(bundle), 'Dora never replaces an installed package');
+        need(!logStream || !metadata.markerException, 'Dora marker exception does not permit all-buffer capture');
         await checkpoint();
         await session.guard(bundle);
         need(await absentForAll(bundle), 'package already present on Dora; no update or uninstall allowed');
@@ -671,6 +695,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
           'Dora renewal was not verified on the original generation');
         providerDeadline = renewed;
         deadline = renewed;
+        logStream?.setDeadline(deadline - now());
         await checkpoint();
         const expiresAt = new Date(renewed).toISOString();
         session?.recordLease?.({ providerGeneration: sessionId, expiresAt });
@@ -712,7 +737,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       };
       await session.serve({ serial, model, sdk, idc: receipt.idc, idcSelection: receipt.idcSelection, deadline: () => deadline, remaining, reserve, assertBudget, checkpoint,
         checkedUsers, assertAbsent, recover, verify, install, renew, prepareScreen, foreground, shell, device, dump, screenState,
-        nativeInput, nativeScreen, resizeMainLog, restoreMainLog, hasMarkerException: () => [...ownedInstalls.values()].some(app => app.markerException),
+        nativeInput, nativeScreen, resizeMainLog, restoreMainLog, startLogStream, stopLogStream, hasMarkerException: () => [...ownedInstalls.values()].some(app => app.markerException),
         markPower: state => { screenBeforeWake ??= state; screenChanged = true; } });
       receipt.status = 'PASS';
     } else {
@@ -790,6 +815,13 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     if (lastUserInventory) receipt.userInventory = lastUserInventory;
   } finally {
     cleaningUp = true;
+    if (logStream) {
+      cleanup.logStream = UNKNOWN;
+      try {
+        receipt.logStream = await stopLogStream('lease-close');
+        cleanup.logStream = 'stopped and masked';
+      } catch { /* Never publish unmasked output. Continue with device cleanup. */ }
+    }
     try { await restoreMainLog(); } catch { /* Keep unverified cleanup in quarantine. */ }
     if (installIssued && !removed && !removeAttempted) {
       try { await timed('cleanupUninstall', () => uninstall(true)); } catch {

@@ -502,6 +502,16 @@ res device reboot dora-ios --session SESSION --by HOLDER --project PROJECT --tas
 res device release dora-ios --session SESSION --by HOLDER --project PROJECT --task TASK
 ```
 
+For continuous Android logs, start after the verified install and before launching the app. Use the same lease and holder/project/task for start, launch, open-url, screenshot, stop, and release:
+
+```sh
+res device logs-stream start dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK --bundle PACKAGE --task-dir /absolute/task
+# Run launch, open-url, screenshot, or other supported actions on GENERATION.
+res device logs-stream stop dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK --task-dir /absolute/task
+```
+
+Start returns only after the reader sees a fresh device log marker. One unfiltered `logcat -b all` reader (no UID, PID or tag filter) stays open across actions. Stop writes a private masked `.log` and JSON receipt in the lease task directory; release, expiry, or controller shutdown finalize an active stream before device cleanup. A reopened stream is a separate capture; a disconnected reader is never silently replaced by replay. The receipt reports device epochs, line count, package PIDs identified from exclusive UID or process-start records, and observed gap indicators. `PARTIAL` means a marker, continuity or retention was lost; no observed gap does not prove logd never dropped a record. The first 8 MiB at most are retained before masking; when capped the reader continues counting and looking for the end marker, and the saved log has a truncation notice. This does not change the app-only `logs` or early launch capture. Marker-exception installs do not allow all-buffer capture.
+
 For several phones, run the pool controller as a tracked background command. It emits each session in a task-local manifest, stays alive to own cleanup, and stops its children if acquisition fails or its owner exits:
 
 ```sh

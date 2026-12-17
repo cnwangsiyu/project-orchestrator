@@ -12,25 +12,58 @@ export function exclusiveAppUid(inventory, bundle) {
   if (rows.filter(row => row[2] === uid).length === 1) return uid;
 }
 
+export const epochLogcatOptions = ['-v', 'threadtime', '-v', 'epoch', '-v', 'usec', '-v', 'uid', '-v', 'printable'];
 export const uidLogcatArgs = (uid, since, tag) => ['logcat', `--uid=${uid}`,
-  '-b', 'main', '-b', 'system', '-b', 'crash', '-T', since, '-v', 'threadtime', '-v', 'epoch', '-v', 'usec', '-v', 'uid', '-v', 'printable',
+  '-b', 'main', '-b', 'system', '-b', 'crash', '-T', since, ...epochLogcatOptions,
   ...(tag ? [`${tag}:V`, '*:S'] : ['*:V'])];
 
-export function uidLogRow(line, uid, since, tag) {
-  const row = /^\s*(\d{10}\.\d{3,9})\s+(\d+)\s+([1-9]\d*)\s+(\d+)\s+([VDIWEFA])\s+(\S+?)\s*:[ \t](.*)$/.exec(line);
+export function epochLogcatRow(line) {
+  const row = /^\s*(\d{10}\.\d{3,9})\s+(?:(\w+)\s+)?([1-9]\d{0,9})\s+(\d+)\s+([VDIWEFA])\s+(\S+?)\s*:[ \t](.*)$/.exec(line);
   if (!row) return;
-  const [, time, sender, pid, tid, level, label, payload] = row;
-  if (sender !== uid || epoch(time) < epoch(since) || tag && tag !== label) return;
+  const [, time, sender, pid, tid, level, tag, payload] = row;
+  const app = /^u0_a(\d{1,4})$/.exec(sender ?? '');
+  return { time, uid: app ? String(10000 + Number(app[1])) : sender, pid, tid, level, tag, payload };
+}
+
+export function uidLogRow(line, uid, since, tag) {
+  const row = epochLogcatRow(line);
+  if (!row || row.uid !== uid || epoch(row.time) < epoch(since) || tag && tag !== row.tag) return;
+  const { time, pid, tid, level, tag: label, payload } = row;
   return { time: epoch(time), pid, tag: label, text: `${time} ${pid} ${tid} ${level} ${label}: ${payload}` };
+}
+
+export function logcatLines(onLine, onOversized = () => {}) {
+  const decoder = new StringDecoder('utf8');
+  let tail = '', dropping = false;
+  return {
+    push(chunk) {
+      const parts = decoder.write(chunk).split('\n');
+      for (let i = 0; i < parts.length; i++) {
+        const complete = i < parts.length - 1;
+        if (!dropping) {
+          tail += parts[i];
+          if (tail.length > 65536) { dropping = true; onOversized(); }
+          else if (complete) onLine(tail.replace(/\r$/, ''));
+        }
+        if (complete || dropping) tail = '';
+        if (complete) dropping = false;
+      }
+    },
+    hasTail: () => dropping || tail.length > 0 || decoder.lastNeed > 0,
+  };
 }
 
 // logcat receives the exclusive app UID filter on the phone. Check the UID on
 // each returned record as well, then bind to its PID (including exited PIDs).
 // -T backs the stream with logd replay if transport setup lags behind dispatch.
 export async function startEarlyLogcat(device, uid, from, recheck) {
-  const abort = new AbortController(), decoder = new StringDecoder('utf8');
-  let tail = '', bytes = 0, ending = false, limited = false, status = 'UNVERIFIED', finish;
+  const abort = new AbortController();
+  let bytes = 0, ending = false, limited = false, status = 'UNVERIFIED', finish;
   const rows = [];
+  const lines = logcatLines(line => {
+    const row = uidLogRow(line, uid, from);
+    if (row) rows.push(row);
+  });
   let ready;
   const armed = new Promise(resolve => { ready = resolve; });
   const pending = device(uidLogcatArgs(uid, from), 180_000, {
@@ -41,12 +74,7 @@ export async function startEarlyLogcat(device, uid, from, recheck) {
         if (channel !== 'stdout' || limited) return;
         bytes += chunk.length;
         if (bytes > maxEarlyBytes) { limited = true; abort.abort(); return; }
-        const lines = (tail + decoder.write(chunk)).split('\n');
-        tail = lines.pop();
-        for (const line of lines) {
-          const row = uidLogRow(line.replace(/\r$/, ''), uid, from);
-          if (row) rows.push(row);
-        }
+        lines.push(chunk);
       },
     },
   }).catch(error => {
