@@ -4,9 +4,33 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { androidLogCoversSince, logLineFilter, nativeOutputLimit } from '../res/device-log-filter.mjs';
+import { safeTestMarker } from '../res/device-test-log.mjs';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
 const line = (message, tag = 'SDK') => `12-05 10:20:30.123  330  331 I ${tag}: ${message}\n`;
+const project = (tag, fields) => safeTestMarker(tag, JSON.stringify(fields));
+assert.deepEqual(safeTestMarker('TTK_LNXTEST_ASSET',
+  'stage=resolve sticker=123456 tupleValid=1 modelPresent=false errorPresent=0 errorCode=E12 errorCategory=asset_missing'),
+{ sticker: '123456', stage: 'resolve', tupleValid: true, modelPresent: false, errorPresent: false,
+  errorCode: 'E12', errorCategory: 'asset_missing' });
+assert.deepEqual(project('TTK_LNXTEST_ASSET', {
+  sticker: [123456], tupleValid: 'true', modelPresent: 1, errorPresent: null, errorCode: 1000000,
+  errorCategory: 'not a code', stage: 'resolve',
+}), { stage: 'resolve' });
+assert.deepEqual(project('TTK_LNXTEST_PREVIEW', { sticker: 123456, stage: 'resolve', tupleValid: true }), { sticker: '123456' });
+assert.deepEqual(project('TTK_EFFECT_CHANNEL', {
+  requestChannel: 'local_test', stage: 'request', requestRegion: 'sg', source: {}, loggedIn: 'false',
+}), { requestChannel: 'local_test', stage: 'request', requestRegion: 'SG' });
+const wideEffectIds = Array.from({ length: 52 }, (_, i) => `123456789012345678${String(i).padStart(2, '0')}`);
+assert.deepEqual(project('TTK_EFFECT_RESPONSE', { returnedIds: wideEffectIds, filteredIds: wideEffectIds }),
+  { returnedIds: wideEffectIds.slice(0, 50), filteredIds: wideEffectIds.slice(0, 50) });
+assert.deepEqual(project('TTK_EFFECT_RESPONSE', {
+  logid: 'discard @fixture', returnedIds: [123456, null, 'not-an-id', '1'.repeat(21), 0, -4, 1.5, 2 ** 53, [42], true],
+  filteredIds: [], filterReason: 'discard / fixture', extra: 'discard-fixture',
+}), { returnedIds: [123456], filteredIds: [] });
+assert.equal(project('TTK_EFFECT_RESPONSE', { logid: 'x'.repeat(65), returnedIds: null, filteredIds: {}, filterReason: null }), undefined);
+assert.equal(project('TTK_EFFECT_RESPONSE', { logid: 'Fixture123', extra: 'x'.repeat(4096) }), undefined);
+
 const filtered = (chunks, needles, format = 'android') => {
   const kept = [];
   let oversized = false;
