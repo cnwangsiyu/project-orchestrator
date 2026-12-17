@@ -414,7 +414,15 @@ else if (tool === 'xcrun') {
     };
     process.once('SIGINT', stop); setInterval(() => {}, 1000);
   } else if (args.includes('--calculate-sizes')) {
-    json({ [bundle]: { StaticDiskUsage: 100, DynamicDiskUsage: 20 }, 'org.example.large': { StaticDiskUsage: 1000, DynamicDiskUsage: 0 } });
+    if (args[1] === 'query') {
+      if (args[2] !== bundle) error('unexpected app size lookup bundle');
+      if (s.appSizeProbeFailed) error('fixture app size lookup failed');
+      json(s.appSizeMissing || (after('--udid') === 'FAKEIOS8' && s.legacyMissing) ? {} : { [bundle]: {
+        StaticDiskUsage: 100, DynamicDiskUsage: s.appDynamicBytes !== undefined ? s.appDynamicBytes : 20,
+        Container: '/internal-fixture-container' } });
+    } else if (args[1] === 'list') {
+      json({ [bundle]: { StaticDiskUsage: 100, DynamicDiskUsage: 20 }, 'org.example.large': { StaticDiskUsage: 1000, DynamicDiskUsage: 0 } });
+    } else error('unexpected app size lookup command');
   } else if (args[1] === 'list') {
     if (s.legacyInventoryAfterTimeout === 'error') error('fixture inventory failed');
     const [short, build] = s.legacyVersion.split('/');

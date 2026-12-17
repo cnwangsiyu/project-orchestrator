@@ -92,4 +92,49 @@ console.log('\x1b[33mafc:/\x1b[0m > devinfo --plain\nFSTotalBytes: 68719476736\n
   assert.match(error.warning, /far below/);
   assert.doesNotMatch(native.stdout, /redacted fixture/);
   assert.equal(calls().slice(attempted).filter(({ args }) => args.includes('install')).length, 1);
+
+  const legacy = 'iphone8';
+  update({ appDynamicBytes: '30000000000', afcFreeBytes: 2_999_999_999, freeBytes: 42_000_000_000 });
+  const probeStart = calls().length;
+  const scoped = pass('app-storage', legacy, '--bundle', bundle);
+  assert.deepEqual(scoped.app, { bundle, installed: true, staticBytes: 100, dynamicBytes: 30_000_000_000,
+    totalBytes: 30_000_000_100, sizeSource: 'installation_proxy' });
+  assert.equal(scoped.storage.installerUsableBytes, 2_999_999_999);
+  assert.doesNotMatch(JSON.stringify(scoped), /fixture-container|org\.example\.large/);
+  const query = calls().slice(probeStart).filter(row => row.tool === 'pymobiledevice3');
+  assert.deepEqual(query.map(row => row.args), [['apps', 'query', bundle, '--calculate-sizes', '--udid', 'FAKEIOS8']]);
+  blocked('USAGE', 'app-storage', legacy);
+  blocked('USAGE', 'app-storage', legacy, '--bundle', 'org.example.*');
+
+  update({ appDynamicBytes: 'invalid', afcMalformed: true });
+  const partial = pass('app-storage', legacy, '--bundle', bundle);
+  assert.deepEqual([partial.app.installed, partial.app.staticBytes, partial.app.dynamicBytes, partial.app.totalBytes,
+    partial.storage.installerUsableBytes], [true, 100, 'UNVERIFIED', 'UNVERIFIED', 'UNVERIFIED']);
+  update({ appSizeMissing: true });
+  const absent = pass('app-storage', legacy, '--bundle', bundle);
+  assert.deepEqual([absent.app.installed, absent.app.dynamicBytes], [false, 'UNVERIFIED']);
+  update({ appSizeProbeFailed: true });
+  assert.equal(pass('app-storage', legacy, '--bundle', bundle).app.installed, 'UNVERIFIED');
+
+  const android = pass('app-storage', 's21', '--bundle', bundle);
+  assert.deepEqual(android.app, { bundle, installed: true, staticBytes: 75, dynamicBytes: 'UNVERIFIED',
+    totalBytes: 'UNVERIFIED', sizeSource: 'installed_apks' });
+  assert.equal(android.storage.installerUsableBytes, android.storage.freeBytes);
+  assert.equal(android.storage.installerSpaceSource, 'df:/data');
+
+  update({ iOSMode: 'success', appSizeProbeFailed: false, appSizeMissing: false, appDynamicBytes: 30_000_000_000,
+    afcMalformed: false, afcFreeBytes: 2_999_999_999 });
+  const launch = () => pass('launch', id, ...app, '--no-auto-alerts').storageGuard;
+  assert.deepEqual(launch().warnings, ['APP_DATA_HIGH', 'INSTALLER_SPACE_LOW']);
+  env.RES_DEVICE_APP_DATA_MAX_BYTES = '30000000000';
+  env.RES_DEVICE_INSTALLER_MIN_FREE_BYTES = '2999999999';
+  const atLimits = launch();
+  assert.deepEqual(atLimits.limits, { maxDynamicBytes: 30_000_000_000, minInstallerUsableBytes: 2_999_999_999 });
+  assert.deepEqual(atLimits.warnings, []);
+  update({ afcMalformed: true });
+  assert.deepEqual(launch().warnings, [], 'iOS general free space cannot replace the installer estimate');
+  env.RES_DEVICE_APP_DATA_MAX_BYTES = '8GB';
+  const invalidStart = calls().length;
+  blocked('USAGE', 'launch', id, ...app, '--no-auto-alerts');
+  assert.ok(!calls().slice(invalidStart).some(({ args }) => args.includes('launch')));
 });
