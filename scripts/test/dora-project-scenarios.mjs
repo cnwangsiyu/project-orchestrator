@@ -83,10 +83,13 @@ try {
     startupLine('001000', 10234, 1201, 'TTK_AUTOLOGIN', 'stage=old_launch'),
     startupLine('003000', 10234, 1201, 'TTK_AUTOLOGIN', 'stage=bootstrap_enter accountId=discard-bootstrap-fixture'),
     startupLine('003100', 10235, 1201, 'TTK_AUTOLOGIN', 'stage=unrelated_process'),
-    startupLine('004000', 10234, 1202, 'TTK_EFFECT_CHANNEL', 'TTK_EFFECT_CHANNEL {"requestChannel":"local_test","region":"SG","discard":"discard-effect-fixture"}'),
+    startupLine('004000', 10234, 1202, 'TTK_EFFECT_CHANNEL', 'TTK_EFFECT_CHANNEL {"requestChannel":"local_test","region":"SG","stage":"request","requestRegion":"sg","source":"local_override","loggedIn":false,"discard":"discard-effect-fixture"}'),
     startupLine('004001', 10234, 1202, 'TTK_LNXTEST_PREVIEW', 'asset_available=1 sticker=123456'),
     startupLine('004002', 10234, 1202, 'TTK_CLEANUP', '{"bytesBefore":10,"bytesAfter":5,"buckets":{"caches":5}}'),
     startupLine('004003', 10234, 1202, 'System.out', 'TTK_AUTOLOGIN {"stage":"application_entry"}'),
+    startupLine('004004', 10234, 1202, 'TTK_LNXTEST_ASSET', '{"sticker":"123456","stage":"resolve","tupleValid":true,"modelPresent":false,"errorPresent":true,"errorCode":-42,"errorCategory":"asset_missing","discard":"discard-asset-fixture"}'),
+    startupLine('004005', 10234, 1202, 'System.out', 'TTK_EFFECT_RESPONSE {"logid":"FixtureLogId123","returnedIds":[123456,234567],"filteredIds":[234567],"filterReason":"audience_gate","discard":"discard-response-fixture"}'),
+    startupLine('004006', 10235, 1202, 'TTK_EFFECT_RESPONSE', '{"logid":"discard-unrelated-fixture"}'),
     replayRow,
   ].join('');
   const ops = {
@@ -494,8 +497,10 @@ try {
   assert.deepEqual(launch.evidence.logcat.pids, launch.pids);
   const startupLogText = fs.readFileSync(startupLog, 'utf8');
   assert.match(startupLogText, /1201 1201 I TTK_AUTOLOGIN: {"stage":"bootstrap_enter"}/);
-  assert.match(startupLogText, /1202 1202 I TTK_EFFECT_CHANNEL: {"requestChannel":"local_test","region":"SG"}/);
+  assert.match(startupLogText, /1202 1202 I TTK_EFFECT_CHANNEL: {"requestChannel":"local_test","region":"SG","stage":"request","requestRegion":"SG","source":"local_override","loggedIn":false}/);
+  assert.match(startupLogText, /1202 1202 I TTK_EFFECT_RESPONSE: {"logid":"FixtureLogId123","returnedIds":\[123456,234567\],"filteredIds":\[234567\],"filterReason":"audience_gate"}/);
   assert.match(startupLogText, /TTK_LNXTEST_PREVIEW: {"asset_available":1,"sticker":"123456"}/);
+  assert.match(startupLogText, /1202 1202 I TTK_LNXTEST_ASSET: {"sticker":"123456","stage":"resolve","tupleValid":true,"modelPresent":false,"errorPresent":true,"errorCode":-42,"errorCategory":"asset_missing"}/);
   assert.match(startupLogText, /TTK_CLEANUP: {"bytesBefore":10,"bytesAfter":5,"buckets":{"caches":5}}/);
   assert.match(startupLogText, /TTK_AUTOLOGIN: {"stage":"application_entry"}/);
   assert.match(startupLogText, /TTK_REGION: {"loggedIn":true,"accountRegion":"SG"}/);
@@ -504,7 +509,7 @@ try {
   const onlyLogin = path.join(root, 'only-login.log');
   await run('logs', { bundle, out: onlyLogin, tag: 'TTK_AUTOLOGIN' });
   assert.match(fs.readFileSync(onlyLogin, 'utf8'), /bootstrap_enter/);
-  assert.doesNotMatch(fs.readFileSync(onlyLogin, 'utf8'), /EFFECT_CHANNEL|application_entry|TTK_REGION/);
+  assert.doesNotMatch(fs.readFileSync(onlyLogin, 'utf8'), /EFFECT_CHANNEL|EFFECT_RESPONSE|LNXTEST_ASSET|application_entry|TTK_REGION/);
 
   stopLeavesProcess = false;
   const coldPrefix = path.join(root, 'cold');

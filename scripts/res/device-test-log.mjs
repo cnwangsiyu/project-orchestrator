@@ -2,9 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { cleanupMarker } from './device-unattended-cleanup.mjs';
 
 const tagPattern = 'TTK_(?:REGION|AUTOLOGIN)';
-const androidTags = 'TTK_(?:REGION|AUTOLOGIN|CLEANUP|EFFECT_CHANNEL|LNXTEST_[A-Z0-9_]{1,32})';
+const androidTags = 'TTK_(?:REGION|AUTOLOGIN|CLEANUP|EFFECT_CHANNEL|EFFECT_RESPONSE|LNXTEST_[A-Z0-9_]{1,32})';
 const androidMessage = new RegExp(`^(${androidTags})(?:[ \t]*:[ \t]*|[ \t]+)(.*)$`);
 const message = new RegExp(`^(${tagPattern})(?:[ \\t]*:[ \\t]*|[ \\t]+)(.*)$`);
+const androidMarker = new RegExp(androidTags);
+const iosMarker = new RegExp(tagPattern);
 const android = new RegExp(`^(\\s*(?:\\d{10}\\.\\d{3,9}|(?:\\d{4}-)?\\d{2}-\\d{2}[ \\t]+\\d\\d:\\d\\d:\\d\\d\\.\\d{3,9})[ \\t]+(\\d+)[ \\t]+\\d+[ \\t]+[VDIWEFA][ \\t]+)(${androidTags}|System\\.out)[ \\t]*:[ \\t]*(.*)$`);
 const ios = /^(?:(?:[A-Z][a-z]{2} +\d{1,2}|(?:\d{4}-)?\d{2}-\d{2})[ T]+\d\d:\d\d:\d\d)(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)? +[^\r\n]+?\[([1-9]\d{0,9})\] +<[^>\r\n]+>:[ \t]*(.*)$/;
 const legacyResults = new Set(['success', 'skipped_already_signed_in', 'failure_send_code', 'failure_sign_in',
@@ -34,17 +36,33 @@ const markerFields = {
 const channel = value => ['local_test', 'inhouse'].includes(value) ? value : undefined;
 const boolean = value => typeof value === 'boolean' ? value : undefined;
 const effectFields = { requestChannel: channel, channel, region: country, showFiltered: boolean };
+const effectChannelFields = { ...effectFields, stage: symbol, requestRegion: country, source: symbol, loggedIn: boolean };
 const previewFields = { result: value => ['accepted', 'rejected'].includes(value) ? value : undefined,
   asset_available: value => value === '0' || value === '1' || value === 0 || value === 1 ? Number(value) : undefined,
-  sticker: value => /^[1-9]\d{0,9}$/.test(String(value)) ? String(value) : undefined };
+  sticker: value => (typeof value === 'string' || Number.isSafeInteger(value)) && /^[1-9]\d{0,9}$/.test(String(value))
+    ? String(value) : undefined };
+const assetFields = { ...previewFields, stage: symbol, tupleValid: boolean, modelPresent: boolean,
+  errorPresent: boolean, errorCode, errorCategory: symbol };
+
+// Wide effect IDs must arrive as decimal strings to avoid rounding in JSON.parse.
+const effectIds = value => Array.isArray(value) ? value.slice(0, 50).filter(id =>
+  typeof id === 'string' ? /^[1-9]\d{0,19}$/.test(id) : Number.isSafeInteger(id) && id > 0) : undefined;
+const responseFields = {
+  logid: value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value) ? value : undefined,
+  returnedIds: effectIds, filteredIds: effectIds, filterReason: symbol,
+};
 
 export function safeTestMarker(tag, payload) {
-  if (payload.length > 2048) return;
+  const response = tag === 'TTK_EFFECT_RESPONSE';
+  if (payload.length > (response ? 4096 : 2048)) return;
   if (tag === 'TTK_CLEANUP') return cleanupMarker(`${tag} ${payload}`);
   const preview = /^TTK_LNXTEST_[A-Z0-9_]{1,32}$/.test(tag);
-  const spec = tag === 'TTK_EFFECT_CHANNEL' ? effectFields : preview ? previewFields
+  const effect = tag === 'TTK_EFFECT_CHANNEL';
+  const spec = response ? responseFields : effect ? effectChannelFields
+    : tag === 'TTK_LNXTEST_ASSET' ? assetFields : preview ? previewFields
     : tag === 'TTK_REGION' || tag === 'TTK_AUTOLOGIN' ? markerFields : undefined;
   if (!spec) return;
+  const nullable = response ? undefined : effect ? effectFields : preview ? previewFields : markerFields;
   if (tag === 'TTK_AUTOLOGIN' && legacyResults.has(payload)) return { result: payload };
   let raw;
   try { raw = JSON.parse(payload); } catch {
@@ -55,14 +73,17 @@ export function safeTestMarker(tag, payload) {
       for (const field of fields) {
         const pair = /^([a-zA-Z_]+)=([A-Za-z0-9_-]+)$/.exec(field);
         if (!pair) return;
-        if (Object.hasOwn(spec, pair[1]) && !Object.hasOwn(raw, pair[1])) raw[pair[1]] = pair[2];
+        const [, name, value] = pair;
+        if (!Object.hasOwn(spec, name) || Object.hasOwn(raw, name)) continue;
+        raw[name] = spec[name] === boolean && /^(?:true|false|[01])$/.test(value)
+          ? value === 'true' || value === '1' : value;
       }
     }
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
   const fields = Object.entries(spec).flatMap(([key, check]) => {
     if (!Object.hasOwn(raw, key)) return [];
-    const value = raw[key] === null ? null : check(raw[key]);
+    const value = raw[key] === null && nullable && Object.hasOwn(nullable, key) ? null : check(raw[key]);
     return value === undefined ? [] : [[key, value]];
   });
   if (fields.length) return Object.fromEntries(fields);
@@ -92,7 +113,7 @@ function projectLine(line, platform, pid) {
 }
 
 export function maskDeviceTestLog(text, platform, pid, mask) {
-  const marker = platform === 'android' ? /TTK_(?:REGION|AUTOLOGIN|CLEANUP|EFFECT_CHANNEL|LNXTEST_)/ : /TTK_(?:REGION|AUTOLOGIN)/;
+  const marker = platform === 'android' ? androidMarker : iosMarker;
   if (!marker.test(text)) return mask(text);
   const markers = [];
   // Preserve the masker’s whole-stream behavior (including multiline blocks).
