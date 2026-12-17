@@ -14,6 +14,7 @@ import { classifyInstallReply, privateBdc, runDoraIosLease } from '../res/dora-i
 import { verifyApp } from '../res/dora-ios-app.mjs';
 import { urlFetchMs } from '../res/dora-ios-url.mjs';
 import { parseDoraResult } from '../res/dora-common.mjs';
+import { idcInstallHistory, installHealthWindowMs } from '../res/dora-idc-health.mjs';
 import { iosIdcHistory, iosIdcTtlMs } from '../res/dora-ios-idc.mjs';
 import { doraRunTest } from '../res/dora-run-test.mjs';
 
@@ -880,6 +881,23 @@ try {
     if (locked) assert.equal(r.status, 'NEEDS_HUMAN');
     assert.deepEqual(f.trace, ['boot-time', 'reboot', 'boot-time', 'lock-state']);
   }
+  {
+    const artifact = path.join(dir, 'health-fixture.ipa'), bytes = 512 * 2 ** 20;
+    fs.writeFileSync(artifact, ''); fs.truncateSync(artifact, bytes);
+    const good = fixture(); good.receipt.idc = 'fixture-install-health';
+    await good.actions.install({ ...appOpts, artifact });
+    assert.equal(good.receipt.installs[0].installHealth.outcome, 'success');
+    await good.clean();
+    for (let i = 0; i < 2; i++) {
+      const bad = fixture(); bad.receipt.idc = 'fixture-install-health';
+      bad.bdc.installStaged = async () => { throw Object.assign(Error('install timed out'), { code: 'TIMEOUT' }); };
+      await assert.rejects(bad.actions.install({ ...appOpts, artifact }), /timed out/);
+      assert.equal(bad.receipt.installs[0].installHealth.outcome, 'timeout');
+      await bad.clean();
+    }
+    assert(idcInstallHistory(root, 'ios', () => 1_800_000_000_000).summary('fixture-install-health').poor);
+    fs.rmSync(artifact);
+  }
   const lostReboot = fixture({ badIdentity: true });
   await assert.rejects(lostReboot.actions.reboot(), /lease lost/);
   assert.deepEqual(lostReboot.trace, ['boot-time', 'reboot']);
@@ -1163,6 +1181,29 @@ with zipfile.ZipFile(filename, 'w') as z:
     const learned = await run(['--prefer-idc', denied]);
     assert.equal(learned.idc, unseen);
     assert.deepEqual(attempts.splice(0), [phones[3].serial]);
+    {
+      const health = idcInstallHistory(root, 'ios', () => clock);
+      const event = { bytes: 1024 * 2 ** 20, durationMs: 600_000, transport: 'bdc-url' };
+      health.record(unseen, { ...event, outcome: 'success' });
+      assert.equal((await run()).idc, unseen);
+      attempts.splice(0);
+      health.record(unseen, { ...event, outcome: 'timeout' });
+      assert.equal((await run()).idc, unseen);
+      attempts.splice(0);
+      health.record(unseen, { ...event, outcome: 'timeout' });
+      const adaptive = await run(['--prefer-idc', unseen]);
+      assert.equal(adaptive.idc, healthy);
+      assert.equal(adaptive.idcSelection.largeTimeouts, 0);
+      attempts.splice(0);
+      const pinned = await run(['--idc', unseen]);
+      assert.equal(pinned.idc, unseen);
+      assert.match(pinned.idcSelection.warning, /honoring --idc/);
+      attempts.splice(0);
+      const at = clock; clock += installHealthWindowMs;
+      assert(!health.summary(unseen).poor);
+      clock = at;
+      fs.rmSync(path.join(root, 'locks', `.dora-ios-install-health-${unseen}`), { recursive: true });
+    }
     clock += 1000;
     assert.equal((await run(['--idc', healthy])).idc, healthy); // Beyond the first provider page.
     assert.deepEqual(attempts.splice(0), [phones[2].serial]);

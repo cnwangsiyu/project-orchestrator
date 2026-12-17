@@ -71,6 +71,7 @@ async function scenario(options = {}) {
   let secondInstalled = false;
   const duration = options.duration ?? (options.projectLease ? 480 : 180);
   if (options.duration) expiry = now / 1000 + options.duration;
+  const healthEvents = [];
   const add = value => { calls.push(value); };
   const listing = devices => ({ devices, total: devices.length, page: 1, page_size: 24 });
   const call = async (verb, ...args) => {
@@ -78,13 +79,13 @@ async function scenario(options = {}) {
       case 'list':
         if (args[1] === 'public') {
           assert.deepEqual(args.slice(0, -2), ['--scope', 'public', '--os', 'android', '--device-type', 'physical', '--usage', 'idle', '--connect-state', 'online', '--country', 'CN']);
-          return listing(options.busy ? [] : [{ serial, model: deviceModel, manufacturer, sdk: deviceSdk, country: 'CN', type: 1, os: 1, sessionUsage: 1 }]);
+          return listing(options.busy ? [] : [{ serial, model: deviceModel, manufacturer, sdk: deviceSdk, country: 'CN', idc: 'fixture', type: 1, os: 1, sessionUsage: 1 }]);
         }
         if (options.brokenReadback && generation && !calls.includes('connect')) return { devices: [], total: 1 };
         return listing(occupied ? [{ serial, sessionUsage: 2, sessionOccupier: 'test account' }] : []);
       case 'get':
         assert.equal(args[1], serial);
-        return { device_info: { device: { serial, os: 1, device_type: 1, model: deviceModel, sdk: deviceSdk, country: 'CN' },
+        return { device_info: { device: { serial, idc: options.idcMoved ? 'fixture-moved' : 'fixture', os: 1, device_type: 1, model: deviceModel, sdk: deviceSdk, country: 'CN' },
           device_state: { state: 2 }, device_usage_session: { usage: generation ? 2 : 1, session_id: generation,
             ...(generation && { occupier: 'test account' }), to_release_at: expires() } } };
       case 'occupy':
@@ -324,8 +325,9 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
       fs.truncateSync(largeApk, largeBytes);
     }
     const session = options.projectLease || options.recovery ? {
-      resume: options.resume ? 'our-generation' : undefined,
+      resume: options.resume ? 'our-generation' : undefined, idc: 'fixture',
       checkCandidate: row => assert.equal(row.serial, serial), guard: async () => {},
+      recordInstallHealth: event => { assert(['success', 'timeout'].includes(event.outcome)); healthEvents.push(event); },
       recordStage: dir => { stageDir = dir; add('journalStage'); },
       recordInstall: ({ bundle: app, sha256 }) => {
         if (options.checkJournal) {
@@ -334,6 +336,7 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
         }
       },
       serve: async ops => {
+        assert.equal(ops.idc, 'fixture');
         if (options.recovery) { await ops.recover([{ bundle, sha256: fingerprint }]); return; }
         await ops.install({ bundle, sha256: fingerprint, artifact: options.large ? largeApk : '/task/fixture.apk',
           ...(options.coverage && { coverage, coverageEvidence }), ...(options.markerException && { markerException: 'C-marker-fixture' }) },
@@ -377,7 +380,7 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
     for (const unavailable of [target, 'our-generation', 'other-generation', 'test account', 'Private Owner', 'Private Clone', 'Private Work', 'Private Human', 'Private Account', 'Private Window Title', 'Private Activity Extras', 'PRIVATE_DEVICE_DETAIL']) {
       assert(!JSON.stringify(result).includes(unavailable), 'receipt should not encode remote identifiers or raw replies');
     }
-    return { result, calls, fixtureReads, profileReads, hasScreenshot: fs.existsSync(screenshot), log: fs.existsSync(log) && fs.readFileSync(log, 'utf8') };
+    return { result, calls, healthEvents, fixtureReads, profileReads, hasScreenshot: fs.existsSync(screenshot), log: fs.existsSync(log) && fs.readFileSync(log, 'utf8') };
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 }
 
@@ -432,12 +435,17 @@ assert.equal(audited.cleanup, 'ABSENCE_VERIFIED');
 assert.deepEqual(journaled.calls.filter(step => /^(journal|install)/.test(step)), ['journal', 'install', 'journalSecond', 'installSecond']);
 
 const large = { projectLease: true, large: true, checkJournal: true };
+const movedIdc = await scenario({ ...large, idcMoved: true });
+assert.equal(movedIdc.result.status, 'FAILED');
+assert(!movedIdc.calls.includes('occupy'));
 const staged = await scenario(large);
 assert.equal(staged.result.status, 'PASS', JSON.stringify(staged.result));
 assert.deepEqual(staged.calls.filter(step => /journal|Stage|pushPart|pmInstall|uninstall/.test(step)), [
   'journalStage', 'mkdirStage', ...Array(5).fill('pushPart'), 'assembleStage', 'hashStage',
   'journal', 'pmInstall', 'removeStage', 'uninstall',
 ]);
+assert.equal(staged.result.installHealth[0].outcome, 'success');
+assert(staged.healthEvents.some(event => event.outcome === 'success'));
 assert.equal(staged.result.transfers[0].transport, 'parallel-adb-push');
 assert.equal(staged.result.transfers[0].pushTimeoutMs, androidTransferTimeoutFor(16 * 2 ** 20 + 1));
 assert.equal(staged.result.transfers[0].packageTimeoutMs, stagedPackageTimeoutFor(16 * 2 ** 20 + 1));
@@ -449,11 +457,17 @@ for (const options of [{ pushFails: true }, { stageHashMismatch: true }, { appea
   assert(!rejected.calls.some(step => ['journal', 'pmInstall', 'uninstall'].includes(step)));
   assert.equal(rejected.calls.filter(step => step === 'pushPart').length, 5);
   assert.equal(rejected.result.cleanup.staging, 'all absent');
+  if (options.pushFails) {
+    assert.equal(rejected.result.installHealth[0].outcome, 'timeout');
+    assert(rejected.healthEvents.some(event => event.outcome === 'timeout'));
+  } else assert.equal(rejected.result.installHealth, undefined);
   if (options.pushFails) assert.deepEqual(rejected.result.failureDetails,
     { stage: 'staged-install', phase: 'push', outcome: 'TIMEOUT' });
 }
 const uncertain = await scenario({ ...large, absentAfterInstall: true, installReply: { timeout: true } });
 assert.equal(uncertain.result.status, 'UNVERIFIED');
+assert.equal(uncertain.result.installHealth[0].outcome, 'timeout');
+assert(uncertain.healthEvents.some(event => event.outcome === 'timeout'));
 assert.equal(uncertain.result.failureCode, 'INSTALL_TIMEOUT');
 assert.deepEqual(uncertain.result.failureDetails, { stage: 'install', phase: 'packageInstall', outcome: 'INSTALL_TIMEOUT',
   timeoutMs: stagedPackageTimeoutFor(16 * 2 ** 20 + 1), packageOutcome: 'TIMEOUT' });
@@ -461,6 +475,7 @@ assert.equal(uncertain.result.cleanup.packageInstall, 'UNVERIFIED');
 assert.equal(uncertain.result.cleanup.release, 'generation absent');
 assert(!uncertain.calls.includes('uninstall'));
 const pendingStage = await scenario({ ...large, stageCleanupFails: true });
+assert.equal(pendingStage.result.installHealth[0].outcome, 'success');
 assert.equal(pendingStage.result.status, 'UNVERIFIED');
 assert.equal(pendingStage.result.cleanup.staging, 'UNVERIFIED');
 assert.equal(pendingStage.result.packages[0].cleanup, 'ABSENCE_VERIFIED');

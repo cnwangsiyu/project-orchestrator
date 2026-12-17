@@ -2,6 +2,8 @@ import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { backfillT426, t426Receipts } from '../res/dora-idc-backfill.mjs';
+import { idcInstallHistory, installHealthWindowMs, installSizeBucket } from '../res/dora-idc-health.mjs';
 import path from 'node:path';
 import { androidInstallGuard, candidateGuard, discover, doraAndroidAppGuard, requestProjectLease, requireProjectRenewal, serveProjectLease, taskDirectory } from '../res/dora-project.mjs';
 import { grant, projectActions } from '../res/dora-project-actions.mjs';
@@ -60,6 +62,85 @@ try {
   assert.equal(selected.serial, row.serial);
   await assert.rejects(discover(profile, { os: '15' }, () => {}, async () => ({ page: 1, page_size: 24, total: 1, devices: [{ ...row, version: '14' }] })), /no eligible idle/);
   fs.mkdirSync(path.join(root, 'locks'));
+  {
+    let clock = 1_800_000_000_000;
+    const health = idcInstallHistory(root, 'android', () => clock), large = 512 * 2 ** 20;
+    const event = { bytes: large, transport: 'adb-install', durationMs: 792_000 };
+    assert.equal(installSizeBucket(large - 1), 'medium');
+    assert.equal(installSizeBucket(large), 'large');
+    assert.equal(health.record('../escape', { ...event, outcome: 'timeout' }), null);
+    health.record('fixture-bad', { ...event, outcome: 'timeout' });
+    assert(!health.summary('fixture-bad').poor);
+    health.record('fixture-bad', { ...event, bytes: large - 1, outcome: 'timeout' });
+    assert(!health.summary('fixture-bad').poor);
+    health.record('fixture-bad', { ...event, outcome: 'timeout' });
+    assert(health.summary('fixture-bad').poor);
+    for (let i = 0; i < 40; i++) health.record('fixture-bad', { ...event, outcome: 'success' });
+    assert(health.summary('fixture-bad').poor); // Success cannot erase two recent timeouts.
+    const cache = path.join(root, 'locks', '.dora-android-install-health-fixture-bad');
+    assert.equal(fs.readdirSync(cache).length, 5);
+    for (const name of fs.readdirSync(cache)) {
+      const record = JSON.parse(fs.readFileSync(path.join(cache, name)));
+      assert.deepEqual(Object.keys(record), ['at', 'outcome', 'bucket', 'transport', 'durationMs']);
+      assert.equal(fs.statSync(path.join(cache, name)).mode & 0o777, 0o600);
+    }
+    assert(!idcInstallHistory(root, 'ios', () => clock).summary('fixture-bad').poor);
+    clock++;
+    health.record('fixture-good', { ...event, outcome: 'success' });
+    const rows = [{ ...row, idc: 'fixture-bad' }, { ...row, serial: 'DORA-ZZZ', idc: 'fixture-good' },
+      { ...row, serial: 'DORA-AAA', idc: 'fixture-new' }];
+    const choose = (opts = {}, inventory = rows) => discover(profile, opts, () => {}, async (_verb, ...args) => {
+      const page = Number(args[args.indexOf('--page') + 1]);
+      return { page, page_size: 1, total: inventory.length, devices: inventory.slice(page - 1, page) };
+    }, health);
+    const selected = await choose({ 'prefer-idc': 'fixture-bad' });
+    assert.equal(selected.idc, 'fixture-good');
+    assert.equal(selected.idcSelection.reason, 'recent large-artifact install success');
+    const pinned = await choose({ idc: 'fixture-bad' });
+    assert.equal(pinned.idc, 'fixture-bad');
+    assert.match(pinned.idcSelection.warning, /honoring --idc/);
+    await assert.rejects(choose({}, rows.slice(0, 1)), /no eligible idle/);
+    await assert.rejects(choose({ idc: '../escape' }), /invalid/);
+    await assert.rejects(choose({ idc: 'fixture-good', 'prefer-idc': 'fixture-bad' }), /use either/);
+    clock += installHealthWindowMs - 1;
+    assert(!health.summary('fixture-bad').poor);
+    assert.equal((await choose({}, rows.slice(0, 1))).idc, 'fixture-bad');
+    fs.rmSync(path.join(root, 'locks', '.dora-android-install-health-fixture-good'), { recursive: true });
+    fs.rmSync(cache, { recursive: true });
+  }
+
+  {
+    const source = path.join(root, 'backfill-fixture'); fs.mkdirSync(source);
+    const at = 1_800_000_000_000, bytes = 686_948_954;
+    const app = (offset, timeout = true) => ({ dispatchedAt: new Date(at - offset).toISOString(), installElapsedMs: 317_005,
+      transport: 'dora-url-resign', evidence: { categories: timeout ? ['timeout'] : [] }, verified: !timeout });
+    for (const [i, name] of t426Receipts.entries()) {
+      const install = app(5000 - i * 1000, i < 3);
+      if (i === 1) install.previousAttempt = { ...app(6000), transport: 'dora-edge-resign', edgeStatus: 'timeout' };
+      fs.writeFileSync(path.join(source, name), JSON.stringify({ idc: i < 3 ? 'backfill-gtl' : 'backfill-beijing',
+        status: 'PASS', urlVerification: { bytes }, installs: [install] }), { mode: 0o600 });
+    }
+    const imported = backfillT426(root, source, () => at);
+    assert.equal(imported.observations, 5);
+    assert(imported.idcs['backfill-gtl'].poor);
+    assert.equal(imported.idcs['backfill-gtl'].largeTimeouts, 3);
+    assert.equal(imported.idcs['backfill-beijing'].largeSuccessAt, at - 2000);
+    const marker = path.join(root, 'locks', '.dora-ios-install-backfill-t426-v1.json');
+    const before = fs.readFileSync(marker, 'utf8');
+    assert.equal(backfillT426(root, '/missing-source', () => at + 1000).alreadyCompleted, true);
+    assert.equal(fs.readFileSync(marker, 'utf8'), before);
+    // Restart after records were written but before the completion marker.
+    fs.rmSync(marker);
+    const retry = backfillT426(root, source, () => at + 1000);
+    assert.equal(retry.observations, 5);
+    assert.equal(retry.idcs['backfill-gtl'].largeTimeouts, 3);
+    const health = idcInstallHistory(root, 'ios', () => at + installHealthWindowMs);
+    assert(!health.summary('backfill-gtl').poor);
+    assert.equal(health.summary('backfill-beijing').largeSuccessAt, 0);
+    assert(!backfillT426(root, '/missing-source', () => at + installHealthWindowMs).idcs['backfill-gtl'].poor);
+    assert.equal(health.recordHistorical('backfill-gtl', { at: at - 1, bytes, outcome: 'timeout',
+      transport: 'bdc-url', durationMs: 1 }, 'expired-fixture'), null);
+  }
   fs.writeFileSync(path.join(root, 'project-aliases.json'), JSON.stringify({ 'old-project': 'project' }));
   const generation = 'c'.repeat(32);
   fs.writeFileSync(path.join(root, 'locks', `.device-kit-dora-android-${generation}-quarantine.json`), JSON.stringify({ generation, project: 'old-project', task: context.task }), { mode: 0o600 });

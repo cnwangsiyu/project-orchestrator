@@ -14,7 +14,7 @@ import { classifyBoardHealth, collect } from '../board/collect.mjs';
 import { archiveSnapshot } from '../board/history.mjs';
 import { makeRouteFeed } from '../board/route-feed.mjs';
 import { createBoardServer } from '../board/serve.mjs';
-import { makeQuotaSource, makeSources, parseQuota } from '../board/sources.mjs';
+import { makeQuotaSource, makeSources, parseQuota, parseWorkerOutput } from '../board/sources.mjs';
 import { QUEUE_NO_WORK_DEADLINE_MIN } from '../lib/pipeline/policy.mjs';
 import { recordWorkerItem } from '../lib/worker-disposition.mjs';
 
@@ -141,7 +141,13 @@ function liveQuota(checkedAt = now) {
 async function command(bin, args, signal) {
   assert.ok(signal instanceof AbortSignal);
   if (bin === process.execPath) {
-    if (args.includes('--running')) return JSON.stringify({ threads: [w, quotaQueued, inactive, tooling, flatQueued, reroutedNew, ...queueCases] });
+    if (args.includes('--running')) {
+      const body = JSON.stringify({ threads: [w, quotaQueued, inactive, tooling, flatQueued, reroutedNew, ...queueCases] });
+      if (fault === 'workers-noise') return `UNKNOWN claude/fixture: follower gone\n${body}\nquota-warning fixture: unavailable\n`;
+      if (fault === 'workers-invalid') return `UNKNOWN claude/fixture: follower gone\n${body.slice(0, -100)}\n`;
+      if (fault === 'workers-shape') return '{"threads":null}\n';
+      return body;
+    }
     if (fault === 'quota') throw Error('fixture: quota unavailable');
     return JSON.stringify(liveQuota());
   }
@@ -609,6 +615,33 @@ try {
   assert.equal(Object.values(second.blocks).filter((b) => b.stale).length, 1);
   const third = await collect({ ...options, now: now + 100_000, timeout: 180 });
   assert.equal(third.blocks[pool].since, second.at);
+  const workerData = path.join(root, 'worker-fallback-data');
+  fault = 'workers-noise';
+  const noisyWorkers = await collect({ ...options, data: workerData, now: now + 120_000 });
+  assert.equal(noisyWorkers.blocks.workers.stale, false);
+  assert.deepEqual(noisyWorkers.blocks.workers.data, first.blocks.workers.data);
+  assert.deepEqual(parseWorkerOutput('warning\n{"threads":[]}\n' + JSON.stringify({ threads: [w] }) + '\nwarning'), { threads: [w] });
+  assert.deepEqual(parseWorkerOutput(JSON.stringify({ threads: [w] }, null, 2)), { threads: [w] });
+  for (const [failure, instant] of [['workers-invalid', now + 180_000], ['workers-shape', now + 240_000]]) {
+    fault = failure;
+    const staleWorkers = await collect({ ...options, data: workerData, now: instant });
+    assert.equal(staleWorkers.blocks.workers.stale, true);
+    assert.equal(staleWorkers.blocks.workers.updatedAt, noisyWorkers.at, 'failed reads preserve the age of the last good sample');
+    assert.equal(staleWorkers.blocks.workers.since, new Date(now + 180_000).toISOString());
+    assert.deepEqual(staleWorkers.blocks.workers.data, noisyWorkers.blocks.workers.data);
+    assert.equal(staleWorkers.blocks.workers.error, '数据格式无法识别');
+    assert.ok(staleWorkers.tasks.some(row => row.task === tooling.task && row.state === 'running'));
+  }
+  fault = undefined;
+  const recoveredWorkers = await collect({ ...options, data: workerData, now: now + 250_000 });
+  assert.equal(recoveredWorkers.blocks.workers.stale, false);
+  assert.equal(recoveredWorkers.blocks.workers.updatedAt, recoveredWorkers.at);
+  fault = 'workers-invalid';
+  const missingWorkers = await collect({ ...options, data: path.join(root, 'worker-cold-data'), now: now + 260_000 });
+  assert.equal(missingWorkers.blocks.workers.updatedAt, null);
+  assert.equal(missingWorkers.blocks.workers.stale, true);
+  assert.deepEqual(missingWorkers.blocks.workers.data, []);
+  console.log('PASS noisy worker output, malformed/cold samples, retained sample age and recovery');
   fault = 'quota';
   const quotaFile = path.join(shared, 'quota.json');
   const diskQuota = { checkedAt: now, codexAccounts: [

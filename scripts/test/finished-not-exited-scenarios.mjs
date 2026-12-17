@@ -40,7 +40,30 @@ try {
   assert.match(display.stateReason, /^已完成，会话未退出（19 分钟）$/);
   const boardDisplay = taskStatus({ ...row, state: 'running', lastActivityAt: new Date(activity).toISOString(), startedAt: activity - 1_000, runningTools: 0 }, {}, now);
   assert.equal(boardDisplay.state, 'finished-not-exited', 'the board independently evaluates its ISO activity timestamps');
+
+  const startedAt = now - 60_000;
+  const resumed = { ...row, startedAt, state: 'running', finishedNotExited: detected };
+  assert.equal(finishedNotExited(resumed, { now }), null, 'a newer start wins over a stale activity timestamp');
+  assert.equal(taskStatus({ ...resumed, startedAt: new Date(startedAt).toISOString(), lastActivityAt: new Date(activity).toISOString() }, {}, now).state,
+    'running', 'the board ignores completion metadata retained from the previous turn');
+  const thread = 'resumed-thread';
+  const activeTurn = { ...row, thread, turn: 'current-turn', pid: 1, event: 'running', t: startedAt, runId: 'current-run' };
+  const continued = await runningWorkers({ rows: [
+    { ...row, thread, turn: 'previous-turn', pid: 1, event: 'running', t: activity - 1000 },
+    activeTurn,
+    { ...row, thread, turn: 'previous-turn', pid: 1, event: 'finished', t: startedAt + 1000 },
+  ], alive: () => true, activityOf: () => null });
+  assert.equal(continued.threads.length, 1, 'late exit of the older follower cannot hide the active turn');
+  assert.equal(continued.threads[0].turn, activeTurn.turn);
+  assert.equal(continued.threads[0].startedAt, startedAt);
+  assert.equal(continued.threads[0].finishedNotExited, undefined);
+  const sameRun = await runningWorkers({ rows: [
+    { ...activeTurn, turn: 'previous-turn', t: activity - 1000 }, activeTurn,
+  ], alive: () => true, activityOf: () => null });
+  assert.equal(sameRun.threads[0].startedAt, startedAt, 'each turn has its own start even when it reuses the follower run');
+  assert.equal(sameRun.threads[0].finishedNotExited, undefined);
   console.log('PASS final report evidence marks only inactive followers and is shared by quota and board');
+  console.log('PASS resumed turns override earlier artifacts, completion metadata and late follower exits');
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }

@@ -1,3 +1,4 @@
+import { deviceIdc } from './dora-idc-health.mjs';
 import { readProjectAliases } from '../lib/project-aliases.mjs';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -202,7 +203,7 @@ function packageOutcome({ code, output, stderr }, install) {
 export async function runDoraLease({ profile, serial, model, sdk, seconds, fixture, screenshot, log, allowedVendor, session }, {
   call = dora, startAdb = privateAdb, assertRunning = () => {}, now = Date.now, guard, authorize = () => {},
 } = {}) {
-  const receipt = { status: 'FAILED', kind: profile.kind, serial, model, sdk, leaseVerified: false, timingsMs: {}, cleanup: {},
+  const receipt = { status: 'FAILED', kind: profile.kind, serial, model, sdk, idc: deviceIdc(session?.idc), idcSelection: session?.idcSelection, leaseVerified: false, timingsMs: {}, cleanup: {},
     outcomes: { install: 'NOT_DISPATCHED', cleanup: 'NOT_ATTEMPTED' } };
   const { timingsMs, cleanup, outcomes } = receipt;
   const timed = async (name, fn) => {
@@ -225,6 +226,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     need((session ? epoch(device.session.to_release_at) === providerDeadline : epoch(device.session.to_release_at) >= deadline) && device.online
       && device.device.os === 1 && device.device.device_type === 1 && device.device.model === model
       && device.device.sdk === sdk && device.device.country === profile.country
+      && (!session?.idc || deviceIdc(device.device.idc) === session.idc)
       && (!session?.osVersion || device.device.version === session.osVersion), 'Dora lease detail differs from the selected Android device');
   };
   const withinLease = () => need(registered && now() + 5000 < deadline, 'Dora transient registration is absent or expiring');
@@ -490,8 +492,10 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       need(rows.length === 1 && rows[0].type === 1 && rows[0].os === 1 && rows[0].sessionUsage === 1
         && rows[0].country === profile.country && rows[0].model === model && rows[0].sdk === sdk, 'selected device is not a matching idle public Dora Android');
       session?.checkCandidate(rows[0]);
+      need(!session?.idc || deviceIdc(rows[0].idc) === session.idc, 'Dora Android candidate IDC changed');
       suspectConfirmation = checkCandidateVendor(rows[0].manufacturer, allowedVendor);
       const current = await get();
+      need(!session?.idc || deviceIdc(current.device.idc) === session.idc, 'Dora Android idle IDC changed');
       need(current.online && current.session.usage === 1 && !(await findOccupied(call, serial)), 'selected Dora phone is not idle');
       if (session) {
         session.checkCandidate({ serial, model });
@@ -564,7 +568,24 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         await verifyApk(bundle, app.sha256);
         return app;
       };
-      const install = async ({ bundle, sha256, artifact, ...metadata }, recheck) => {
+      const install = async (options, recheck) => {
+        const bytes = artifactBytes(options.artifact), started = now();
+        const transport = usesParallelTransfer(bytes) ? 'parallel-adb-push' : 'adb-install';
+        let dispatched = false;
+        const recordHealth = outcome => {
+          const event = { outcome, bytes, transport, durationMs: now() - started };
+          (receipt.installHealth ??= []).push(event);
+          session.recordInstallHealth?.(event);
+        };
+        try {
+          return await installApp(options, recheck, () => { dispatched = true; }, () => recordHealth('success'));
+        } catch (error) {
+          if (error.code === 'TIMEOUT' && error.doraEvidence?.stage === 'staged-install' && error.doraEvidence?.phase === 'push'
+            || dispatched && error.code === 'INSTALL_TIMEOUT') recordHealth('timeout');
+          throw error;
+        }
+      };
+      const installApp = async ({ bundle, sha256, artifact, ...metadata }, recheck, markDispatched, onVerified) => {
         const bytes = artifactBytes(artifact), parallel = usesParallelTransfer(bytes);
         const transferTimeout = parallel ? androidTransferTimeoutFor(bytes) : androidInstallTimeoutFor(bytes);
         const packageTimeout = parallel ? stagedPackageTimeoutFor(bytes) : transferTimeout;
@@ -613,7 +634,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         const args = staged ? ['shell', ['pm', 'install', '-g', '--user', '0', `${staged}/app.apk`].map(shellQuote).join(' ')]
           : ['install', '-g', '--user', '0', artifact];
         const outcome = await measure('packageInstall', () => packageCommand(args, packageTimeout,
-          () => { ownedInstalls.set(bundle, app); }, true));
+          () => { markDispatched(); ownedInstalls.set(bundle, app); }, true));
         app.installOutcome = outcome;
         // A lost shell reply does not prove the provider-side PM command exited.
         uncertainStagedInstall ||= !!staged && ['TIMEOUT', 'CONFIRM_PENDING_SUSPECTED', 'COMMAND_UNVERIFIED',
@@ -630,6 +651,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
           await installedOnlyForUser0(bundle);
           await verifyApk(bundle, sha256);
         });
+        onVerified();
         if (staged) {
           await measure('stagingCleanup', () => removeAndroidStage(device, staged));
           ownedStages.delete(staged);
@@ -688,7 +710,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         await checkpoint();
         return data;
       };
-      await session.serve({ serial, model, sdk, deadline: () => deadline, remaining, reserve, assertBudget, checkpoint,
+      await session.serve({ serial, model, sdk, idc: receipt.idc, idcSelection: receipt.idcSelection, deadline: () => deadline, remaining, reserve, assertBudget, checkpoint,
         checkedUsers, assertAbsent, recover, verify, install, renew, prepareScreen, foreground, shell, device, dump, screenState,
         nativeInput, nativeScreen, resizeMainLog, restoreMainLog, hasMarkerException: () => [...ownedInstalls.values()].some(app => app.markerException),
         markPower: state => { screenBeforeWake ??= state; screenChanged = true; } });
