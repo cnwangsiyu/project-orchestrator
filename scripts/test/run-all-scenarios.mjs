@@ -197,7 +197,9 @@ process.exitCode = Number(process.env.FAKE_MINI2_EXIT || 0);
 `);
 const repeated = Array(9).fill('resource-scenarios.mjs').join(',');
 const runEnv = env => ({ ...process.env, RULES_SHARED: fs.mkdtempSync(path.join(tmp, 'runner-state-')), SUITE_RES_BIN: fake, SUITE_MINI2_RUN_BIN: fakeMini2, SUITE_MINI2_ADMISSION_TIMEOUT_MS: '0', SUITE_NO_CLAIM_REASON: '', SUITE_REMOTE_CHILD: '', SUITE_LOCATION: '', SUITE_RESULT_STDOUT: '', SUITE_ON: '', SUITE_LAND_GATE: '', ...env });
-const run = (extra = [], env = {}, imports = []) => spawnSync(process.execPath, [...imports.flatMap(file => ['--import', file]), runner, ...extra], { cwd: root, env: runEnv(env), encoding: 'utf8', timeout: 30000 });
+const run = (extra = [], env = {}, imports = [], source = root) => spawnSync(process.execPath,
+  [...imports.flatMap(file => ['--import', file]), path.join(source, 'scripts/test/run-all.mjs'), ...extra],
+  { cwd: source, env: runEnv(env), encoding: 'utf8', timeout: 30000 });
 const mainClaims = () => fs.readFileSync(calls, 'utf8').split('\n').filter(line => line && !line.startsWith('status mini2') && !line.startsWith('place ') && !line.startsWith('pool-capacity '));
 
 // The compatibility coordinator lives outside the candidate. Its planning must
@@ -818,37 +820,56 @@ syncBuiltinESMExports();
 }
 console.log('PASS owner death stops the local suite before returning its exact claim');
 
-// A second runner invocation uses an immutable passing receipt and never
-// contacts the fake transport for the unchanged suite. Missing suites still run.
+// Receipt reuse needs committed source. Use a private checkout so generated
+// files in the enclosing checkout cannot alter the fixture's Git status.
+const receiptSource = path.join(tmp, 'receipt-source');
+const clone = spawnSync('git', ['clone', '--quiet', '--shared', '--', root, receiptSource], { cwd: tmp, encoding: 'utf8' });
+assert.equal(clone.status, 0, clone.stderr);
+process.once('exit', () => fs.rmSync(receiptSource, { recursive: true, force: true }));
+const runReceipt = (args, env) => run(args, env, [], receiptSource);
 const reuseDir = path.join(tmp, 'immutable-receipts');
 const reuseOptions = ['--on','devbox','--no-local-retry','--receipt-dir',reuseDir];
-result = run([...reuseOptions,'--files','resource-scenarios.mjs'], {
+
+// The private source still refuses receipt reuse when it is genuinely dirty.
+const generatedReceipt = path.join(receiptSource, 'generated-receipt.json');
+fs.writeFileSync(generatedReceipt, '{}\n', { flag: 'wx' });
+const beforeDirty = fs.readFileSync(devboxCalls, 'utf8');
+result = runReceipt([...reuseOptions,'--files','resource-scenarios.mjs'], { SUITE_DEVBOX_RUN_BIN: fakeDevbox });
+assert.equal(result.status, 1, result.stderr);
+assert.match(result.stderr, /suite receipt reuse requires a clean committed source/);
+assert.equal(fs.readFileSync(devboxCalls, 'utf8'), beforeDirty);
+assert.equal(fs.existsSync(reuseDir), false);
+fs.unlinkSync(generatedReceipt);
+
+// A second invocation reuses the passing receipt without contacting the fake
+// transport for the unchanged suite. Missing suites still run.
+result = runReceipt([...reuseOptions,'--files','resource-scenarios.mjs'], {
   SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_PASSES: 'resource-scenarios.mjs', FAKE_CPU_CORES: '0.8',
 });
 assert.equal(result.status,0,result.stderr);
 assert.equal(JSON.parse(fs.readFileSync(path.join(reuseDir, fs.readdirSync(reuseDir)[0]), 'utf8')).result.cpuCores, 0.8);
 const beforeReuse = fs.readFileSync(devboxCalls,'utf8');
-result = run([...reuseOptions,'--files','resource-scenarios.mjs'], {
+result = runReceipt([...reuseOptions,'--files','resource-scenarios.mjs'], {
   SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_EMPTY: '1',
 });
 assert.equal(result.status,0,result.stderr);
 assert.match(result.stdout,/REUSED \[devbox\] resource-scenarios\.mjs: receipt=/);
 assert.equal(fs.readFileSync(devboxCalls,'utf8'),beforeReuse);
-result = run([...reuseOptions,'--files','resource-scenarios.mjs,cleanup-python'], {
+result = runReceipt([...reuseOptions,'--files','resource-scenarios.mjs,cleanup-python'], {
   SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_PASSES: 'cleanup-python',
 });
 assert.equal(result.status,0,result.stderr);
 assert.match(result.stdout,/REUSED \[devbox\] resource-scenarios\.mjs/);
 assert.match(result.stdout,/PASS \[devbox\] cleanup-python/);
 
-result = run([...reuseOptions,'--files','resource-scenarios.mjs,mini2-scenarios.mjs'], {
+result = runReceipt([...reuseOptions,'--files','resource-scenarios.mjs,mini2-scenarios.mjs'], {
   SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_EMPTY: '1', FAKE_MINI2_BUSY: '1',
 });
 assert.equal(result.status,75,result.stderr);
 assert.match(result.stdout,/REUSED \[devbox\] resource-scenarios\.mjs/);
 assert.match(result.stdout,/INFRA RETRYABLE \[mini2\] mini2-scenarios\.mjs/);
 const beforeNativeRetry = fs.readFileSync(devboxCalls,'utf8');
-result = run([...reuseOptions,'--files','resource-scenarios.mjs,mini2-scenarios.mjs'], {
+result = runReceipt([...reuseOptions,'--files','resource-scenarios.mjs,mini2-scenarios.mjs'], {
   SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_EMPTY: '1',
 });
 assert.equal(result.status,0,result.stderr);
@@ -857,7 +878,7 @@ assert.match(result.stdout,/PASS \[mini2\] mini2-scenarios\.mjs/);
 assert.equal(fs.readFileSync(devboxCalls,'utf8'),beforeNativeRetry);
 
 const uncleanCache = path.join(tmp,'unclean-receipts');
-result = run(['--on','devbox','--no-local-retry','--files','mini2-scenarios.mjs','--receipt-dir',uncleanCache], {
+result = runReceipt(['--on','devbox','--no-local-retry','--files','mini2-scenarios.mjs','--receipt-dir',uncleanCache], {
   FAKE_MINI2_UNCLEAN:'1',
 });
 assert.equal(result.status,70,result.stderr);
