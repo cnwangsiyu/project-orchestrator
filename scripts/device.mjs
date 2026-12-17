@@ -97,7 +97,7 @@ const androidOwnedDiagnostics = ['dumpsys', 'keyevent', 'dismiss-debug-dialog', 
 const androidScopedActions = new Set([...androidOwnedDiagnostics, 'tap', 'text']);
 const approvedUiActions = new Set(['ui-dump', 'tap', 'text']);
 const androidCardActions = new Set([...androidScopedActions, 'anr-trace', 'open-url', 'logs', 'launch', 'screenshot', 'screenrecord', 'terminate']);
-const androidKeys = new Set(['HOME', 'POWER', 'BACK']);
+const androidAppKeys = new Set(['HOME', 'BACK']);
 const screenOff = (action, opts) => action === 'keyevent' && opts.key === 'POWER';
 const androidClockPattern = /^\d{10}\.\d{3,9}$/;
 const accountActions = new Set(['wake', 'launch', 'open-url', 'logs', 'screenshot', 'terminate', 'crashes']);
@@ -754,8 +754,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       || /^(?:file|javascript|data):/i.test(opts.url))) {
       fail('PROTECTED_APP', 'URL must match the read-only navigation URL recorded on the approval card');
     }
-    if (action === 'keyevent' && !androidKeys.has(opts.key)) {
-      fail('PROTECTED_APP', 'keyevent requires HOME, POWER or BACK explicitly listed on the approval card');
+    if (action === 'keyevent' && !androidAppKeys.has(opts.key)) {
+      fail('PROTECTED_APP', 'app keyevent requires HOME or BACK explicitly listed on the approval card');
     }
     const approval = await readCardApproval(path.join(root, 'board'), {
       cardId, project: context.project, device: id, bundle: opts.bundle, ios: device.ios,
@@ -4897,7 +4897,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('KEYEVENT_UNVERIFIED', 'screen-off outcome could not be verified', { key: opts.key, observed });
       }
       const app = await owned(opts, 'keyevent');
-      if (!androidKeys.has(opts.key)) fail('USAGE', 'keyevent requires HOME, POWER or BACK');
+      if (!androidAppKeys.has(opts.key)) fail('USAGE', 'keyevent requires HOME, POWER or BACK');
       if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'approved app is not running');
       if (opts.key === 'BACK') {
         const issue = androidScreenIssue(await readAndroidScreen());

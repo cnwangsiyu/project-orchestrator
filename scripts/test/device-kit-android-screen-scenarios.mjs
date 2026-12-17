@@ -127,8 +127,8 @@ withDeviceFixture(({
   const started = short();
   lease('s21', { start: started });
   fs.writeFileSync(path.join(hold, 'priority'), 'low');
-  fs.writeFileSync(path.join(hold, 'preempt.json'), JSON.stringify({ by: 'device-kit-fixture', pid: process.pid,
-    start: started, waiter: 'normal-waiter' }));
+  fs.writeFileSync(path.join(hold, 'preempt.json'), JSON.stringify({ by: 'device-kit-fixture', pid: String(process.pid),
+    start: String(started), waiter: 'normal-waiter' }));
   blocked('PREEMPTED', 'wake', 's21');
   blocked('PREEMPTED', 'keyevent', 's21', '--key', 'HOME');
   assert.equal(pass('keyevent', 's21', '--key', 'POWER').screen, 'off-or-dozing');
