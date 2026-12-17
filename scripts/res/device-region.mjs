@@ -43,21 +43,33 @@ function markerPayload(text) {
 }
 
 export function lastIosRegionLog(output, pid, format = 'json') {
+  if (format === 'bdc') return iosLaunchMarkers(output, pid).region;
   let marker;
   // Live captures terminated by a watchdog may end mid-line.
   for (const line of output.toString().split(/\r?\n/).slice(0, -1)) {
     if (line.length > 8192 || !line.includes(tag)) continue;
-    if (format === 'bdc') {
-      // BDC already verified the provider header's executable and exact PID.
-      const message = /\[\d+\]\s+<[^>\r\n]+>:\s*(.*)$/.exec(line)?.[1];
-      marker = regionMarker(message) ?? marker;
-    } else {
-      let row;
-      try { row = JSON.parse(line); } catch { continue; }
-      if (row?.pid === pid) marker = regionMarker(row.message) ?? marker;
-    }
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    if (row?.pid === pid) marker = regionMarker(row.message) ?? marker;
   }
   return marker;
+}
+
+export function iosLaunchMarkers(output, pid) {
+  const markers = {};
+  // BDC already filtered the executable. Parse only complete allowlisted records
+  // from the launch PID, including when the end of the capture is missing.
+  for (const line of output.toString().split(/\r?\n/).slice(0, -1)) {
+    if (line.length > 8192) continue;
+    const frame = /\[(\d+)\][ \t]+<[^>\r\n]+>:\s*(.*)$/.exec(line);
+    if (!frame || Number(frame[1]) !== pid) continue;
+    const message = frame[2].trim();
+    const region = regionMarker(message);
+    if (region) markers.region = region;
+    const login = /^TTK_AUTOLOGIN(?:\s*:\s*|\s+)(.*)$/.exec(message);
+    if (login) markers.autoLogin = safeTestMarker('TTK_AUTOLOGIN', login[1]) ?? {};
+  }
+  return markers;
 }
 
 const read = async (operation, available = () => {}) => {

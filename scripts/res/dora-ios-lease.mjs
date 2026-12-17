@@ -14,7 +14,7 @@ import { bundlePattern, guardDoraIosApp } from './dora-ios-app.mjs';
 import { checkBdc, edgeReadbackMs, edgeTimeoutFor, idPattern, installTimeoutFor, largeIpaBytes, maxInstallTimeout, runDoraIosLease, safeOutput, serialPattern, versionPattern, viewportTimeout } from './dora-ios.mjs';
 import { cancelEdgeIos, doraAutoRenew, edgeTerminal, officialDora, readEdgeIos, submitEdgeIos } from './dora-official.mjs';
 import { pinnedIpaUrl, preparePinnedIpa, readPinnedIpaReceipt } from './dora-ios-url.mjs';
-import { expectedRegion, iosRegionFallbacks, lastIosRegionLog, regionOptions, regionSummary } from './device-region.mjs';
+import { expectedRegion, iosLaunchMarkers, iosRegionFallbacks, lastIosRegionLog, regionOptions, regionSummary } from './device-region.mjs';
 import { snapshot } from './dora-journal.mjs';
 import { checkIosIdcOptions, forbiddenIosIdc, iosIdc, iosIdcHistory } from './dora-ios-idc.mjs';
 
@@ -271,6 +271,23 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
     if (!Number.isInteger(pid) || pid <= 0) return;
     const marker = await stream.finish(pid, text => lastIosRegionLog(text, pid, 'bdc'));
     if (await regionProcess(app) === pid) return marker;
+  }
+  async function readLaunchRegion(app, stream, seconds) {
+    const unknownCapture = { status: unknown, seconds };
+    if (!stream) return unknownCapture;
+    let pid, markers, status = 'VERIFIED';
+    try {
+      pid = await regionProcess(app);
+      if (!Number.isInteger(pid) || pid <= 0) return unknownCapture;
+      const select = text => iosLaunchMarkers(text, pid);
+      try { markers = await stream.finish(pid, select); }
+      catch {
+        status = 'PARTIAL';
+        markers = await stream.readPartial(pid, select);
+      }
+      if (await regionProcess(app) !== pid || !markers || !Object.keys(markers).length) return unknownCapture;
+    } catch { return unknownCapture; }
+    return { status, seconds, pid, markers };
   }
   async function withLaunchCapture(app, out, seconds, diagnostic, run, armQuiet = false) {
     if (!out) return run(() => {});
@@ -575,15 +592,23 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       return { install: record };
     },
     async launch(opts) {
-      const { bundle, 'alert-proof': proof, 'payload-url': url, 'approved-card': card, out } = opts;
-      const { env, seconds, terminate } = launchSettings(opts, url);
+      const { bundle, 'alert-proof': proof, 'payload-url': url, 'approved-card': card, out,
+        'region-check': checkRegion, 'region-retry': retryRegion } = opts;
+      const { env: requestedEnv, seconds, terminate } = launchSettings(opts, url);
+      const regionSeconds = checkRegion ? (retryRegion ? 75 : 15) : 0;
+      need(!checkRegion || !out && !proof && !url && !terminate, 'run-test region capture requires a plain launch');
       if (url) return actions['open-url']({ ...opts, url, 'terminate-existing': 'true' });
       if (out) taskOutput(root, context, out, '.log', taskDir);
       if (proof) alertPaths(proof);
-      const custom = terminate || env.length || seconds;
-      timeFor(100_000 + (terminate ? 75_000 : 0) + (seconds ? seconds * 1000 + 60_000 : 0));
-      const app = await own(bundle, custom);
-      const ownBuild = custom ? await customLaunchProof(app, card) : undefined;
+      const custom = terminate || requestedEnv.length || seconds;
+      timeFor(100_000 + (terminate ? 75_000 : 0) + (seconds ? seconds * 1000 + 60_000 : 0)
+        + (regionSeconds ? regionSeconds * 1000 + 35_000 : 0));
+      const app = await own(bundle, custom || checkRegion);
+      const unattended = checkRegion && app.unattendedMarker === 'TTK_UNATTENDED_TEST';
+      const env = unattended ? ['OS_ACTIVITY_DT_MODE=1'] : requestedEnv;
+      const ownBuild = custom || unattended ? await customLaunchProof(app, card) : undefined;
+      need(!retryRegion || unattended && terminatedApps.has(bundle), 'region retry requires a verified stop of the unattended build');
+      launchRegions.delete(bundle);
       terminatedApps.delete(bundle);
       terminationAttempts.delete(bundle);
       verifiedScreens.delete(bundle);
@@ -592,14 +617,24 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       const diagnostics = ownBuild ? { bundle, ownBuild, ...(env.length && { environment: env }) } : { bundle };
       if (ownBuild) receipt.lastDiagnosticLaunch = diagnostics;
       else receipt.lastPlainLaunch = diagnostics;
-      let regionCapture;
+      let regionCapture, regionArmed, regionDispatched;
       try {
+        if (checkRegion) {
+          await observe(async timeout => {
+            try {
+              regionCapture = bdc.startLogs(app, regionSeconds, timeout, {
+                assertRunning: captureCheck, clock: now, armQuiet: true, readyMs: 16_000,
+              });
+              regionArmed = await regionCapture.ready;
+            } catch { /* Missing relay evidence must not prevent a guarded launch. */ }
+          }, false, regionSeconds * 1000 + 35_000);
+        }
         const result = await withLaunchCapture(app, out, seconds, diagnostics, async markDispatch => {
-          const coldStart = terminate ? { terminateSent: await stopExisting(app, card) } : undefined;
+          const coldStart = terminate ? { terminateSent: await stopExisting(app, card) } : retryRegion ? {} : undefined;
           if (coldStart) diagnostics.coldStart = coldStart;
           await observe(async timeout => {
             await guardApp(app);
-            if (custom) await customLaunchProof(app, card);
+            if (ownBuild) await customLaunchProof(app, card);
             await gate();
             if (coldStart) {
               await requireProcessAbsent(bundle, timeout);
@@ -607,12 +642,12 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
             }
             const dispatchBudget = budget(35_000);
             markDispatch();
-            if (!out) diagnostics.dispatchAt = new Date(now()).toISOString();
-            if (opts['region-check']) {
-              launchRegions.delete(bundle);
-              try { regionCapture = regionStream(app, 12, Math.min(18_000, dispatchBudget)); }
-              catch { /* Region evidence is best effort. */ }
+            if (checkRegion) {
+              captureCheck();
+              try { regionDispatched = regionArmed && regionCapture.startWindow(); }
+              catch { /* No attributable capture window. */ }
             }
+            if (!out) diagnostics.dispatchAt = new Date(now()).toISOString();
             try { await bdc.launch(bundle, dispatchBudget, env); }
             catch (error) {
               diagnosticLaunchFailure(error, diagnostics);
@@ -627,14 +662,14 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
           if (before.text) return { ...result, outcome: 'PROMPT_OBSERVED', prompt: await captureAlert(bundle, proof, before, 0) };
           return { ...result, outcome: 'ACKNOWLEDGED', probe: before.probe ?? 'no-alert' };
         }
-        const alerts = await handleAlerts(app);
-        if (regionCapture) {
-          try {
-            const pid = await regionProcess(app), marker = await regionFromStream(app, pid, regionCapture);
-            if (marker) launchRegions.set(bundle, { pid, marker });
-          } catch { await gate(); await guardApp(app); }
+        if (checkRegion) {
+          const capture = await readLaunchRegion(app, regionDispatched ? regionCapture : undefined, regionSeconds);
+          captureCheck();
+          await gate(); await guardApp(app);
+          diagnostics.capture = capture;
+          if (capture.markers?.region) launchRegions.set(bundle, { pid: capture.pid, marker: capture.markers.region });
         }
-        return { ...result, outcome: 'ACKNOWLEDGED', alerts };
+        return { ...result, outcome: 'ACKNOWLEDGED', alerts: await handleAlerts(app) };
       } finally { await regionCapture?.close(); }
     },
     async 'open-url'(opts) {
@@ -826,7 +861,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
       }
       return { bundle, screenshot };
     },
-    async region({ bundle, out, 'expect-region': expect }) {
+    async region({ bundle, out, 'expect-region': expect, 'launch-only': launchOnly }) {
       const expected = regionExpectation(expect);
       if (out) taskOutput(root, context, out, '.json', taskDir);
       timeFor(60_000);
@@ -840,7 +875,7 @@ export function leaseActions(io, { root, serial, context, stop, assertRunning = 
         const pid = await regionProcess(app);
         if (Number.isInteger(pid) && pid > 0) {
           if (startup?.pid === pid) marker = startup.marker;
-          else await observe(async timeout => {
+          else if (!launchOnly) await observe(async timeout => {
             const stream = regionStream(app, 4, timeout);
             try { marker = await regionFromStream(app, pid, stream); }
             finally { await stream.close(); }

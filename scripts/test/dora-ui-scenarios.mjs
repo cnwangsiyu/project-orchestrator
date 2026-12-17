@@ -34,7 +34,8 @@ assert(ios('允许“Other”查找本地网络中的设备？\nFixture', ['不�
 const wirelessZh = ['无线局域网与蜂窝网络', '仅限无线局域网', '不允许'];
 const wirelessEn = ['WLAN Only', "Don't Allow", 'WLAN & Cellular'];
 assert.equal(ios('允许“Fixture”使用无线数据？\n关闭无线数据时，部分功能可能无法使用。', wirelessZh).button, wirelessZh[0]);
-assert.equal(ios('Allow “Fixture” to Use Wireless Data?', wirelessEn).button, 'WLAN & Cellular');
+assert.deepEqual(ios('Allow “Fixture” to Use Wireless Data?', wirelessEn),
+  { button: 'WLAN & Cellular', permission: 'wireless-data' });
 assert.equal(ios('Allow Fixture to Use Wireless Data?', wirelessEn).button, 'WLAN & Cellular');
 assert.equal(ios('“Fixture” would like to use WLAN & Cellular.', wirelessEn).button, 'WLAN & Cellular');
 assert(ios('Allow Other Fixture to Use Wireless Data?', wirelessEn).blocked);
@@ -55,7 +56,7 @@ const tstaff = (text, buttons, button) => parseDoraUi('ios-alert', bundle, 'TikT
 assert.deepEqual(tstaff(`${cameraZh}\n${cameraBody}`, ['不允许', '允许']), { button: '允许' });
 assert.deepEqual(tstaff(cameraZh, ['好', '拒绝']), { button: '好' });
 assert.deepEqual(ios('「Fixture」想访问您的麦克风', ['拒绝', '好']), { button: '好' });
-assert.deepEqual(ios('“Fixture”想访问你的本地网络', ['允许', '不允许']), { button: '允许' });
+assert.deepEqual(ios('“Fixture”想访问你的本地网络', ['允许', '不允许']), { button: '允许', permission: 'local-network' });
 assert.deepEqual(ios('"Fixture" Would Like to Access the Camera', ["Don’t Allow", 'Allow']), { button: 'Allow' });
 for (const buttons of [['允许', '允许'], ['允许', '跳过'], ['不允许', '允许', '设置']]) {
   assert(tstaff(cameraZh, buttons).blocked);
@@ -79,8 +80,8 @@ assert(fpsAlert({ ...fpsCamera, buttons: [...fpsCamera.buttons, '设置'] }).blo
 assert(fpsAlert({ ...fpsCamera, buttons: ['允许'] }).blocked);
 assert(ios('"Fixture" Would Like to Change Camera Settings', ["Don’t Allow", 'Allow']).blocked);
 assert.deepEqual(ios('“Fixture”想访问您的麦克风。', ['不允许', '好']), { button: '好' });
-assert.deepEqual(ios('“Fixture”想查找并连接到本地网络上的设备？', ['不允许', '允许']), { button: '允许' });
-assert.deepEqual(ios('Allow “Fixture” to find devices on local networks?', ['Don’t Allow', 'Allow']), { button: 'Allow' });
+assert.deepEqual(ios('“Fixture”想查找并连接到本地网络上的设备？', ['不允许', '允许']), { button: '允许', permission: 'local-network' });
+assert.deepEqual(ios('Allow “Fixture” to find devices on local networks?', ['Don’t Allow', 'Allow']), { button: 'Allow', permission: 'local-network' });
 assert.deepEqual(ios('“Fixture” would like to access the microphone', ['Don’t Allow', 'Allow']), { button: 'Allow' });
 
 const noAlert = { text: '', buttons: [] };

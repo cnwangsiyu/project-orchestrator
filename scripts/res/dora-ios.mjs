@@ -506,13 +506,13 @@ export function privateBdc(profile) {
           need(completed && stat, 'BDC syslog stream did not complete the capture window');
           return pid === undefined ? maskBdcLogs(fs.readFileSync(file, 'utf8')) : scoped(stat.size, pid, select);
         },
-        async readPartial(pid) {
+        async readPartial(pid, select) {
           controller.abort();
           await done;
           try {
             const stat = logStat(file);
             if (!stat?.size || (liveRequired && !readiness && !hasRelayRecord(file, stat.size, app.executable))) return undefined;
-            if (pid !== undefined) return scoped(stat.size, pid);
+            if (pid !== undefined) return scoped(stat.size, pid, select);
             // The child is reaped. Never publish a truncated final record;
             // a partial line may also have split a redaction pattern.
             const bytes = fs.readFileSync(file);

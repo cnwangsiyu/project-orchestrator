@@ -111,9 +111,10 @@ try {
     await f.actions.install(appOpts);
     let captures = 0;
     f.bdc.startLogs = (_, seconds, timeout, options) => {
-      assert.equal(options.liveRequired, false);
+      assert.equal(options.armQuiet, true);
+      assert.equal(seconds, 15);
       captures++;
-      return { async finish(pid, select) {
+      return { ready: Promise.resolve({ armedAt: '2026-12-16T12:00:00Z' }), startWindow: () => true, async finish(pid, select) {
         assert.equal(pid, 7);
         assert.equal(typeof select, 'function');
         return select('Dec 16 12:00:00 Fixture[7] <Notice>: TTK_REGION {"loggedIn":true,"accountRegion":"US","ignored":"discarded"}\n');
@@ -129,6 +130,65 @@ try {
     assert(!fs.readFileSync(out, 'utf8').includes('discarded'));
     await f.actions.terminate({ bundle });
     assert.equal((await f.actions.region({ bundle })).verdict, 'UNVERIFIED');
+    await f.clean();
+  }
+  {
+    const f = fixture();
+    f.bdc.stage = async () => ({ ...f.stage(bundle), unattendedMarker: 'TTK_UNATTENDED_TEST' });
+    await f.actions.install(appOpts);
+    let launches = 0, accepts = 0, captureStarts = 0;
+    const launch = f.bdc.launch;
+    f.bdc.launch = async (id, timeout, env) => {
+      assert.deepEqual(env, ['OS_ACTIVITY_DT_MODE=1']);
+      if (++launches > 1) assert.equal(await f.bdc.processExists(bundle), false);
+      await launch(id, timeout);
+    };
+    f.bdc.process = async () => await f.bdc.processExists(bundle) && 6 + launches;
+    f.bdc.alert = async () => accepts ? { text: '', buttons: [] } : {
+      text: 'Allow “Fixture” to Use Wireless Data?', buttons: ['WLAN Only', 'WLAN & Cellular', 'Don’t Allow'],
+    };
+    f.bdc.acceptAlert = async (_, button) => { assert.equal(button, 'WLAN & Cellular'); accepts++; };
+    f.bdc.startLogs = (_, seconds, timeout, options) => {
+      assert.equal(options.armQuiet, true);
+      assert.equal(seconds, captureStarts++ ? 75 : 15);
+      return { ready: Promise.resolve({ armedAt: '2026-12-16T12:00:00Z' }),
+        startWindow() { f.trace.push('start-window'); return true; },
+        async finish() { throw Object.assign(Error('watchdog'), { code: 'TIMEOUT' }); },
+        async readPartial(pid, select) {
+          assert.equal(pid, 6 + launches);
+          return select('Dec 16 12:00:00 Fixture[7] <Notice>: TTK_REGION {"loggedIn":false}\n'
+            + 'Dec 16 12:00:01 Fixture[8] <Notice>: TTK_AUTOLOGIN success\n'
+            + 'Dec 16 12:00:02 Fixture[8] <Notice>: TTK_REGION {"loggedIn":true,"accountRegion":"SG","ignored":"drop-me"}\n'
+            + 'Dec 16 12:00:03 Fixture[8] <Notice>: TTK_REGION {"loggedIn":false}');
+        }, async close() {} };
+    };
+    await assert.rejects(f.actions.launch({ bundle, 'region-check': true, 'region-retry': true }), /verified stop/);
+    const first = await f.actions.launch({ bundle, 'region-check': true });
+    assert.deepEqual(first.capture, { status: 'PARTIAL', seconds: 15, pid: 7, markers: { region: { loggedIn: false } } });
+    assert.equal(first.alerts[0].permission, 'wireless-data');
+    assert.equal(f.receipt.permissionGrants[0].permission, 'wireless-data');
+    assert.equal((await f.actions.terminate({ bundle })).running, false);
+    const retry = await f.actions.launch({ bundle, 'region-check': true, 'region-retry': true });
+    assert.equal(retry.coldStart.processAbsent, true);
+    assert.deepEqual(retry.capture, { status: 'PARTIAL', seconds: 75, pid: 8,
+      markers: { region: { loggedIn: true, accountRegion: 'SG' }, autoLogin: { result: 'success' } } });
+    assert(f.trace.indexOf('start-window') < f.trace.indexOf('launch'));
+    assert.equal(accepts, 1);
+    const result = await f.actions.region({ bundle, 'expect-region': 'SG', 'launch-only': true });
+    assert.equal(result.verdict, 'MATCH');
+    assert.equal(result.fields.accountRegion.value, 'SG');
+    assert.equal(captureStarts, 2);
+    await f.clean();
+  }
+  {
+    const f = fixture();
+    await f.actions.install(appOpts);
+    f.bdc.startLogs = () => ({ ready: Promise.resolve(null), async close() {} });
+    const launch = await f.actions.launch({ bundle, 'region-check': true });
+    assert.equal(launch.dispatchAcknowledged, true);
+    assert.equal(launch.capture.status, 'UNVERIFIED');
+    f.bdc.startLogs = () => assert.fail('launch-only region must not collect a fresh stream');
+    assert.equal((await f.actions.region({ bundle, 'expect-region': 'SG', 'launch-only': true })).verdict, 'UNVERIFIED');
     await f.clean();
   }
   {
@@ -1051,7 +1111,7 @@ with zipfile.ZipFile(filename, 'w') as z:
   wirelessVisible = true;
   const accepted = await send('alert', ['--bundle', bundle, '--alert-proof', path.join(dir, 'wireless-proof.json')]);
   assert.equal(accepted.status, 'PASS');
-  assert.deepEqual(accepted.alerts, [{ kind: 'system-alert', button: wireless.buttons[0], alertText: wireless.text,
+  assert.deepEqual(accepted.alerts, [{ kind: 'system-alert', button: wireless.buttons[0], permission: 'wireless-data', alertText: wireless.text,
     clearance: 'UNVERIFIED', clearanceRechecked: true }]);
   assert.deepEqual([wirelessInputs, clearanceReads], [1, 2]);
   const screen = await send('screenshot', ['--bundle', bundle, '--out', path.join(dir, 'after-wireless.png')]);

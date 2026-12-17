@@ -23,7 +23,7 @@ try {
   assert.deepEqual(tapOptions('12,30'), { x: '12', y: '30' });
   assert.deepEqual(tapOptions('text:Start'), { 'element-text': 'Start' });
   assert.throws(() => tapOptions('12'), /--tap/);
-  const simulate = async (args, failureAt, id = 'dora-android', exception = false) => {
+  const simulate = async (args, failureAt, id = 'dora-android', exception = false, respond = () => {}) => {
     const trace = [], received = [], selectors = [], links = [];
     const result = await doraRunTest(id, args, { dir, root: dir, inspect: async () => metadata,
       leaseCli: async (verb, leaseArgs, { operate }) => {
@@ -44,7 +44,7 @@ try {
             received.push(opts);
             if (urls) links.push(urls);
             if (action === failureAt) throw new DoraError('fixture action failed');
-            return { status: 'PASS', ...(action === 'region' && { bundle: opts.bundle, verdict: 'MISMATCH', expectedRegion: opts['expect-region'], fields: {} }), ...(action === 'record' && { out: opts.out }),
+            return respond(action, opts) ?? { status: 'PASS', ...(action === 'region' && { bundle: opts.bundle, verdict: 'MISMATCH', expectedRegion: opts['expect-region'], fields: {} }), ...(action === 'record' && { out: opts.out }),
               ...(exception && action === 'install' && { markerException: forwarded }) };
           }, {});
         } catch (error) { status = 'FAILED'; failure = error.message; }
@@ -110,10 +110,49 @@ try {
   await assert.rejects(simulate([...base, '--prefer-idc', 'fixture']), /iOS only/);
   assert.deepEqual(ios.trace, ['occupy', 'install', 'launch', 'get-current-app', 'uninstall', 'release', 'readback']);
   const iosRegion = await simulate([...base.slice(0, -1), '/fixture.ipa', '--region-check', '--expect-region', 'sg'], undefined, 'dora-ios');
-  assert.deepEqual(iosRegion.trace, ['occupy', 'install', 'launch', 'get-current-app', 'region', 'uninstall', 'release', 'readback']);
+  assert.deepEqual(iosRegion.trace, ['occupy', 'install', 'launch', 'region', 'get-current-app', 'uninstall', 'release', 'readback']);
   assert.equal(iosRegion.received[1]['region-check'], true);
   assert.equal(iosRegion.result.region.expectedRegion, 'SG');
   assert.equal(iosRegion.result.status, 'PASS');
+  const retryArgs = [...base.slice(0, -1), '/fixture.ipa', '--region-check', '--expect-region', 'SG'];
+  const regionFlow = (first, { stopVerified = true, unattended = true, retryRegion = { loggedIn: true, accountRegion: 'SG' } } = {}) => {
+    let last;
+    return (action, opts) => {
+      if (action === 'install') return { install: { unattendedMarker: unattended && 'TTK_UNATTENDED_TEST' } };
+      if (action === 'launch') {
+        last = opts['region-retry'] ? retryRegion : first.capture?.markers?.region;
+        return opts['region-retry'] ? { capture: { status: 'PARTIAL', markers: { region: last } }, alerts: first.alerts } : first;
+      }
+      if (action === 'terminate') return { running: stopVerified ? false : true };
+      if (action === 'region') {
+        assert.equal(opts['launch-only'], true);
+        return { bundle: opts.bundle, expectedRegion: opts['expect-region'], verdict: last?.loggedIn ? 'MATCH' : 'UNVERIFIED', fields: last };
+      }
+    };
+  };
+  const signedOut = { capture: { status: 'PARTIAL', markers: { region: { loggedIn: false } } },
+    alerts: [{ permission: 'local-network', clearance: 'UNVERIFIED' }] };
+  const retryTrace = ['occupy', 'install', 'launch', 'terminate', 'launch', 'region', 'get-current-app', 'uninstall', 'release', 'readback'];
+  const recovered = await simulate(retryArgs, undefined, 'dora-ios', false, regionFlow(signedOut));
+  assert.deepEqual(recovered.trace, retryTrace);
+  assert.equal(recovered.received[3]['region-retry'], true);
+  assert.equal(recovered.result.actions[1].capture.markers.region.loggedIn, false);
+  assert.equal(recovered.result.region.verdict, 'MATCH');
+  const stillSignedOut = await simulate(retryArgs, undefined, 'dora-ios', false, regionFlow(signedOut, { retryRegion: { loggedIn: false } }));
+  assert.deepEqual(stillSignedOut.trace, retryTrace);
+  assert.equal(stillSignedOut.result.region.verdict, 'UNVERIFIED');
+  for (const respond of [regionFlow({ ...signedOut, alerts: [{ permission: 'camera' }] }),
+    regionFlow({ ...signedOut, capture: { status: 'UNVERIFIED' } }),
+    regionFlow({ ...signedOut, capture: { markers: { region: { loggedIn: true, accountRegion: 'SG' } } } }),
+    regionFlow(signedOut, { unattended: false })]) {
+    const noRetry = await simulate(retryArgs, undefined, 'dora-ios', false, respond);
+    assert.deepEqual(noRetry.trace, iosRegion.trace);
+  }
+  const failedStop = await simulate(retryArgs, undefined, 'dora-ios', false, regionFlow(signedOut, { stopVerified: false }));
+  assert.deepEqual(failedStop.trace, ['occupy', 'install', 'launch', 'terminate', 'uninstall', 'release', 'readback']);
+  assert.equal(failedStop.result.failedStep, 'terminate');
+  assert.equal(failedStop.result.status, 'FAILED');
+  assert.equal(failedStop.result.region, undefined);
   const androidRegion = await simulate([...exceptionArgs, '--region-check', '--expect-region', 'SG'], undefined, 'dora-android', true);
   assert.deepEqual(androidRegion.trace, ['occupy', 'install', 'launch', 'region', 'uninstall', 'release', 'readback']);
   assert.equal(androidRegion.result.region.verdict, 'MISMATCH');

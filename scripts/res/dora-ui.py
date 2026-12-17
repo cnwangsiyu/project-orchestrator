@@ -65,7 +65,7 @@ def main():
             broad = [label for label in buttons if label.casefold() in ('无线局域网与蜂窝网络', 'wlan & cellular')]
             if len(broad) != 1 or observation.get('button') not in (None, broad[0]):
                 return {'blocked': 'unverified-button'}
-            return {'button': broad[0]}
+            return {'button': broad[0], 'permission': 'wireless-data'}
         if observation.get('testPrompt') and policy['promo_prompt'](title, body):
             selected = policy['test_prompt_button'](title, body, buttons, observation.get('button'))
             return {'button': selected} if selected else {'blocked': 'unverified-button'}
@@ -94,7 +94,7 @@ def main():
                 _, selected = policy['classify_scoped_permission'](title, buttons, name, body, None, pair_only=True)
             if not selected or observation.get('button') not in (None, selected):
                 return {'blocked': 'unverified-button'}
-            return {'button': selected}
+            return {'button': selected, 'permission': kind} if kind == 'local-network' else {'button': selected}
         grant_choices = tuple(choice for choice in choices if choice not in
                               ('Allow Paste', 'Allow Paste…', '允许粘贴', 'Open', '打开', 'Got It', '知道了',
                                'Allow Access to All Contacts', 'Allow Full Calendar Access', 'Allow Add Events Only'))

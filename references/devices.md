@@ -448,7 +448,9 @@ For an unattended Dora Android smoke run, `run-test` and lease `install` accept 
 
 Individual commands remain available under a live controller. Keep the controller process alive; use its returned Android `generation` (`--lease`) or iOS `session` (`--session`) on later commands, with the same holder/project/task. Outputs must be new absolute paths inside that task directory. Outside a worker, the directory is derived from the registered project/task; `--task-dir /absolute/task` can select the same canonical directory explicitly on `run-test`, `dora-lease`, `dora-pool` and `dora-cleanup`.
 
-Dora also supports [account vs resource region checks](#check-account-and-resource-region). Use `--region-check` on `run-test` or query only a verified install from your active lease. Android's card-pinned marker exception requires the same `--approved-card` for the standalone query. `--cold-starts` records one check per completed iteration and the last check at `region`; normal runs check once after launch readback and before teardown.
+Dora also supports [account vs resource region checks](#check-account-and-resource-region). Use `--region-check` on `run-test` or query only a verified install from your active lease. Android's card-pinned marker exception requires the same `--approved-card` for the standalone query. `--cold-starts` records one check per completed iteration and the last check at `region`.
+
+On iOS, `run-test --region-check` allows a quiet syslog relay and captures a 15-second launch window. If a verified `TTK_UNATTENDED_TEST` build reports signed out and the run accepts a Local Network or Wireless Data prompt, the controller verifies process absence before doing one cold relaunch with a 75-second capture. The final `region` uses only the last launch's PID-scoped `TTK_REGION`. A partial capture retains complete, PID-scoped `TTK_REGION` and `TTK_AUTOLOGIN` records in the launch action; missing account evidence is `UNVERIFIED`, not a match.
 
 ```sh
 res device run-test dora-android --artifact /absolute/build.apk --region-check --expect-region SG
