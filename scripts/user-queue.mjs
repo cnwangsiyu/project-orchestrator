@@ -9,7 +9,7 @@ import { isNightMode, nightCardDenial } from './lib/night-mode.mjs';
 import { readCardLog } from './board/card-log.mjs';
 import path from 'node:path';
 
-const usage = `usage: user-queue.mjs add --project p --question "..." --option A --option B [--recommended A] --default "<if unanswered>" --deadline ISO [--task t] [--raised-by <session id>]
+const usage = `usage: user-queue.mjs add --project p --question "..." --option A --option B [--recommended A] --default "<if unanswered>" --deadline ISO [--task t] [--raised-by <session id>] [--check kerberos-tgt]
        user-queue.mjs list [--open|--all] [--project p] [--json]
        user-queue.mjs card <id> | close <id>
        user-queue.mjs answer <queue-id|board-card-id> --choice "<user's words>" [--note "..."] [--approved yes|no]
@@ -21,10 +21,11 @@ Device-scoped answers require --approved yes|no. The owning orchestrator records
 
 export async function main(argv = process.argv.slice(2)) {
   if (argv.includes('--help') || argv.includes('-h')) { console.log(usage); return 0; }
-  const { opts, pos } = parseOptions(argv, { values: ['project', 'question', 'option', 'recommended', 'default', 'deadline', 'task', 'raised-by', 'choice', 'note', 'approved', 'kind', 'what', 'why', 'undo'],
+  const { opts, pos } = parseOptions(argv, { values: ['project', 'question', 'option', 'recommended', 'default', 'deadline', 'task', 'raised-by', 'choice', 'note', 'approved', 'kind', 'what', 'why', 'undo', 'check'],
     booleans: ['open', 'all', 'json'] });
   const [cmd, id, ...extra] = pos;
   if (extra.length || !['add', 'list', 'card', 'answer', 'close', 'defer-night', 'decide-night', 'morning'].includes(cmd)) throw Error(usage);
+  if (opts.check !== undefined && cmd !== 'add') throw Error('--check is only valid on add');
   if (opts.approved !== undefined && (cmd !== 'answer' || !['yes', 'no'].includes(opts.approved))) {
     throw Error('--approved yes|no is only valid on answer');
   }
@@ -44,7 +45,7 @@ export async function main(argv = process.argv.slice(2)) {
   if (cmd === 'add') {
     if (id) throw Error('add takes no id');
     console.log(addQuestion({ project: opts.project, question: opts.question, options: opts.option, recommended: opts.recommended,
-      default: opts.default, deadline: opts.deadline, task: opts.task, raisedBy: opts['raised-by'] })); return;
+      default: opts.default, deadline: opts.deadline, task: opts.task, raisedBy: opts['raised-by'], check: opts.check })); return;
   }
   if (cmd === 'list') {
     if (id || opts.open && opts.all) throw Error('list takes --open or --all, not both');

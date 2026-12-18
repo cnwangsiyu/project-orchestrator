@@ -8,6 +8,8 @@ import { workerFacts, refreshBoard, visibleBoard, boardProjects, launchProject }
 import { continuationCounts, readContinuation } from './continuation.mjs';
 import { readQueue, queueOpen } from './user-queue.mjs';
 import { sharedDir, iso, timeOf, oneLine } from './task-storage.mjs';
+import { RUNNING_GRACE_MS, workerStatus } from './board-reconcile.mjs';
+import { readBoardAliases } from './board-projects.mjs';
 import { workerKey } from './worker-events.mjs';
 
 export const parseResourceHolds = (text, project) => String(text).split('\n').flatMap(line => {
@@ -38,14 +40,16 @@ export const resourceStatus = project => {
   return result.status === 0 && !result.error ? { state: 'KNOWN', holds: parseResourceHolds(result.stdout, project) }
     : { state: 'UNKNOWN', holds: [], reason: 'res status unavailable' };
 };
-export const statusMismatches = ({ board, live, queue, now = Date.now() }) => {
+export const statusMismatches = ({ board, live, unknown = [], queue, now = Date.now() }) => {
+  const aliases = readBoardAliases();
   const mismatches = [], linked = worker => board.tasks.some(task => task.auto.workers.some(row => workerKey(row) === workerKey(worker))
     || task.links?.some(link => link.thread === worker.thread && (!link.account || link.account === worker.account)));
   for (const task of board.tasks.filter(task => !task.aliasOf)) {
-    const hasLive = task.auto.workers.some(worker => live.some(row => workerKey(row) === workerKey(worker)));
+    const state = workerStatus({ threads: live, unresolved: unknown }, task, board.project, aliases);
     const lastActivity = Math.max(timeOf(task.stateUpdatedAt ?? task.updatedAt), ...task.auto.workers.map(worker => timeOf(worker.lastActivityAt)));
-    if (task.state === 'running' && !hasLive && now - lastActivity > 30 * 60000)
-      mismatches.push({ kind: 'running-without-worker', task: task.id, detail: 'board running but no live worker for >30m' });
+    if (task.state === 'running' && state !== 'live' && lastActivity > 0 && now - lastActivity > RUNNING_GRACE_MS)
+      mismatches.push({ kind: state === 'unknown' ? 'running-unverified' : 'running-without-worker', task: task.id,
+        detail: state === 'unknown' ? 'live worker status unverified' : 'board running but no live worker for >30m', ageMs: now - lastActivity, source: 'task board + worker census' });
     if (task.state === 'review' && now - timeOf(task.stateUpdatedAt ?? task.updatedAt) > 86400000)
       mismatches.push({ kind: 'old-review', task: task.id, detail: 'review older than 24h' });
     if (!isNightMode(now) && task.state === 'waiting-user' && !queue.some(item => item.task === task.id && queueOpen(item)))
@@ -73,7 +77,7 @@ export const projectStatus = async (project, { facts, queue = readQueue(), resou
   }), items = queue.filter(item => sameBoardProject(item.project, project));
   const continuation = await readContinuation(project, { board, now }).then(continuationCounts).catch(() => null);
   return { schemaVersion: 1, project, continuation, at: iso(now), board, liveWorkers: live, unknownWorkers: facts.live.unresolved.filter(belongs),
-    userQueue: items.filter(queueOpen), resources: resources ?? resourceStatus(project), mismatches: statusMismatches({ board, live, queue: items, now }) };
+    userQueue: items.filter(queueOpen), resources: resources ?? resourceStatus(project), mismatches: statusMismatches({ board, live, unknown: facts.live.unresolved, queue: items, now }) };
 };
 export const allStatusProjects = (facts, queue) => [...new Set([...boardProjects(), ...facts.launches.map(launchProject),
   ...facts.events.map(event => event.project), ...queue.filter(queueOpen).map(item => item.project)].filter(Boolean).map(canonicalBoardProject).filter(project => !retiredBoardProject(project)))].sort();

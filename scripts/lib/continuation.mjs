@@ -70,9 +70,9 @@ function dueCards(task, queue, sent, now) {
   return active.filter(due).map(item => item.id);
 }
 
-export function continuationIssues(board, { archive = [], cards = [], queueRows = [], now = Date.now(), cardStates = foldCardLog(cards, now), aliases = readBoardAliases(), capacity } = {}) {
+export function continuationIssues(board, { archive = [], cards = [], queueRows = [], now = Date.now(), cardStates = foldCardLog(cards, now), aliases = readBoardAliases(), capacity, workerStateOf } = {}) {
   if (aliases.isRetired?.(board.project)) return [];
-  const readiness = boardReadiness(board, archive, now);
+  const readiness = boardReadiness(board, archive, now, workerStateOf);
   const { same } = aliases;
   const queue = foldQueue(queueRows).filter(row => same(row.project, board.project));
   const sent = cardEvidence(cardStates, queueRows, now, board, same).filter(row => same(row.project, board.project));
@@ -83,6 +83,10 @@ export function continuationIssues(board, { archive = [], cards = [], queueRows 
       const parkedReasonMissing = !task.note?.trim(), invalidBlocker = invalidBoardBlocker(task);
       if (parkedReasonMissing || invalidBlocker) issues.push({ task: task.id, items: [], parkedReasonMissing, invalidBlocker,
         revision: signature([task.state, task.note?.trim(), task.blocker]) });
+      continue;
+    }
+    if (workerStateOf && task.state === 'running' && workerStateOf(task) !== 'live') {
+      issues.push({ task: task.id, items: [], reconcileRunning: true, unverified: true });
       continue;
     }
     const { active, blocker, waiting, missingDeps, released, ready } = readiness.get(task.id);
@@ -105,7 +109,7 @@ export function continuationIssues(board, { archive = [], cards = [], queueRows 
         workers.map(({ eventAt, state, lastProgressAt }) => [eventAt, state, lastProgressAt]),
       ]);
       issues.push({ task: task.id, ready, next, reconcileRunning, review, items, incomplete, revision, released,
-        invalidBlocker, readySince, readyIdleMs, capacityFree, readyIdleWithCapacity });
+        invalidBlocker, readySince, readyIdleMs, readyPool: task.readyPool, capacityFree, readyIdleWithCapacity });
     }
   }
   return issues;
@@ -115,7 +119,7 @@ const readOptional = async (file, signal) => {
   try { return await fs.readFile(file, { encoding: 'utf8', signal }); } catch (error) { if (error.code === 'ENOENT') return ''; throw error; }
 };
 export async function readContinuation(project, { board, now = Date.now(), shared = sharedDir(),
-  data = path.join(shared, 'board'), file, signal, cardLog, workerItems, capacity, snapshot } = {}) {
+  data = path.join(shared, 'board'), file, signal, cardLog, workerItems, capacity, snapshot, workerStateOf } = {}) {
   signal?.throwIfAborted();
   const aliases = readBoardAliases(shared);
   project = aliases.resolve(project);
@@ -132,21 +136,22 @@ export async function readContinuation(project, { board, now = Date.now(), share
   board = { ...board, project };
   let observedCapacity = capacity;
   if (!observedCapacity && capacityText) { try { observedCapacity = JSON.parse(capacityText); } catch { /* Unknown capacity preserves ordinary reminders. */ } }
-  const issues = continuationIssues(board, { archive: boardSnapshot.archive, cardStates: nativeCards.cards, queueRows: jsonLines(queue), now, aliases, capacity: observedCapacity });
+  const issues = continuationIssues(board, { archive: boardSnapshot.archive, cardStates: nativeCards.cards, queueRows: jsonLines(queue), now, aliases, capacity: observedCapacity, workerStateOf });
   return { issues, morning: morningBatch(project, jsonLines(deferred), nativeCards.cards, now, aliases), workerItems: results.filter(item => aliases.same(item.project, project)), nudges: nudgeText ? JSON.parse(nudgeText) : {} };
 }
 
 export const continuationActions = issues => issues.map(issue => ({ task: issue.task, action: taskAction(issue) }));
 
 export function continuationCounts({ issues, nudges, workerItems = [] }) {
-  const nudged = issues.flatMap(({ task, revision }) => {
+  const nudged = issues.flatMap(({ task, revision, unverified }) => {
+    if (unverified) return [];
     const entry = nudges[task];
     return entry?.revision === revision && entry.count > 0 ? [{ task, count: entry.count }] : [];
   });
   return {
     readyNotStarted: issues.filter(issue => issue.ready).length,
     readyIdleWithCapacity: issues.filter(issue => issue.readyIdleWithCapacity).length,
-    readyTasks: issues.filter(issue => issue.ready).map(({ task, readySince, readyIdleMs, capacityFree }) => ({ task, readySince, readyIdleMs, capacityFree })),
+    readyTasks: issues.filter(issue => issue.ready).map(({ task, readySince, readyIdleMs, readyPool, capacityFree }) => ({ task, readySince, readyIdleMs, ...(readyPool && { readyPool }), capacityFree })),
     resultsUnprocessed: workerItems.length,
     waitingUserUncarded: issues.filter(issue => issue.items.length).length,
     nudgedWithoutProgress: nudged.reduce((sum, entry) => sum + entry.count, 0),

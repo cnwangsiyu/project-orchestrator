@@ -5,8 +5,10 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { sharedDir, publicId, iso, readText, jsonLines, appendLogLocked, withLock, oneLine } from './task-storage.mjs';
-import { boardFile, readBoard, mutateBoard, setTask } from './task-board.mjs';
+import { boardFile, readBoard, mutateBoard, normalizeBoardStates, setTask } from './task-board.mjs';
 
+import { readBoardAliases } from './board-projects.mjs';
+import { KERBEROS_CHECK, queueCheck } from './queue-check.mjs';
 import { invalidBoardBlocker, typedBlocker, workerBlocker } from './board-blocker.mjs';
 
 export const queueFile = () => path.join(sharedDir(), 'user-queue.jsonl');
@@ -20,7 +22,8 @@ export const foldQueue = rows => {
       if (row.event === 'answer') Object.assign(item, { status: 'answered', choice: row.choice, answerNote: row.note ?? '', answeredAt: row.t,
         ...(typeof row.approved === 'boolean' && { approved: row.approved }) });
       if (row.event === 'ack') Object.assign(item, { acknowledgedAt: row.t, acknowledgedBy: row.owner });
-      if (row.event === 'close') Object.assign(item, { status: 'closed', closedAt: row.t });
+      if (row.event === 'close') Object.assign(item, { status: 'closed', closedAt: row.t,
+        ...(row.resolution && { resolution: row.resolution }) });
       item.updatedAt = row.t;
     }
   }
@@ -54,16 +57,17 @@ const resumeTask = (board, item, items, now) => {
   }
   task.stateSource = 'queue'; task.stateUpdatedAt = task.updatedAt = iso(now); delete task.queueWait;
 };
-export const addQuestion = ({ project, question, options, recommended, default: defaultAction, deadline, task, raisedBy }, now = Date.now()) => {
+export const addQuestion = ({ project, question, options, recommended, default: defaultAction, deadline, task, raisedBy, check }, now = Date.now()) => {
   publicId(project, 'project'); if (task) publicId(task, 'task'); if (raisedBy) publicId(raisedBy, 'owner');
   if (!question?.trim() || !Array.isArray(options) || options.length < 2 || options.some(option => !option.trim()) || !defaultAction?.trim()) throw Error('add needs a question, at least two options, and a default');
   if (recommended !== undefined && !options.includes(recommended)) throw Error('recommended must match an option');
   if (!/^\d{4}-\d\d-\d\dT/.test(deadline ?? '') || !Number.isFinite(Date.parse(deadline))) throw Error('deadline needs an ISO timestamp');
+  if (check !== undefined && check !== KERBEROS_CHECK) throw Error('unknown queue check');
   project = canonicalBoardProject(project);
   if (task && retiredBoardProject(project)) throw Error(`retired board project: ${project}`);
   task = boardTaskId(project, task);
   const item = { schemaVersion: 1, event: 'add', id: randomUUID(), t: iso(now), project, question, options,
-    recommended: recommended ?? null, default: defaultAction, deadline, task: task ?? null, raisedBy: raisedBy ?? null };
+    recommended: recommended ?? null, default: defaultAction, deadline, task: task ?? null, raisedBy: raisedBy ?? null, ...(check && { check }) };
   return withLock(queueFile(), () => {
     if (task && !readBoard(project).tasks.some(row => row.id === task)) setTask(project, task, {}, now);
     // Persist the question first so a failed board transition cannot lose a user decision.
@@ -86,6 +90,47 @@ export const updateQuestion = (id, event, fields = {}, now = Date.now()) => {
     return readQueue().find(value => value.id === id);
   });
 };
+// This is a condition resolution, never an answer or an approval. Re-read
+// under the queue lock so a concurrent owner answer takes precedence.
+export function reconcileQueueChecks({ shared, root, now, expiresAt, audit }) {
+  if (!(expiresAt - now > 2 * 60 * 60_000)) return [];
+  const file = path.join(shared, 'user-queue.jsonl');
+  const aliases = readBoardAliases(shared);
+  const eligible = item => item.status === 'open' && queueOpen(item) && queueCheck(item) === KERBEROS_CHECK;
+  if (!foldQueue(jsonLines(readText(file))).some(eligible)) return [];
+  return withLock(file, () => {
+    const items = foldQueue(jsonLines(readText(file))), changes = [];
+    for (const item of items.filter(eligible)) {
+      const project = aliases.resolve(item.project);
+      if (aliases.isRetired(project)) continue;
+      const reason = 'kerberos-tgt-valid', source = 'klist';
+      const change = { project, queueId: item.id, before: { status: 'open' }, after: { status: 'closed' }, reason, source, expiresAt: iso(expiresAt) };
+      if (item.task) {
+        const taskId = boardTaskId(project, item.task, aliases);
+        const changed = normalizeBoardStates(project, { shared, root, now }, board => {
+          const task = board.tasks.find(row => row.id === taskId && !row.aliasOf);
+          if (task?.state !== 'waiting-user' || !task.queueWait || items.some(row => row.id !== item.id &&
+            aliases.same(row.project, project) && boardTaskId(project, row.task, aliases) === taskId && queueOpen(row))) return [];
+          const state = task.queueWait.state === 'waiting-user' ? 'queued' : task.queueWait.state;
+          if (!['queued', 'running', 'review', 'blocked', 'parked'].includes(state)) return [];
+          const blocker = typedBlocker(task.queueWait.blocker)?.type !== 'user' && typedBlocker(task.queueWait.blocker)
+            ? task.queueWait.blocker : ['review', 'blocked', 'parked'].includes(state) ? workerBlocker(state) : '';
+          return [{ project, task: taskId, before: { state: task.state, blocker: task.blocker }, after: { state, blocker },
+            reason, source, clearQueueWait: true }];
+        }, audit);
+        if (changed === null) continue;
+        changes.push(...changed);
+      }
+      audit([change]);
+      appendLogLocked(file, [{ schemaVersion: 1, event: 'close', id: item.id, t: iso(now),
+        resolution: { as: 'condition-met', check: KERBEROS_CHECK, expiresAt: iso(expiresAt) } }]);
+      item.status = 'closed';
+      changes.push(change);
+    }
+    return changes;
+  }, { timeoutMs: 0 });
+}
+
 export const answerLine = item => `user queue ${item.id} (${item.project}${item.task ? `/${item.task}` : ''}): ${oneLine(item.question, 500)}\nUser answered: ${oneLine(item.choice, 1000)}${item.answerNote ? `\nNote: ${oneLine(item.answerNote, 500)}` : ''}`;
 
 // Hook locks never wait synchronously: contention leaves the answer pending for the next session hook.

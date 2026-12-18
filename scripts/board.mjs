@@ -4,14 +4,20 @@ import { boardTaskId } from './lib/board-projects.mjs';
 import { parseOptions, oneLine } from './lib/task-storage.mjs';
 import { resolveProject, setTask, linkTask, removeTask, archiveTasks, refreshBoard, visibleBoard, readBoard, boardProjects } from './lib/task-board.mjs';
 import { BLOCKER_FORMS, invalidBoardBlocker } from './lib/board-blocker.mjs';
+import { reconcileBoard } from './lib/board-reconcile.mjs';
 import { requestBoardRefresh } from './lib/board-refresh.mjs';
 
 export async function main(argv = process.argv.slice(2)) {
-  if (argv.includes('--help') || argv.includes('-h')) { console.log('usage: board.mjs set <task> [--project p] [--title] [--state queued|running|blocked|waiting-user|review|done|parked|cancelled] [--next] [--blocker] [--deps a,b] [--deadline ISO] [--note] [--reask-hours N] [--ready-pool POOL] [--landing-priority | --normal-landing]\n       board.mjs show [--project p] [--task t] [--json]\n       board.mjs lint [--project p] [--json]\n       board.mjs link <task> --thread <id> [--account a] [--project p]\n       board.mjs remove <task> [--force] [--project p]\n       board.mjs archive --done-older-than <days> [--project p]\n       board.mjs refresh [--project p] [--thread t]\nOrchestrators write state/next/blocker; worker facts are filled automatically. See references/task-board.md.'); return 0; }
+  if (argv.includes('--help') || argv.includes('-h')) { console.log('usage: board.mjs set <task> [--project p] [--title] [--state queued|running|blocked|waiting-user|review|done|parked|cancelled] [--next] [--blocker] [--deps a,b] [--deadline ISO] [--note] [--reask-hours N] [--ready-pool POOL] [--commit SHA] [--landing-priority | --normal-landing]\n       board.mjs show [--project p] [--task t] [--json]\n       board.mjs lint [--project p] [--json]\n       board.mjs link <task> --thread <id> [--account a] [--project p]\n       board.mjs remove <task> [--force] [--project p]\n       board.mjs archive --done-older-than <days> [--project p]\n       board.mjs refresh [--project p] [--thread t]\n       board.mjs reconcile\nOrchestrators write state/next/blocker; worker facts are filled automatically. See references/task-board.md.'); return 0; }
   const { opts, pos } = parseOptions(argv, { values: ['project', 'task', 'title', 'state', 'next', 'blocker', 'deps', 'deadline', 'note',
-    'done-older-than', 'thread', 'account', 'reask-hours', 'ready-pool'], booleans: ['json', 'force', 'background', 'landing-priority', 'normal-landing'] });
+    'done-older-than', 'thread', 'account', 'reask-hours', 'ready-pool', 'commit'], booleans: ['json', 'force', 'background', 'landing-priority', 'normal-landing'] });
   const [cmd, id, ...extra] = pos;
-  if (extra.length || !['set', 'show', 'archive', 'link', 'remove', 'refresh', 'lint'].includes(cmd)) throw Error('usage: board.mjs set|show|archive|link|remove|refresh|lint [task] [--project p]');
+  if (extra.length || !['set', 'show', 'archive', 'link', 'remove', 'refresh', 'lint', 'reconcile'].includes(cmd)) throw Error('usage: board.mjs set|show|archive|link|remove|refresh|lint|reconcile [task] [--project p]');
+  if (cmd === 'reconcile') {
+    if (id || Object.keys(opts).length) throw Error('reconcile takes no arguments');
+    console.log(JSON.stringify(await reconcileBoard()));
+    return;
+  }
   if (cmd === 'lint') {
     if (id) throw Error('usage: board.mjs lint [--project p] [--json]');
     const projects = opts.project ? [resolveProject(opts.project)] : boardProjects();
@@ -25,7 +31,7 @@ export async function main(argv = process.argv.slice(2)) {
   const project = resolveProject(opts.project);
   if (cmd === 'set') {
     if (!id) throw Error('set needs a task');
-    const fields = Object.fromEntries(['title', 'state', 'next', 'blocker', 'deadline', 'note'].filter(key => opts[key] !== undefined).map(key => [key, opts[key]]));
+    const fields = Object.fromEntries(['title', 'state', 'next', 'blocker', 'deadline', 'note', 'commit'].filter(key => opts[key] !== undefined).map(key => [key, opts[key]]));
     if (opts['reask-hours', 'ready-pool'] !== undefined) fields.reaskHours = Number(opts['reask-hours', 'ready-pool']);
     if (opts['landing-priority'] && opts['normal-landing']) throw Error('choose --landing-priority or --normal-landing');
     if (opts['landing-priority'] || opts['normal-landing']) fields.landingPriority = Boolean(opts['landing-priority']);

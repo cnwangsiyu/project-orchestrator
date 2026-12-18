@@ -1,7 +1,7 @@
 import { recordReadyTransitions, READY_POOLS } from './task-readiness.mjs';
 import { BOARD_VERSION, boardFile, readBoard } from './task-board-reader.mjs';
 import { canonicalProject, projectRenameInProgress } from './project-aliases.mjs';
-import { boardTaskId, canonicalBoardProject, nightlyReviewTask, retiredBoardProject, sameBoardProject } from './board-projects.mjs';
+import { boardTaskId, canonicalBoardProject, nightlyReviewTask, readBoardAliases, retiredBoardProject, sameBoardProject } from './board-projects.mjs';
 import { archiveFile, persistBoardImports, readBoardSnapshot } from './board-state.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -31,14 +31,15 @@ export const visibleBoard = board => ({ ...board, tasks: board.tasks.filter(task
 // Check before and after acquiring the project's normal lock. The rename
 // publishes the marker first, then refuses any board lock in either spelling.
 const acquireBoardLock = (project, file, suffix, options) => {
-  const createParent = !fs.existsSync(path.dirname(file));
-  if (projectRenameInProgress(project) || createParent && file !== boardFile(project)) return null;
+  const { shared, root } = options;
+  const createParent = options.createParent ?? !fs.existsSync(path.dirname(file));
+  if (projectRenameInProgress(project, shared) || createParent && file !== boardFile(project, { shared, root })) return null;
   let release;
   try { release = acquireLock(file + suffix, { ...options, createParent }); }
   catch (error) { if (!createParent && error.code === 'ENOENT') return null; throw error; }
   if (!release) return null;
   try {
-    if (!projectRenameInProgress(project) && file === boardFile(project)) return release;
+    if (!projectRenameInProgress(project, shared) && file === boardFile(project, { shared, root })) return release;
   } catch (error) { release(); throw error; }
   release();
   return null;
@@ -57,6 +58,34 @@ export const mutateBoard = (project, fn, options = { timeoutMs: 1800, retryMs: 2
     return result ?? board;
   } finally { release(); }
 };
+// Unlike normal board mutations, reconciliation never imports aliases, creates
+// tasks, or rewrites their content. The callback runs under the normal board lock.
+export function normalizeBoardStates(project, { shared, root, now }, normalize, beforeWrite) {
+  const aliases = readBoardAliases(shared);
+  if (aliases.isRetired(project)) return [];
+  const file = boardFile(project, { shared, root });
+  if (!fs.existsSync(file)) return [];
+  const release = acquireBoardLock(project, file, '', { shared, root, createParent: false, timeoutMs: 0, ownerPid: true });
+  if (!release) return null;
+  try {
+    const board = readJson(file, null);
+    if (!board) return [];
+    if (board.schemaVersion !== BOARD_VERSION || !aliases.same(board.project, project) || !Array.isArray(board.tasks))
+      throw Error('invalid reconciliation board');
+    const changes = normalize(board);
+    for (const change of changes) {
+      const task = board.tasks.find(row => row.id === change.task && !row.aliasOf);
+      Object.assign(task, change.after, { stateSource: 'reconciler', stateUpdatedAt: iso(now), updatedAt: iso(now) });
+      if (change.clearQueueWait) { delete task.queueWait; delete task.userWaitSince; }
+      validateBoardBlocker(project, task);
+    }
+    if (changes.length) {
+      beforeWrite(changes);
+      atomicJson(file, { ...board, updatedAt: iso(now) });
+    }
+    return changes;
+  } finally { release(); }
+}
 const authored = task => Boolean(task.orchestratorUpdatedAt);
 const canonicalTask = (board, id) => {
   const seen = new Set();
@@ -79,8 +108,9 @@ const ensureTask = (board, id, title, now) => {
 };
 export const setTask = (project, id, fields, now = Date.now()) => {
   id = boardTaskId(project, publicId(id, 'task'));
-  const allowed = ['title', 'state', 'next', 'blocker', 'deps', 'deadline', 'note', 'reaskHours', 'readyPool', 'landingPriority'];
+  const allowed = ['title', 'state', 'next', 'blocker', 'deps', 'deadline', 'note', 'reaskHours', 'readyPool', 'landingPriority', 'commit'];
   for (const key of Object.keys(fields)) if (!allowed.includes(key)) throw Error(`not an orchestrator field: ${key}`);
+  if (fields.commit !== undefined && !/^(?:[a-f0-9]{7,64})?$/i.test(fields.commit)) throw Error('invalid commit SHA');
   if (fields.landingPriority !== undefined && typeof fields.landingPriority !== 'boolean') throw Error('invalid landing priority');
   if (fields.readyPool !== undefined && fields.readyPool !== '' && !READY_POOLS.includes(fields.readyPool)) throw Error('invalid ready pool');
   if (fields.reaskHours !== undefined && (!Number.isFinite(fields.reaskHours) || fields.reaskHours <= 0)) throw Error('re-ask interval needs positive hours');

@@ -1,6 +1,6 @@
 # mini 值班台 · 第三步
 
-只读：显示待确认事项、项目任务、机器/设备租约、额度、VAK 发布/回归和最近 12 小时事件。采集器每 30 秒生成快照，页面每 15 秒读取；浏览器不向其他站点请求数据。没有改派、归还设备、回答卡片或采样机器的按钮。页面可在最近 24 小时内按 5 分钟回看；回看时暂停实时轮询。
+页面只读：显示待确认事项、项目任务、机器/设备租约、额度、VAK 发布/回归和最近 12 小时事件。采集器每 30 秒生成快照，页面每 15 秒读取；浏览器不向其他站点请求数据。没有改派、归还设备、回答卡片或采样机器的按钮。页面可在最近 24 小时内按 5 分钟回看；回看时暂停实时轮询。
 
 ## Owner 安装（macOS）
 
@@ -95,7 +95,16 @@ done
 - 上次 PPE 周期来自 `_shared/nightly/vak-ppe-release/cycle-events.jsonl` 的最新记录。上次夜间回归来自 `_shared/nightly/vak-web/runs/*/report.json` 中按 run 目录倒序找到的最新非空 `rows`：页面显示通过数/总数、结束时间和最多五个失败 job 名。其他项目没有可比较的状态文件，不显示伪造的发布数据。
 - “最近发生的事”合并最近 12 小时、最多 40 条：`worker-events.jsonl` 的完成/失败/中断/明确改派、`route-log.jsonl` 的改派 fallback、相邻 `history/*.ndjson` 快照推导的额度用完/重置、`references/global-rules.md` 第二行版本及文件修改时间、VAK PPE history 发布，以及卡片提出/回答。列表按小时分组、新到旧排序，并跟随项目筛选。
 - `hosts.json` 的键是 `res devbox-registry` 的稳定 registry slot 别名（每台机器挑一个），值是板上显示的简称。`local` 和 `mini2-exec-1` 单独用于两台 mini。增加机器时选一个不含地址、邮件或设备标识的 registry slot 别名，添加一个唯一的中文简称。不把原始 host、target 或 registry 描述写入快照。
-- 验证：`node scripts/test/board-scenarios.mjs`；`scripts/test/run-all.mjs` 会自动发现该套件。
+- 验证：`KIT_LOCAL_SUITE=1 node scripts/test/run-all.mjs --files board-scenarios.mjs,board-reconcile-scenarios.mjs`。
+
+### 状态自动核对
+
+采集器每轮（默认 30 秒）核对状态。也可以单独执行 `node scripts/board.mjs reconcile`；不运行看板采集器的机器可用 `templates/launchd/dev.project-orchestrator.board-reconcile.plist.in` 每 5 分钟执行一次。两者复用同一入口和普通任务板/队列锁；证据不全、锁忙或记录已变更时留给下一轮，默认不创建任务或迁移旧板。
+
+- `running` 只有在本轮 worker 清单没有活动或 UNKNOWN 的匹配运行、且精确终态已超过 30 分钟时才转 `review` / `blocked`；同一结果已 `landed` / `handed-off` 则转 `done`。不凭旧的 worker 缓存、进程缺席或超时推断终态。
+- `review` / `blocked` 可凭 kit 本地 `refs/remotes/origin/main` 的祖先关系（不自动 fetch）、发布账本/成功批次回执，或同项目同任务的 landing receipt 转 `done`。项目写入 `<project>/tasks/<task>/landing-receipt.json`，使用 `status: "LANDED"`、`task`、ISO `landedAt` 和可选 `sha`；也接受首行 `LANDED` 的 `landing-receipt.md` / `landing-report.md`（`Landed-At: <ISO>`、可选 `SHA: <sha>`）。`*-landing-failed` 必须有严格晚于该失败的新成功记录，不能用旧发布或任何测试通过回执关掉它。
+- 用户队列支持 `user-queue.mjs add … --check kerberos-tgt`。只用 `klist` 官方只读检查；公司本域 TGT 已生效且剩余**超过**两小时才关闭对应待办（包括旧版续期告警）。不会获取/续期票据，关闭不是用户答复或授权，不改 `cards.ndjson`。
+- `_shared/board/reconciliation.jsonl` 是写前审计：每项先记前后状态/阻塞、原因和来源，再原子发布目标变更。若写入在中途失败，审计行仅代表尝试。Board 不写 `next`、标题、备注或 worker 状态。结果统计读取 `codex-worker mine` 同一份处置数据；旧快照的证据标为“待核实”，不计入“亚健康”。仍未处置的结果、真实挂起的卡片和已核实的 Hook 故障仍计入。
 
 ### Card event logging
 
