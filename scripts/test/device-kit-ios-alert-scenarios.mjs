@@ -546,6 +546,43 @@ withDeviceFixture(({ dir, task, bundle, project, registryPath, lease, register, 
     if (!reason) assert.ok(details.clearance.retryReason);
     assert.equal(input().length, count + 1, 'do not retry the click');
   }
+  // T450 R12: the Notifications click was acknowledged, then the fast WDA
+  // read hit ENDPOINT_TIMEOUT with no native observer. The same-session retry
+  // could not finish within the old 8s watchdog (FOREGROUND_SETTLE_TIMEOUT).
+  // Terms remained over the owned foreground app, with no system alert in WDA.
+  const notifications = { ...scene, sourceOnly: false, sheet: false,
+    title: '“TikTok” Would Like to Send You Notifications', buttons: ['Don’t Allow', 'Allow'],
+    message: 'Notifications may include alerts, sounds, and icon badges. These can be configured in Settings.' };
+  const allowArgs = ['alert', id, ...app, '--button', 'Allow'];
+  const prepareR12 = fields => prepare({ wdaCreated: true, wdaSystemAlerts: [notifications, { ...terms, sourceOnly: true }],
+    wdaClearanceRetryDelay: undefined, wdaAfterNamedAlert: undefined,
+    wdaForeground: undefined, wdaForegroundPid: undefined, wdaLocked: false, ...fields });
+  prepareR12({ wdaClearanceRetryDelay: { '/status': 3000, '/alert/text': 3000, '/wda/locked': 3000 } });
+  const r12Start = calls().length;
+  const r12 = pass(...allowArgs).alerts;
+  assert.equal(r12.length, 1);
+  assert.deepEqual({ ...r12[0], at: undefined }, { kind: 'notifications', button: 'Allow', appName: 'TikTok', at: undefined,
+    permissionScope: 'own-test-app', title: notifications.title, alertText: `${notifications.title}\n${notifications.message}`,
+    clearance: { state: 'CLEAR', source: 'screenshot-fallback', wdaReason: 'ENDPOINT_TIMEOUT',
+      nativeReason: 'NATIVE_OBSERVER_UNAVAILABLE', nextSurface: 'in-app-modal' } });
+  const r12Trace = calls().slice(r12Start);
+  const r12Click = r12Trace.findIndex(({ tool, args }) => tool === 'wda' && args[1] === '/alert/accept');
+  assert.ok(r12Click >= 0);
+  const readback = r12Trace.slice(r12Click + 1);
+  assert.deepEqual(readback.filter(({ tool, args }) => tool === 'wda' && args[1] !== '/status').map(({ args }) => args),
+    [['GET', '/alert/text'], ['GET', '/alert/text'], ['GET', '/wda/apps/list'], ['GET', '/wda/locked']]);
+  assert.ok(readback.findIndex(({ tool, args }) => tool === 'pymobiledevice3' && args.includes('screenshot'))
+    > readback.findIndex(({ tool, args }) => tool === 'wda' && args[1] === '/wda/locked'));
+
+  for (const changed of [{ wdaForeground: 'com.example.other' }, { wdaForegroundPid: 13312 }, { wdaLocked: true }]) {
+    prepareR12({ wdaAfterNamedAlert: changed });
+    const count = input().length, start = calls().length;
+    const { details } = JSON.parse(blocked('FOREGROUND_MISMATCH', ...allowArgs).stdout);
+    assert.equal(details.handled[0].kind, 'notifications');
+    assert.equal(input().length, count + 1);
+    assert.ok(!calls().slice(start).some(({ tool, args }) => tool === 'pymobiledevice3' && args.includes('screenshot')));
+  }
+
   registry.devices[id][bundle].project = 'another-project';
   save();
   update({ wdaSystemAlerts: [scene] });

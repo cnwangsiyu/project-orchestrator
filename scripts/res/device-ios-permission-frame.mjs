@@ -27,9 +27,10 @@ export function iosAlertFrameClearance(rows, { alertTitle, alertText, button }) 
   if (!title || !control || !Array.isArray(rows) || !rows.length || rows.length > 96
     || !rows.every(row => typeof row?.text === 'string' && row.text.length <= 256
       && [row.x, row.y, row.height].every(value => Number.isFinite(value) && value >= 0 && value <= 1)
-      && row.height > 0)) return 'DVT_FRAME_OCR_UNVERIFIED';
-  const lines = [...rows].sort((a, b) => a.y - b.y || a.x - b.x).map(row => normalize(row.text)).filter(Boolean);
-  if (!lines.length) return 'DVT_FRAME_OCR_UNVERIFIED';
+      && row.height > 0)) return { status: 'DVT_FRAME_OCR_UNVERIFIED' };
+  const ordered = [...rows].sort((a, b) => a.y - b.y || a.x - b.x).map(row => ({ ...row, text: normalize(row.text) }));
+  const recognized = ordered.map(row => row.text).filter(Boolean).join(' ');
+  if (!recognized) return { status: 'DVT_FRAME_OCR_UNVERIFIED' };
   const contains = (line, phrase) => ` ${line} `.includes(` ${phrase} `);
   // Vision often splits a permission title at a line break. A distinctive
   // fragment or a recognizable control is enough to withhold clearance.
@@ -38,9 +39,14 @@ export function iosAlertFrameClearance(rows, { alertTitle, alertText, button }) 
     return words.slice(size - 1).map((_, i) => words.slice(i, i + size).join(' ')).filter(fragment => fragment.length >= min);
   };
   const body = normalize((alertText ?? '').split('\n').slice(1).join(' '));
-  const recognized = lines.join(' ');
-  return [title, control, ...fragments(title, 3, 12), ...fragments(body, 4, 18)].some(phrase => contains(recognized, phrase))
-    ? 'TAPPED_ALERT_TEXT_VISIBLE' : 'CLEAR';
+  if ([title, control, ...fragments(title, 3, 12), ...fragments(body, 4, 18)].some(phrase => contains(recognized, phrase))) {
+    return { status: 'TAPPED_ALERT_TEXT_VISIBLE' };
+  }
+  // This advisory label is only emitted for the recognized Terms panel.
+  const panel = ordered.filter(row => row.x >= 0.35 && row.x <= 0.65 && row.y >= 0.25 && row.y <= 0.75);
+  const terms = panel.find(row => row.text === 'updates to our terms');
+  const modal = terms && panel.some(row => row.text === 'ok' && row.y > terms.y);
+  return { status: 'CLEAR', ...(modal && { nextSurface: 'in-app-modal' }) };
 }
 
 // Advisory only: pixels don't identify SpringBoard or prove native lock state.
