@@ -880,6 +880,31 @@ is UNKNOWN. Missing registration is UNCONFIGURED, and nightly reports it without
 Fill `__NODE__`, `__SKILL__`, and `__HOME__` with reviewed absolute paths, create its log directory, then have the owner
 install it through the existing launchd process. Template delivery does not install an agent or launch a resident.
 
+### Main-mini unclaimed load
+
+After landing, install and enable the watchdog as the main-mini user (no `sudo`), with the same Node 22
+binary used for the hub LaunchAgents:
+
+```sh
+node "$HOME/.agents/skills/project-orchestrator/scripts/unclaimed-load-watch.mjs" --install
+```
+
+This required install step renders and lints the plist, enables and bootstraps the five-minute LaunchAgent, and
+checks its registration. Rerunning it reuses an identical plist and never overwrites a differing one. Verify the
+next sample on the board's main-mini card. On other hosts the sampler is a no-op and installation is refused.
+`node scripts/unclaimed-load-watch.mjs --read-only` previews flags without publishing or notifying; sustained CPU
+estimates use prior samples from the scheduled job, not time spent by the preview itself.
+
+The watchdog uses only process names and ownership/timing metadata, with cwd read only for candidate PIDs. It never
+reads command arguments or kills anything. A matching local build/lane holder or descendant is covered; remote and
+unrelated task claims are not. A mapped unclaimed PID is flagged after 30 minutes of measured CPU at or above 50%
+of one core, two hours of wall time, or ten minutes after its distinctly attributed worker turn ended. Unknown or
+ambiguous turn status does not qualify as an orphan. Owner inbox alerts are deduplicated by process identity. The
+board's main-mini card shows the last sample and marks it stale after 12 minutes; a resumed worker sees recent flags
+for its own thread, and a live worker can get the same reminder alongside a rules push. Verify the current PID before
+stopping one of your processes, then use `res place` for a rerun. No change to allocator admission or live config is
+needed.
+
 Configure host telemetry delivery in `<shared>/monitor-owner.json` as `{"owner":"FULL-ORCHESTRATOR-SESSION-ID"}`
 (or set `MONITOR_OWNER` for the monitor process). Sampler, lock telemetry, hub supervisor failures and resource
 freshness timeouts append `stalled`/`failed` worker events. Notifications are limited to one per owner and cause

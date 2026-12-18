@@ -81,6 +81,7 @@ import { saveQueue, readQueue, readQueueDecision, queueWaiting, queueBusy, sameQ
 import { loadDigest, workerInstructions, auditLaunch, rulesLog, rulesShared } from './lib/global-rules.mjs';
 import { assertExclusiveNewThread } from './lib/personal-launch-admission.mjs';
 import { activeClaudeWorkers, pushWorkerRules, rememberWorkerRules, workerRulesLabel } from './lib/worker-rules-push.mjs';
+import { freshLoadWatch, readLoadWatch, workerLoadNudge } from './lib/unclaimed-load.mjs';
 import { isPolicyBlock, policyBlockRecord, appendPolicyBlock, policyBlockAction } from './lib/policy-block.mjs';
 import { isModelNotFound, MODEL_NOT_FOUND, recordModelNotFound } from './lib/model-availability.mjs';
 import { runHubForeground, hubListReachable } from './lib/hub-foreground.mjs';
@@ -350,6 +351,8 @@ try {
     pendingThread:argv[0]==='turn' ? earlyOpts.thread ?? null : null,
     account: account ?? 'main', model: earlyOpts.model ?? null, effort: earlyOpts.effort ?? null,
     mayRun: argv[0] === 'wait' && typeof earlyOpts.thread === 'string',
+    cwd: typeof earlyOpts.cwd === 'string' ? path.resolve(earlyOpts.cwd) : null,
+    taskDir: typeof earlyOpts['task-dir'] === 'string' ? path.resolve(earlyOpts['task-dir']) : null,
     outFile: typeof earlyOpts.out === 'string' ? path.resolve(earlyOpts.out) : null,
     reportFile: earlyOpts['report-file'] ?? null,
     reportSince: argv[0] === 'wait' ? undefined : followerStartedAt,
@@ -705,13 +708,19 @@ if (cmd === 'rules-push') {
   }
   if (cmd === 'watch') {
     const debounceSec = opts['debounce-sec'] === undefined ? 45 : typeof opts['debounce-sec'] === 'string' ? Number(opts['debounce-sec']) : NaN;
-    let lastVersion;
+    let lastVersion, lastLoadSample;
     const rulesPoll = async () => {
       try {
         const digest = loadDigest();
-        if (digest.version === lastVersion) return;
+        let loadSample;
+        try {
+          const sample = readLoadWatch(rulesShared());
+          if (freshLoadWatch(sample, Date.now()) && sample.offenders.some(row => row.owner === owner && row.turn && row.reason !== 'orphan')) loadSample = sample.at;
+        } catch { /* An unavailable watchdog must not block the normal digest. */ }
+        if (digest.version === lastVersion && loadSample === lastLoadSample) return;
         const lines = await pushWorkerRules({ owner, digest });
         lastVersion = digest.version;
+        lastLoadSample = loadSample;
         for (const line of lines) console.log(line);
       } catch { console.error('NOT DELIVERED worker rules (digest or tracking state unavailable)'); }
     };
@@ -850,6 +859,7 @@ const talkbackContext = (thread) => {
     cwd: path.resolve(opts.cwd ?? prior?.cwd ?? process.cwd()), startedAt: followerStartedAt,
     taskDir: opts['task-dir'] ?? prior?.taskDir ?? state.taskDir ?? (opts.log || opts.out ? path.dirname(opts.log || opts.out) : null),
     maskAuditStartedAt: maskAudit?.startedAt ?? followerStartedAt };
+  tracker.set({ cwd: metadata.cwd, taskDir: metadata.taskDir });
   const file = saveWorkerContext(metadata);
   const env = { ...sharedCliEnv, CODEX_WORKER_THREAD: thread, CODEX_WORKER_ACCOUNT: metadata.account,
     CODEX_WORKER_OWNER: metadata.owner ?? '', CODEX_WORKER_NAME: String(metadata.name), CODEX_WORKER_TASK_DIR: metadata.taskDir ?? '', RULES_SHARED: path.dirname(path.dirname(path.dirname(file))) };
@@ -2511,7 +2521,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     } else if (m.method === 'item/completed') { runningTools.delete(item.id); runningCommands.delete(item.id); quietNoted = false; }
   });
   activeTurn = { threadId, turnId };
-  tracker?.update({ thread: threadId, turn: turnId, model: opts.model ?? null, mayRun: true });
+  tracker?.update({ thread: threadId, turn: turnId, turnStartedAt: submittedAt, model: opts.model ?? null, mayRun: true });
   announceSuccessor(threadId);
   if (stagedQueueSuccessor) process.send({kind:'reroute-successor',thread:threadId,turn:turnId,worker:tracker?.metadata()},()=>{});
   const context = talkbackContext(threadId);
@@ -3225,6 +3235,7 @@ try {
     const talkback = talkbackContext(opts.thread);
     const config = workerConfig(TRAE_MCP_CONFIG, talkback.config.shell_environment_policy.set);
     const resumedDigest=loadDigest();
+    const loadNudge = workerLoadNudge(rulesShared(), talkback.metadata).message;
     const resumed = await callWithWorkerSandbox('thread/resume', { threadId: opts.thread, model: opts.model, config,
       developerInstructions:[projectWorkerInstructions(resumedDigest), talkback.instructions, reviewHowTo].filter(Boolean).join('\n') }).catch(error => {
       if (resSandboxConfig || opts.context === 'large') throw error;
@@ -3248,7 +3259,7 @@ try {
     saveLaunch(account ?? 'main', opts.thread, { ...opts, 'auto-reroute-depth': REROUTE_DEPTH }, resolveOwner(opts.owner), { ...modelEvidence(), rolloutFile: sessionPath, rulesVersion });
     await waitBrowserTools(opts.thread);
     markOutputStart();
-    const launchPrompt = [await browserProofInstruction(), ...(!resumed ? [talkback.instructions, reportHowTo] : []), turnPrompt].filter(Boolean).join('\n\n');
+    const launchPrompt = [await browserProofInstruction(), ...(!resumed ? [talkback.instructions, reportHowTo] : []), loadNudge, turnPrompt].filter(Boolean).join('\n\n');
     const submittedAt = Date.now();
     const ts = await call('turn/start', {
       threadId: opts.thread, input: textInput(launchPrompt), effort: opts.effort, model: opts.model,

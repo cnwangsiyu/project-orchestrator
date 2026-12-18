@@ -9,6 +9,7 @@ import { acquireLock, writeJson } from './shared-file.mjs';
 import { contextFile, followerAlive, readEvents, validWorkerIdentifier } from './worker-events.mjs';
 import { reconcileTurnEvents } from './worker-turn.mjs';
 import { runningWorker, terminalWorker, trackedWorkers, workerHub } from './worker-running.mjs';
+import { workerLoadNudge } from './unclaimed-load.mjs';
 
 const runFile = promisify(execFile);
 const versionPattern = /^\d{4}-\d{2}-\d{2}\.\d+$/;
@@ -129,7 +130,8 @@ export const pushWorkerRules = async ({ owner, digest = loadDigest(), onWork = (
       const target = state.turn && state.turn !== row.turn ? { ...row, turn: state.turn, rulesVersion: null } : row;
       row = target;
       let version = workerRulesVersion(row);
-      if (!isOlder(version, digest.version)) return null;
+      const nudge = workerLoadNudge(rulesShared(), row, { exactTurn: true });
+      if (!isOlder(version, digest.version) && !nudge.message) return null;
       if (row.followerCommand === 'claude') {
         return undelivered('Claude background sessions have no supported steer transport');
       }
@@ -140,20 +142,32 @@ export const pushWorkerRules = async ({ owner, digest = loadDigest(), onWork = (
       if (!unlock) return undelivered('another rules push is in progress');
       try {
         version = workerRulesVersion(row);
-        if (!isOlder(version, digest.version)) return null;
-        if (!version) {
-          const latest=await probeTarget(row);
-          if(latest.running===false)return skipped(latest.reason);
-          if(latest.running===null || latest.turn && latest.turn!==row.turn)return unconfirmed('turn changed or ended before digest lookup');
-          return undelivered('launch digest version unknown');
+        const receipt = readJson(file);
+        const seen = receipt?.turn === row.turn ? receipt.loadNudges ?? [] : [];
+        const reminder = workerLoadNudge(rulesShared(), row, { exactTurn: true, seen });
+        const update = isOlder(version, digest.version);
+        if (!update && !reminder.message) return null;
+        let message;
+        if (update) {
+          if (!version) {
+            const latest=await probeTarget(row);
+            if(latest.running===false)return skipped(latest.reason);
+            if(latest.running===null || latest.turn && latest.turn!==row.turn)return unconfirmed('turn changed or ended before digest lookup');
+            return undelivered('launch digest version unknown');
+          }
+          const oldLines = readJson(snapshotFile(version));
+          if (!Array.isArray(oldLines)) return undelivered(`worker digest snapshot ${version} unavailable`);
+          rememberWorkerRules(digest);
+          message = workerRulesMessage(version, digest, oldLines);
         }
-        const oldLines = readJson(snapshotFile(version));
-        if (!Array.isArray(oldLines)) return undelivered(`worker digest snapshot ${version} unavailable`);
-        rememberWorkerRules(digest);
-        const message = workerRulesMessage(version, digest, oldLines);
-        if (message) await steer(row, message);
-        writeJson(file, { turn: row.turn, version: digest.version });
-        return `delivered ${label} ${version} -> ${digest.version}${message ? '' : ' (no added or changed worker rules)'}`;
+        const combined = [message, reminder.message].filter(Boolean).join('\n\n');
+        const steerText = Buffer.byteLength(combined) <= MAX_MESSAGE_BYTES ? combined : message;
+        const sentReminder = reminder.message && steerText === combined;
+        if (steerText) await steer(row, steerText);
+        const loadNudges = [...seen, ...(sentReminder ? reminder.ids : [])].slice(-100);
+        writeJson(file, { turn: row.turn, version: update ? digest.version : version, ...(loadNudges.length ? { loadNudges } : {}) });
+        return update ? `delivered ${label} ${version} -> ${digest.version}${message ? '' : ' (no added or changed worker rules)'}`
+          : `delivered ${label} unclaimed-load reminder`;
       } finally { unlock(); }
     } catch {
       if (terminalWorker(row)) return unconfirmed('worker skip state could not be recorded');

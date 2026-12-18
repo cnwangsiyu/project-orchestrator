@@ -22,7 +22,7 @@ const emptySource = (id) => id === 'notes' ? { latest: {}, notes: {}, notices: {
     : id === 'cards' ? { open: [], recent: [], timeline: [], malformed: 0 }
       : id === 'releases' ? { ppe: {}, production: {}, lastCycle: null, nightly: null, productionToday: null,
         productionMalformed: 0, releaseEvents: [] }
-        : id.startsWith('tasks:') || id === 'routes' ? {} : id === 'quota' ? { items: [], hubs: [] } : [];
+        : id.startsWith('tasks:') || ['routes', 'unclaimedLoad'].includes(id) ? {} : id === 'quota' ? { items: [], hubs: [] } : [];
 
 function clean(value, field = '', scope = '') {
   if (typeof value === 'string') {
@@ -264,6 +264,8 @@ function derive(blocks, now) {
   const holds = [...devbox.holds, ...get('localLeases')];
   const machineNames = new Set([...audit.map((r) => r.host), ...metrics.map((r) => r.host), ...sharedMetrics.map((r) => r.host), ...holds.map((r) => r.host),
     ...pools.flatMap((p) => get(`pool:${p}`).map((r) => r.host))]);
+  const loadWatch = get('unclaimedLoad');
+  if (loadWatch.host && loadWatch.state === 'ok') machineNames.add(loadWatch.host);
   const machines = [...machineNames].map((name) => {
     const fact = audit.find((r) => r.host === name);
     const schedulerMetric = metrics.find((r) => r.host === name);
@@ -297,6 +299,8 @@ function derive(blocks, now) {
       freeGiB: metricOk ? metric.freeGiB : metric ? null : sample?.freeGiB ?? fact?.freeGiB, pressure: sample?.pressure,
       spareCores: fact?.spareCores, link: Object.values(capacity).find((row) => row.link)?.link ?? sample?.link,
       held, holders, faults: [...new Set(faults)], fault: faults.length > 0,
+      ...(name === loadWatch.host ? { unclaimedLoad: { at: loadWatch.at, offenders: loadWatch.offenders,
+        state: blocks.unclaimedLoad?.stale ? 'stale' : loadWatch.state } } : {}),
       claims: Object.fromEntries(Object.entries(capacity).map(([p, r]) => [p, { count: r.claims, gate: r.gate }])) };
   });
   const notes = get('notes');

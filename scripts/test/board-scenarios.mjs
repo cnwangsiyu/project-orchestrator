@@ -377,7 +377,19 @@ try {
     project: 'vak', t: now - 60_000 });
   recordWorkerItem({ owner: itemOwner, event: 'failed', account: 'fixture', runId: 'rule-work', task: 'rule-work',
     project: 'project-orchestrator', t: now - 40 * 60_000 });
+  const watchFile = path.join(shared, 'unclaimed-load.json');
+  const offender = { pid: 8765, name: 'llvm-nm', project, task: 'W746', cpu: 52, elapsedMinutes: 31, reason: 'orphan' };
+  await fs.writeFile(watchFile, JSON.stringify({ schema: 1, at: now, tracks: {}, offenders: [{ ...offender, owner: 'not-for-board', cwd: '/not-for-board' }] }));
   const first = await collect(options);
+  assert.deepEqual(first.machines.find(m => m.name === '主 mini').unclaimedLoad,
+    { at: new Date(now).toISOString(), state: 'ok', offenders: [offender] });
+  assert.ok(first.machines.filter(m => m.name !== '主 mini').every(m => !m.unclaimedLoad));
+  assert.doesNotMatch(JSON.stringify(first.blocks.unclaimedLoad), /not-for-board/);
+  await fs.writeFile(watchFile, JSON.stringify({ schema: 1, at: now - 13 * 60_000, tracks: {}, offenders: [] }));
+  const staleLoad = await collect({ ...options, prune: false });
+  assert.equal(staleLoad.machines.find(m => m.name === '主 mini').unclaimedLoad.state, 'stale');
+  assert.deepEqual(staleLoad.machines.find(m => m.name === '主 mini').unclaimedLoad.offenders, [offender]);
+  await fs.unlink(watchFile);
   assert.deepEqual(first.blocks.sessionHealth.data, healthRows);
   assert.equal(first.sessionHealth[0].health.level, 'bad');
   assert.equal(first.health.level, 'bad');
@@ -848,6 +860,9 @@ try {
   };
   const context = vm.createContext({ checkedAt: fallback.quota.checkedAt, document, now, followUpRows: first.continuation });
   vm.runInContext(script.split("$('tabs').addEventListener")[0], context);
+  context.fixtureMachine = { name: '主 mini', claims: {}, holders: [], faults: [], unclaimedLoad: { state: 'ok', offenders: [offender] } };
+  const [hostCard] = vm.runInContext('renderMachines([fixtureMachine])', context);
+  assert.match(hostCard.textContent, /未登记的重负载进程.*PID 8765 · llvm-nm.*CPU 52%.*工作轮次已结束/);
   for (const [board, expected] of [
     [staleStatus, '显示上次成功数据 · 12 秒前'], [olderStatus, '显示上次成功数据 · 2 分前'],
     [coldStatus, '暂无数据'], [recoveredStatus, null],
