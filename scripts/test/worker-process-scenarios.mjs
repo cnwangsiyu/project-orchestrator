@@ -75,8 +75,13 @@ try {
     recordProcessTurn(peerScope, 'trae', 'peer-thread', path.basename(shell));
     const peerFile = path.join(cwd, 'peer-' + path.basename(shell));
     const peer = own(spawn(shell, ['-c', 'printf "%s" "$$" > "$1"; exec /bin/sleep 90', 'peer-shell', peerFile],
-      { cwd, env: peerScope.env, stdio: 'ignore' }));
-    const peerPid = await waitFor(() => { try { return Number(fs.readFileSync(peerFile, 'utf8')); } catch {} });
+      { cwd, env: peerScope.env, stdio: ['ignore', 'ignore', 'pipe'] }));
+    let peerError = '';
+    peer.stderr.setEncoding('utf8').on('data', data => { peerError += data; });
+    const peerPid = await waitFor(() => {
+      assert.equal(peer.exitCode, null, `peer shell ${shell}: ${peerError}`);
+      try { return Number(fs.readFileSync(peerFile, 'utf8')); } catch {}
+    });
     processes.add(peerPid);
     const start = (dir, name, command) => {
       const file = path.join(dir, `${path.basename(shell)}-${name}`);
