@@ -550,26 +550,68 @@ class TestTap(BoundWda):
             pass
         return result
 
-    def guard(self, bundle, pid, name, managed_dvt=False):
+    def owned_dialog(self, bundle, name, aliases, alert, button):
+        roots, alerts = self.read_source_alerts(sheets=True)
+        if alert is no_alert and not alerts:
+            return None
+
+        def refuse():
+            # Do not route a refused in-app dialog through automatic handling.
+            raise TapRefused('ALERT_PRESENT', alertKind='unverified-owned-dialog', ownedDialog=True,
+                             alertTitle='[MASKED]', alertText='[MASKED]')
+
+        if len(roots) != 1 or len(alerts) != 1 or not button:
+            refuse()
+        app, node, _, lines, labels = alerts[0]
+        root_name = app.get('name')
+        if (app is not roots[0] or root_name not in (bundle, name, *aliases)
+                or app.get('bundleId', bundle) != bundle or not lines or not lines[0]
+                or not all(isinstance(label, str) for label in labels) or labels.count(button) != 1):
+            refuse()
+        title, *body = lines
+        if (alert is not no_alert and (not isinstance(alert, str) or ' '.join(alert.split()) != ' '.join(' '.join(lines).split()))
+                or blocked_kind('\n'.join([*lines, *labels])) or test_prompt_block(title, body, labels)
+                or foreign_permission_title(title, name)
+                or any(child.tag in ('XCUIElementTypeTextField', 'XCUIElementTypeSecureTextField',
+                                     'XCUIElementTypeTextView', 'XCUIElementTypeSearchField') for child in node.iter())):
+            refuse()
+        handle = self.alert_control(root_name, node.tag, title, button)
+        if not handle:
+            refuse()
+        return (root_name, node.tag, lines, labels, handle)
+
+    def guard(self, bundle, pid, name, managed_dvt=False, *, aliases=None, dialog_button=None):
         self.binding(bundle, managed_dvt)
         on_screen = self.call('/wda/apps/list')
         locked = self.call('/wda/locked')
         alert = self.call('/alert/text', no_alert_ok=True)
         front = on_screen[0] if isinstance(on_screen, list) and len(on_screen) == 1 else None
+
+        def is_target(row):
+            return (isinstance(row, dict) and row.get('bundleId') == bundle
+                    and type(row.get('pid')) is int and row['pid'] == pid)
+
+        if aliases and locked is False and is_target(front) and (not managed_dvt or is_target(self.call('/wda/activeAppInfo'))):
+            dialog = self.owned_dialog(bundle, name, aliases, alert, dialog_button)
+            if dialog is not None:
+                return dialog
         if alert is not no_alert:
             summary = alert_summary(alert.splitlines() if isinstance(alert, str) else [], name)
             labels = self.buttons()
             raise TapRefused('ALERT_PRESENT', buttons=labels, **summary, **self.foreground_evidence(
                 bundle, on_screen, locked, dict(present=True, kind=summary['alertKind'], buttons=labels), None))
-        if (not isinstance(front, dict) or front.get('bundleId') != bundle
-                or type(front.get('pid')) is not int or front['pid'] != pid or locked is not False):
+        if not is_target(front) or locked is not False or managed_dvt and not is_target(self.call('/wda/activeAppInfo')):
             raise TapRefused('FOREGROUND_MISMATCH', **self.mismatch_evidence(bundle, on_screen, locked))
-        if managed_dvt:
-            selected = self.call('/wda/activeAppInfo')
-            if (not isinstance(selected, dict) or selected.get('bundleId') != bundle
-                    or type(selected.get('pid')) is not int or selected['pid'] != pid):
-                raise TapRefused('FOREGROUND_MISMATCH', **self.mismatch_evidence(
-                    bundle, on_screen, locked))
+
+    def alert_control(self, app_name, tag, title, button, control='XCUIElementTypeButton'):
+        expr = (f'//XCUIElementTypeApplication[@name={literal(app_name)}]'
+                f'//{tag}[@visible="true" and .//XCUIElementTypeStaticText[@label={literal(title)} and @visible="true"]]'
+                f'//{control}[@label={literal(button)} and @visible="true" and @enabled="true"]')
+        matches = self.call('/elements', {'using': 'xpath', 'value': expr})
+        if isinstance(matches, list) and len(matches) == 1:
+            handle = element_id(matches[0])
+            if self.call('/element/' + handle + '/attribute/hittable') is True:
+                return handle
 
     def sample(self, kind, value, *, name_fallback=False):
         apps = self.call('/elements', {'using': 'class name', 'value': 'XCUIElementTypeApplication'})
@@ -684,22 +726,35 @@ def run_tap(target, session, request, width, height):
     phase = 'foreground-readback'
     resolution = 'coordinates' if kind == 'point' else 'accessibility'
     native_display = request.get('nativeDisplay')
+    aliases = request.get('ownedDialogAliases')
+    dialog = None
     try:
         with usb_wda(TestTap, target, session, width, height, calibrate=native_display is None,
                      runner=request['runnerBundle'], runner_marker=marker, tool_lookup=request.get('toolLookup')) as client:
-            def guard():
-                client.guard(bundle, pid, name, bool(marker))
+            value = request.get('value')
+            button = value if kind in ('text', 'desc') and not request.get('readOnly') else None
 
-            guard()
+            def guard(button=None):
+                return client.guard(bundle, pid, name, bool(marker), aliases=aliases, dialog_button=button)
+
+            dialog = guard(button)
+
+            def stable_guard():
+                if guard(button) != dialog:
+                    raise TapRefused('UI_TARGET_CHANGED')
+
             if native_display is not None:
                 calibrate_display(client, native_display)
             if request.get('readOnly') is True:
                 if native_display is not None:
-                    guard()
+                    stable_guard()
                     verify_portrait(client)
                 return dict(status='PASS', readiness=client.readiness)
-            value = request['value']
-            if kind == 'point':
+            if dialog is not None:
+                time.sleep(0.3)
+                route, payload = '/element/' + dialog[-1] + '/click', {}
+                resolution = 'owned-dialog'
+            elif kind == 'point':
                 x, y = map(int, value.split(','))
                 if not (0 <= x < width and 0 <= y < height):
                     raise TapRefused('UI_TARGET_UNRESOLVED')
@@ -721,9 +776,9 @@ def run_tap(target, session, request, width, height):
                 except TapRefused as exc:
                     if request.get('pinnedDvt') or not exc.result.get('ocrEligible') or not request.get('ocrHelper'):
                         raise
-                    guard()
+                    stable_guard()
                     first = client.text_ocr(value, request['ocrHelper'])
-                    guard()
+                    stable_guard()
                     time.sleep(0.3)
                     # Require the tree still to have no match before the second
                     # fresh screenshot; do not combine two different UI states.
@@ -742,12 +797,12 @@ def run_tap(target, session, request, width, height):
                     resolution = 'screenshot-vision'
                 else:
                     time.sleep(0.3)
-                    guard()
+                    stable_guard()
                     second = client.sample(kind, value)
                     if first != second:
                         raise TapRefused('UI_TARGET_CHANGED')
                     route, payload = '/element/' + second[1] + '/click', {}
-            guard()
+            stable_guard()
             if native_display is not None:
                 verify_portrait(client)
             status = 'TAP_UNVERIFIED'
@@ -761,8 +816,10 @@ def run_tap(target, session, request, width, height):
     except TapRefused as exc:
         result = dict(exc.result, tapped=tapped, resolution=resolution if tapped else None,
                       point=payload if tapped and route == coordinate_tap_route else None)
+        if dialog is not None:
+            result['ownedDialog'] = True
         return result
-    except wda_errors as exc:
+    except wda_errors + (ET.ParseError,) as exc:
         if not tapped and status == 'IOS_TAP_UNAVAILABLE':
             return dict(readback_failure(exc, phase), tapped=False)
         failure = readback_failure(exc, phase)
@@ -1062,17 +1119,6 @@ class SystemAlert(TestTap):
                     alertText=summary['alertText'], alertTitle=title[:256])
 
 
-    def alert_control(self, app_name, tag, title, button, control='XCUIElementTypeButton'):
-        expr = (f'//XCUIElementTypeApplication[@name={literal(app_name)}]'
-                f'//{tag}[@visible="true" and .//XCUIElementTypeStaticText[@label={literal(title)} and @visible="true"]]'
-                f'//{control}[@label={literal(button)} and @visible="true" and @enabled="true"]')
-        matches = self.call('/elements', {'using': 'xpath', 'value': expr})
-        if isinstance(matches, list) and len(matches) == 1:
-            handle = element_id(matches[0])
-            if self.call('/element/' + handle + '/attribute/hittable') is True:
-                return handle
-
-
 def run_alert(target, session, request, width, height):
     status = 'IOS_TAP_UNAVAILABLE'
     stage = 'foreground-readback' if request.get('foregroundOnly') else 'alert-readback'
@@ -1090,10 +1136,13 @@ def run_alert(target, session, request, width, height):
                 return dict(status='FOREGROUND_READY')
             if request.get('alertTextOnly') or request.get('postSystemAlert'):
                 # Observe the alert without taking a snapshot of the animating app.
+                fallback = request.get('clearanceFallback') is True
                 text = client.request(client.session + '/alert/text', bound=client.strict_session,
-                                      no_alert_ok=True, timeout=1.5)
+                                      no_alert_ok=True, timeout=4 if fallback else 1.5)
                 if text is not no_alert:
                     return dict(status='ALERT_PRESENT')
+                if fallback and client.call('/wda/locked') is not False:
+                    return dict(status='FOREGROUND_MISMATCH')
                 evidence = client.check_foreground(request, allow_overlay=False, active_application='auto',
                                                    alert_clear=True) if request.get('verifyForeground') else {}
                 return dict(status='CLEAR', **evidence)

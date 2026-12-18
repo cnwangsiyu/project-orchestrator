@@ -19,6 +19,30 @@ export function iosMStaffClearSurface(rows) {
   return /\bfor you\b/.test(top) && /\bhome\b/.test(tabs) && /\b(?:inbox|profile)\b/.test(tabs);
 }
 
+// Only corroborates a fresh WDA no-alert response; never proves focus or authorizes input.
+export function iosAlertFrameClearance(rows, { alertTitle, alertText, button }) {
+  const normalize = value => tidy(value).normalize('NFKC').toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const title = normalize(alertTitle ?? ''), control = normalize(button ?? '');
+  if (!title || !control || !Array.isArray(rows) || !rows.length || rows.length > 96
+    || !rows.every(row => typeof row?.text === 'string' && row.text.length <= 256
+      && [row.x, row.y, row.height].every(value => Number.isFinite(value) && value >= 0 && value <= 1)
+      && row.height > 0)) return 'DVT_FRAME_OCR_UNVERIFIED';
+  const lines = [...rows].sort((a, b) => a.y - b.y || a.x - b.x).map(row => normalize(row.text)).filter(Boolean);
+  if (!lines.length) return 'DVT_FRAME_OCR_UNVERIFIED';
+  const contains = (line, phrase) => ` ${line} `.includes(` ${phrase} `);
+  // Vision often splits a permission title at a line break. A distinctive
+  // fragment or a recognizable control is enough to withhold clearance.
+  const fragments = (text, size, min) => {
+    const words = text.split(' ');
+    return words.slice(size - 1).map((_, i) => words.slice(i, i + size).join(' ')).filter(fragment => fragment.length >= min);
+  };
+  const body = normalize((alertText ?? '').split('\n').slice(1).join(' '));
+  const recognized = lines.join(' ');
+  return [title, control, ...fragments(title, 3, 12), ...fragments(body, 4, 18)].some(phrase => contains(recognized, phrase))
+    ? 'TAPPED_ALERT_TEXT_VISIBLE' : 'CLEAR';
+}
+
 // Advisory only: pixels don't identify SpringBoard or prove native lock state.
 // Match the exact owner's standard title and a single deny/grant row. Never
 // export surrounding text or coordinates, and never use this result for input.

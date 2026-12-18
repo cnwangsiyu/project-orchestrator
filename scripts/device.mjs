@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagnose, fields, iosAlertDisplayName, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { iosFocusObserver } from './res/device-ios-focus.mjs';
-import { iosMStaffClearSurface, iosPermissionFrame } from './res/device-ios-permission-frame.mjs';
+import { iosAlertFrameClearance, iosMStaffClearSurface, iosPermissionFrame } from './res/device-ios-permission-frame.mjs';
 import { installerSpaceGap, iosInstallerRefusal, storageInterrupted, storageThresholds, storageWarnings } from './res/device-storage.mjs';
 import { cleanupTrigger, readCleanupMarker } from './res/device-unattended-cleanup.mjs';
 import { waitForReboot } from './res/device-reboot.mjs';
@@ -1942,6 +1942,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           logAccountAction('alert', app.bundle, cardId, detail + ' result=PENDING');
           let status = UNKNOWN, observer, backboardPid, dispatchedAt, after;
           const systemClearance = testPrompt && id === 'iphone11' && probe.springboardEndpoint === true;
+          const checkedClearance = systemClearance || id === 'iphone11' && aliasContacts;
           try {
             if (systemClearance && app.bundle === mStaffBundle && probe.kind === 'local-network') {
               // The live native observer must be armed before the focus change;
@@ -1969,26 +1970,42 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             status = 'HANDLED';
             handledProofs.add(probe.proof);
             handled.push(entry);
-            if (systemClearance) {
-              after = await readFastIosAlert(wda, { ...base, postSystemAlert: true });
-              if (after.status !== 'CLEAR' && after.status !== 'ALERT_PRESENT') {
+            if (checkedClearance) {
+              after = await readFastIosAlert(wda, systemClearance ? { ...base, postSystemAlert: true } : base);
+              if (!['CLEAR', 'ALERT_PRESENT', 'READY'].includes(after.status)) {
+                if (after.status === 'FOREGROUND_MISMATCH') refuseForeground(after);
                 const nativeClearance = backboardPid && await readIosNativeAlertClearance(app, base.pid, observer, backboardPid, dispatchedAt);
                 const wdaReason = after.lastReadback?.reasonCode ?? after.reasonCode ?? after.status;
-                if (!nativeClearance?.foregroundReadback) fail('ALERT_UNVERIFIED', 'could not verify the alert cleared after the click; do not retry blindly', {
-                  handled, clearance: { state: UNKNOWN, wdaReason, nativeReason: nativeClearance?.reasonCode ?? 'NATIVE_OBSERVER_UNAVAILABLE',
+                if (nativeClearance?.foregroundReadback) {
+                  entry.clearance = { state: 'CLEAR', source: 'dvt-frame-and-backboard-focus', pid: base.pid, wdaReason };
+                  return nativeClearance;
+                }
+                const nativeReason = nativeClearance?.reasonCode ?? 'NATIVE_OBSERVER_UNAVAILABLE';
+                // A read-only retry on the same bound session must explicitly say
+                // no alert; neither a timeout nor an OCR result alone is clearance.
+                const retry = await readFastIosAlert(wda, { ...base, postSystemAlert: true, clearanceFallback: true });
+                if (retry.status === 'FOREGROUND_MISMATCH') refuseForeground(retry);
+                if (retry.status === 'ALERT_PRESENT') fail('ALERT_PRESENT', 'an iOS alert is still visible after the click', { handled });
+                const visual = retry.status === 'CLEAR' ? await readIosAlertFrameClearance(probe) : undefined;
+                if (visual === 'CLEAR') {
+                  entry.clearance = { state: 'CLEAR', source: 'screenshot-fallback', wdaReason, nativeReason };
+                  return iosForegroundEvidence(retry);
+                }
+                fail('ALERT_UNVERIFIED', 'could not verify the alert cleared after the click; do not retry blindly', {
+                  handled, clearance: { state: UNKNOWN, wdaReason, nativeReason,
+                    ...(visual && { screenshotReason: visual }),
+                    ...(retry.status !== 'CLEAR' && { retryReason: retry.lastReadback?.reasonCode ?? retry.reasonCode ?? retry.status }),
                     ...(nativeClearance?.nativeFocus && { nativeFocus: nativeClearance.nativeFocus }) },
                 });
-                entry.clearance = { state: 'CLEAR', source: 'dvt-frame-and-backboard-focus', pid: base.pid, wdaReason };
-                return nativeClearance;
               }
             }
           } finally {
             try { logAccountAction('alert', app.bundle, cardId, detail + ' result=' + status, false); }
             finally { await observer?.close(); }
           }
-          if (systemClearance) {
+          if (checkedClearance) {
             if (after.status === 'CLEAR') {
-              entry.clearance = { state: 'CLEAR', source: 'wda-alert-text' };
+              entry.clearance = { state: 'CLEAR', source: systemClearance ? 'wda-alert-text' : 'wda-source' };
               return iosForegroundEvidence(after);
             }
             if (once) fail('ALERT_PRESENT', 'an iOS alert is still visible after the click', { handled });
@@ -2025,6 +2042,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const wda = preparedIdleFree ? (mode, request) => preparedTap(app, request)
       : await iosWda(opts, app.bundle, undefined, false, { deferCalibration: nativePoint });
     const alerts = (pinnedDvt ? opts['auto-alerts'] : !opts['no-auto-alerts']) && iosAlerts(opts, app, pids[0], wda);
+    const aliasClaim = id === 'iphone11' && ownPermissionClaim(app);
+    const ownedDialogAliases = registeredIosAlias(app.bundle, aliasClaim) === app.name
+      ? Object.keys(profile.appRegistryNameAliases[app.bundle]).filter(name => profile.appRegistryNameAliases[app.bundle][name] === app.name)
+      : undefined;
     const cardId = opts['approved-card'];
     const detail = kind === 'type' ? ' text-input' : ` target=${JSON.stringify(masked(uiSelector))}`;
     logAccountAction('tap', app.bundle, cardId, detail + ' result=PENDING');
@@ -2033,11 +2054,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     try {
       for (;;) {
         const nativeDisplay = nativePoint && !preparedIdleFree ? await readNativeDisplay() : undefined;
-        const view = await wda('tap', { bundle: app.bundle, name: app.name, pid: pids[0], kind, value, nativeDisplay, readOnly: tapped });
+        if (ownedDialogAliases && JSON.stringify(ownPermissionClaim(app)) !== JSON.stringify(aliasClaim)) {
+          fail('OWNER_UNVERIFIED', 'dialog app registration changed before input');
+        }
+        const view = await wda('tap', { bundle: app.bundle, name: app.name, pid: pids[0], kind, value,
+          nativeDisplay, readOnly: tapped, ownedDialogAliases });
         tapped ||= view.tapped === true;
         resolution ??= view.resolution; point ??= view.point; readiness ??= view.readiness;
         if (view.status === 'PASS') break;
-        if (view.status === 'ALERT_PRESENT' && alerts) {
+        if (view.status === 'ALERT_PRESENT' && alerts && !view.ownedDialog) {
           const count = alerts.handled.length;
           await alerts.drain();
           if (alerts.handled.length > count) continue;
@@ -3109,6 +3134,22 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     } catch (error) {
       if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;
       return unverifiable('NATIVE_CLEARANCE_READ_FAILED');
+    }
+  }
+
+  async function readIosAlertFrameClearance(probe) {
+    try {
+      const frame = await device.screenshot(false, { directDvt: true, retry: false, timeout: 6500, outputLimit: permissionFrameLimit });
+      if (frame.code !== 0 || frame.timedOut || screenCapture(frame.stdout, true).image !== 'visible') return 'DVT_FRAME_UNVERIFIED';
+      const request = JSON.stringify({ mode: 'alert-clearance-lines', image: frame.stdout.toString('base64') });
+      const visual = await invoke('xcrun', ['swift', path.join(here, 'res/device-ocr.swift')],
+        { timeout: 6500, outputLimit: 64_000, onInput: input => input.end(request) });
+      checkLease();
+      if (visual.code !== 0 || visual.timedOut) return 'DVT_FRAME_OCR_UNVERIFIED';
+      return iosAlertFrameClearance(JSON.parse(visual.stdout), probe);
+    } catch (error) {
+      if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;
+      return 'DVT_FRAME_UNVERIFIED';
     }
   }
 

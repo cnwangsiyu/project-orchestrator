@@ -485,10 +485,66 @@ withDeviceFixture(({ dir, task, bundle, project, registryPath, lease, register, 
   update({ wdaSystemAlerts: [scene] });
   checkContacts();
   assert.deepEqual(input().map(({ args }) => args[1]), ['/element/system-alert-0/click', '/element/system-alert-1/click']);
+
+  // R10: the named system click succeeded, but the first clearance read timed
+  // out. The screen now contains the Terms notice, not the Contacts prompt.
+  const terms = { appOwned: true, sourceApp: 'TikTok M-Staff', title: 'Updates to our Terms', buttons: ['OK'] };
+  const row = (text, y) => ({ text, x: 0.5, y, height: 0.025 });
+  const termsFrame = [row(terms.title, 0.42), row('Terms of Service and Privacy Policy', 0.49), row('OK', 0.58)];
+  const prepare = fields => update({ wdaSystemAlerts: [{ ...scene, sourceOnly: false }], wdaNamedAlertClicked: false,
+    wdaPostNamedAlert: 'timeout-once', alertClearanceLines: termsFrame, ...fields });
+  const continueArgs = ['alert', ...base, '--button', 'Continue'];
+  prepare({ wdaSystemAlerts: [{ ...scene, sourceOnly: false }, { ...terms, sourceOnly: true }] });
+  const start = calls().length;
+  const clearance = pass(...continueArgs).alerts[0].clearance;
+  assert.equal(clearance.state, 'CLEAR');
+  assert.equal(clearance.source, 'screenshot-fallback');
+  assert.equal(clearance.nativeReason, 'NATIVE_OBSERVER_UNAVAILABLE');
+  const trace = calls().slice(start);
+  const clickAt = trace.findIndex(({ tool, args }) => tool === 'wda' && args[1] === '/alert/accept');
+  const shotAt = trace.findIndex(({ tool, args }) => tool === 'pymobiledevice3' && args.includes('screenshot'));
+  assert.ok(clickAt >= 0 && shotAt > clickAt);
+  assert.equal(trace.slice(clickAt + 1, shotAt).filter(({ tool, args }) => tool === 'wda' && args[1] === '/alert/text').length, 2);
+
+  const tap = ['tap', ...base, '--target', 'text:OK'];
+  assert.equal(pass(...tap).resolution, 'owned-dialog'); // Logical alias is allowed in WDA source.
+  update({ wdaSystemAlerts: [{ ...terms, sourceApp: 'TikTok' }] });
+  assert.equal(pass(...tap).resolution, 'owned-dialog'); // WDA can report the installed name, too.
+  const noClick = (status, ...command) => {
+    const count = input().length;
+    blocked(status, ...command);
+    assert.equal(input().length, count);
+  };
+  for (const scene of [
+    { ...terms, title: 'Confirm payment' }, { ...terms, title: 'Delete this account?' },
+    { ...terms, title: 'Enter your verification code' }, { ...terms, secure: true },
+    { ...terms, sourceApp: 'Not the registered app' }, { ...terms, buttons: ['OK', 'OK'] },
+  ]) {
+    update({ wdaSystemAlerts: [scene] });
+    noClick('ALERT_PRESENT', ...tap);
+  }
+  update({ wdaSystemAlerts: [{ ...terms, sourceOnly: true }], wdaForeground: 'com.apple.springboard' });
+  noClick('FOREGROUND_MISMATCH', ...tap);
+  update({ wdaForeground: undefined });
+
+  for (const [fields, reason] of [
+    [{ alertClearanceLines: [row('“TikTok” Would Like to', 0.46), row('Access Your Contacts', 0.49)] }, 'TAPPED_ALERT_TEXT_VISIBLE'],
+    [{ alertClearanceLines: [...termsFrame, row('Continue', 0.65)] }, 'TAPPED_ALERT_TEXT_VISIBLE'],
+    [{ alertClearanceLines: [] }, 'DVT_FRAME_OCR_UNVERIFIED'],
+    [{ wdaPostNamedAlert: 'error' }, undefined],
+  ]) {
+    prepare(fields);
+    const count = input().length;
+    const { details } = JSON.parse(blocked('ALERT_UNVERIFIED', ...continueArgs).stdout);
+    assert.equal(details.clearance.screenshotReason, reason);
+    if (!reason) assert.ok(details.clearance.retryReason);
+    assert.equal(input().length, count + 1, 'do not retry the click');
+  }
   registry.devices[id][bundle].project = 'another-project';
   save();
   update({ wdaSystemAlerts: [scene] });
-  blocked('WRONG_OWNER', 'alert', ...base, '--button', 'Continue');
-  assert.equal(input().length, 2);
-  console.log('PASS registered iPhone 11 alias: source-only Contacts handling and foreground attribution');
+  noClick('WRONG_OWNER', ...continueArgs);
+  update({ wdaSystemAlerts: [terms] });
+  noClick('WRONG_OWNER', ...tap);
+  console.log('PASS registered iPhone 11 alias: Contacts clearance and exact owned-dialog taps');
 }, { project: 'lynx-view', bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok' });
