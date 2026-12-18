@@ -36,13 +36,17 @@ module.exports = ({ port, bundle, s }) => {
     if (busy && (request.method !== 'POST' || route !== '/wda/tap' || !state.wdaIdleFreeCapabilities ||
         Object.keys(defaultIdleSettings).some(key => idleSettings[key] !== 0))) return;
     const scene = state.wdaSystemAlerts?.[0];
+    if (state.wdaNamedAlertClicked && state.wdaPostNamedAlert === null && state.wdaClearanceRetryDelay?.[route]) {
+      await new Promise(resolve => setTimeout(resolve, state.wdaClearanceRetryDelay[route]));
+    }
     if (state.wdaBusyReadback && state.iosPID > 0 && !scene && (
       ['/wda/apps/list', '/wda/activeAppInfo', '/wda/locked', '/source', '/window/size', '/elements'].includes(route)
       || route === '/alert/text' && state.wdaBusyReadback === 'alert-timeout')) return;
     const message = scene?.message ?? 'Fixture purpose';
     const alertTag = scene?.sheet ? 'XCUIElementTypeSheet' : 'XCUIElementTypeAlert';
     const appPid = s.wdaForegroundPid ?? (s.wdaDvt ? state.legacyPID : s.iosPID);
-    const defaultApp = s.wdaDefault ?? (state.wdaConfigured ? 'auto' : bundle);
+    const defaultApp = state.wdaScopedDefault ?? s.wdaDefault ?? (state.wdaConfigured ? 'auto' : bundle);
+    const selectedOwned = defaultApp === bundle && state.wdaAppState === 4;
     const springboard = { bundleId: 'com.apple.springboard', pid: 150 };
     if (route === state.wdaNonJsonRoute || route === '/alert/text' && state.wdaNonJsonAlert) {
       return response.writeHead(500, { 'Content-Type': 'text/plain' }).end('fixture WDA error');
@@ -109,7 +113,9 @@ module.exports = ({ port, bundle, s }) => {
     } else if (route === '/appium/settings') {
       if (request.method === 'POST') {
         const desired = body.settings;
-        update({ wdaConfigured: true, ...(!state.wdaIgnoreIdleSettings && Object.hasOwn(desired, 'waitForIdleTimeout') && {
+        update({ wdaConfigured: true, ...(state.wdaAppState !== undefined && desired.defaultActiveApplication && {
+          wdaScopedDefault: desired.defaultActiveApplication,
+        }), ...(!state.wdaIgnoreIdleSettings && Object.hasOwn(desired, 'waitForIdleTimeout') && {
           wdaIdleSettings: { ...idleSettings, waitForIdleTimeout: desired.waitForIdleTimeout, animationCoolOffTimeout: desired.animationCoolOffTimeout },
         }) });
       }
@@ -130,7 +136,9 @@ module.exports = ({ port, bundle, s }) => {
       if (scene && !scene.appOwned) value = scene.activeApps ?? (s.wdaDvt && !scene.appAlsoForeground ? [springboard] : [springboard, ...value]);
       if (s.wdaAmbiguousForeground) value.push({ bundleId: 'com.example.overlay', pid: 999 });
       if (s.wdaBackgroundApps) value.unshift(...s.wdaBackgroundApps);
-    } else if (route === '/wda/activeAppInfo' && s.wdaActiveAppInfo !== undefined) value = s.wdaActiveAppInfo;
+    } else if (route === '/wda/apps/state' && body?.bundleId === bundle) value = state.wdaAppState;
+    else if (route === '/wda/activeAppInfo' && selectedOwned) value = { bundleId: bundle, pid: state.wdaSelectedPid ?? state.iosPID };
+    else if (route === '/wda/activeAppInfo' && s.wdaActiveAppInfo !== undefined) value = s.wdaActiveAppInfo;
     else if (route === '/wda/activeAppInfo' && s.wdaDvt) value = s.wdaSelectedApp ?? { bundleId: bundle, pid: appPid };
     else if (route === '/wda/locked') value = s.wdaLocked ?? false;
     else if (route === '/alert/text') {
@@ -140,7 +148,7 @@ module.exports = ({ port, bundle, s }) => {
       }
       if (state.wdaNamedAlertClicked && state.wdaPostNamedAlert === 'timeout') return;
       if (state.wdaNamedAlertClicked && state.wdaPostNamedAlert === 'error') return response.destroy();
-      if (scene && !scene.sourceOnly) value = [scene.title, message].filter(Boolean).join('\n');
+      if (scene && (!scene.sourceOnly || selectedOwned && scene.scopedAlert)) value = [scene.title, message].filter(Boolean).join('\n');
       else if (s.wdaAlert && guard >= (s.wdaAlertAt ?? 1)) value = s.wdaAlert;
       else {
         response.statusCode = 404;
@@ -148,7 +156,7 @@ module.exports = ({ port, bundle, s }) => {
       }
     } else if (route === '/alert/accept' && scene && request.method === 'POST') {
       if (!scene.buttons.includes(body?.name)) { response.statusCode = 400; value = { error: 'invalid argument' }; }
-      else if (!scene.sticky) update({ wdaSystemAlerts: state.wdaSystemAlerts.slice(1), wdaNamedAlertClicked: true });
+      else if (!scene.sticky) update({ wdaSystemAlerts: state.wdaSystemAlerts.slice(1), wdaNamedAlertClicked: true, ...state.wdaAfterNamedAlert });
     } else if (state.interactionXml && !scene && route === '/source') value = state.interactionXml;
     else if (state.interactionXml && route === '/actions') {
       if (state.afterSwipeXml) update({ interactionXml: state.afterSwipeXml });
@@ -157,7 +165,9 @@ module.exports = ({ port, bundle, s }) => {
     else if (state.interactionXml && route === '/element/approved-control/click') update({ interactionField: true });
     else if (state.interactionXml && /^\/element\/approved-control\/(value|clear)$/.test(route)) value = null;
     else if (state.interactionXml && route === '/element/approved-control/attribute/type') value = 'XCUIElementTypeTextField';
-    else if (route === '/source' && scene) {
+    else if (route === '/source' && state.wdaAppState !== undefined && !selectedOwned) {
+      response.statusCode = 500;
+    } else if (route === '/source' && scene) {
       const sourceMessage = scene.sourceMessage ?? message;
       const sourceApp = scene.sourceApp ?? (scene.appOwned || (s.wdaDvt && scene.appAlsoForeground && defaultApp !== 'auto') ? 'Device Fixture' : 'SpringBoard');
       value = '<AppiumAUT><XCUIElementTypeApplication name="' + escape(sourceApp) +
