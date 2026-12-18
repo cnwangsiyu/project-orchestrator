@@ -323,7 +323,36 @@ for (const [title, controls, expected] of [
   assert.equal(iosTaps, Number(!!expected));
 }
 
-// T512's receipt had no hierarchy or screenshot, only unverified-prompt-text.
+// T512 14b: a Feed overlay placeholder was reported pending with alerts=[].
+// Keep the receipt shape and the relevant hierarchy structure, without Feed data.
+{
+  const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/android-alert-t512-14b-feed.json', import.meta.url)));
+  assert.deepEqual(fixture.launch.alerts, []);
+  assert.equal(fixture.launch.alertReadback, 'OWN_APP_PROMPT_PENDING');
+  assert.deepEqual(parseDoraUi('test-alert', fixture.launch.bundle, 'TikTok', fixture.hierarchy), { none: true });
+  const alerts = await androidAlerts({ checkpoint: async () => {}, device: async args => {
+    assert.equal(args[1], '-tt', 'a clear Feed must not dispatch input or screenshot OCR');
+    return Buffer.from(fixture.hierarchy);
+  } }, fixture.launch.bundle, 'TikTok', undefined, { acceptPrompts: true });
+  const receipt = { ...fixture.launch, alerts, alertReadback: alerts.alertReadback };
+  assert.equal(receipt.status, 'PASS');
+  assert.deepEqual(receipt.alerts, []);
+  assert.equal(receipt.alertReadback, 'CLEAR');
+
+  for (const id of ['parentPanel', 'alertDialog', 'dialog', 'dialog_container']) {
+    const placeholder = `<hierarchy><node package="${bundle}" class="android.widget.FrameLayout">` +
+      `<node package="${bundle}" class="android.view.ViewGroup" resource-id="${bundle}:id/${id}" bounds="[0,0][1000,1000]">` +
+      `<node package="${bundle}" class="android.widget.TextView" text="Old prompt" visible-to-user="false"/>` +
+      '</node></node></hierarchy>';
+    assert.deepEqual(parseDoraUi('test-alert', bundle, name, placeholder), { none: true });
+  }
+  const explicit = `<hierarchy><node package="${bundle}" class="android.app.Dialog" bounds="[100,200][900,800]"/></hierarchy>`;
+  const pending = await androidAlerts({ checkpoint: async () => {}, foreground: async () => 'fixture-window',
+    device: async args => Buffer.from(args[1] === '-tt' ? explicit : '') }, bundle, name, undefined, { acceptPrompts: true });
+  assert.equal(pending.alertReadback, 'OWN_APP_PROMPT_PENDING', 'an explicit unreadable dialog remains pending');
+}
+
+// An earlier T512 receipt had no hierarchy or screenshot, only unverified-prompt-text.
 // Model that parser input (an owned dialog with no exposed body), not a claimed transcription.
 {
   const dialog = (body, buttons, extra = '') => `<hierarchy><node package="${bundle}" class="android.app.Dialog" bounds="[100,200][900,800]">` +
