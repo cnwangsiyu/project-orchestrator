@@ -471,6 +471,16 @@ vesdk-mainline: iphone11/iphone8/s21 device holds, checkouts, take/return/extend
 heavy-lane-* and heavy-check. This repository is the source of truth: `scripts/res/res` (Bash), tests under `scripts/res/`, maintained contract [res-contract.md](res-contract.md). Projects own
 their caller wrappers/PID/order/budget, not a second lock/controller. Device policies and existing state stay intact.
 
+`res` masks note text when displaying it, including notes that predate write-time masking.
+To check existing notes once without modifying them, run from the kit checkout:
+
+```bash
+node scripts/res/note-mask.mjs --audit "${RES_DIR:-$HOME/.claude/orchestrator/_shared}/notes"
+```
+
+The audit prints only quoted file names and counts of changed lines. It exits 0 when clean,
+1 when notes need masking, or 2 when any note could not be checked.
+
 The registered shared test phones **iphone8, iphone11 and s21** are authorized for our own app tests. While holding
 one through `res`, a worker may tap Allow/Authorize/Trust/OK on our app and system dialogs it triggers, including
 camera, microphone, photos, notifications, local network, tracking, developer trust, USB debugging and install

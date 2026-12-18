@@ -97,6 +97,62 @@ const refusedNote = putNote(note, { PATH: `${failedMask}:${env.PATH}` });
 eq(refusedNote.status, 1); ok(refusedNote.stderr.includes('could not mask note; nothing written'));
 eq([noteFile, journal].map(file => fs.readFileSync(file, 'utf8')), stored);
 
+// Legacy on-disk notes may predate write-time masking. Exercise shell take,
+// fast status, and the Python pool reporter (including its heavy-task fallback).
+const noteState = path.join(root, 'note-display');
+const notesDir = path.join(noteState, 'notes');
+fs.mkdirSync(notesDir, { recursive: true });
+fs.copyFileSync(path.join(state, 'resources.tsv'), path.join(noteState, 'resources.tsv'));
+const runNote = (args, extra = {}) => run(args, { RES_DIR: noteState, ...extra });
+const takeNote = (id, extra = {}) => take(id, { RES_DIR: noteState, ...extra });
+const releaseNote = id => eq(runNote(['return', id, '--by', 'fixture']).code, 0);
+const rawSample = 'EXAMPLE_ONLY_7d4f';
+const rawLine = `token=${rawSample} secret=${rawSample}`;
+const joinedSample = 'EXAMPLE_ONLY_1c92';
+const rawBlock = `password="${joinedSample}\nsecond-${joinedSample}"`;
+const phoneNote = `${stored[0]}\nLegacy phone pitfall.\n${rawLine}\n${rawBlock}\nAfter the example.`;
+const fakePemLabel = 'PRIVATE' + ' KEY';
+const heavyNote = `Legacy build protocol.\n${rawLine}\n-----BEGIN ${fakePemLabel}-----\n${rawSample}\n-----END ${fakePemLabel}-----\n`;
+const heavyFile = path.join(notesDir, 'heavy-build.md'), legacyPhoneFile = path.join(notesDir, 'phone.md');
+fs.writeFileSync(legacyPhoneFile, phoneNote);
+fs.writeFileSync(heavyFile, heavyNote);
+fs.writeFileSync(path.join(notesDir, 'clean.md'), 'Clean note.\n');
+fs.writeFileSync(path.join(notesDir, 'unscanned.txt'), rawLine);
+const checkNoteDisplay = (result, prose) => {
+  eq(result.code, 0);
+  ok(result.stdout.includes(prose), 'ordinary note text remains visible');
+  ok(result.stdout.includes('token=[MASK' + 'ED]'), 'mask marker is visible');
+  ok(!result.text.includes(rawSample) && !result.text.includes(joinedSample), 'no raw example reaches either stream');
+};
+checkNoteDisplay(runNote(['status', 'phone']), 'After the example.');
+checkNoteDisplay(takeNote('phone'), 'Legacy phone pitfall.');
+checkNoteDisplay(takeNote('phone'), 'Legacy phone pitfall.');
+releaseNote('phone');
+checkNoteDisplay(takeNote('heavy-lane-1'), 'heavy-task protocol');
+releaseNote('heavy-lane-1');
+checkNoteDisplay(runNote(['status', 'heavy-lane-1']), 'heavy-task protocol');
+const unavailable = { PATH: `${failedMask}:${env.PATH}` };
+for (const result of [runNote(['status', 'phone'], unavailable), takeNote('phone', unavailable),
+  runNote(['status', 'heavy-lane-1'], unavailable)]) {
+  eq(result.code, 0, 'a missing masker does not change the command result');
+  ok(result.stderr.includes('could not mask note; not displayed'));
+  ok(!result.text.includes(rawSample) && !result.text.includes(joinedSample), 'no fallback to raw contents');
+}
+releaseNote('phone');
+const audit = () => spawnSync(process.execPath, [path.join(path.dirname(process.env.RES_SOURCE), 'note-mask.mjs'),
+  '--audit', notesDir], { env, encoding: 'utf8', timeout: 10000 });
+const report = audit();
+eq(report.status, 1); eq(report.stderr, '');
+eq(report.stdout, '"heavy-build.md"\t4\n"phone.md"\t3\n', 'count distinct changed physical lines only');
+fs.symlinkSync(heavyFile, path.join(notesDir, 'linked.md'));
+const incompleteAudit = audit();
+eq(incompleteAudit.status, 2); eq(incompleteAudit.stdout, report.stdout);
+eq(incompleteAudit.stderr, 'note-mask: could not audit "linked.md"\n');
+eq(fs.readFileSync(legacyPhoneFile, 'utf8'), phoneNote); eq(fs.readFileSync(heavyFile, 'utf8'), heavyNote);
+fs.writeFileSync(legacyPhoneFile, stored[0]); fs.rmSync(heavyFile); fs.rmSync(path.join(notesDir, 'linked.md'));
+const cleanAudit = audit();
+eq(cleanAudit.status, 0); eq(cleanAudit.stdout, ''); eq(cleanAudit.stderr, '');
+
 // Review #2: MIN_AVAIL_GIB=3 is an unfinished prefix of 32. Reject it;
 // staged edits leave the previous complete configuration active until rename.
 const conf = path.join(state, 'machine.conf'), nextConf = `${conf}.next`;

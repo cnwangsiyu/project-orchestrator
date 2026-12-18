@@ -6,7 +6,7 @@ const label = value => value.replace(/[ \t]+/g, ' ').toUpperCase();
 
 // Marker matching deliberately ignores indentation, quotes and escaped newlines.
 // The bytes between markers never leave this matcher. Missing END means EOF.
-export function maskPrivateKeyBlocks(text) {
+export function maskPrivateKeyBlocks(text, { preserveLines = false } = {}) {
   const begin = marker('BEGIN'), end = marker('END'), parts = [];
   let offset = 0, masked = 0;
   for (let match; (match = begin.exec(text));) {
@@ -15,6 +15,7 @@ export function maskPrivateKeyBlocks(text) {
     while ((close = end.exec(text)) && label(close[1]) !== label(match[1])) {}
     const stop = close ? end.lastIndex : text.length;
     parts.push(text.slice(offset, match.index), PRIVATE_KEY_PLACEHOLDER);
+    if (preserveLines) parts.push(text.slice(match.index, stop).replace(/[^\r\n]+/g, ''));
     offset = stop; begin.lastIndex = stop; masked++;
     if (!close) break;
   }

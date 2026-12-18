@@ -257,11 +257,12 @@ export function passwordStyleFindings(text) {
   return nestedFindings(text);
 }
 
-export function maskPasswordStyleValues(text) {
+export function maskPasswordStyleValues(text, preserveLines = false) {
   const parts = [];
   let offset = 0, masked = 0;
   visitSecrets(text, ({ start, end }) => {
     parts.push(text.slice(offset, start), '[MASKED]'); offset = end; masked++;
+    if (preserveLines) parts.push(text.slice(start, end).replace(/[^\r\n]+/g, ''));
   });
   parts.push(text.slice(offset));
   return { text: parts.join(''), masked };
@@ -311,13 +312,13 @@ export function scanLogFindings(text, { jsonl = false } = {}) {
   return findings;
 }
 
-export function maskLogText(text, { jsonl = false } = {}) {
-  const blocks = maskPrivateKeyBlocks(text);
+export function maskLogText(text, { jsonl = false, preserveLines = false } = {}) {
+  const blocks = maskPrivateKeyBlocks(text, { preserveLines });
   let masked = blocks.masked;
   const result = processLog(blocks.text, jsonl, (string) => {
     const prose = maskDocumentCredentials(string); masked += prose.masked;
     const urls = maskExecURLQueries(prose.text); masked += urls.masked;
-    const result = maskPasswordStyleValues(urls.text); masked += result.masked;
+    const result = maskPasswordStyleValues(urls.text, preserveLines); masked += result.masked;
     return result.text;
   });
   return { text: result, masked, lines: text ? text.split('\n').length - Number(text.endsWith('\n')) : 0 };

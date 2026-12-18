@@ -958,6 +958,18 @@ def observation_main(root, action, id, by=''):
                 print('res: radio baseline journal unavailable; radio state UNVERIFIED', file=sys.stderr)
 
 
+def show_resource_note(file, label):
+    if not os.path.isfile(file): return
+    import subprocess, sys
+    sys.stdout.flush()
+    try:
+        helper = os.path.join(os.path.dirname(os.environ['RES_SELF_COMMAND']), 'note-mask.mjs')
+        subprocess.run(['node', helper, '--show', file, label], stdin=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        print('res: could not mask note; not displayed', file=sys.stderr)
+
+
 def observation_cli(root, action, *args):
     if action == 'holder':
         if not args or len(args) not in (1, 3) or len(args) == 3 and (args[1] != '--by' or not args[2]):
@@ -966,11 +978,7 @@ def observation_cli(root, action, *args):
     else:
         if len(args) != 1: raise ValueError('status needs one resource id')
         observation_main(root, action, args[0])
-        notes = os.path.join(root, 'notes', args[0] + '.md')
-        try:
-            with open(notes) as stream: content = stream.read()
-        except FileNotFoundError: content = ''
-        if content: print('\n\u2500\u2500 notes for %s (%s) \u2014 read before use \u2500\u2500\n%s' % (args[0], notes, content), end='')
+        show_resource_note(os.path.join(root, 'notes', args[0] + '.md'), 'notes for ' + args[0])
 OBSERVATION_PY
 export RES_OBSERVATION_SOURCE
 
@@ -3002,16 +3010,12 @@ def log(event, resource, holder, detail=''):
     with open(journal, 'a') as stream:
         stream.write(datetime.datetime.now().strftime('%Y-%m-%d %H:%M') + '\t' + event + '\t' + resource + '\t' + holder + '\t' + detail + '\n')
 def print_notes(id):
+    if not observation_namespace: exec(os.environ['RES_OBSERVATION_SOURCE'], observation_namespace)
+    show = observation_namespace['show_resource_note']
     resource = host_rows.get(dynamic_ids.get(id), id)
-    notes = root + '/notes/' + resource + '.md'
-    if os.path.isfile(notes) and os.path.getsize(notes) > 0:
-        sys.stdout.write('\n── notes for %s (%s) — read before use ──\n' % (id, notes))
-        with open(notes) as stream: sys.stdout.write(stream.read())
+    show(os.path.join(root, 'notes', resource + '.md'), 'notes for ' + id)
     if id.startswith('heavy-') and id != 'heavy-build':
-        notes = root + '/notes/heavy-build.md'
-        if os.path.isfile(notes) and os.path.getsize(notes) > 0:
-            sys.stdout.write('\n── heavy-task protocol (%s) — read before use ──\n' % notes)
-            with open(notes) as stream: sys.stdout.write(stream.read())
+        show(os.path.join(root, 'notes', 'heavy-build.md'), 'heavy-task protocol')
 def alive(value):
     try: os.kill(int(value), 0); return True
     except ProcessLookupError: return False
@@ -5337,14 +5341,18 @@ PY
   echo "returned $id"
 }
 
+show_note() {
+  [ -f "$1" ] || return 0
+  node "${RES_SELF_COMMAND%/*}/note-mask.mjs" --show "$1" "$2" </dev/null 2>/dev/null ||
+    printf '%s\n' 'res: could not mask note; not displayed' >&2
+}
+
 show_notes() {
-  if [ -s "$NOTES/$1.md" ]; then
-    echo; echo "── notes for $1 ($NOTES/$1.md) — read before use ──"; cat "$NOTES/$1.md"
-  fi
+  show_note "$NOTES/$1.md" "notes for $1"
   case "$1" in
     heavy-*)
-      if [ "$1" != heavy-build ] && [ -s "$NOTES/heavy-build.md" ]; then
-        echo; echo "── heavy-task protocol ($NOTES/heavy-build.md) — read before use ──"; cat "$NOTES/heavy-build.md"
+      if [ "$1" != heavy-build ]; then
+        show_note "$NOTES/heavy-build.md" 'heavy-task protocol'
       fi ;;
   esac
 }
