@@ -928,7 +928,7 @@ try {
     let stream, disconnect, deviceClosed = false;
     const line = (tag, msg) => stream.onOutput('stdout', Buffer.from(`1796389000.000001 0 301 301 I ${tag}: ${msg}\r\n`));
     const capture = createLogStream({ dir: streamDir, bundle, since: '1796389000.000000000',
-      byteLimit: mode === 'capped' ? 300 : 8 * 1024 * 1024, markerWait: 5,
+      byteLimit: mode === 'capped' ? 5500 : 8 * 1024 * 1024, markerWait: 5, stopWait: 5,
       device: async (_args, _timeout, opts) => {
         stream = opts.stream;
         opts.onDispatch();
@@ -954,7 +954,7 @@ try {
         line('chatty', 'uid=10234 identical 5 lines');
         stream.onOutput('stderr', Buffer.from('logcat: unexpected EOF\n'));
       }
-      if (mode === 'capped') line('Fixture', 'x'.repeat(400));
+      if (mode === 'capped') line('Fixture', 'x'.repeat(1700));
       if (mode === 'disconnected') disconnect({ code: 1 });
       if (mode === 'expired') {
         capture.setDeadline(0);
@@ -974,8 +974,95 @@ try {
     assert.equal(fs.statSync(result.log).mode & 0o777, 0o600);
     const masked = fs.readFileSync(result.log, 'utf8');
     assert.doesNotMatch(masked, /fixture-do-not-persist/);
-    if (mode === 'capped') assert.match(masked, /TRUNCATED/);
+    if (mode === 'capped') {
+      assert.match(masked, /TRUNCATED: dropped .* input bytes .*1796389000/);
+      assert(Buffer.byteLength(masked) <= 5500);
+      assert.match(masked, /:stop/);
+    }
     assert.equal(JSON.parse(fs.readFileSync(result.receipt, 'utf8')).lineCount, result.lineCount);
+  }
+  // T512's prefix and reader stopped advancing well before the settled URL
+  // dispatch. Use the observed device epochs from that receipt at a small cap.
+  for (const mode of ['handoff', 'stall', 'filtered', 'undrained', 'filtered-undrained']) {
+    const channels = [], standby = Promise.withResolvers();
+    const start = '1797550131.164389778', stale = '1797550248.744394', link = '1797550454.360128';
+    let stamp = '1797550134.707400';
+    const send = (stream, label, message, sender = '1000', time = stamp) => stream.onOutput('stdout',
+      Buffer.from(`${time} ${sender} 12298 12298 I ${label}: ${message}\n`));
+    const rotating = mode === 'stall' || mode === 'handoff', filtered = mode.startsWith('filtered'), undrained = mode.endsWith('undrained');
+    const capture = createLogStream({ dir: streamDir, bundle, since: start,
+      byteLimit: 8192, markerWait: 12, stopWait: 12, rolloverMs: 15,
+      ...(rotating && { clock: async () => stale }),
+      ...(filtered && { filter: { tags: ['Effect'], uid: '1000' } }),
+      device: async (_args, _timeout, opts) => {
+        const { stream } = opts;
+        channels.push(stream);
+        opts.onDispatch();
+        return new Promise((resolve, reject) => stream.signal.addEventListener('abort', () => {
+          if (stream === channels[0] && channels.length > 1) standby.resolve();
+          reject(Object.assign(new DoraError('cancelled'), { code: 'ABORTED' }));
+        }, { once: true }));
+      },
+      mark: async (label, value) => {
+        if (undrained && value.endsWith(':stop')) {
+          channels.at(-1).onOutput('stdout', Buffer.from('1797550490.000000 0 301'));
+          return;
+        }
+        for (const [i, stream] of channels.entries()) {
+          if (stream.signal.aborted || mode === 'stall' && i === 0 && value.includes(':handoff:')) continue;
+          send(stream, label, value);
+          if (value.endsWith(':stop')) stream.onOutput('stdout', Buffer.from('partial row after the stop fence'));
+        }
+      },
+    });
+    await capture.ready();
+    stamp = stale;
+    for (let i = 0; i < 25; i++) send(channels[0], 'Noise', `early-${i} ${'x'.repeat(200)}`);
+    if (rotating) {
+      const timeout = setTimeout(() => standby.reject(Error('no rollover')), 1000);
+      try { await standby.promise; } finally { clearTimeout(timeout); }
+    }
+    stamp = link;
+    await capture.phase('open-url');
+    send(channels.at(-1), 'Effect', 'LINK_EFFECT_APPLY');
+    await capture.phase('screenshot');
+    stamp = '1797550490.000000';
+    for (let i = 0; i < 25; i++) send(channels.at(-1), 'Noise', `late-${i} ${'x'.repeat(200)}`);
+    send(channels.at(-1), 'Effect', 'LINK_EFFECT_STILL_RUNNING');
+    if (filtered) send(channels.at(-1), 'Effect', 'OTHER_UID', '1001', undrained ? '1797550491.000000' : stamp);
+    const result = await capture.finish('requested');
+    const body = fs.readFileSync(result.log, 'utf8');
+    assert.match(body, /LINK_EFFECT_APPLY/);
+    assert.match(body, /LINK_EFFECT_STILL_RUNNING/);
+    assert.equal(result.lastReceivedEpoch, mode === 'filtered-undrained' ? '1797550491.000000' : stamp);
+    assert.equal(result.lastPersistedEpoch, stamp);
+    assert.equal(result.lineCount, result.keptLines + result.filteredLines + result.droppedLines);
+    assert(Buffer.byteLength(body) <= 8192);
+    assert.deepEqual(result.phases.map(p => p.action), ['start', 'open-url', 'screenshot']);
+    assert.equal(result.phases[1].startEpoch, link);
+    assert.equal(result.phases[1].keptLines, 2);
+    assert.equal(result.captureStatus, mode === 'filtered' ? 'COMPLETE' : 'PARTIAL');
+    if (filtered) {
+      assert.deepEqual(result.filter, { tags: ['Effect'], uid: '1000' });
+      assert.equal(result.filteredLines, 51);
+      assert.equal(result.droppedLines, 0);
+      assert.doesNotMatch(body, /early-|late-|OTHER_UID/);
+    } else {
+      assert(result.droppedBytes > 0 && result.firstDroppedEpoch <= stale);
+      assert.match(body, /TRUNCATED: dropped/);
+      assert.doesNotMatch(body, /early-0 /);
+      assert.match(body, /late-24/);
+    }
+    if (rotating) {
+      assert.equal(result.handoffs.length, 1);
+      assert.equal(result.handoffs[0].verified, mode === 'handoff');
+      assert.equal(result.gaps['reader-handoff-unverified'], mode === 'stall' ? 1 : undefined);
+    }
+    assert.equal(result.stopFence, undrained ? 'NOT_DRAINED' : 'OBSERVED');
+    assert.equal(result.endEpoch, undrained ? null : stamp);
+    assert.equal(result.discardedPartialAtStop, undrained);
+    assert.equal(result.gaps['incomplete-last-line'], undefined);
+    assert.doesNotMatch(body, /partial row after the stop fence/);
   }
   let observedBytes = 0;
   const bytes = 25 * 1024 * 1024;

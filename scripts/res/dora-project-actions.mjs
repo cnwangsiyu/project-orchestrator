@@ -14,6 +14,7 @@ import { androidRegionFallbacks, androidRegionLog, expectedRegion, regionOptions
 import { ownedUrlScheme } from './device-url.mjs';
 import { command, DoraError, need, safeMessage } from './dora-common.mjs';
 import { readAndroidAnrEvents, readAndroidAnrTrace } from './dora-android-anr.mjs';
+import { defaultLogMiB } from './dora-log-retention.mjs';
 import { exclusiveAppUid, mergeLogRows, startEarlyLogcat, uidLogcatArgs, uidLogRow } from './dora-android-logcat.mjs';
 
 export const shaPattern = /^[a-f0-9]{64}$/;
@@ -32,7 +33,7 @@ export const actionOptions = {
   alert: ['bundle', 'name', 'approved-card', 'button'],
   screenshot: ['bundle', 'name', 'approved-card', 'out', 'transport'],
   logs: ['bundle', 'name', 'approved-card', 'out', 'tag'],
-  'logs-stream-start': ['bundle', 'task-dir'],
+  'logs-stream-start': ['bundle', 'task-dir', 'max-mib', 'keep-tags', 'keep-uid'],
   'logs-stream-stop': ['task-dir'],
   region: ['bundle', 'approved-card', ...regionOptions],
   'anr-traces': ['bundle', 'approved-card', 'out'],
@@ -205,10 +206,11 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
       'Dora screenshot focus changed');
     return result;
   };
-  const shot = async (bundle, out, window, native = false, anrNames, recheck) => {
+  const shot = async (bundle, out, window, native = false, anrNames, recheck, beforeCapture) => {
     const current = await windowOf(bundle, anrNames, window && { window, foreground: true });
-    const png = native ? await probe('dora-native-screen', () => ops.nativeScreen())
-      : await probe('screencap', () => ops.device(['exec-out', 'screencap', '-p'], 15_000, { operation: true, beforeDispatch: recheck }));
+    const beforeDispatch = beforeCapture ? async () => { await recheck?.(); await beforeCapture(); } : recheck;
+    const png = native ? await probe('dora-native-screen', async () => { await beforeCapture?.(); return ops.nativeScreen(); })
+      : await probe('screencap', () => ops.device(['exec-out', 'screencap', '-p'], 15_000, { operation: true, beforeDispatch }));
     await windowOf(bundle, anrNames, current);
     const capture = capturePng(png);
     await ops.checkpoint();
@@ -419,12 +421,18 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     if (action === 'logs-stream-stop') return { ...base(action), ...await ops.stopLogStream('requested') };
     if (action === 'logs-stream-start') {
       await grant(board, context, bundle, undefined);
-      ops.assertBudget(45_000);
+      const maxMiB = opts['max-mib'] ?? String(defaultLogMiB), tags = opts['keep-tags']?.split(','), keepUid = opts['keep-uid'];
+      need(/^[1-9]\d?$/.test(maxMiB) && Number(maxMiB) <= defaultLogMiB, 'Dora logcat --max-mib must be 1..64');
+      need(!tags || tags.length <= 32 && new Set(tags).size === tags.length && tags.every(tag => /^[A-Za-z0-9_.:/-]{1,80}$/.test(tag)),
+        'Dora logcat --keep-tags requires 1..32 unique exact comma-separated tags');
+      need(keepUid === undefined || /^(?:0|[1-9]\d{0,8})$/.test(keepUid), 'Dora logcat --keep-uid requires a numeric UID');
+      const filter = { ...(tags && { tags }), ...(keepUid !== undefined && { uid: keepUid }) };
+      ops.assertBudget(100_000);
       need(!ops.hasMarkerException(), 'Dora marker exception does not permit all-buffer capture');
       await ops.verify(bundle);
       let uid;
       try { uid = await ownerUid(bundle); } catch { /* System process-start records can still identify app PIDs. */ }
-      return { ...base(action, bundle), ...await ops.startLogStream({ bundle, uid, dir }) };
+      return { ...base(action, bundle), ...await ops.startLogStream({ bundle, uid, dir, filter, byteLimit: Number(maxMiB) * 2 ** 20 }) };
     }
     let expected;
     if (action === 'region') {
@@ -545,7 +553,9 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
         let launchError;
         try {
           let started;
-          try { started = await start(args, atDispatch, () => runs.set(bundle, attempt)); }
+          try {
+            started = await start(args, async () => { await ops.markLogPhase?.(bundle, action); await atDispatch(); }, () => runs.set(bundle, attempt));
+          }
           finally { if (runs.get(bundle) === attempt) await sample(bundle, attempt); }
           need(startOk(started), 'Dora app launch was not confirmed');
           let alerts = markerException ? 'skipped (marker exception)' : undefined;
@@ -582,7 +592,7 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
         return result;
       });
     } else if (action === 'terminate') {
-      await stop(bundle);
+      await stop(bundle, () => ops.markLogPhase?.(bundle, action));
       result = { stopped: true, pids: [] };
     } else if (action === 'alert') {
       result = { alerts: await androidAlerts(ops, bundle, name, retry) };
@@ -641,7 +651,7 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
         result = { textSent: true, ...delivery, foreground: true, submitted: false, bounds: first.target.bounds, afterBounds: after.target.bounds };
       }
     } else if (action === 'screenshot') {
-      result = { ...await shot(bundle, out, undefined, native), ...(native && { transport: 'native' }), foreground: true };
+      result = { ...await shot(bundle, out, undefined, native, undefined, undefined, () => ops.markLogPhase?.(bundle, action)), ...(native && { transport: 'native' }), foreground: true };
     } else if (action === 'keyevent') {
       const before = await ops.foreground(bundle, true);
       if (opts.key === 'POWER') ops.markPower(await ops.screenState());

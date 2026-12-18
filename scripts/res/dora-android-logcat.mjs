@@ -34,22 +34,25 @@ export function uidLogRow(line, uid, since, tag) {
 
 export function logcatLines(onLine, onOversized = () => {}) {
   const decoder = new StringDecoder('utf8');
-  let tail = '', dropping = false;
+  let tail = '', droppedBytes = 0;
   return {
     push(chunk) {
       const parts = decoder.write(chunk).split('\n');
       for (let i = 0; i < parts.length; i++) {
         const complete = i < parts.length - 1;
-        if (!dropping) {
+        if (droppedBytes) droppedBytes += Buffer.byteLength(parts[i]);
+        else {
           tail += parts[i];
-          if (tail.length > 65536) { dropping = true; onOversized(); }
+          if (tail.length > 65536) { droppedBytes = Buffer.byteLength(tail); tail = ''; }
           else if (complete) onLine(tail.replace(/\r$/, ''));
         }
-        if (complete || dropping) tail = '';
-        if (complete) dropping = false;
+        if (complete) {
+          if (droppedBytes) onOversized(droppedBytes + 1);
+          tail = ''; droppedBytes = 0;
+        }
       }
     },
-    hasTail: () => dropping || tail.length > 0 || decoder.lastNeed > 0,
+    hasTail: () => droppedBytes > 0 || tail.length > 0 || decoder.lastNeed > 0,
   };
 }
 
