@@ -312,6 +312,8 @@ spawning=1
     read -r dispatch < "$dispatch_fifo" && [ "$dispatch" = start ] || exit 143
     exec 8>&-
   fi
+  # Only the admitted workload gets the placement/inspection claim marker.
+  export RES_CLAIM_ID="${dynamic_bind:-$lane}"
   if [ -n "$build_log" ]; then
     exec node "$script_dir/lib/run-with-masked-log.mjs" "$build_log" -- "$@"
   else

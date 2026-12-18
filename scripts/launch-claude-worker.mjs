@@ -2,6 +2,7 @@
 import { sharedCliEnv } from './lib/worker-launch.mjs';
 import { nodeCliCommand, nodeCliEnv } from './lib/node-cli-env.mjs';
 import { execFile, spawnSync } from 'node:child_process';
+import { processWorkerEnv } from './lib/worker-process.mjs';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import { isBrowserHostMachine, mainMiniHostname } from './lib/browser-host.mjs';
@@ -74,7 +75,7 @@ if (browserOrigins !== undefined) {
     + 'Names, isLocal, remembered ids and a sole listed browser do not prove identity. After proof, stay on that browser and use task-created tabs only.';
 }
 const options = { encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL',
-  env: nodeCliEnv({ ...process.env, ...sharedCliEnv }) };
+  env: nodeCliEnv(processWorkerEnv({ ...process.env, ...sharedCliEnv })) };
 const childArgs = [...args, '--session-id', thread, '--append-system-prompt', workerInstructions(digest, { vendor: 'claude' }), prompt];
 let child;
 try {

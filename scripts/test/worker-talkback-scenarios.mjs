@@ -62,8 +62,17 @@ try {
     assert.equal(result.status, 0, result.stderr);
     const resume = rpcRows(l.rpc).find((row) => row.method === 'thread/resume');
     const set = resume.params.config.shell_environment_policy.set;
-    assert.deepEqual(set, { ...sharedCliEnv, CODEX_WORKER_THREAD: `${kind}-thread`, CODEX_WORKER_ACCOUNT: kind,
-      CODEX_WORKER_OWNER: owners[kind], CODEX_WORKER_NAME: `${kind}-thread`, CODEX_WORKER_TASK_DIR: '', RULES_SHARED: tmp });
+    // Hygiene adds per-turn defaults and a dynamic scope alongside talkback.
+    // Assert the complete identity contract without rejecting those additions.
+    const identity = { CODEX_WORKER_THREAD: `${kind}-thread`, CODEX_WORKER_ACCOUNT: kind,
+      CODEX_WORKER_OWNER: owners[kind], CODEX_WORKER_NAME: `${kind}-thread`, CODEX_WORKER_TASK_DIR: '', RULES_SHARED: tmp };
+    assert.deepEqual(Object.fromEntries(Object.keys(identity).map(key => [key, set[key]])), identity);
+    assert.equal(set.BYTEDCLI_NO_AUTO_UPGRADE, '1');
+    const workerShim = path.join(scripts, 'hooks/worker-shell/bin');
+    assert.equal(set.PATH, [workerShim, ...sharedCliEnv.PATH.split(path.delimiter).filter(entry => entry !== workerShim)].join(path.delimiter));
+    assert.equal(set.KIT_WORKER_HYGIENE, '1');
+    assert.ok(path.isAbsolute(set.KIT_WORKER_PROCESS_SCOPE));
+    assert.match(path.basename(set.KIT_WORKER_PROCESS_SCOPE), /^kit-worker-process-/);
     // The instructions carry ready-to-run commands with the identity baked in (TRAE does not pass per-thread env).
     assert.match(resume.params.developerInstructions, new RegExp(`--account ${kind} note --thread ${kind}-thread`));
     assert.match(resume.params.developerInstructions, new RegExp(`--account ${kind} ask --thread ${kind}-thread`));
@@ -80,7 +89,9 @@ try {
   const turn = run(['--account', 'ttadk', 'turn', '--thread', 'ttadk-thread', '--effort', 'high', '--model', 'fixture', 'Continue.'],
     { WORKER_EVENTS_FIXTURE: JSON.stringify({ thread: 'ttadk-thread', rpc: turnRpc }) });
   assert.equal(turn.status, 0, turn.stderr);
-  assert.equal(rpcRows(turnRpc).find((r) => r.method === 'thread/resume').params.config.shell_environment_policy.set.CODEX_WORKER_OWNER, '5c5a00d0-2f02-5ba1-af93-9898f8807636');
+  const turnSet = rpcRows(turnRpc).find((r) => r.method === 'thread/resume').params.config.shell_environment_policy.set;
+  assert.equal(turnSet.CODEX_WORKER_OWNER, '5c5a00d0-2f02-5ba1-af93-9898f8807636');
+  assert.notEqual(turnSet.KIT_WORKER_PROCESS_SCOPE, identities.ttadk.KIT_WORKER_PROCESS_SCOPE, 'continuation gets a fresh process scope');
   deliver('5c5a00d0-2f02-5ba1-af93-9898f8807636', () => {});
   const rejected = launch('trae', 'fallback-thread', '6dfeb901-8648-5c87-8068-8db0a72f5725', { rejectContext: true });
   assert.equal(run(rejected.args, rejected.extra).status, 0);

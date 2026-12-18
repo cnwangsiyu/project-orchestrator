@@ -1,0 +1,25 @@
+#!/bin/sh
+# The basename exposes the shim; lookup excludes this directory, not /usr/bin.
+name=${0##*/}
+shim=$(CDPATH= cd -- "${0%/*}" && pwd -P) || exit 126
+gate="$shim/../../../lib/worker-command-gate.mjs"
+node=${KIT_WORKER_NODE:-node}
+if [ "$name" = worker-detach ]; then
+  [ "$#" = 1 ] && [ -n "${KIT_WORKER_PROCESS_SCOPE:-}" ] || { printf '%s\n' 'usage: worker-detach RES_CLAIM_ID (from the watcher shell)' >&2; exit 2; }
+  exec "${KIT_WORKER_PYTHON:-python3}" -B "$shim/../../../lib/worker-process.py" detach "$KIT_WORKER_PROCESS_SCOPE" "$1"
+fi
+# Only lookup uses the stripped PATH. The tool's own children still see policy.
+lookup_path=$(printf '%s\n' "$PATH" | /usr/bin/tr ':' '\n' | /usr/bin/grep -Fxv -- "$shim" | /usr/bin/paste -sd ':' -)
+real=$(PATH=$lookup_path command -v -- "$name") || { printf '%s: not installed\n' "$name" >&2; exit 127; }
+case "$name" in
+  nm|otool|llvm-nm|llvm-objdump|dsymutil)
+    limit=$("$node" "$gate" "$name" limit) || exit 126
+    timeout=$(PATH=$lookup_path command -v gtimeout || PATH=$lookup_path command -v timeout) || {
+      printf '%s\n' 'worker-process: timeout unavailable; refusing unbounded inspection' >&2; exit 126;
+    }
+    exec "$timeout" -k 5 "$limit" "$real" "$@" ;;
+  xcodebuild|gradle|gradlew|bazel)
+    "$node" "$gate" "$name" || exit "$?"
+    exec "$real" "$@" ;;
+  *) exit 126 ;;
+esac

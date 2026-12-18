@@ -70,7 +70,10 @@ const checkWorkerPath = (result, f, command) => {
   const methods = command === 'start' ? ['thread/start', 'thread/resume'] : ['thread/resume'];
   for (const method of methods) {
     const env = result.calls.find(call => call.method === method).params.config.shell_environment_policy.set;
-    assert.equal(env.PATH, `${path.join(scripts, 'hooks/shims')}:/opt/homebrew/sbin:/usr/bin:/opt/homebrew/bin:/bin`);
+    assert.equal(env.PATH, `${path.join(scripts, 'hooks/worker-shell/bin')}:${path.join(scripts, 'hooks/shims')}:/opt/homebrew/sbin:/usr/bin:/opt/homebrew/bin:/bin`);
+    assert.equal(env.GIT_CONFIG_VALUE_0, 'false');
+    assert.equal(env.GIT_CONFIG_VALUE_1, '0');
+    assert.ok(env.KIT_WORKER_PROCESS_SCOPE);
     assert.equal(env.BYTEDCLI_NO_AUTO_UPGRADE, '1');
     if (method === 'thread/resume') assert.equal(env.RULES_SHARED, f.dir);
   }
