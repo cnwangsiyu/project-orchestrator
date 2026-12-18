@@ -323,6 +323,65 @@ for (const [title, controls, expected] of [
   assert.equal(iosTaps, Number(!!expected));
 }
 
+// T512's receipt had no hierarchy or screenshot, only unverified-prompt-text.
+// Model that parser input (an owned dialog with no exposed body), not a claimed transcription.
+{
+  const dialog = (body, buttons, extra = '') => `<hierarchy><node package="${bundle}" class="android.app.Dialog" bounds="[100,200][900,800]">` +
+    (body ? `<node package="${bundle}" class="android.widget.TextView" text="${body}"/>` : '') +
+    buttons.map(([label, id, x]) => `<node package="${bundle}" class="android.widget.Button" text="${label}" resource-id="${id}" clickable="true" enabled="true" bounds="[${x - 50},650][${x + 50},750]"/>`).join('') +
+    extra + '</node></hierarchy>';
+  const clear = `<hierarchy><node package="${bundle}" class="android.widget.FrameLayout"/></hierarchy>`;
+  const png = Buffer.alloc(24);
+  Buffer.from('89504e470d0a1a0a', 'hex').copy(png);
+  png.writeUInt32BE(1000, 16); png.writeUInt32BE(1000, 20);
+  const box = (text, x, y) => ({ text, x, y, width: 0.08, height: 0.02 });
+  const ocr = (body, x = 0.7) => ({ rows: [box(body, 0.5, 0.4), box('OK', x, 0.7)], controls: [box('OK', x, 0.7)] });
+  async function scan(screen, { image, clearAfter = 1, acceptPrompts = true, foreground = async () => 'verified-window' } = {}) {
+    const taps = [];
+    const result = androidAlerts({ checkpoint: async () => {}, foreground, device: async args => {
+      if (args[0] === 'exec-out') return png;
+      if (args[1] === '-tt') return Buffer.from(screen);
+      taps.push(args[1]);
+      if (taps.length === clearAfter) screen = clear;
+      return { code: 0, output: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+    } }, bundle, name, undefined, { acceptPrompts, recognize: async () => image, pause: async () => {} });
+    return { taps, result };
+  }
+  const blank = dialog('', [['', 'android:id/button1', 500]]);
+  const legacy = await scan(blank, { acceptPrompts: false });
+  await assert.rejects(legacy.result, /unverified-prompt-text/);
+  const id = await scan(blank, { image: ocr('Fixture readiness') });
+  assert.deepEqual(await id.result, [{ kind: 'test-prompt', button: 'button1', strategy: 'button-id', clearance: 'VERIFIED' }]);
+  assert.deepEqual(id.taps, ["'input' 'tap' '500' '700'"]);
+
+  const unreadable = await scan(blank);
+  assert.equal((await unreadable.result).alertReadback, 'OWN_APP_PROMPT_PENDING');
+  assert.deepEqual(unreadable.taps, []);
+  const ocrOnly = await scan(dialog('', []), { image: ocr('Fixture readiness') });
+  assert.equal((await ocrOnly.result)[0].strategy, 'ocr');
+  assert.deepEqual(ocrOnly.taps, ["'input' 'tap' '700' '700'"]);
+
+  const stubborn = dialog('Fixture readiness', [['OK', '', 300], ['Proceed', 'android:id/button1', 500]]);
+  const retried = await scan(stubborn, { image: ocr('Fixture readiness'), clearAfter: 3 });
+  assert.deepEqual((await retried.result).map(({ strategy, clearance }) => [strategy, clearance]),
+    [['text', 'UNVERIFIED'], ['button-id', 'UNVERIFIED'], ['ocr', 'VERIFIED']]);
+  assert.equal(retried.taps.length, 3);
+  const bounded = await scan(stubborn, { image: ocr('Fixture readiness', 0.5), clearAfter: Infinity });
+  assert.equal((await bounded.result).alertReadback, 'OWN_APP_PROMPT_PENDING');
+  assert.equal(bounded.taps.length, 2, 'do not tap the same point twice on one prompt');
+
+  for (const [warning, reason] of [['Confirm purchase', 'payment'], ['Delete this account?', 'destructive'], ['Enter your verification code', 'credential-entry']]) {
+    for (const [screen, image] of [[dialog(warning, [['OK', 'android:id/button1', 500]]), undefined], [blank, ocr(warning)]]) {
+      const denied = await scan(screen, { image });
+      await assert.rejects(denied.result, new RegExp(reason));
+      assert.deepEqual(denied.taps, []);
+    }
+  }
+  const foreign = await scan(blank, { image: ocr('Fixture readiness'), foreground: async () => { throw Error('window not owned'); } });
+  await assert.rejects(foreign.result, /window not owned/);
+  assert.deepEqual(foreign.taps, []);
+}
+
 let modalBefore = { text: 'Privacy options', buttons: ['Agree'], appModal: true, controls: { Agree: ['90', '100'] } };
 let modalTaps = 0;
 const modalTransport = {
