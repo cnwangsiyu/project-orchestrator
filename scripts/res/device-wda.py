@@ -81,6 +81,32 @@ class BoundWda:
     def call(self, route, data=None, *, no_alert_ok=False):
         return self.request(self.session + route, data, bound=self.strict_session, no_alert_ok=no_alert_ok)
 
+    def read_source(self):
+        # Retry only the read. Never replay taps or other mutations after timeout.
+        deadline = time.monotonic() + 8
+        attempts = []
+        for attempt in range(2):
+            started = time.monotonic()
+            remaining = deadline - started
+            try:
+                if remaining <= 0:
+                    raise TimeoutError()
+                value = self.request(self.session + '/source', bound=self.strict_session,
+                                     timeout=min(4, remaining))
+                if time.monotonic() > deadline:
+                    raise TimeoutError()
+                attempts.append(dict(durationMs=round((time.monotonic() - started) * 1000)))
+                self.readiness['sourceAttempts'] = attempts
+                return value
+            except (OSError, http.client.HTTPException) as error:
+                failure = readback_failure(error, 'source-readback')
+                attempts.append(dict(durationMs=round((time.monotonic() - started) * 1000),
+                                     reasonCode=failure['reasonCode']))
+                if attempt == 0 and time.monotonic() < deadline:
+                    continue
+                raise ReadbackError('WDA source readback unavailable', failure['reasonCode'],
+                                    last_readback=dict(failure, sourceAttempts=attempts)) from None
+
     def request(self, route, data=None, *, bound=False, no_alert_ok=False, envelope=False, max_bytes=4 * 1024 * 1024, timeout=4):
         conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
         try:
@@ -508,7 +534,7 @@ class TestTap(BoundWda):
         return dict(foregroundReadback=readback, elapsedSinceLaunchMs=elapsed)
 
     def read_source_alerts(self, *, sheets=False):
-        source = self.call('/source')
+        source = self.read_source()
         if not isinstance(source, str):
             raise ReadbackError('invalid WDA source', 'WDA_INVALID_RESPONSE')
         return source_alerts(ET.fromstring(source), sheets=sheets)
@@ -619,8 +645,11 @@ class TestTap(BoundWda):
             raise TapRefused('UI_TARGET_UNRESOLVED')
         root = element_id(apps[0])
         attr = 'name' if kind == 'id' else 'label'
-        expr = ".//*[@{} = {} and @visible = 'true' and @enabled = 'true' and not(self::XCUIElementTypeApplication)]"
-        matches = self.call('/element/' + root + '/elements', {'using': 'xpath', 'value': expr.format(attr, literal(value))})
+        # Native predicates avoid XPath's full accessibility-tree serialization.
+        # Query all matches so ambiguity still refuses input.
+        expr = (f'{attr} == {json.dumps(value, ensure_ascii=False)} AND visible == true AND enabled == true '
+                "AND type != 'XCUIElementTypeApplication'")
+        matches = self.call('/element/' + root + '/elements', {'using': 'predicate string', 'value': expr})
         if not isinstance(matches, list) or len(matches) != 1:
             raise TapRefused('UI_TARGET_UNRESOLVED', ocrEligible=kind == 'text' and matches == [])
         handle = element_id(matches[0])
@@ -1221,7 +1250,7 @@ def observe_bound(target, session, request, width, height):
             stage = 'bound-' + op
             pid = focus(request.get('pid'), 'before')
             if op == 'tree':
-                result = owned_tree(ET.fromstring(client.call('/source')), bundle, ios=True)
+                result = owned_tree(ET.fromstring(client.read_source()), bundle, ios=True)
                 if not result['ownedRoot']:
                     raise TapRefused('FOREGROUND_MISMATCH', **client.mismatch_evidence(
                         bundle, client.call('/wda/apps/list'), client.call('/wda/locked'), request.get('name', '')))
@@ -1233,7 +1262,7 @@ def observe_bound(target, session, request, width, height):
                     raise ReadbackError('WDA did not return a PNG')
                 result = dict(png=png)
             focus(pid, 'after')
-            return dict(status='PASS', pid=pid, **result)
+            return dict(status='PASS', pid=pid, readiness=client.readiness, **result)
     except TapRefused as exc:
         return exc.result
     except RunnerMismatch:
@@ -1244,7 +1273,8 @@ def observe_bound(target, session, request, width, height):
         if op == 'status':
             return dict(readback_failure(error, 'bound-readback' if stage == 'session-readback' else stage), status=issue)
         failure = readback_failure(error, stage)
-        return dict(status=issue, reason='bound WDA observation unavailable', stage=stage, reasonCode=failure['reasonCode'])
+        return dict(status=issue, reason='bound WDA observation unavailable', stage=stage,
+                    reasonCode=failure['reasonCode'], lastReadback=failure)
 
 
 def readback_failure(error, stage):

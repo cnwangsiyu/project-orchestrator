@@ -507,7 +507,13 @@ withDeviceFixture(({ dir, task, bundle, project, registryPath, lease, register, 
   assert.equal(trace.slice(clickAt + 1, shotAt).filter(({ tool, args }) => tool === 'wda' && args[1] === '/alert/text').length, 2);
 
   const tap = ['tap', ...base, '--target', 'text:OK'];
+  const termsStart = calls().length;
+  update({ wdaCalibrationHang: true, wdaSourceResets: 1 });
   assert.equal(pass(...tap).resolution, 'owned-dialog'); // Logical alias is allowed in WDA source.
+  const termsTrace = calls().slice(termsStart).filter(row => row.tool === 'wda');
+  assert.ok(!termsTrace.some(row => row.args[1] === '/window/size'));
+  assert.equal(termsTrace.filter(row => row.args[1].endsWith('/click')).length, 1);
+  update({ wdaCalibrationHang: false });
   update({ wdaSystemAlerts: [{ ...terms, sourceApp: 'TikTok' }] });
   assert.equal(pass(...tap).resolution, 'owned-dialog'); // WDA can report the installed name, too.
   const noClick = (status, ...command) => {

@@ -291,9 +291,27 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, leas
     assert.equal(read().wdaRunnerPid, 0, 'the capture read back cleanup of its own runner');
     assert.equal(pass('tap', id, ...app, '--x', '20', '--y', '40', '--no-auto-alerts').tapped, true);
     assert.equal(read().wdaRunnerPid, 0, 'tap read back cleanup of its own runner');
+    // R14: runner/status and source work, but app-backed window geometry stalls
+    // while the owned app displays a modal. Tree reads must never request it.
+    const dumpStart = calls().length;
+    update({ wdaCalibrationHang: true, wdaSourceResets: 1 });
     const coldDump = timed(() => pass('ui-dump', id, ...app, '--task-dir', taskDir, '--out', path.join(taskDir, 'cold-ui.json')));
     assert.equal(coldDump.source, 'wda');
     assert.equal(read().wdaRunnerPid, 0);
+    const dumpCalls = calls().slice(dumpStart).filter(row => row.tool === 'wda');
+    assert.ok(!dumpCalls.some(row => row.args[1] === '/window/size'));
+    assert.equal(dumpCalls.filter(row => row.args[1] === '/source').length, 2);
+    assert.ok(!dumpCalls.some(row => row.args[1].endsWith('/click')));
+    update({ wdaCalibrationHang: false, wdaRunnerPid: 201, wdaCreated: true, wdaSourceHang: true });
+    const failedDumpStart = calls().length, failedDumpFile = path.join(taskDir, 'source-timeout.json');
+    const sourceFailure = JSON.parse(blocked('UI_DUMP_UNAVAILABLE', 'ui-dump', id, ...app, ...wda,
+      '--task-dir', taskDir, '--out', failedDumpFile).stdout);
+    assert.equal(sourceFailure.details.reasonCode, 'ENDPOINT_TIMEOUT');
+    assert.equal(sourceFailure.details.stage, 'bound-tree');
+    assert.equal(sourceFailure.details.lastReadback.lastReadback.sourceAttempts.length, 2);
+    assert.equal(calls().slice(failedDumpStart).filter(row => row.tool === 'wda' && row.args[1] === '/source').length, 2);
+    assert.ok(!fs.existsSync(failedDumpFile));
+    update({ wdaSourceHang: false, wdaRunnerPid: 0 });
     assert.ok(live.has(stream.child));
     assert.ok(!fs.existsSync(coldLog), 'terminate, launch, observation and input completed before syslog ended');
     fs.writeFileSync(cold.release, '');

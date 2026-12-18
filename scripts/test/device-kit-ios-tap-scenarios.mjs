@@ -70,7 +70,8 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
     [{ wdaDefault: 'auto', wdaDefaultAlert: 'accept' }, 'IOS_TAP_UNAVAILABLE'],
     [{ wdaAutoSelector: 'any' }, 'IOS_TAP_UNAVAILABLE'],
     [{ wdaWrongSession: true }, 'WDA_SESSION_UNAVAILABLE'],
-    [{ wdaWidth: 400 }, 'WDA_UNAVAILABLE'],
+    [{ dvtPixels: { width: 800, height: 1792 } }, 'WDA_UNAVAILABLE'],
+    [{ wdaRotation: { x: 0, y: 0, z: 180 } }, 'WDA_UNAVAILABLE'],
     [{ wdaAlertUnknown: true }, 'WDA_UNAVAILABLE'],
     [{ wdaForeground: 'com.apple.Preferences' }, 'FOREGROUND_MISMATCH'],
     [{ wdaForeground: 'com.apple.springboard' }, 'FOREGROUND_MISMATCH'],
@@ -114,18 +115,27 @@ withDeviceFixture(({ lease, update, register, bundle, label, project, task, app,
   assert.ok(requests.filter(row => row.args[0] === 'POST').every(row =>
     ['/elements', '/element/approved-root/elements', '/element/approved-control/click'].includes(row.args[1])));
   assert.deepEqual(clicks()[0].body, {});
+  assert.ok(!requests.some(row => row.args[1] === '/window/size'));
+  assert.ok(samples.every(row => row.body.using === 'predicate string'));
   for (const option of ['--element-text', '--element-desc']) {
     assert.equal(pass('tap', id, ...base, option, 'Start Recording').tapped, true);
   }
+  const modalStart = rows().length;
+  update({ wdaCalibrationHang: true });
+  assert.equal(pass('tap', id, ...base, '--element-text', 'Start Recording', '--no-auto-alerts').tapped, true);
+  const modalRequests = rows().slice(modalStart);
+  assert.ok(!modalRequests.some(row => ['/window/size', '/source'].includes(row.args[1])));
+  assert.equal(modalRequests.filter(row => row.args[1].endsWith('/click')).length, 1);
+  update({ wdaCalibrationHang: false });
   update({ wdaLabel: 'It\'s "recording"' });
   assert.equal(pass('tap', id, ...base, '--element-text', 'It\'s "recording"').tapped, true);
-  assert.equal(clicks().length, 4);
+  assert.equal(clicks().length, 5);
   update({ wdaLabel: null, wdaClickFailed: true });
   blocked('TAP_UNVERIFIED', 'tap', id, ...args);
-  assert.equal(clicks().length, 5);
+  assert.equal(clicks().length, 6);
   update({ wdaClickFailed: false, wdaAlert: 'Allow once?', wdaAlertAt: 4 });
   assert.equal(JSON.parse(blocked('ALERT_PRESENT', 'tap', id, ...args).stdout).details.tapped, true);
-  assert.equal(clicks().length, 6);
+  assert.equal(clicks().length, 7);
   const journal = fs.readFileSync(path.join(dir, 'log.tsv'), 'utf8');
   assert.match(journal, /action=tap .*lease-owned target="id:fixture.record" result=PASS/);
   assert.match(journal, /action=tap .*result=TAP_UNVERIFIED/);

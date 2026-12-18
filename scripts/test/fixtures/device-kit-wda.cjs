@@ -36,6 +36,11 @@ module.exports = ({ port, bundle, s }) => {
     if (busy && (request.method !== 'POST' || route !== '/wda/tap' || !state.wdaIdleFreeCapabilities ||
         Object.keys(defaultIdleSettings).some(key => idleSettings[key] !== 0))) return;
     const scene = state.wdaSystemAlerts?.[0];
+    if (route === '/source' && state.wdaSourceResets > 0) {
+      update({ wdaSourceResets: state.wdaSourceResets - 1 });
+      return response.destroy();
+    }
+    if (route === '/source' && state.wdaSourceHang) return;
     if (state.wdaBusyReadback && state.iosPID > 0 && !scene && (
       ['/wda/apps/list', '/wda/activeAppInfo', '/wda/locked', '/source', '/window/size', '/elements'].includes(route)
       || route === '/alert/text' && state.wdaBusyReadback === 'alert-timeout')) return;
@@ -186,7 +191,7 @@ module.exports = ({ port, bundle, s }) => {
       } else response.statusCode = 404;
     } else if (route === '/elements' && request.method === 'POST' && body.using === 'class name'
       && body.value === 'XCUIElementTypeApplication') value = s.wdaMissingRoot ? [] : [element('approved-root')];
-    else if (route === '/element/approved-root/elements' && request.method === 'POST' && body.using === 'xpath') {
+    else if (route === '/element/approved-root/elements' && request.method === 'POST' && body.using === 'predicate string') {
       sample++;
       assertExact(body.value);
       value = Array.from({ length: s.wdaMatches ?? 1 }, (_, index) =>
@@ -208,5 +213,6 @@ module.exports = ({ port, bundle, s }) => {
 
 function assertExact(expr) {
   require('node:assert/strict').match(expr,
-    /^\.\/\/\*\[@(?:name|label) = .+ and @visible = 'true' and @enabled = 'true' and not\(self::XCUIElementTypeApplication\)\]$/);
+    /^(?:name|label) == ("(?:[^"\\]|\\.)*") AND visible == true AND enabled == true AND type != 'XCUIElementTypeApplication'$/);
+  JSON.parse(expr.match(/^(?:name|label) == ("(?:[^"\\]|\\.)*") /)[1]);
 }

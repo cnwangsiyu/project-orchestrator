@@ -1777,6 +1777,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   async function observeWda(backend, op, bundle, pid, name) {
     const view = await backend('observe', { op, bundle, pid, name });
     if (view.status !== 'PASS') fail(view.status, `iOS WDA ${op}: ${view.status}`, {
+      ...(view.reasonCode && { reasonCode: view.reasonCode }), ...(view.stage && { stage: view.stage }),
+      ...(view.lastReadback && { lastReadback: view.lastReadback }),
       ...iosForegroundEvidence(view), ...(view.captureStage && { captureStage: view.captureStage }),
     });
     return view;
@@ -2044,9 +2046,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (pinnedDvt) app.dvtAlertGrant = grant;
     const pids = preparedIdleFree ? [preparedIdleFree.pid] : await wdaPids(app);
     if (pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
-    const nativePoint = kind === 'point' && !!nativeDisplayScale;
+    // Native display proof avoids app-backed /window/size while a modal is up.
+    // Selector taps still verify geometry, rotation and the exact target below.
+    const nativeGeometry = !!nativeDisplayScale;
     const wda = preparedIdleFree ? (mode, request) => preparedTap(app, request)
-      : await iosWda(opts, app.bundle, undefined, false, { deferCalibration: nativePoint });
+      : await iosWda(opts, app.bundle, undefined, false, { deferCalibration: nativeGeometry });
     const alerts = (pinnedDvt ? opts['auto-alerts'] : !opts['no-auto-alerts']) && iosAlerts(opts, app, pids[0], wda);
     const aliasClaim = id === 'iphone11' && ownPermissionClaim(app);
     const ownedDialogAliases = registeredIosAlias(app.bundle, aliasClaim) === app.name
@@ -2059,7 +2063,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     let tapped = false, resolution, point, readiness;
     try {
       for (;;) {
-        const nativeDisplay = nativePoint && !preparedIdleFree ? await readNativeDisplay() : undefined;
+        const nativeDisplay = nativeGeometry && !preparedIdleFree ? await readNativeDisplay() : undefined;
         if (ownedDialogAliases && JSON.stringify(ownPermissionClaim(app)) !== JSON.stringify(aliasClaim)) {
           fail('OWNER_UNVERIFIED', 'dialog app registration changed before input');
         }
@@ -4769,7 +4773,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
         const app = await owned(opts, 'ui-dump');
         const warm = opts['wda-session'] !== undefined;
-        const backend = await (warm ? boundWda : iosWda)(opts, app.bundle);
+        // A tree read dispatches no coordinates and needs no display calibration.
+        const backend = warm ? await boundWda(opts, app.bundle)
+          : await iosWda(opts, app.bundle, undefined, false, { screenshotOnly: true });
         const claim = ownPermissionClaim(app);
         const name = registeredIosAlias(app.bundle, claim) === app.name ? iosAlertDisplayName(app.name, app.version) : undefined;
         const { hierarchy } = await observeWda(backend, 'tree', app.bundle, undefined, name);
