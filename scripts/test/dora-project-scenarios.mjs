@@ -157,7 +157,7 @@ try {
   let installed, mode = 'button', occluded = false, removed = false, badHierarchy = false, timedOut = false, atDispatch, emptyDumps = 0, failSplit = false, wmTransportTimeout = true;
   const xml = () => `<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation="0"><node package="${bundle}" class="android.widget.FrameLayout" bounds="[0,0][300,600]" enabled="true" clickable="false"><node package="${bundle}" resource-id="${bundle}:id/${mode}" class="android.widget.${mode === 'editor' ? 'EditText' : 'Button'}" text="${mode === 'editor' ? 'Private editable content' : 'Tap'}" bounds="[30,30][100,100]" enabled="true" clickable="true" password="false" focused="${mode === 'editor'}"/></node></hierarchy>`;
   let stopLeavesProcess = true, appStarted = false;
-  let startupMode, streamWrite, streamFinishes = 0, launchClocks = 0;
+  let startupMode, launchPrompt, streamWrite, streamFinishes = 0, launchClocks = 0;
   const startupLine = (time, uid, pid, tag, text) => `1796400000.${time} ${uid} ${pid} ${pid} I ${tag}: ${text}\n`;
   const replayRow = startupLine('006000', 10234, 1234, 'Fixture', 'current app');
   const startupRows = [
@@ -234,7 +234,7 @@ try {
       if (args[1] === '-tt') {
         if (timedOut) throw Object.assign(new DoraError('private ADB: timed out'), { code: 'TIMEOUT' });
         if (emptyDumps > 0) { emptyDumps--; return answer(''); }
-        return answer(badHierarchy ? 'ERROR: could not get idle state.' : xml());
+        return answer(badHierarchy ? 'ERROR: could not get idle state.' : launchPrompt ?? xml());
       }
       if (args[1].startsWith("'cmd' 'package' 'resolve-activity'")) return answer(`${bundle}/.MainActivity`);
       const window = /^'dumpsys' '-t' '5' 'window' '(-a|displays|windows)'$/.exec(args[1])?.[1];
@@ -262,7 +262,7 @@ try {
       }
       if (args[1] === `'am' 'force-stop' '--user' '0' '${bundle}'`) { appStarted = false; return answer(''); }
       if (args[1].startsWith("'dumpsys'")) return answer(`Package [${bundle}]`);
-      if (args[1].startsWith("'input'")) return answer('');
+      if (args[1].startsWith("'input'")) { launchPrompt = undefined; return answer(''); }
       assert.fail('unrouted transport');
     },
   };
@@ -613,6 +613,15 @@ try {
   assert.deepEqual(sharedUid.startup, { status: 'UNVERIFIED', pids: [] });
   startupMode = undefined;
 
+  launchPrompt = `<hierarchy><node package="${bundle}" class="android.app.Dialog" bounds="[0,0][300,600]">
+    <node package="${bundle}" class="android.widget.TextView" text="Fixture readiness"/>
+    <node package="${bundle}" class="android.widget.Button" resource-id="android:id/button1" text="Proceed" bounds="[30,30][100,100]" enabled="true" clickable="true"/>
+    </node></hierarchy>`;
+  await assert.rejects(run('launch', { bundle, 'accept-prompts': 'false' }), /unverified-prompt-control/);
+  const accepted = await run('launch', { bundle });
+  assert.deepEqual(accepted.alerts, [{ kind: 'test-prompt', button: 'button1', strategy: 'button-id', clearance: 'VERIFIED' }]);
+  await assert.rejects(run('launch', { bundle, 'accept-prompts': 'maybe' }), /requires true or false/);
+
   await run('dumpsys', { ...scope, service: 'package', out: path.join(root, 'dump.txt') });
   await assert.rejects(run('dumpsys', { ...scope, service: 'audio', out: path.join(root, 'audio.txt') }), /package-scoped/);
   await assert.rejects(run('terminate', scope), /process still present/);
@@ -646,6 +655,46 @@ try {
   assert.equal((await request('dora-release')).cleanup.release, 'generation absent');
   await server;
   await assert.rejects(request('dora-status'), /not available|not verified/);
+
+  // T512: launch evidence failed, but the partial stream was masked and the
+  // final receipt proved uninstall and release. Those outcomes are independent.
+  for (const verified of [true, false]) {
+    const opened = Promise.withResolvers(), closed = Promise.withResolvers();
+    const problem = Object.assign(new DoraError('Dora prompt needs explicit handling: unverified-prompt-text'), {
+      doraEvidence: { stage: 'launch-evidence', logcat: { status: 'PASS' } },
+    });
+    const final = {
+      status: verified ? 'FAILED' : 'UNVERIFIED', failure: problem.message, failureDetails: problem.doraEvidence,
+      cleanup: { logStream: 'stopped and masked', packages: 'all absent', release: verified ? 'generation absent' : 'UNVERIFIED' },
+    };
+    const calls = [];
+    const draining = serveProjectLease({ socketFile, context, publish: opened.resolve, finalized: closed.promise,
+      assertRunning() {}, ops: { ...row, deadline: () => expiry, remaining: () => expiry - Date.now(), reserve: () => 30_000 },
+      async execute(verb) {
+        calls.push(verb);
+        if (verb === 'launch') throw problem;
+        assert.equal(verb, 'logs-stream-stop');
+        return { captureStatus: 'PARTIAL', gapDetected: true };
+      },
+    });
+    void draining.then(() => assert.fail('failed launch must be retained in the lifecycle'), error => {
+      assert.equal(error, problem);
+      closed.resolve(final);
+    });
+    await opened.promise;
+    const failed = await request('launch', { bundle, 'accept-prompts': 'true' });
+    assert.equal(failed.status, 'FAILED');
+    assert.equal(failed.failureDetails.stage, 'launch-evidence');
+    assert.match((await request('open-url', { bundle })).failure, /only stream stop and lease release/);
+    assert.equal((await request('logs-stream-stop', {}, { ...context, task: 'wrong-owner' })).status, 'FAILED');
+    assert.deepEqual(await request('logs-stream-stop'), { status: 'PASS', captureStatus: 'PARTIAL', gapDetected: true });
+    const result = await request('dora-release');
+    assert.equal(result.status, verified ? 'PASS' : 'UNVERIFIED');
+    assert.equal(result.cleanup.release, final.cleanup.release);
+    if (verified) assert.equal(result.runStatus, 'FAILED');
+    assert.deepEqual(calls, ['launch', 'logs-stream-stop']);
+    await assert.rejects(draining, /unverified-prompt-text/);
+  }
   await requireProjectRenewal(check, false); // no renewal card scope required
   console.log('Dora project action, scope, lease handle and private transport scenarios passed');
 } finally { fs.rmSync(root, { recursive: true, force: true }); }

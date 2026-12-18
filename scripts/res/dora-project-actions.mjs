@@ -22,7 +22,7 @@ export const idPattern = /^[A-Za-z0-9._-]{1,120}$/;
 export const bundlePattern = /^[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+$/;
 export const actionOptions = {
   install: ['bundle', 'name', 'approved-card', 'artifact', 'sha256', 'receipt', 'coverage-reference', 'coverage-reference-sha'],
-  launch: ['bundle', 'name', 'approved-card', 'log-out', 'anr-out', 'observe-seconds'],
+  launch: ['bundle', 'name', 'approved-card', 'log-out', 'anr-out', 'observe-seconds', 'accept-prompts'],
   terminate: ['bundle', 'name', 'approved-card'],
   'open-url': ['bundle', 'name', 'approved-card', 'url', 'receipt'],
   keyevent: ['bundle', 'name', 'approved-card', 'key'],
@@ -507,6 +507,8 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     const anrOut = opts['anr-out'] && evidencePath(dir, opts['anr-out']);
     const launchCapture = logOut || anrOut;
     const observation = opts['observe-seconds'];
+    const acceptPrompts = opts['accept-prompts'] ?? (action === 'launch' ? 'true' : 'false');
+    need(['true', 'false'].includes(acceptPrompts), 'Dora launch --accept-prompts requires true or false');
     need((!logOut || logOut !== anrOut) && (observation === undefined || (launchCapture || cold) && androidObservationSeconds(observation)), 'Dora launch evidence needs distinct outputs and 0..60 observation seconds');
     const observeMs = Number(observation ?? 15) * 1000;
     ops.assertBudget(cold ? 200_000 + observeMs + urls.length * 60_000
@@ -560,7 +562,7 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
           need(startOk(started), 'Dora app launch was not confirmed');
           let alerts = markerException ? 'skipped (marker exception)' : undefined;
           if (!markerException) {
-            try { alerts = await androidAlerts(ops, bundle, name, retry); }
+            try { alerts = await androidAlerts(ops, bundle, name, retry, { acceptPrompts: acceptPrompts === 'true' }); }
             catch (error) {
               if (!/UI observation could not be parsed/.test(error?.message ?? '')) throw error;
               alerts = 'UNVERIFIED';
@@ -568,18 +570,23 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
           }
           await sample(bundle, attempt);
           const window = await windowOf(bundle, [...attempt.seen.values()].map(process => process.name));
-          result = { ...window, since: attempt.since, alerts };
+          result = { ...window, since: attempt.since, alerts, ...(alerts?.alertReadback && { alertReadback: alerts.alertReadback }) };
         } catch (error) { launchError = error; }
         if (launchCapture && runs.get(bundle) === attempt) {
-          // Capture before returning failure: the controller closes the lease on a failed launch.
-          if (observeMs) await delay(observeMs);
-          await sample(bundle, attempt);
-          const evidence = { markerException, stage: 'launch-evidence', since: attempt.since, ...(attempt.pid && { pid: attempt.pid }),
-            pids: [...attempt.seen.keys()] };
-          await ops.verify(bundle);
-          if (logOut) evidence.logcat = await evidenceRead(() => captureLogs(bundle, attempt, logOut, undefined, undefined, recheckMarker), recheckMarker);
-          if (anrOut) evidence.anrTrace = await evidenceRead(() => captureAnr(bundle, attempt, anrOut,
-            attempt.seen.get(attempt.pid) ?? [...attempt.seen.values()].at(-1), undefined, recheckMarker), recheckMarker);
+          // Preserve the launch outcome even if its optional capture also fails.
+          const evidence = { markerException, stage: 'launch-evidence', since: attempt.since };
+          try {
+            if (observeMs) await delay(observeMs);
+            await sample(bundle, attempt);
+            Object.assign(evidence, { ...(attempt.pid && { pid: attempt.pid }), pids: [...attempt.seen.keys()] });
+            await ops.verify(bundle);
+            if (logOut) evidence.logcat = await evidenceRead(() => captureLogs(bundle, attempt, logOut, undefined, undefined, recheckMarker), recheckMarker);
+            if (anrOut) evidence.anrTrace = await evidenceRead(() => captureAnr(bundle, attempt, anrOut,
+              attempt.seen.get(attempt.pid) ?? [...attempt.seen.values()].at(-1), undefined, recheckMarker), recheckMarker);
+          } catch (error) {
+            if (!launchError) throw error;
+            evidence.captureFailure = safeMessage(error);
+          }
           if (launchError instanceof DoraError) launchError.doraEvidence = { ...launchError.doraEvidence, ...evidence };
           if (result) result.evidence = evidence;
         }

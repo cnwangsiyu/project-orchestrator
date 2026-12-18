@@ -129,6 +129,14 @@ def main():
         selected = selected or next((choice for choice in grant_choices if buttons.count(choice) == 1), None)
         return {'button': selected} if selected else {'blocked': 'unrecognized-prompt'}
     parser = runpy.run_path(str(here / 'device-debug-dialog.py'))
+    if mode == 'android-prompt-ocr':
+        data = json.load(sys.stdin)
+        lines, labels = data['lines'], data['labels']
+        if denied := parser['android_prompt_block'](policy, lines, labels):
+            return {'blocked': denied}
+        title, *body = lines or ['']
+        return {'button': parser['android_prompt_button'](policy, title, body, labels),
+                'promo': policy['promo_prompt'](title, body)}
     root = parser['read_dump']()
     nodes = list(root.iter('node'))
     if mode == 'focused':
@@ -145,14 +153,14 @@ def main():
     debug = parser['inspect'](copy.deepcopy(root), bundle)
     if debug and debug.get('center'):
         return {'button': 'IGNORE FOREVER', 'point': debug['center']}
-    if debug and debug.get('confirmationCenter') and mode == 'confirm-debug':
+    if debug and debug.get('confirmationCenter') and mode in ('confirm-debug', 'test-confirm-debug'):
         return {'button': 'Confirm', 'point': debug['confirmationCenter']}
     owners = {n.get('package') for n in nodes if n.get('package')}
     controllers = {'com.android.permissioncontroller', 'com.google.android.permissioncontroller',
                    'com.android.packageinstaller', 'com.google.android.packageinstaller'}
     if owners == {bundle}:
-        view = parser['test_modal'](root, bundle, {'name': name})
-        return dict(view, appModal=True) if view.get('point') else view
+        view = parser['test_modal'](root, bundle, {'name': name, 'fallback': mode in ('test-alert', 'test-confirm-debug')})
+        return dict(view, appModal=True) if view.get('point') or view.get('modal') else view
     if not owners or not owners <= controllers:
         return {'none': True}
     controller = root[0].get('package')
