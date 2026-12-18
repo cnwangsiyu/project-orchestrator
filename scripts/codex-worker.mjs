@@ -89,6 +89,7 @@ import { admitHubTurn, hubDrainActive, terminalHubTurn } from './lib/hub-admissi
 import { hubCodeStatus } from './lib/hub-revision.mjs';
 import { enterCurrentWorker, reconcileHubDispatch } from './lib/hub-dispatch.mjs';
 import { settleKitTurn } from './lib/kit-turn-pins.mjs';
+import { processScope, processWorkerEnv, recordProcessTurn, reapProcessTurn } from './lib/worker-process.mjs';
 import { cleanupTerminalLeases } from './lib/worker-terminal-cleanup.mjs';
 import { readTurnState, reconcileTurnEvents } from './lib/worker-turn.mjs';
 import { parseRouteArgs, routeFlag, rerouteWorker, REROUTE_EXIT, queueParkRelaunch, exclusionEvidence, turnHasWork, notificationHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
@@ -1103,12 +1104,19 @@ if (!opts['needs-res'] && account !== 'cursor' && opts['task-dir']) {
   catch (error) { die(error.message); }
 }
 const turnSandbox = () => !resSandboxConfig && opts.sandbox ? sandboxPolicy(opts.sandbox) : undefined;
-const workerConfig = (config, env) => ({
-  ...config, ...workerShellConfig(),
-  ...contextPolicy,
-  ...resSandboxConfig,
-  shell_environment_policy: { set: { ...env, ...resSandboxConfig?.shell_environment_policy?.set } },
-});
+let toolProcessScope;
+const workerConfig = (config, env) => {
+  const base = { ...env, ...resSandboxConfig?.shell_environment_policy?.set };
+  if (!toolProcessScope && ['start', 'turn'].includes(cmd)) {
+    const prior = opts.thread ? workerContext(account ?? 'main', opts.thread, true) : null;
+    toolProcessScope = processScope({ cwd: opts.cwd ?? prior?.cwd, taskDir: opts['task-dir'] ?? prior?.taskDir,
+      env: processWorkerEnv(sharedCliEnv), temp: base.RES_QUERY_SCRATCH ?? opts['task-dir'] });
+  }
+  return { ...config, ...workerShellConfig(), ...contextPolicy, ...resSandboxConfig,
+    ...(toolProcessScope && { allow_login_shell: false }),
+    shell_environment_policy: { set: { ...base, ...toolProcessScope?.env } } };
+};
+const reapTurnTools = (thread, turn) => reapProcessTurn(account ?? 'main', thread, turn);
 
 const callWithWorkerSandbox = async (method, params, { allowMissingRollout = false } = {}) => {
   if(method==='turn/start'&&['start','turn'].includes(cmd))ensureTaskDispatch();
@@ -1783,7 +1791,11 @@ const admittedTurns = new Map();
 const turnReceiptId = (threadId, turnId) => JSON.stringify([threadId, turnId]);
 const call = (method, params, options) => method === 'turn/start'
   ? admitHubTurn(os.homedir(), hub, params.threadId, () => sendRPC(method, params, options),
-    (turnId, clear) => admittedTurns.set(turnReceiptId(params.threadId, turnId), clear), workerScript)
+    (turnId, clear) => {
+      admittedTurns.set(turnReceiptId(params.threadId, turnId), clear);
+      try { recordProcessTurn(toolProcessScope, account ?? 'main', params.threadId, turnId); }
+      catch { console.error('worker-process: exact turn receipt could not be written'); }
+    }, workerScript)
   : sendRPC(method, params, options);
 const sendRPC = (method, params, { audit = true, timeoutMs = 0 } = {}) => new Promise((resolve, reject) => {
   const id = ++nextId; setupPhase = method;
@@ -2151,6 +2163,7 @@ const recordPolicyBlock = (model, error) => {
 };
 // Prints the outcome and exits: status, usage, the final message's first line (whole message to --out).
 const report = async (threadId, turn, final, usage, observation = {}) => {
+  if (!observation.unconfirmed && terminalHubTurn(turn.status)) await reapTurnTools(threadId, turn.id);
   if (awaitingQueueCutover && turn.status==='failed') {
     process.send?.({kind:'reroute-successor-failed',thread:threadId,turn:turn.id},()=>{});
     queueCutoverAborted=true;outcomeSkip=true;releaseQueueCutover?.();
@@ -2429,6 +2442,10 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
         let nextTurn;
         try {
           markTransportContinuationStarting(account ?? 'main',threadId,turn.id);
+          toolProcessScope = null;
+          const continuation = talkbackContext(threadId);
+          await boundedTransportRead(() => callWithWorkerSandbox('thread/resume', { threadId,
+            config: workerConfig(TRAE_MCP_CONFIG, continuation.config.shell_environment_policy.set) }));
           const started = await boundedTransportRead(() => call('turn/start',{threadId,input:textInput(TRANSPORT_CONTINUE_MESSAGE),model,effort:opts.effort,
             sandboxPolicy:turnSandbox(),approvalPolicy:CU_APPS.length || BU_ORIGINS.length ? APPROVAL_POLICY : undefined}));
           nextTurn = started.turn?.id ?? started.turnId;
@@ -2534,7 +2551,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     let reportingHere = false;
     try {
       const response = await call('thread/read', { threadId, includeTurns: true }, { audit: false, timeoutMs: 3000 });
-      const terminal = response.thread?.turns?.find(turn => turn.id === turnId && turn.status === 'completed');
+      const terminal = response.thread?.turns?.find(turn => turn.id === turnId && terminalHubTurn(turn.status));
       if (terminal && !done && !streamCompletion.reporting) {
         reportingHere = true;
         streamCompletion.reporting = reporting = true;
@@ -2591,6 +2608,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     do {
       after=await readSourceTurn().catch(()=>null);
       const ended=deferredCompletion?.turn ?? after;
+      if (terminalHubTurn(ended?.status)) await reapTurnTools(threadId, turnId);
       if (ended?.status==='interrupted' || ended?.status==='cancelled') {
         recordTerminalAttempt({account:account??'main',thread:threadId,turn:turnId},ended.status);
         return {turn:ended,result:midTurn?'confirmed-interrupted':Array.isArray(ended.items)&&!turnHasWork(ended)&&!started()?'confirmed-interrupted-no-work':'interrupted-work-unconfirmed'};
@@ -3313,6 +3331,7 @@ try {
       die(`interrupt sent for turn ${turnId}; terminal readback unconfirmed; attempt remains live`,3);
     recordTerminalAttempt({account:account??'main',thread:opts.thread,turn:turnId},stopped.status);
 
+    await reapTurnTools(opts.thread, turnId);
     settleKitTurn(workerScript, opts.thread, turnId);
     const context = workerContext(account ?? 'main', opts.thread, true);
     // A newer turn may already own this task's leases. Never clean it up

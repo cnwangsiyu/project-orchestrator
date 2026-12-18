@@ -12,6 +12,7 @@ import { candidateSuites } from '../lib/suite-candidate.mjs';
 import { redactLogFile } from '../lib/log-redaction.mjs';
 import { mini2SuiteSource, devboxSuitePlan, openSuiteHosts } from '../lib/suite-placement.mjs';
 import { guardedSuiteCommand } from '../lib/suite-admission.mjs';
+import { heavyCommandAllowed } from '../lib/worker-process.mjs';
 import { suiteBroker, suiteCancellation } from '../lib/suite-lifecycle.mjs';
 import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts } from '../lib/suite-receipts.mjs';
 import { suiteCpuProfile, suiteMemoryGiB, saveSuiteUsage } from '../lib/suite-memory.mjs';
@@ -420,7 +421,7 @@ async function runAll() {
       suites.push(...batch.value.fallback);
     }
   }
-  let claimed = false;
+  let claimed = false, claimId;
   const suiteCost = profile => ['--profile', profile, '--cores', '1', '--mem-gib',
     suiteMemoryGiB(memoryHistory, 'local', [...suites.map(suite => suite.name), ...remoteResults.filter(row => !row.pass).map(row => row.file)])];
   const capacity = profile => {
@@ -455,6 +456,7 @@ async function runAll() {
         const lane = acquired.stdout?.match(/^lane=(.+)$/m)?.[1];
         if (acquired.status === 0 && lane) {
           claimed = true;
+          claimId = lane;
           console.log(`suite slot: ${lane}`);
         } else {
           const after = capacity(claimProfile);
@@ -464,6 +466,8 @@ async function runAll() {
       }
     }
   }
+  if (!remoteChild && suites.length && !claimed && process.env.KIT_WORKER_HYGIENE === '1'
+      && !heavyCommandAllowed('kit test runner')) return 75;
   const runSuite = async (suite, cwd = root) => {
     signal.throwIfAborted();
     const timeout = suite.timeout ?? (suite.name === resName || suite.overrides ? RES_TEST_BUDGET_MS
@@ -472,7 +476,7 @@ async function runAll() {
     const directory = concurrent ? fs.mkdtempSync(path.join(tmp, 's-')) : tmp;
     const measureArgs = ['-B', path.join(root, 'scripts/lib/suite-measure.py'), suite.exe, ...suite.args];
     const command = guardedSuiteCommand('python3', measureArgs, { name: suite.name, timeout });
-    const options = { cwd, env: { ...fixtureEnv(directory), ...suite.overrides }, encoding: 'utf8', timeout: command.timeout, maxBuffer: 16 * 2 ** 20 };
+    const options = { cwd, env: { ...fixtureEnv(directory), ...(claimId && { RES_CLAIM_ID: claimId }), ...suite.overrides }, encoding: 'utf8', timeout: command.timeout, maxBuffer: 16 * 2 ** 20 };
     const r = !remoteChild || claimed ? await broker.run(command.exe, command.args, options, { guarded: command.args !== measureArgs })
       : await execute(command.exe, command.args, { ...options, signal, killSignal: 'SIGTERM' });
     signal.throwIfAborted();

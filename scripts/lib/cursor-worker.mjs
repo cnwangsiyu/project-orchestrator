@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
+import { processWorkerEnv } from './worker-process.mjs';
+import { sharedCliEnv } from './worker-launch.mjs';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { processAlive, processIdentity } from './process-identity.mjs';
@@ -56,7 +58,8 @@ export async function runCursor({ bin, opts, tracker, claim, prompt, onThread, o
   let failure, exit;
   try {
     if (!fs.fstatSync(log).isFile() || fs.fstatSync(log).nlink !== 1) throw Error('Cursor log must be a single-link regular file');
-    child = spawn(bin, args, { cwd: opts.cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    child = spawn(bin, args, { cwd: opts.cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+      env: processWorkerEnv({ ...process.env, ...sharedCliEnv }) });
     const closed = new Promise(resolve => {
       child.once('error', error => { parseError = error; });
       child.once('close', resolve);
