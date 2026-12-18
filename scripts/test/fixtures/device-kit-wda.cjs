@@ -36,6 +36,9 @@ module.exports = ({ port, bundle, s }) => {
     if (busy && (request.method !== 'POST' || route !== '/wda/tap' || !state.wdaIdleFreeCapabilities ||
         Object.keys(defaultIdleSettings).some(key => idleSettings[key] !== 0))) return;
     const scene = state.wdaSystemAlerts?.[0];
+    if (state.wdaNamedAlertClicked && state.wdaPostNamedAlert === null && state.wdaClearanceRetryDelay?.[route]) {
+      await new Promise(resolve => setTimeout(resolve, state.wdaClearanceRetryDelay[route]));
+    }
     if (state.wdaBusyReadback && state.iosPID > 0 && !scene && (
       ['/wda/apps/list', '/wda/activeAppInfo', '/wda/locked', '/source', '/window/size', '/elements'].includes(route)
       || route === '/alert/text' && state.wdaBusyReadback === 'alert-timeout')) return;
@@ -148,7 +151,7 @@ module.exports = ({ port, bundle, s }) => {
       }
     } else if (route === '/alert/accept' && scene && request.method === 'POST') {
       if (!scene.buttons.includes(body?.name)) { response.statusCode = 400; value = { error: 'invalid argument' }; }
-      else if (!scene.sticky) update({ wdaSystemAlerts: state.wdaSystemAlerts.slice(1), wdaNamedAlertClicked: true });
+      else if (!scene.sticky) update({ wdaSystemAlerts: state.wdaSystemAlerts.slice(1), wdaNamedAlertClicked: true, ...state.wdaAfterNamedAlert });
     } else if (state.interactionXml && !scene && route === '/source') value = state.interactionXml;
     else if (state.interactionXml && route === '/actions') {
       if (state.afterSwipeXml) update({ interactionXml: state.afterSwipeXml });

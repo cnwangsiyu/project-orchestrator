@@ -1569,8 +1569,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, runnerMarker, pinnedDvt, toolLookup, ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode],
       { ...gate, timeout, leaseHelper: true, operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
       if (dispatchGateError) throw dispatchGateError;
-      if (readBudgetMs !== undefined && result.timedOut) return request.alertTextOnly
-        ? { status: 'IOS_TAP_UNAVAILABLE', reasonCode: 'WDA_ALERT_TEXT_TIMEOUT' } : { status: 'FOREGROUND_SETTLE_TIMEOUT' };
+      if (readBudgetMs !== undefined && result.timedOut) {
+        if (request.clearanceFallback) return { status: 'IOS_TAP_UNAVAILABLE', reasonCode: 'WDA_CLEARANCE_RETRY_TIMEOUT' };
+        return request.alertTextOnly ? { status: 'IOS_TAP_UNAVAILABLE', reasonCode: 'WDA_ALERT_TEXT_TIMEOUT' }
+          : { status: 'FOREGROUND_SETTLE_TIMEOUT' };
+      }
       const nativeProbe = mode === 'tap' && request.readOnly && request.nativeDisplay;
       const unverified = mode === 'observe' ? ({ tree: 'UI_DUMP_UNAVAILABLE', status: 'WDA_UNAVAILABLE' }[request.op] ?? 'UNVERIFIED_CAPTURE')
         : mode === 'interaction' ? 'INTERACTION_UNVERIFIED' : nativeProbe ? 'WDA_UNAVAILABLE'
@@ -1804,7 +1807,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   async function readFastIosAlert(wda, request) {
     if (!wda) return { status: 'WDA_UNAVAILABLE' };
-    try { return await wda('alert', request, 8000); }
+    // Clearance fallback reads alert text, focus and lock in a fresh bound
+    // forward. Do not squeeze those reads into the fast probe's watchdog.
+    try { return await wda('alert', request, request.clearanceFallback ? 20_000 : 8000); }
     catch (error) {
       if (!['ALERT_UNVERIFIED', 'IOS_TAP_UNAVAILABLE', 'WDA_UNAVAILABLE'].includes(error.kind)) throw error;
       return { status: error.kind, reasonCode: error.details?.reasonCode };
@@ -1993,13 +1998,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
                 if (retry.status === 'FOREGROUND_MISMATCH') refuseForeground(retry);
                 if (retry.status === 'ALERT_PRESENT') fail('ALERT_PRESENT', 'an iOS alert is still visible after the click', { handled });
                 const visual = retry.status === 'CLEAR' ? await readIosAlertFrameClearance(probe) : undefined;
-                if (visual === 'CLEAR') {
-                  entry.clearance = { state: 'CLEAR', source: 'screenshot-fallback', wdaReason, nativeReason };
+                if (visual?.status === 'CLEAR') {
+                  entry.clearance = { state: 'CLEAR', source: 'screenshot-fallback', wdaReason, nativeReason,
+                    ...(visual.nextSurface && { nextSurface: visual.nextSurface }) };
                   return iosForegroundEvidence(retry);
                 }
                 fail('ALERT_UNVERIFIED', 'could not verify the alert cleared after the click; do not retry blindly', {
                   handled, clearance: { state: UNKNOWN, wdaReason, nativeReason,
-                    ...(visual && { screenshotReason: visual }),
+                    ...(visual && { screenshotReason: visual.status }),
                     ...(retry.status !== 'CLEAR' && { retryReason: retry.lastReadback?.reasonCode ?? retry.reasonCode ?? retry.status }),
                     ...(nativeClearance?.nativeFocus && { nativeFocus: nativeClearance.nativeFocus }) },
                 });
@@ -3146,16 +3152,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   async function readIosAlertFrameClearance(probe) {
     try {
       const frame = await device.screenshot(false, { directDvt: true, retry: false, timeout: 6500, outputLimit: permissionFrameLimit });
-      if (frame.code !== 0 || frame.timedOut || screenCapture(frame.stdout, true).image !== 'visible') return 'DVT_FRAME_UNVERIFIED';
+      if (frame.code !== 0 || frame.timedOut || screenCapture(frame.stdout, true).image !== 'visible') return { status: 'DVT_FRAME_UNVERIFIED' };
       const request = JSON.stringify({ mode: 'alert-clearance-lines', image: frame.stdout.toString('base64') });
       const visual = await invoke('xcrun', ['swift', path.join(here, 'res/device-ocr.swift')],
         { timeout: 6500, outputLimit: 64_000, onInput: input => input.end(request) });
       checkLease();
-      if (visual.code !== 0 || visual.timedOut) return 'DVT_FRAME_OCR_UNVERIFIED';
+      if (visual.code !== 0 || visual.timedOut) return { status: 'DVT_FRAME_OCR_UNVERIFIED' };
       return iosAlertFrameClearance(JSON.parse(visual.stdout), probe);
     } catch (error) {
       if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;
-      return 'DVT_FRAME_UNVERIFIED';
+      return { status: 'DVT_FRAME_UNVERIFIED' };
     }
   }
 

@@ -1141,10 +1141,10 @@ def run_alert(target, session, request, width, height):
                                       no_alert_ok=True, timeout=4 if fallback else 1.5)
                 if text is not no_alert:
                     return dict(status='ALERT_PRESENT')
-                if fallback and client.call('/wda/locked') is not False:
-                    return dict(status='FOREGROUND_MISMATCH')
+                # The fallback needs identity and unlock, not an unobstructed
+                # app tree or a UI-idle check. Require it even for standalone alert.
                 evidence = client.check_foreground(request, allow_overlay=False, active_application='auto',
-                                                   alert_clear=True) if request.get('verifyForeground') else {}
+                                                   alert_clear=True) if fallback or request.get('verifyForeground') else {}
                 return dict(status='CLEAR', **evidence)
             first = client.sample_alert(request)
             if first.get('status') == 'CLEAR':
