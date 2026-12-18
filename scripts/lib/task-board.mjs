@@ -6,7 +6,6 @@ import { archiveFile, persistBoardImports, readBoardSnapshot } from './board-sta
 import fs from 'node:fs';
 import path from 'node:path';
 import { isOwnerAlert, readEvents, workerKey } from './worker-events.mjs';
-import { runningWorkers } from './running-workers.mjs';
 import { rolloutReadPath } from './rollout-redaction.mjs';
 import { acquireLock } from './shared-file.mjs';
 import { typedBlocker, validateBoardBlocker, workerBlocker } from './board-blocker.mjs';
@@ -316,6 +315,8 @@ export const resultFields = text => {
 const stateEvent = event => ({ running: 'running', finished: 'finished', failed: 'failed', stalled: 'stalled', 'needs-user': 'blocked', 'incomplete-report': 'blocked',
   're-routed': 'rerouted', cancelled: 'interrupted', 'owner-interrupted': 'interrupted', 'follower-ended': 'unknown' })[event];
 export const workerFacts = async ({ launches = readLaunches(), events = readEvents() } = {}) => {
+  // Board writes from worker events do not need to load the worker census or routing state.
+  const { runningWorkers } = await import('./running-workers.mjs');
   // This passive view uses public local evidence only. Missing followers stay UNKNOWN, never probe a hub on a read.
   const profiles = readJson(process.env.CODEX_ACCOUNTS || path.join(sharedDir(), 'codex-accounts.json'), {});
   const live = await runningWorkers({ rows: events, profiles, knownThread: async () => { throw Error('passive board: no hub probe'); } });
