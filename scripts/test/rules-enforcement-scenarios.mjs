@@ -150,7 +150,7 @@ if(m.method==='turn/start')setImmediate(()=>this.onmessage({data:JSON.stringify(
   { env: { ...env, CODEX_ACCOUNTS: profiles, CAPTURE: captured, PATH: '/usr/bin:/bin' }, encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] });
   assert.equal(JSON.parse(fs.readFileSync(captured)).config.shell_environment_policy.set.BYTEDCLI_NO_AUTO_UPGRADE, '1');
   const { config, developerInstructions } = JSON.parse(fs.readFileSync(captured));
-  const workerPath = `${path.join(scripts, 'hooks/shims')}:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin`;
+  const workerPath = `${path.join(scripts, 'hooks/worker-shell/bin')}:${path.join(scripts, 'hooks/shims')}:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin`;
   assert.equal(config.shell_environment_policy.set.PATH, workerPath);
   const expected = `Global worker rules ${digest.version}\n${digest.worker}\n${workerResultInstructions}\n${kitSuitePreamble}`;
   assert.ok(developerInstructions === expected, 'worker launch must send the exact digest, outcome protocol and suite preamble');
