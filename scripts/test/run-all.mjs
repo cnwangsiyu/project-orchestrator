@@ -82,15 +82,19 @@ const resParts = {
   'res-scenarios.mjs:build': { RES_TEST_SUITE: 'build.mjs' },
   'res-scenarios.mjs:rest': { RES_TEST_EXCLUDE_SUITES: 'build.mjs' },
 };
-const queueParts = { [`${queueName}:contracts`]: null, ...Object.fromEntries(Array.from({ length: 4 }, (_, index) =>
+// Older candidate trees still use one contracts part. New candidates declare
+// their independent contract and follower parts in the suite registry.
+const legacyQueueParts = { [`${queueName}:contracts`]: null, ...Object.fromEntries(Array.from({ length: 4 }, (_, index) =>
   [`${queueName}:part-${index + 1}`, `${index + 1}/4`])) };
+const candidateQueueParts = registry.filter(suite => suite.queueSplit).map(suite => suite.name);
+const queueParts = candidateQueueParts.length ? candidateQueueParts : Object.keys(legacyQueueParts);
 if (process.env.SUITE_REMOTE_CHILD && process.env.SUITE_LOCATION === 'devbox') {
   const resSuite = suites.find(suite => suite.name === resName);
   for (const [name, overrides] of Object.entries(resParts)) {
     if (selected?.includes(name)) suites.push({ ...resSuite, name, overrides });
   }
   const queueSuite = suites.find(suite => suite.name === queueName);
-  for (const [name, batch] of Object.entries(queueParts)) {
+  for (const [name, batch] of Object.entries(legacyQueueParts)) {
     if (selected?.includes(name) && !suites.some(suite => suite.name === name))
       suites.push({ ...queueSuite, name, args: [...queueSuite.args, ...(batch ? ['--fixture-batch', batch] : ['--contracts-only'])] });
   }
@@ -99,7 +103,7 @@ const durations = JSON.parse(fs.readFileSync(path.join(base, 'suite-durations.js
 // Estimates for the split, seeded from the original res suite's combined time.
 durations['res-scenarios.mjs:build'] = durations[resName] * 0.4;
 durations['res-scenarios.mjs:rest'] = durations[resName] * 0.6;
-for (const name of Object.keys(queueParts)) durations[name] = durations[queueName] / 4;
+for (const name of queueParts) durations[name] = durations[queueName] / 4;
 const ordered = names => names.toSorted((a, b) => (durations[b] || 0) - (durations[a] || 0));
 function git(...args) {
   const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
@@ -217,9 +221,9 @@ async function runRemote(place, remoteSuites, mini2Mode = 'shared') {
   const splitRes = shards * parallel > 1 && names.includes(resName);
   const split = new Map();
   if (splitRes) split.set(resName, Object.keys(resParts));
-  // Every episode keeps its real waits and assertions, in a private process.
-  // Four bounded batches avoid the single 600-second serial fixture watchdog.
-  if (names.includes(queueName)) split.set(queueName, Object.keys(queueParts));
+  // Each part has private state and a bounded workload. Every contract and
+  // episode still runs; follower batches do not repeat the contract checks.
+  if (names.includes(queueName)) split.set(queueName, queueParts);
   const units = names.flatMap(name => split.get(name) ?? [name]);
   if (place === 'devbox') ({ shards, parallel, reason } = devboxLayout(units));
   // There is no shared queue across devboxes. In fail-fast mode dispatch only

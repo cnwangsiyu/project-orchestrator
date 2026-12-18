@@ -11,8 +11,12 @@ const now=Date.now(),min=60000,owner='c2987dae-1fac-5a84-a312-a29117f1b8c7',SOL=
 const handoffOnly=process.argv.includes('--handoff-only');
 const batchAt=process.argv.indexOf('--fixture-batch'),batch=batchAt<0?null:process.argv[batchAt+1]?.match(/^([1-4])\/4$/);
 if(batchAt>=0&&!batch)throw Error('--fixture-batch requires 1/4..4/4');
-const contractsOnly=process.argv.includes('--contracts-only');
+const groupAt=process.argv.indexOf('--contract-group'),contractGroup=groupAt<0?null:process.argv[groupAt+1];
+if(groupAt>=0&&(!['notices','recovery'].includes(contractGroup)||handoffOnly||batch))
+  throw Error('--contract-group requires notices or recovery, without a handoff batch');
+const contractsOnly=process.argv.includes('--contracts-only')||contractGroup!==null;
 const batchNumber=batch?Number(batch[1]):1,contracts=!handoffOnly&&!batch;
+const noticeContracts=contracts&&contractGroup!=='recovery',recoveryContracts=contracts&&contractGroup!=='notices';
 const policy=JSON.parse(fs.readFileSync(path.join(root,'references/personal-fallback.json')));
 const bin=path.join(tmp,'bin');fs.mkdirSync(bin);
 fs.writeFileSync(path.join(bin,'claude'),`#!${process.execPath}
@@ -72,7 +76,7 @@ const addLane = (fixture, account, model, capacity = {}) => {
 };
 try {
   let f=fixture();const events=[];
-  if (contracts) {
+  if (noticeContracts) {
   const {retryQueueControl}=await import('../lib/queue-control.mjs');
   const retryOptions={timeoutMs:10,backoffMs:1};
   let reads=0;
@@ -648,6 +652,7 @@ try {
   assert.ok(queueOptions(f.row,f.queue,f.launch,now,overflowContext).some(o=>o.model==='gpt-6.2-astra'&&o.bestEligible),'the real scoped normal overflow remains eligible when Sol cannot serve');
   console.log('PASS normal Astra options use the dispatch overflow filters');
   }
+  if (recoveryContracts) {
   f=fixture(true);
   for (const drainPerMin of [null, 96, 1]) {
     const moving = {...f.queue,since:now-5*min,lastAdvanceAt:now-min,position:359,drainPerMin};
@@ -833,6 +838,7 @@ try {
   settleQueueChoice(f.row,'selected',now);
   assert.equal(requestQueueChoice(f.row,raceNotice.noticeId,'best',null,now).option.id,manual.option.id);
   console.log('PASS moving/unknown 5-minute queue stays put; racing --best follows the same receipt');
+  }
   const contractShared=process.env.RULES_SHARED;
   const contractApprovals=process.env.ROUTE_APPROVAL_FILE;
   let episodeIndex=0, queueWakeObserved=false;
@@ -1295,7 +1301,7 @@ WebSocket.prototype.send=function(raw){
     'integration episodes retain the original stalled-queue wake assertion across isolated stores');
   process.env.RULES_SHARED=contractShared;
   process.env.ROUTE_APPROVAL_FILE=contractApprovals;
-  if (contracts) {
+  if (recoveryContracts) {
   process.env.RULES_SHARED=path.join(tmp,'same-turn-shared');
   f=fixture();
   fs.writeFileSync(process.env.PERSONAL_FALLBACK_FILE,JSON.stringify({...policy,queueAutoChoiceAfterNotices:2}));

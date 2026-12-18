@@ -120,8 +120,10 @@ if (process.env.FAKE_SHARD_EMPTY) {
   if (groups.length !== count) throw Error('unexpected queue shard count');
   fs.mkdirSync(out);
   const shards = groups.map((names, index) => {
-    const results = names.map(file => ({ file, pass: !(process.env.FAKE_QUEUE_FAIL && file.endsWith('part-3')),
-      exit: process.env.FAKE_QUEUE_FAIL && file.endsWith('part-3') ? 1 : 0, error: null, durationSec: 1 }));
+    const results = names.map(file => {
+      const pass = !file.endsWith(':' + process.env.FAKE_QUEUE_FAIL);
+      return { file, pass, exit: pass ? 0 : 1, error: null, durationSec: 1 };
+    });
     fs.writeFileSync(out + '/shard-' + (index + 1) + '.log', 'SUITE_RESULT_JSON=' + Buffer.from(JSON.stringify(results)).toString('base64') + '\\n');
     return { shard: index + 1, exit: results.some(row => !row.pass) ? 1 : 0 };
   });
@@ -489,7 +491,8 @@ assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-android-rep
 assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-alert-scenarios.mjs').timeout, 540_000,
   'the expanded iOS alert and stop replays need headroom over 420s on Mini2');
 const queueSuite = 'queue-decision-scenarios.mjs';
-for (const name of [queueSuite, `${queueSuite}:contracts`, ...[1, 2, 3, 4].map(index => `${queueSuite}:part-${index}`)]) {
+const queueSplits = ['contracts-notices', 'contracts-recovery', 'part-1', 'part-2', 'part-3', 'part-4'];
+for (const name of [queueSuite, ...['contracts', ...queueSplits].map(part => `${queueSuite}:${part}`)]) {
   assert.equal(nativeRegistry.find(suite => suite.name === name).timeout, 600_000,
     `${name} must not fall back to the 300s gate watchdog`);
 }
@@ -599,17 +602,18 @@ assert.equal((result.stdout.match(/^FAIL \[devbox\]/gm) ?? []).length, formerLoc
 assert.deepEqual(mainClaims(), [], 'broad remote failures never retry on the main mini');
 console.log('PASS changed-suite selection and strict remote bulk execution');
 
-for (const failing of [false, true]) {
-  const report = path.join(tmp, `queue-parts-${failing}.json`);
-  result = run(['--on', 'devbox', '--files', 'queue-decision-scenarios.mjs', '--shards', '4', '--parallel', '1', '--no-local-retry', '--report', report], {
-    SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_QUEUE_PARTS: '1', FAKE_QUEUE_FAIL: failing ? '1' : '',
+for (const failing of ['', 'contracts-notices', 'contracts-recovery', 'part-3']) {
+  const report = path.join(tmp, `queue-parts-${failing || 'pass'}.json`);
+  result = run(['--on', 'devbox', '--files', queueSuite, '--shards', '4', '--parallel', '1', '--no-local-retry', '--report', report], {
+    SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_QUEUE_PARTS: '1', FAKE_QUEUE_FAIL: failing,
   });
   assert.equal(result.status, failing ? 1 : 0, result.stderr);
   const [row] = JSON.parse(fs.readFileSync(report)).results;
-  assert.equal(row.file, 'queue-decision-scenarios.mjs');
-  assert.equal(row.pass, !failing, 'a failing batch fails the original suite');
-  assert.equal(row.durationSec, 5);
-  assert.deepEqual(row.parts.map(part => part.file), ['queue-decision-scenarios.mjs:contracts', ...[1, 2, 3, 4].map(index => `queue-decision-scenarios.mjs:part-${index}`)]);
+  assert.equal(row.file, queueSuite);
+  assert.equal(row.pass, !failing, 'a failing part fails the original suite');
+  assert.equal(row.durationSec, queueSplits.length);
+  assert.deepEqual(row.parts.map(part => part.file), queueSplits.map(part => `${queueSuite}:${part}`));
+  assert.deepEqual(row.parts.filter(part => !part.pass).map(part => part.file), failing ? [`${queueSuite}:${failing}`] : []);
 }
 for (const state of [{held:1,pending:0,queued:0,reason:'open'}, {held:0,pending:1,queued:0,reason:'open'},
   {held:0,pending:0,queued:1,reason:'open'}, {held:0,pending:0,queued:0,reason:'load5'}]) {
