@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { readProjectAliases } from './project-aliases.mjs';
+import { requireParkedFollowUp } from './task-board.mjs';
 import { atomicJson, oneLine, publicId, readJson, sharedDir, withLock } from './task-storage.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -132,7 +133,7 @@ function resolveCommit(sha, cwd) {
   return resolved;
 }
 
-function disposition({ as, sha, reason, cwd }) {
+function disposition({ as, sha, reason, next, cwd }) {
   const why = typeof reason === 'string' ? reason.trim() : '';
   if (as === 'landed') {
     if (reason !== undefined) throw Error('--reason is not valid with --as landed');
@@ -140,7 +141,14 @@ function disposition({ as, sha, reason, cwd }) {
   }
   if (!['sent-back', 'cancelled', 'parked', 'handed-off'].includes(as)) throw Error('--as must be landed, sent-back, cancelled, parked or handed-off');
   if (sha !== undefined) throw Error('--sha is only valid with --as landed');
-  if (as === 'parked' && !why) throw Error('--as parked requires --reason');
+  if (as === 'parked') {
+    if (!why) throw Error('--as parked requires --reason');
+    if (next !== undefined) {
+      const step = typeof next === 'string' ? oneLine(next, 1000) : '';
+      if (!step) throw Error('--next requires a concrete, non-empty next step');
+      return { as, reason: oneLine(why, 1000), next: step };
+    }
+  }
   return { as, reason: oneLine(why, 1000) };
 }
 
@@ -166,6 +174,8 @@ export function disposeWorkerItem(owner, id, opts = {}) {
     const rows = readJson(file, {}), row = rows[id];
     if (!row) throw Error(`item not found for owner ${owner}; run codex-worker mine --owner ${owner}`);
     const reconciled = reconcile(rows, readProjectAliases());
+    if (decision.as === 'parked' && !row.disposition)
+      requireParkedFollowUp(row.project, row.task, [row], { next: decision.next });
     if (applyDisposition([row], decision, { strict: true }) || reconciled) atomicJson(file, rows);
     return row;
   }, { ownerPid: true });
@@ -183,6 +193,8 @@ export function disposeWorkerTask(project, task, opts = {}, { owner, shared = sh
     const reconciled = reconcile(rows, aliases);
     const selected = pendingWorkerItems(Object.values(rows)).filter(row => row.task === task && row.project &&
       row.at <= through && aliases.same(row.project, project));
+    if (decision.as === 'parked' && selected.length)
+      requireParkedFollowUp(project, task, selected, { next: decision.next, shared });
     if (applyDisposition(selected, decision) || reconciled) atomicJson(file, rows);
     return selected;
   }, { ownerPid: true }));

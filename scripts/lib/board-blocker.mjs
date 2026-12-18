@@ -18,5 +18,9 @@ export function validateBoardBlocker(project, task) {
   if (invalidBoardBlocker(task)) throw Error(`${task.id} (${task.state}) requires a typed blocker: ${BLOCKER_FORMS}. Run board.mjs set ${task.id} --project ${project} --state ${task.state} --blocker "external:<reason>" (replace with the applicable form).`);
 }
 
+// Only explicit owner wording qualifies; e.g. "QA review" is an external wait.
+export const ownerBoardBlocker = blocker => blocker?.type === 'external' &&
+  /^(?:(?:the\s+)?(?:owner|orchestrator)\b|(?:review(?: and disposition)?|disposition|landing)\s+(?:by\s+(?:the\s+)?(?:owner|orchestrator)|owner)\b)/i.test(blocker.target);
+
 export const REVIEW_BLOCKER = 'external:owner review and disposition';
 export const workerBlocker = state => state === 'review' ? REVIEW_BLOCKER : 'external:owner triage of worker result';

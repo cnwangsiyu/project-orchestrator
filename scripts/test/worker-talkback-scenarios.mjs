@@ -165,7 +165,13 @@ try {
   assert.equal(mine.status, 0, mine.stderr); assert.match(mine.stdout, /Which baseline/);
   const consumedQuestion = (await readWorkerItems({ owner: owners.chatgpt })).find(item => item.questionId === question.questionId);
   assert.ok(consumedQuestion, 'the delivered question retains a separate disposition item');
-  assert.equal(run(['dispose', consumedQuestion.id, '--owner', owners.chatgpt, '--as', 'parked', '--reason', 'fixture question payload consumed; answer is verified below']).status, 0);
+  const disposeQuestion = ['dispose', consumedQuestion.id, '--owner', owners.chatgpt];
+  const parked = run([...disposeQuestion, '--as', 'parked', '--reason', 'fixture question has no board follow-up']);
+  assert.notEqual(parked.status, 0);
+  assert.match(parked.stderr, /--as parked requires --next .*linked board task/);
+  assert.ok((await readWorkerItems({ owner: owners.chatgpt })).some(item => item.id === consumedQuestion.id));
+  const handedOff = run([...disposeQuestion, '--as', 'handed-off', '--reason', 'fixture question passed to the owner reply path']);
+  assert.equal(handedOff.status, 0, handedOff.stderr);
   assert.equal(hook('6d9f214e-0eaa-5187-8ade-d189301d4d00'), null);
   const wrongOwner = run(['reply', '--account', 'chatgpt', '--thread', 'chatgpt-thread', '--owner', '5c5a00d0-2f02-5ba1-af93-9898f8807636', 'Wrong owner']);
   assert.equal(wrongOwner.status, 2); assert.equal(fs.existsSync(replyFile('chatgpt', 'chatgpt-thread', question.questionId)), false);

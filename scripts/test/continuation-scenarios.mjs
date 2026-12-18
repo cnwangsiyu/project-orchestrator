@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { CONTINUATION_POLL_MS as POLL, CONTINUATION_NUDGE_MS as NUDGE, continuationCounts, continuationIssues, nudgeContinuation, readContinuation,
   waitForContinuation } from '../lib/continuation.mjs';
 import { typedBlocker } from '../lib/board-blocker.mjs';
-import { readBoard, setTask, mutateBoard, refreshBoard } from '../lib/task-board.mjs';
+import { boardFile, readBoard, setTask, mutateBoard, refreshBoard } from '../lib/task-board.mjs';
 import { continuationProject, projectForTitle } from '../lib/continuation-context.mjs';
 import { appendEvent, readAck } from '../lib/worker-events.mjs';
 import { addQuestion, updateQuestion } from '../lib/user-queue.mjs';
@@ -55,12 +55,42 @@ assert.deepEqual(issues([
 ]).map(row => [row.task, row.ready]), [['exactly-a-week', true], ['owner', true]], 'stale automatic rows produce no board nudge');
 assert.deepEqual(issues([task('incomplete', { ...active, state: 'running', next: '' })]), []);
 assert.equal(issues([task('unlinked', { state: 'running' })])[0].reconcileRunning, true);
-assert.equal(issues([task('review-needed', { state: 'review' })])[0].review, true);
+const older = iso(now - 2 * HOUR - 1);
+const ownerReview = (id, fields = {}) => task(id, { state: 'review', next: '', blocker: 'external:owner review and disposition',
+  stateUpdatedAt: older, orchestratorUpdatedAt: older, ...fields });
+const t451 = ownerReview('T451', { auto: { workers: [run('finished', now - 3 * HOUR)] } });
+assert.deepEqual(issues([t451], { now: now - 1 }), [], 'exactly two hours is not stale');
+assert.deepEqual(issues([{ ...t451, updatedAt: iso(now - HOUR) }]), [], 'a recent board edit restarts the clock');
+assert.deepEqual(issues([ownerReview('untimed', { stateUpdatedAt: null, orchestratorUpdatedAt: null })]), [], 'unknown age is not stale');
+const nativeCard = card(now - HOUR, { id: 'native-card', task: undefined, title: 'pending-native' });
+const queuedCard = { id: 'pending-card', event: 'add', t: iso(now - HOUR), project: 'test', task: 'pending-queue' };
+assert.deepEqual(issues([
+  t451, ownerReview('implicit', { blocker: '' }),
+  ownerReview('owner-landing', { state: 'blocked', blocker: 'external:landing by the owner' }),
+  ownerReview('owner-triage', { state: 'blocked', blocker: 'external:owner triage' }),
+  ownerReview('live-worker', active), ownerReview('pending-native', { blocker: '' }), ownerReview('pending-queue'),
+  ownerReview('third-party', { blocker: 'external:QA review', next: 'wait for QA' }),
+  ownerReview('resource-wait', { blocker: 'resource:s21', next: 'wait for device' }),
+  ownerReview('dep-wait', { blocker: 'dep:build', next: 'wait for build' }),
+  ownerReview('deps-wait', { deps: ['build'] }), task('build', { state: 'running', ...active }),
+], { cards: [nativeCard], queueRows: [queuedCard] }).map(row => [row.task, row.ownerActionSince, row.diagnosticOnly]), [
+  ['T451', now - 2 * HOUR - 1, false], ['implicit', now - 2 * HOUR - 1, false],
+  ['owner-landing', now - 2 * HOUR - 1, false], ['owner-triage', now - 2 * HOUR - 1, false], ['pending-native', null, true],
+]);
+assert.ok(issues([ownerReview('pending-native')], { cards: [nativeCard, { ...nativeCard, event: 'answered', at: iso(now) }] })[0].ownerActionSince);
+assert.ok(issues([ownerReview('pending-queue')], { queueRows: [queuedCard, { ...queuedCard, event: 'close', t: iso(now) }] })[0].ownerActionSince);
+assert.deepEqual(issues([t451], { workerStateOf: () => 'unknown' }), [], 'unknown census does not prove worker absence');
+const midnight = Date.parse('2026-12-02T08:00:00Z'), beforeNight = iso(midnight - 3 * HOUR);
+assert.deepEqual(issues([
+  { ...t451, stateUpdatedAt: beforeNight, orchestratorUpdatedAt: beforeNight },
+  ownerReview('user', { state: 'blocked', blocker: 'user:decide next build' }),
+  ownerReview('night-deferred', { state: 'blocked', blocker: 'night-deferred:decide next build' }),
+], { now: midnight }).map(row => [row.task, row.items]), [['T451', []]], 'night mode suppresses cards, not owner-only work');
 assert.deepEqual(issues([task('parked', { state: 'parked', note: 'deferred by owner', blocker: 'external:deferred by owner' })]), []);
 assert.equal(issues([task('parked', { state: 'parked' })])[0].parkedReasonMissing, true);
 
 assert.deepEqual(issues([
-  task('review', { state: 'review', auto: { workers: [run('finished')] } }),
+  task('review', { state: 'review', blocker: 'legacy blocker text', auto: { workers: [run('finished')] } }),
   task('failed', { state: 'blocked', auto: { workers: [run('failed')] } }),
   task('peer', { ...active, state: 'running', auto: { workers: [run('running'), run('finished')] } }),
   task('ack', { auto: { workers: [run('finished')] }, orchestratorUpdatedAt: iso(now) }),
@@ -184,7 +214,30 @@ try {
   updateQuestion(id, 'close', {}, now + HOUR + 2);
   assert.equal(readBoard(project).tasks.find(row => row.id === 'decision').blocker, '');
 
+  const staleFields = { state: 'review', blocker: 'external:owner review and disposition' };
   setTask('hook', 'dispatch', { next: 'start testing' }, now);
+  setTask('hook', 'T451', staleFields, Date.now() - 3 * HOUR);
+  const idleStart = now - POLL;
+  setTask('idle', 'T451', staleFields, now - 2 * HOUR - 1);
+  let idleClock = idleStart;
+  const idleWake = await waitForContinuation({ clock: () => idleClock, sleep: async ms => { idleClock += ms; },
+    queueTick: async () => Infinity, check: () => nudgeContinuation('idle', idleClock) });
+  assert.match(idleWake.reason, /T451.*waiting on orchestrator action/);
+  assert.equal(await nudgeContinuation('idle', idleClock), '', 'idle reminder spends the same budget as Stop');
+  setTask('idle', 'T451', { next: 'Dispatch a render-path test build' }, idleClock);
+  assert.equal(await nudgeContinuation('idle', idleClock + HOUR), '', 'a recorded follow-up resets staleness');
+  assert.match(await nudgeContinuation('idle', idleClock + 2 * HOUR + 1), /T451.*Dispatch a render-path test build/);
+
+  const diagnosticProject = 'review-diagnostic', diagnosticFile = boardFile(diagnosticProject);
+  await fs.mkdir(path.dirname(diagnosticFile), { recursive: true });
+  await fs.writeFile(diagnosticFile, JSON.stringify({ schemaVersion: 1, project: diagnosticProject,
+    tasks: [ownerReview('legacy-review', { blocker: '', updatedAt: iso(now) })] }));
+  const [diagnostic] = (await readContinuation(diagnosticProject, { now })).issues;
+  assert.equal(diagnostic.invalidBlocker, true, 'the board shows the missing blocker immediately');
+  assert.equal(diagnostic.diagnosticOnly, true);
+  assert.equal(await nudgeContinuation(diagnosticProject, now + 2 * HOUR), '', 'the diagnostic does not spend a reminder');
+  assert.match(await nudgeContinuation(diagnosticProject, now + 2 * HOUR + 1), /legacy-review.*waiting on orchestrator action/);
+
   // Keep the behavioral check independent of host load, like the inbox fixtures.
   const preload = path.join(scratch, 'relax-deadline.mjs');
   await fs.writeFile(preload, `process.env.HOOK_DEADLINE_MS = '10000';
@@ -199,6 +252,8 @@ AbortSignal.timeout = ms => abortTimeout(ms === 40 && process.env.FIXTURE_REAL_B
   const foreground = hook({});
   assert.equal(foreground.status, 2, foreground.stderr);
   assert.match(foreground.stderr, /dispatch.*start it now/);
+  assert.match(foreground.stderr, /T451.*waiting on orchestrator action/);
+  assert.doesNotMatch(foreground.stderr, /Undisposed worker items/, 'board follow-up does not depend on an undisposed result');
   assert.equal(hook({}).status, 0, 'immediate repeated Stop is capped');
 
   const owner = 'busy-owner';

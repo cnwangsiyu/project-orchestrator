@@ -76,7 +76,7 @@ without replacing other hooks/settings. Its exact fragment uses an absolute Node
 
 Worker completion records undisposed items before delivery. The [owner inbox and tracked watcher](worker-inbox.md)
 can deliver notices; the Stop/idle hooks give bounded reminders for recognized orchestrators (undisposed results,
-missing task fields or cards, and ready work). A reminder does not dispatch, land or dispose of work.
+missing task fields or cards, ready work, and stale owner follow-ups). A reminder does not dispatch, land or dispose of work.
 If workspace trust, session recognition or the hook fails, it may not remind. `session-health.mjs` compares
 completed-turn activity with the last successful Stop/SessionStart inbox hook; a gap over 30 minutes produces
 one owner inbox alert per outage and a line on the board. A hook input stamp without successful completion

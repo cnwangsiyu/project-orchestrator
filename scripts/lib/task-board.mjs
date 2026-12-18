@@ -6,7 +6,6 @@ import { archiveFile, persistBoardImports, readBoardSnapshot } from './board-sta
 import fs from 'node:fs';
 import path from 'node:path';
 import { isOwnerAlert, readEvents, workerKey } from './worker-events.mjs';
-import { runningWorkers } from './running-workers.mjs';
 import { rolloutReadPath } from './rollout-redaction.mjs';
 import { acquireLock } from './shared-file.mjs';
 import { typedBlocker, validateBoardBlocker, workerBlocker } from './board-blocker.mjs';
@@ -15,8 +14,8 @@ import { orchRoot, sharedDir, publicId, iso, timeOf, oneLine, maskSecrets, readJ
 
 export { archiveFile, boardFile, BOARD_VERSION, readBoard };
 export const TASK_STATES = ['queued', 'running', 'blocked', 'waiting-user', 'review', 'done', 'parked', 'cancelled'];
-const writeBoard = (file, board, previous, now = Date.now()) => {
-  recordReadyTransitions(board, previous, now, readBoardSnapshot(board.project, { file, withArchive: true }).archive);
+const writeBoard = (file, board, previous, now = Date.now(), { shared, root } = {}) => {
+  recordReadyTransitions(board, previous, now, readBoardSnapshot(board.project, { file, shared, root, withArchive: true }).archive);
   const before = new Map(previous.tasks.map(task => [task.id, task]));
   for (const task of board.tasks) {
     const prior = before.get(task.id);
@@ -45,16 +44,18 @@ const acquireBoardLock = (project, file, suffix, options) => {
   return null;
 };
 export const mutateBoard = (project, fn, options = { timeoutMs: 1800, retryMs: 20 }) => {
-  project = canonicalBoardProject(project);
-  if (retiredBoardProject(project)) throw Error(`retired board project: ${project}`);
-  if (projectRenameInProgress(project)) throw Error(`project rename in progress: ${project}`);
-  const file = boardFile(project), release = acquireBoardLock(project, file, '', options);
-  if (!release) throw Error(projectRenameInProgress(project) ? `project rename in progress: ${project}` : `lock busy: ${file}.lock`);
+  const { shared, root = orchRoot(shared), now } = options;
+  const aliases = readBoardAliases(shared);
+  project = aliases.resolve(project);
+  if (aliases.isRetired(project)) throw Error(`retired board project: ${project}`);
+  if (projectRenameInProgress(project, shared)) throw Error(`project rename in progress: ${project}`);
+  const file = boardFile(project, { shared, root }), release = acquireBoardLock(project, file, '', { ...options, shared, root });
+  if (!release) throw Error(projectRenameInProgress(project, shared) ? `project rename in progress: ${project}` : `lock busy: ${file}.lock`);
   try {
-    if (!persistBoardImports(project, file)) throw Error(`legacy board lock busy: ${project}`);
-    const board = readBoard(project, file), before = JSON.stringify(board);
+    if (!persistBoardImports(project, file, { shared, root })) throw Error(`legacy board lock busy: ${project}`);
+    const { board } = readBoardSnapshot(project, { file, shared, root }), before = JSON.stringify(board);
     const result = fn(board);
-    if (JSON.stringify(board) !== before) { board.updatedAt = iso(Date.now()); writeBoard(file, board, JSON.parse(before), options.now); }
+    if (JSON.stringify(board) !== before) { board.updatedAt = iso(Date.now()); writeBoard(file, board, JSON.parse(before), now, { shared, root }); }
     return result ?? board;
   } finally { release(); }
 };
@@ -167,6 +168,36 @@ export const linkTask = (project, id, thread, account) => {
     return task;
   });
 };
+// Called before writing the disposition receipt. A missing link must never create a board task.
+export function requireParkedFollowUp(project, id, workers, { next, shared = sharedDir(), now = Date.now() } = {}) {
+  const missing = '--as parked requires --next "<concrete next step>" on the linked board task, or a linked task already done/parked with a reason in its board note';
+  const aliases = readBoardAliases(shared), root = orchRoot(shared);
+  if (!project || !id || !fs.existsSync(path.dirname(boardFile(project, { shared, root })))) throw Error(missing);
+  id = boardTaskId(project, id, aliases);
+  const closedWithReason = task => ['done', 'parked'].includes(task?.state) && task.note?.trim();
+  return mutateBoard(project, board => {
+    const named = canonicalTask(board, id);
+    const linked = new Set(workers.map(worker => board.tasks.find(task => !task.aliasOf && worker.thread &&
+      task.links?.some(link => link.thread === worker.thread && (!link.account || link.account === worker.account))) ?? named));
+    if (linked.size > 1) throw Error('--as parked spans multiple linked board tasks; dispose each item separately');
+    const [task] = linked;
+    if (next && task) {
+      if (task.next !== next) {
+        task.next = next;
+        task.orchestratorUpdatedAt = task.updatedAt = iso(now);
+      }
+      return;
+    }
+    if (!next && closedWithReason(task)) return;
+    if (!next && !task) {
+      const { archive } = readBoardSnapshot(project, { shared, root, withArchive: true });
+      const archived = archive.findLast(row => boardTaskId(project, row.task?.id, aliases) === id);
+      if (archived?.action !== 'remove' && closedWithReason(archived?.task)) return;
+    }
+    throw Error(missing);
+  }, { shared, root, now, timeoutMs: 1800, retryMs: 20, createParent: false });
+}
+
 export const removeTask = async (project, id, { force = false, facts, now = Date.now() } = {}) => {
   id = boardTaskId(project, publicId(id, 'task'));
   facts ??= await workerFacts();
@@ -284,6 +315,8 @@ export const resultFields = text => {
 const stateEvent = event => ({ running: 'running', finished: 'finished', failed: 'failed', stalled: 'stalled', 'needs-user': 'blocked', 'incomplete-report': 'blocked',
   're-routed': 'rerouted', cancelled: 'interrupted', 'owner-interrupted': 'interrupted', 'follower-ended': 'unknown' })[event];
 export const workerFacts = async ({ launches = readLaunches(), events = readEvents() } = {}) => {
+  // Board writes from worker events do not need to load the worker census or routing state.
+  const { runningWorkers } = await import('./running-workers.mjs');
   // This passive view uses public local evidence only. Missing followers stay UNKNOWN, never probe a hub on a read.
   const profiles = readJson(process.env.CODEX_ACCOUNTS || path.join(sharedDir(), 'codex-accounts.json'), {});
   const live = await runningWorkers({ rows: events, profiles, knownThread: async () => { throw Error('passive board: no hub probe'); } });
