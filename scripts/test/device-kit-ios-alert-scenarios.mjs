@@ -435,3 +435,60 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
     if (reason) assert.equal(details.alertObservation.reasonCode, reason);
   }, path.join(dir, `passive-${nextPid}.log`));
 }, { bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok M-Staff', nativeFocus: true });
+
+// T450 R6: SpringBoard owns focus and exposes Contacts only in the source tree.
+withDeviceFixture(({ dir, task, bundle, project, registryPath, lease, register, update, pass, blocked, calls, app }) => {
+  const id = 'iphone11', runner = 'org.example.fixture.wda', version = '48.1.0/481000';
+  const taskDir = path.join(dir, '.claude', 'orchestrator', 'tasks', task);
+  fs.mkdirSync(taskDir, { recursive: true });
+  lease(id);
+  register(id, project, version, task, { name: 'TikTok M-Staff' });
+  const registry = JSON.parse(fs.readFileSync(registryPath));
+  registry.devices[id][runner] = { project: 'shared', task: 'fixture', name: 'Fixture WDA', version: '1.0/1', at: 1 };
+  const save = () => fs.writeFileSync(registryPath, JSON.stringify(registry));
+  save();
+  const springboard = { bundleId: 'com.apple.springboard', pid: 35 };
+  const scene = { sourceOnly: true, sourceApp: ' ', sheet: true, activeApps: [springboard],
+    title: '“TikTok” Would Like to Access Your Contacts', buttons: ['Don’t Allow', 'Continue'] };
+  const base = [id, ...app, '--wda-session', 'FWDA'];
+  const output = path.join(taskDir, 'contacts.json');
+  const dump = () => blocked('FOREGROUND_MISMATCH', 'ui-dump', ...base, '--task-dir', taskDir, '--out', output);
+  const input = () => calls().filter(({ tool, args }) => tool === 'wda' && /\/click$|^\/alert\/accept$/.test(args[1]));
+  update({ coreVersion: version, wdaTap: true, iosPID: 13162, coreLaunchReadback: 13162, wdaBundle: runner, wdaRunnerPid: 201,
+    wdaDefault: 'auto', wdaActiveAppInfo: springboard });
+  pass('launch', ...base, '--no-auto-alerts');
+
+  update({ wdaSystemAlerts: [{ ...scene, title: scene.title.replace('TikTok', 'Unregistered TikTok') }] });
+  assert.equal(JSON.parse(dump().stdout).details.foregroundReadback.alert.kind, 'unverified-owner');
+  const wrongName = blocked('ALERT_PRESENT', 'alert', ...base, '--button', 'Continue');
+  assert.equal(JSON.parse(wrongName.stdout).details.alertKind, 'unverified-owner');
+  update({ wdaSystemAlerts: [scene], wdaActiveAppInfo: { ...springboard, pid: 36 } });
+  blocked('ALERT_PRESENT', 'alert', ...base, '--button', 'Continue');
+  assert.equal(input().length, 0);
+
+  update({ wdaActiveAppInfo: springboard });
+  const foreground = JSON.parse(dump().stdout).details.foregroundReadback;
+  assert.equal(foreground.alert.kind, 'contacts');
+  assert.equal(foreground.frontmost.bundle, springboard.bundleId);
+  assert.ok(!fs.existsSync(output), 'a recognized permission prompt is not owned app foreground');
+  const checkContacts = () => {
+    const receipt = pass('alert', ...base, '--button', 'Continue');
+    assert.deepEqual(receipt.alerts.map(({ kind, button, permissionScope }) => [kind, button, permissionScope]),
+      [['contacts', 'Continue', 'own-test-app']]);
+  };
+  checkContacts();
+  assert.equal(pass('ui-dump', ...base, '--task-dir', taskDir, '--out', output).foreground, true);
+
+  // Installation rewrites the registry to the actual name. That form also works.
+  registry.devices[id][bundle].name = 'TikTok';
+  save();
+  update({ wdaSystemAlerts: [scene] });
+  checkContacts();
+  assert.deepEqual(input().map(({ args }) => args[1]), ['/element/system-alert-0/click', '/element/system-alert-1/click']);
+  registry.devices[id][bundle].project = 'another-project';
+  save();
+  update({ wdaSystemAlerts: [scene] });
+  blocked('WRONG_OWNER', 'alert', ...base, '--button', 'Continue');
+  assert.equal(input().length, 2);
+  console.log('PASS registered iPhone 11 alias: source-only Contacts handling and foreground attribution');
+}, { project: 'lynx-view', bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok' });
