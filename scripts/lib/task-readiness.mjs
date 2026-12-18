@@ -15,7 +15,7 @@ export function staleWorkerOnlyTask(task, now) {
   });
 }
 
-export function boardReadiness(board, archive = [], now = Date.now()) {
+export function boardReadiness(board, archive = [], now = Date.now(), workerStateOf) {
   const tasks = new Map(board.tasks.map(task => [task.id, task]));
   const history = new Map(archive.map(row => [row.task?.id, row]));
   const done = id => {
@@ -25,7 +25,8 @@ export function boardReadiness(board, archive = [], now = Date.now()) {
     return past?.action !== 'remove' && past?.task?.state === 'done';
   };
   return new Map(board.tasks.map(task => {
-    const active = (task.auto?.workers ?? []).some(worker => worker.state === 'running');
+    const workerState = workerStateOf?.(task);
+    const active = workerStateOf ? workerState !== 'absent' : (task.auto?.workers ?? []).some(worker => worker.state === 'running');
     const blocker = typedBlocker(task.blocker, { legacy: true });
     const waiting = task.state === 'waiting-user' || blocker?.type === 'user';
     const missingDeps = (task.deps ?? []).filter(id => !done(id));

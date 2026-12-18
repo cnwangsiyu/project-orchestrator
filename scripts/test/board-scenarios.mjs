@@ -28,13 +28,14 @@ const fakeSerial = 'RS89J612345';
 const now = Date.parse('2026-11-23T20:00:00Z');
 const halfHour = 30 * 60_000;
 const firstOverdueAt = offset => new Date(now - halfHour - offset).toISOString();
+const verdict = ({ level, reasons }) => ({ level, reasons });
 const healthy = { title: 'VAK 主对话', project, overdue: 0 };
 for (const [fields, level, reason] of [
   [{}, 'ok'],
   [{ hooksDead: true, hooksDeadSince: firstOverdueAt(0) }, 'bad', /收件箱 Hook 超过 30 分钟未运行（自 .+）/],
   [{ hookIdentityReason: 'identity-timeout' }, 'warn', /收件箱 Hook 运行了但身份校验超时/],
   [{ hookIdentityReason: 'history-unavailable' }, 'warn', /收件箱 Hook 运行了但无法校验身份/],
-  [{ needsAttention: true, unresolvedSince: firstOverdueAt(1) }, 'bad', /超过 30 分钟未解决/],
+  [{ needsAttention: true, unresolvedSince: firstOverdueAt(1), overdue: 1, overdueResults: 0 }, 'bad', /超过 30 分钟未解决/],
   [{ needsAttention: true, unresolvedSince: firstOverdueAt(0), recoveryPending: true }, 'warn', /等待重启/],
   [{ overdueResults: 2, oldestOverdueResultAt: firstOverdueAt(1) }, 'bad', /2 个结果逾期.*超过 30 分钟/],
   [{ overdueResults: 2, oldestOverdueResultAt: firstOverdueAt(0) }, 'warn', /2 个结果逾期未处理/],
@@ -58,8 +59,8 @@ for (const [fields, level, reason] of [
     title, id, needsAttention: true, recoveryPending: true, unresolvedSince: new Date(now).toISOString(),
     manualRespawnReason: `needs manual \`claude respawn ${id}\` (home cwd not trusted)`,
   }] }, now);
-  assert.deepEqual(result.sessionHealth[0].health, { level: 'bad', reasons: [reason] });
-  assert.deepEqual(result.health, { level: 'bad', reasons: [`${title}（${reason}）`] });
+  assert.deepEqual(verdict(result.sessionHealth[0].health), { level: 'bad', reasons: [reason] });
+  assert.deepEqual(verdict(result.health), { level: 'bad', reasons: [`${title}（${reason}）`] });
 }
 for (const [field, reason] of [
   ['readyNotStarted', '2 个就绪任务未启动'],
@@ -71,20 +72,20 @@ for (const [field, reason] of [
     sessionHealth: [{ title: healthy.title }, { title: '其他主对话', project: 'other' }],
     continuation: [{ project, [field]: 2 }],
   }, now);
-  assert.deepEqual(result.sessionHealth.map(row => row.health), [{ level: 'warn', reasons: [reason] }, { level: 'ok', reasons: [] }]);
+  assert.deepEqual(result.sessionHealth.map(row => verdict(row.health)), [{ level: 'warn', reasons: [reason] }, { level: 'ok', reasons: [] }]);
   assert.equal(result.health.level, 'warn');
 }
 for (const [input, level, reasons] of [
   [{}, 'ok', []],
   [{ tasks: [{ state: 'failed' }], machines: [{ faults: ['link-down'] }] }, 'ok', []],
-  [{ blocks: { quotaHistory: { stale: true } } }, 'warn', ['额度历史数据未更新']],
+  [{ blocks: { quotaHistory: { stale: true } } }, 'ok', []],
   [{ releases: { nightly: { failed: true } } }, 'warn', ['夜间回归有失败']],
   [{ cards: [{}] }, 'warn', ['1 件事等你确认']],
   [{ machines: [{ name: '测试机', faults: ['res-failed'] }], cards: [{}] }, 'bad',
     ['资源状态读取失败（测试机）', '1 件事等你确认']],
   [{ sessionHealth: [{ ...healthy, recoveryPending: true }, { title: '测试主对话', hooksDead: true }] }, 'bad',
     ['测试主对话（对话仍有活动，收件箱 Hook 超过 30 分钟未运行）', 'VAK 主对话（等待重启后的对话轮次完成）']],
-]) assert.deepEqual(classifyBoardHealth(input, now).health, { level, reasons });
+]) assert.deepEqual(verdict(classifyBoardHealth(input, now).health), { level, reasons });
 
 const reset = now + 2 * 3600_000;
 const w = { account: 'trae', model: 'gpt-6.2-sol', effort: 'high', project, task: 'W746-check', name: 'W746-check', owner: 'VAK 主对话',
@@ -142,7 +143,7 @@ async function command(bin, args, signal) {
   assert.ok(signal instanceof AbortSignal);
   if (bin === process.execPath) {
     if (args.includes('--running')) {
-      const body = JSON.stringify({ threads: [w, quotaQueued, inactive, tooling, flatQueued, reroutedNew, ...queueCases] });
+      const body = JSON.stringify({ unresolved: [], threads: [w, quotaQueued, inactive, tooling, flatQueued, reroutedNew, ...queueCases] });
       if (fault === 'workers-noise') return `UNKNOWN claude/fixture: follower gone\n${body}\nquota-warning fixture: unavailable\n`;
       if (fault === 'workers-invalid') return `UNKNOWN claude/fixture: follower gone\n${body.slice(0, -100)}\n`;
       if (fault === 'workers-shape') return '{"threads":null}\n';
@@ -378,7 +379,8 @@ try {
   recordWorkerItem({ owner: itemOwner, event: 'failed', account: 'fixture', runId: 'rule-work', task: 'rule-work',
     project: 'project-orchestrator', t: now - 40 * 60_000 });
   const first = await collect(options);
-  assert.deepEqual(first.blocks.sessionHealth.data, healthRows);
+  assert.equal(first.blocks.sessionHealth.data[0].observedAt, first.at);
+  assert.equal(first.blocks.sessionHealth.data[0].inboxUnverified, true);
   assert.equal(first.sessionHealth[0].health.level, 'bad');
   assert.equal(first.health.level, 'bad');
   assert.ok(first.health.reasons.includes('夜间回归有失败'));
@@ -730,8 +732,9 @@ try {
   await fs.writeFile(healthFile, JSON.stringify({ at: at(now - 13 * 60_000), sessions: [] }));
   const staleHealth = await collect(options);
   assert.equal(staleHealth.blocks.sessionHealth.stale, true);
-  assert.deepEqual(staleHealth.sessionHealth, first.sessionHealth, 'stale scans retain the last visible attention item');
-  assert.ok(staleHealth.health.reasons.includes('主对话健康数据未更新'));
+  assert.deepEqual(staleHealth.blocks.sessionHealth.data, first.blocks.sessionHealth.data, 'stale scans retain last observed facts');
+  assert.ok(staleHealth.sessionHealth[0].health.issues.some(issue => !issue.verified && issue.reason.includes('Hook')));
+  assert.ok(staleHealth.health.issues.some(issue => !issue.verified && issue.reason === '主对话健康数据未更新'));
   await fs.writeFile(healthFile, JSON.stringify({ at: new Date(now).toISOString(), sessions: healthRows }));
 
   // Keep a slow read pending across several snapshots without using wall-clock sleep for the child.
@@ -800,8 +803,8 @@ try {
   await fs.appendFile(path.join(history, '2026-11-23.compact.ndjson'), `${JSON.stringify(legacy)}\n`);
   const appended = await request(`/history?at=${encodeURIComponent(appendedAt)}`, { cookie });
   assert.equal(appended.status, 200); assert.equal(JSON.parse(appended.body).marker, 'incremental-index');
-  assert.deepEqual(JSON.parse(appended.body).health, first.health);
-  assert.deepEqual(JSON.parse(appended.body).sessionHealth, first.sessionHealth);
+  assert.equal(JSON.parse(appended.body).health.level, first.health.level);
+  assert.ok(JSON.parse(appended.body).sessionHealth[0].health.issues.some(issue => issue.reason.includes('Hook')));
   assert.equal((await request(`/history?at=${encodeURIComponent(new Date(now - 11 * 60_000).toISOString())}`, { cookie })).status, 404);
   assert.equal((await request(`/history?at=${encodeURIComponent(first.at)}&at=${encodeURIComponent(first.at)}`, { cookie })).status, 400);
   assert.equal((await request('/snapshot.json', { cookie, method: 'POST' })).status, 405);
@@ -874,10 +877,10 @@ try {
   const [urgent, ...rest] = vakList.children;
   assert.equal(urgent.className, 'needs-user');
   assert.equal(urgent.children.find(child => child.tag === 'strong').textContent, '需要你决定');
-  assert.match(urgent.textContent, /^decision 选择导出.*… · 需要你决定 · 1 分钟$/);
-  assert.match(rest[0].textContent, /3 小时$/);
-  assert.match(rest[1].textContent, /3 小时$/);
-  assert.match(vakFollowUp.textContent, /结果已出，等主对话处理.*标着进行中但没有 worker 在跑.*卡住原因没写清/);
+  assert.match(urgent.textContent, /^decision 选择导出.*… · 需要你决定 · 1 分钟 · 来源：Worker 处置记录$/);
+  assert.match(rest[0].textContent, /3 小时 · 来源：/);
+  assert.match(rest[1].textContent, /3 小时 · 来源：/);
+  assert.match(vakFollowUp.textContent, /结果已出，等主对话处理.*待核实：缺少本轮 Worker 终态证据.*卡住原因没写清/);
   assert.ok(!vakFollowUp.textContent.includes(fakeHost));
   assert.match(vakFollowUp.textContent, /检查导出画面 \[已隐藏\]/);
   assert.doesNotMatch([vakFollowUp, globalFollowUp, quiet].map(node => node.textContent).join(' '),

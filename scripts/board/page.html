@@ -366,14 +366,16 @@ function renderQuota({ items, hubs }) {
 }
 const healthLabels = { ok: '健康', warn: '亚健康', bad: '不健康' };
 const healthRank = { bad: 0, warn: 1, ok: 2 };
+const healthIssueText = item => `${item.verified ? '' : '待核实：'}${item.reason}（来源：${item.source}；${followUpAge(Date.parse(item.since), viewNow()) || '时间未知'}）`;
+const healthText = (level, issues) => level === 'ok' && issues?.some(item => !item.verified) ? '待核实' : healthLabels[level] ?? '健康状态未知';
 function renderSessionHealth(rows) {
   if (!rows.length) return [el('small', 'empty', '暂无主对话健康数据')];
   return [...rows].sort((a, b) => (healthRank[a.health?.level] ?? 3) - (healthRank[b.health?.level] ?? 3)).map(row => {
-    const { level = 'idle', reasons = [] } = row.health ?? {};
+    const { level = 'idle', reasons = [], issues } = row.health ?? {};
     const workers = [...new Set([...(row.overdueWorkers ?? []), ...(row.recoveryWorkers ?? [])])];
     return el('div', `session ${level}`,
-      el('b', '', row.title), ' · ', el('span', 'health-label', healthLabels[level] ?? '健康状态未知'),
-      reasons.length ? el('div', '', reasons.join(' · ')) : null,
+      el('b', '', row.title), ' · ', el('span', 'health-label', healthText(level, issues)),
+      issues?.length ? el('div', '', issues.map(healthIssueText).join(' · ')) : reasons.length ? el('div', '', reasons.join(' · ')) : null,
       row.attentionAction && reasons.length ? el('div', '', row.attentionAction) : null,
       workers.length ? el('div', '', workers.join('、')) : null);
   });
@@ -418,13 +420,13 @@ function renderContinuation(rows, now, expanded = new Set()) {
     const elapsed = times.length ? followUpAge(Math.min(...times), now) : '';
     return elapsed ? `（${prefix} ${elapsed}）` : '';
   };
-  const itemNode = ({ task, title, kind, at }) => {
-    const status = followUpStatus[kind];
+  const itemNode = ({ task, title, kind, at, unverified, result }) => {
+    const status = unverified ? '待核实：缺少本轮 Worker 终态证据' : followUpStatus[kind];
     const chars = [...(title && title !== task ? title : '')];
     const short = chars.length > 40 ? `${chars.slice(0, 39).join('')}…` : chars.join('');
     return el('li', kind === 'needs-user' ? 'needs-user' : '', el('b', '', task || '任务编号未知'), short ? ` ${short}` : '',
       ' · ', kind === 'needs-user' ? el('strong', '', status) : status,
-      ` · ${followUpAge(at, now) || '等待时间不明'}`);
+      ` · ${followUpAge(at, now) || '等待时间不明'} · 来源：${result ? 'Worker 处置记录' : '项目任务板'}`);
   };
   for (const row of visible) {
     const known = Object.hasOwn(projects, row.project);
@@ -512,12 +514,12 @@ function render() {
   const failed = tasks.filter((t) => t.state === 'failed').length;
   const spent = quota.items.filter((q) => q.exhausted && (!q.resetsAt || Date.parse(q.resetsAt) > viewNow())).length;
   const machineFaults = machines.filter((m) => m.fault).length;
-  const { level = 'idle', reasons = [] } = health ?? {};
+  const { level = 'idle', reasons = [], issues } = health ?? {};
   $('bar').className = `bar ${level}`;
   $('verdictDot').className = `dot ${level}`;
-  $('healthLabel').textContent = healthLabels[level] ?? '健康状态未知';
-  $('healthReasons').textContent = reasons.join(' · ');
-  $('healthReasons').hidden = reasons.length === 0;
+  $('healthLabel').textContent = healthText(level, issues);
+  $('healthReasons').textContent = (issues?.length ? issues.map(healthIssueText) : reasons).join(' · ');
+  $('healthReasons').hidden = !(issues?.length || reasons.length);
   const count = (key, value) => blocks[key]?.stale && !blocks[key]?.updatedAt ? '—' : value;
   const { nightMode = false, nightDeferredCards = [] } = snapshot;
   $('verdict').textContent = [nightMode ? '夜间不发卡' : `${count('cards', cards.length)} 件事等你`, `${count('workers', running)} 个任务在跑`,

@@ -154,7 +154,7 @@ prompts for independent ready tasks, missing board fields and due user cards. Co
 these results before attempting delivery; an inbox acknowledgement or ordinary board edit does
 not clear them. Use `codex-worker mine --owner <session-id>` to find each item id, then record
 its outcome with `codex-worker dispose <item-id> --owner <session-id> --as landed --sha <sha>`
-or `--as sent-back|cancelled|parked` (include `--reason` for parked). Abbreviated commit IDs
+or `--as sent-back|cancelled|parked|handed-off` (include `--reason` for parked). Abbreviated commit IDs
 resolve in the current checkout; pass a full SHA outside the commit's repository. To apply
 one decision to all of one owner's pending items for a task, replace the item ID with
 `--task NAME --project SLUG`. Successful kit landings close pending items for that project and
@@ -197,7 +197,10 @@ processing or a card, and nudges still awaiting progress.
 tasks, local live/UNKNOWN workers, open queue items, project resource holds from bounded
 `res status`, and mismatches. It flags running without a live worker for >30 minutes, unlinked
 live workers, review older than 24 hours, waiting-user without an open item and overdue deadlines.
-Unavailable resource observations are UNKNOWN, not free.
+Unavailable resource observations are UNKNOWN, not free. Record a kit candidate explicitly with
+`board.mjs set TASK --project orchestrator --commit SHA`; update or clear the pin (`--commit ''`)
+when opening a different candidate. The duty board reconciles evidence-backed state changes only;
+see [the reconciler contract and audit](../scripts/board/README.md#状态自动核对).
 
 Once after installation, each orchestrator imports its current tasks with `board set`, links
 existing worker threads, and moves outstanding user decisions into the queue. Remove those

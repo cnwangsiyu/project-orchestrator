@@ -47,7 +47,7 @@ function reconcile(rows, aliases) {
   return changed;
 }
 
-const pending = rows => rows.filter(row => !row.disposition)
+export const pendingWorkerItems = rows => rows.filter(row => !row.disposition)
   .sort((a, b) => olderFirst(a, b) || a.id.localeCompare(b.id));
 
 // This is written before publishing the delivery event. Reattachment to the
@@ -111,7 +111,7 @@ export async function readWorkerItems({ owner, shared = sharedDir(), signal, inc
   };
   const files = owner ? [ownerFile(owner, shared)] : dispositionFiles(shared);
   const rows = (await Promise.all(files.map(ownerItems))).flat();
-  return includeDisposed ? rows : pending(rows);
+  return includeDisposed ? rows : pendingWorkerItems(rows);
 }
 
 function dispositionFiles(shared) {
@@ -138,7 +138,7 @@ function disposition({ as, sha, reason, cwd }) {
     if (reason !== undefined) throw Error('--reason is not valid with --as landed');
     return { as, sha: resolveCommit(sha, cwd) };
   }
-  if (!['sent-back', 'cancelled', 'parked'].includes(as)) throw Error('--as must be landed, sent-back, cancelled or parked');
+  if (!['sent-back', 'cancelled', 'parked', 'handed-off'].includes(as)) throw Error('--as must be landed, sent-back, cancelled, parked or handed-off');
   if (sha !== undefined) throw Error('--sha is only valid with --as landed');
   if (as === 'parked' && !why) throw Error('--as parked requires --reason');
   return { as, reason: oneLine(why, 1000) };
@@ -181,7 +181,7 @@ export function disposeWorkerTask(project, task, opts = {}, { owner, shared = sh
   return files.flatMap(file => withLock(file, () => {
     const rows = readJson(file, {});
     const reconciled = reconcile(rows, aliases);
-    const selected = pending(Object.values(rows)).filter(row => row.task === task && row.project &&
+    const selected = pendingWorkerItems(Object.values(rows)).filter(row => row.task === task && row.project &&
       row.at <= through && aliases.same(row.project, project));
     if (applyDisposition(selected, decision) || reconciled) atomicJson(file, rows);
     return selected;

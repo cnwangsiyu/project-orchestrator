@@ -11,6 +11,8 @@ import { makeRouteFeed } from './route-feed.mjs';
 import { completionAfterActivity, finishedNotExited } from '../lib/finished-not-exited.mjs';
 import { projectForTitle } from '../lib/continuation-context.mjs';
 import { isNightMode } from '../lib/night-mode.mjs';
+import { readyCapacity } from '../lib/task-readiness.mjs';
+import { timeOf } from '../lib/task-storage.mjs';
 import { QUEUE_NO_WORK_DEADLINE_MIN } from '../lib/pipeline/policy.mjs';
 
 const DAY = 86_400_000;
@@ -19,6 +21,7 @@ const HALF_HOUR = 30 * 60_000;
 const hostMap = new URL('./hosts.json', import.meta.url);
 const emptySource = (id) => id === 'notes' ? { latest: {}, notes: {}, notices: {}, rerouted: {}, failed: [] }
   : id === 'devboxLeases' ? { holds: [], load: {} }
+    : id === 'reconciliation' ? { changed: 0, unverified: [] }
     : id === 'cards' ? { open: [], recent: [], timeline: [], malformed: 0 }
       : id === 'releases' ? { ppe: {}, production: {}, lastCycle: null, nightly: null, productionToday: null,
         productionMalformed: 0, releaseEvents: [] }
@@ -176,7 +179,7 @@ function quotaEvents(history, current, now) {
 
 const sourceLabels = {
   workers: '任务状态', notes: '进展', routes: '路由', cards: '待确认事项', continuation: '项目跟进',
-  sessionHealth: '主对话健康', releases: '发布与回归', activity: '最近事件', quotaHistory: '额度历史',
+  reconciliation: '状态自动核对', sessionHealth: '主对话健康', releases: '发布与回归', activity: '最近事件', quotaHistory: '额度历史',
   audit: '开发机审计', hostMetrics: '调度器机器样本', hostSamples: '共享机器样本',
   devboxLeases: '开发机租约', localLeases: 'mini 租约', devices: '设备', quota: '额度',
   modelCooldowns: '模型可用性',
@@ -190,16 +193,18 @@ function sourceLabel(id) {
 }
 
 function classify(issues) {
-  const ordered = [...issues.filter(issue => issue.level === 'bad'), ...issues.filter(issue => issue.level === 'warn')];
-  return { level: ordered[0]?.level ?? 'ok', reasons: ordered.map(issue => issue.reason) };
+  const verified = issues.filter(issue => issue.verified);
+  const ordered = [...verified.filter(issue => issue.level === 'bad'), ...verified.filter(issue => issue.level === 'warn')];
+  return { level: ordered[0]?.level ?? 'ok', reasons: ordered.map(issue => issue.reason),
+    issues: [...ordered, ...issues.filter(issue => !issue.verified)] };
 }
 
 const continuationReasons = {
-  readyIdleWithCapacity: count => `${count} 个任务就绪超过 10 分钟且有空闲容量`,
-  readyNotStarted: count => `${count} 个就绪任务未启动`,
-  resultsUnprocessed: count => `${count} 个结果未处理`,
-  waitingUserUncarded: count => `${count} 个待用户确认事项未发卡`,
-  nudgedWithoutProgress: count => `${count} 次提醒后未推进`,
+  readyIdleWithCapacity: [count => `${count} 个任务就绪超过 10 分钟且有空闲容量`, 'ready-not-started', '项目任务板 + 实时容量'],
+  readyNotStarted: [count => `${count} 个就绪任务未启动`, 'ready-not-started', '项目任务板 + Worker 状态'],
+  resultsUnprocessed: [count => `${count} 个结果未处理`, null, 'codex-worker mine'],
+  waitingUserUncarded: [count => `${count} 个待用户确认事项未发卡`, 'needs-card', '任务板 + 卡片/队列日志'],
+  nudgedWithoutProgress: [count => `${count} 次提醒后未推进`, null, '项目跟进日志'],
 };
 const healthDate = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' });
 const cooldownEnd = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
@@ -207,48 +212,71 @@ const cooldownEnd = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'n
 export function classifyBoardHealth({ sessionHealth = [], continuation = [], machines = [], releases = {},
   cards = [], blocks = {}, modelCooldowns = [] }, now) {
   const headerIssues = [], night = isNightMode(now);
+  const fresh = id => blocks[id]?.stale !== true;
+  const issue = (level, reason, source, at, verified = true) => {
+    const since = timeOf(at);
+    return { level, reason, source, since: since > 0 && since <= now ? new Date(since).toISOString() : null, verified };
+  };
+  const oldest = (rows, get = row => row.at) => Math.min(...rows.map(row => timeOf(get(row))).filter(at => at > 0 && at <= now));
   const byProject = new Map(continuation.map(row => [row.project, row]));
-  const projectIds = [...byProject.keys()];
+  const projectIds = [...byProject.keys()], represented = new Set();
+  const followUpIssues = row => Object.entries(continuationReasons).flatMap(([field, [format, kind, source]]) => {
+    if (!row || !(row[field] > 0) || night && field === 'waitingUserUncarded') return [];
+    const items = row.items ?? [];
+    const relevant = items.filter(item => field === 'resultsUnprocessed' ? item.result : kind ? item.kind === kind : !item.result);
+    return [issue('warn', format(row[field]), source, oldest(relevant), fresh('continuation') && (field === 'resultsUnprocessed' || !row.unavailable))];
+  });
   const sessions = sessionHealth.map(row => {
-    const issues = [];
+    const issues = [], verified = fresh('sessionHealth');
     const project = row.project ?? projectForTitle(row.title, projectIds);
+    const hooks = verified && !row.hookUnverified, inbox = verified && !row.inboxUnverified;
     if (row.hooksDead) {
       const since = Date.parse(row.hooksDeadSince);
-      issues.push({ level: 'bad', reason: `对话仍有活动，收件箱 Hook 超过 30 分钟未运行${Number.isFinite(since) ? `（自 ${healthDate.format(since)}）` : ''}` });
+      issues.push(issue('bad', `对话仍有活动，收件箱 Hook 超过 30 分钟未运行${Number.isFinite(since) ? `（自 ${healthDate.format(since)}）` : ''}`, '主对话健康监测 / Hook 心跳', since, hooks));
     } else if (row.hookIdentityReason) {
-      issues.push({ level: 'warn', reason: row.hookIdentityReason === 'identity-timeout'
-        ? '收件箱 Hook 运行了但身份校验超时' : '收件箱 Hook 运行了但无法校验身份' });
+      issues.push(issue('warn', row.hookIdentityReason === 'identity-timeout'
+        ? '收件箱 Hook 运行了但身份校验超时' : '收件箱 Hook 运行了但无法校验身份', 'Hook 心跳', row.lastHookAttempt, hooks));
     }
     const unresolved = Date.parse(row.unresolvedSince);
     if (row.manualRespawnReason) {
-      issues.push({ level: 'bad', reason: `主目录工作区未受信任，需手动执行 claude respawn ${row.id}` });
+      issues.push(issue('bad', `主目录工作区未受信任，需手动执行 claude respawn ${row.id}`, '主对话健康监测 / Hook 心跳', row.lastRespawnAttempt, hooks));
     } else if (row.needsAttention && (!Number.isFinite(unresolved) || now - unresolved > HALF_HOUR)) {
-      issues.push({ level: 'bad', reason: '问题超过 30 分钟未解决' });
+      const stillOpen = row.hooksDead && hooks || row.overdue > 0 && inbox || row.recoveryPending && hooks;
+      if (stillOpen || !verified || row.hookUnverified || row.inboxUnverified)
+        issues.push(issue('bad', '问题超过 30 分钟未解决', '主对话健康监测 + 收件箱', unresolved, verified && stillOpen));
     }
     const overdue = row.overdueResults ?? row.overdue;
     if (overdue > 0) {
       const old = now - Date.parse(row.oldestOverdueResultAt) > HALF_HOUR;
-      issues.push({ level: old ? 'bad' : 'warn', reason: old
-        ? `${overdue} 个结果逾期，最早的已等待超过 30 分钟` : `${overdue} 个结果逾期未处理` });
+      issues.push(issue(old ? 'bad' : 'warn', old ? `${overdue} 个结果逾期，最早的已等待超过 30 分钟` : `${overdue} 个结果逾期未处理`,
+        'Worker 收件箱 / codex-worker mine', row.oldestOverdueResultAt, inbox));
     }
-    if (row.recoveryPending && !row.manualRespawnReason) issues.push({ level: 'warn', reason: '等待重启后的对话轮次完成' });
-    const followUp = byProject.get(project);
-    for (const [field, format] of Object.entries(continuationReasons)) {
-      if (!(night && field === 'waitingUserUncarded') && followUp?.[field] > 0) issues.push({ level: 'warn', reason: format(followUp[field]) });
-    }
+    if (row.recoveryPending && !row.manualRespawnReason)
+      issues.push(issue('warn', '等待重启后的对话轮次完成', '主对话健康监测 / Hook 心跳', row.lastRespawnAttempt, hooks));
+    if (!represented.has(project)) issues.push(...followUpIssues(byProject.get(project)));
+    represented.add(project);
     const health = classify(issues);
-    if (health.level !== 'ok') headerIssues.push({ level: health.level, reason: `${row.title}（${health.reasons.join('，')}）` });
+    headerIssues.push(...health.issues.map(item => ({ ...item, reason: `${row.title}（${item.reason}）` })));
     return { ...row, health };
   });
-  const failed = machines.filter(row => row.faults?.includes('res-failed'));
-  if (failed.length) headerIssues.push({ level: 'bad', reason: `资源状态读取失败（${failed.map(row => row.name).join('、')}）` });
-  for (const [id, block] of Object.entries(blocks)) {
-    if (block.stale) headerIssues.push({ level: 'warn', reason: `${sourceLabel(id)}数据未更新` });
+  for (const row of continuation) {
+    if (!represented.has(row.project)) headerIssues.push(...followUpIssues(row).map(item => ({ ...item,
+      reason: `${projects[row.project] ?? row.project ?? '未归属主对话'}（${item.reason}）` })));
+    const unknown = row.items?.filter(item => item.unverified) ?? [];
+    if (unknown.length) headerIssues.push(issue('warn', `${unknown.length} 个进行中任务缺少本轮 worker 终态证据`, '项目任务板 + Worker 状态', oldest(unknown), false));
   }
-  if (releases.nightly?.failed === true) headerIssues.push({ level: 'warn', reason: '夜间回归有失败' });
-  if (!night && cards.length) headerIssues.push({ level: 'warn', reason: `${cards.length} 件事等你确认` });
-  for (const { accountId, modelId, until } of modelCooldowns) if (until > now)
-    headerIssues.push({ level: 'warn', reason: `${accountId} / ${modelId}：供应商不支持此模型，暂停路由至 ${cooldownEnd.format(until)}` });
+  const failed = machines.filter(row => row.faults?.includes('res-failed'));
+  if (failed.length) headerIssues.push(issue('bad', `资源状态读取失败（${failed.map(row => row.name).join('、')}）`, 'res status', blocks.audit?.since ?? blocks.devboxLeases?.since));
+  for (const [id, block] of Object.entries(blocks)) {
+    if (block.stale) headerIssues.push(issue('warn', `${sourceLabel(id)}数据未更新`, sourceLabel(id), block.since, false));
+  }
+  if (fresh('reconciliation') && blocks.reconciliation?.data?.unverified?.length)
+    headerIssues.push(issue('warn', '部分状态缺少核对证据', sourceLabel('reconciliation'), null, false));
+  if (releases.nightly?.failed === true) headerIssues.push(issue('warn', '夜间回归有失败', '夜间回归报告', releases.nightly.at, fresh('releases')));
+  if (!night && cards.length) headerIssues.push(issue('warn', `${cards.length} 件事等你确认`, 'cards.ndjson', oldest(cards), fresh('cards')));
+  for (const { accountId, modelId, at, until } of modelCooldowns) if (until > now)
+    headerIssues.push(issue('warn', `${accountId} / ${modelId}：供应商不支持此模型，暂停路由至 ${cooldownEnd.format(until)}`,
+      '路由冷却记录', at, fresh('modelCooldowns')));
   return { sessionHealth: sessions, health: classify(headerIssues) };
 }
 
@@ -324,7 +352,11 @@ function derive(blocks, now) {
     ...quotaEvents(get('quotaHistory'), blocks.quota?.stale ? {} : quota, now)].filter((row) => row.at && now - Date.parse(row.at) <= 12 * HOUR)
     .sort((a, b) => b.at.localeCompare(a.at)).filter((row, index, all) => index === all.findIndex((other) =>
       other.at === row.at && other.project === row.project && other.text === row.text)).slice(0, 40);
-  const continuation = get('continuation');
+  const continuation = get('continuation').map(row => {
+    if (blocks.continuation?.stale || !row.readyTasks) return row;
+    const readyTasks = row.readyTasks.map(task => ({ ...task, capacityFree: readyCapacity({ version: 1, blocks }, task.readyPool, now) }));
+    return { ...row, readyTasks, readyIdleWithCapacity: readyTasks.filter(task => task.capacityFree && task.readyIdleMs > 10 * 60_000).length };
+  });
   const health = classifyBoardHealth({ sessionHealth: get('sessionHealth'), continuation, machines, releases, cards, blocks,
     modelCooldowns: get('modelCooldowns') }, now);
   return { tasks, machines, devices, quota, companyLogins: get('companyLogins'), cards, nightDeferredCards: cardData.nightDeferred ?? [], nightMode: isNightMode(now), recentCards: cardData.recent ?? [], cardMalformed: cardData.malformed ?? 0,

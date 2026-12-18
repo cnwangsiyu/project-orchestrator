@@ -160,7 +160,7 @@ const commands = new Set(['hub', 'hub-reload', 'hub-reconcile', 'start', 'turn',
   'mine', 'watch', 'ack', 'dispose', 'close-question', 'retire', 'rules-push', 'list', 'quota', 'usage', 'reset-credits', 'reset-credit-use', 'accounts',
   'account-add', 'browser-setup', 'computer-use-setup', 'ttadk-setup', 'trae-setup', 'probe', 'note-failure',
   'proxy', 'search-proxy', 'browser-health','queue-choice']);
-const usage = `usage: codex-worker [--account NAME] <command> ...\ncommands: ${[...commands].join(' | ')}\nretire --thread ID | retire --run RUN_ID [--owner SESSION_ID] [--reason TEXT]; mine [--all]\ndispose <item-id> | --task NAME --project SLUG; use --owner <session-id> --as landed --sha <sha> | --as sent-back|cancelled|parked [--reason TEXT (required for parked)]\nclose-question --question ID --reason TEXT [--owner SESSION_ID]\nBrowser start/turn: --browser-origins <comma list>; desktop: --computer-use-apps <bundle IDs>.\nClaude-in-Chrome: run node scripts/browser-identity.mjs serve --once on the target machine, give its URL/expected token in the brief, and prove the browser's machine in a new tab before task actions.\n`;
+const usage = `usage: codex-worker [--account NAME] <command> ...\ncommands: ${[...commands].join(' | ')}\nretire --thread ID | retire --run RUN_ID [--owner SESSION_ID] [--reason TEXT]; mine [--all]\ndispose <item-id> | --task NAME --project SLUG; use --owner <session-id> --as landed --sha <sha> | --as sent-back|cancelled|parked|handed-off [--reason TEXT (required for parked)]\nclose-question --question ID --reason TEXT [--owner SESSION_ID]\nBrowser start/turn: --browser-origins <comma list>; desktop: --computer-use-apps <bundle IDs>.\nClaude-in-Chrome: run node scripts/browser-identity.mjs serve --once on the target machine, give its URL/expected token in the brief, and prove the browser's machine in a new tab before task actions.\n`;
 // Help/usage errors must exit before tracker registration, account lookup, or hub access.
 if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') {
   process.stdout.write(usage + 'Oversized turns: --no-auto-handoff keeps the manual handoff; --force-large bypasses the size guard.\n');
@@ -731,7 +731,7 @@ if (cmd === 'rules-push') {
     const question = open.get(row.id);
     console.log(`${workerItemLine(row)}${question ? `\n  ${eventLine(question)}` : ''}`);
   }
-  if (items.length) console.log(`Disposition: codex-worker dispose <item-id> --owner ${owner} --as landed --sha <sha> | --as sent-back|cancelled|parked [--reason TEXT]`);
+  if (items.length) console.log(`Disposition: codex-worker dispose <item-id> --owner ${owner} --as landed --sha <sha> | --as sent-back|cancelled|parked|handed-off [--reason TEXT]`);
   for (const row of current.unresolved) console.log(`unresolved owner ${row.ownerOriginal}: ${row.ownerResolution} (${row.ownerMatches?.join(', ')||'no full owner in events'}) event=${row.id}`);
   for (const row of current.pending.filter(row => visible(row) && !row.dispositionId)) console.log(eventLine(row));
   const pendingIds = new Set(current.pending.map((row) => row.id));
