@@ -134,6 +134,10 @@ module.exports = ({ port, bundle, s }) => {
     else if (route === '/wda/activeAppInfo' && s.wdaDvt) value = s.wdaSelectedApp ?? { bundleId: bundle, pid: appPid };
     else if (route === '/wda/locked') value = s.wdaLocked ?? false;
     else if (route === '/alert/text') {
+      if (state.wdaNamedAlertClicked && state.wdaPostNamedAlert === 'timeout-once') {
+        update({ wdaPostNamedAlert: null });
+        return;
+      }
       if (state.wdaNamedAlertClicked && state.wdaPostNamedAlert === 'timeout') return;
       if (state.wdaNamedAlertClicked && state.wdaPostNamedAlert === 'error') return response.destroy();
       if (scene && !scene.sourceOnly) value = [scene.title, message].filter(Boolean).join('\n');
