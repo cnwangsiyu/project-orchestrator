@@ -1,0 +1,111 @@
+import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { mainMiniHostname } from '../lib/browser-host.mjs';
+import { inbox, readEvents } from '../lib/worker-events.mjs';
+import { classifyUnclaimed, indexWorkspaces, loadWatchFile, publicOffender, workerLoadNudge } from '../lib/unclaimed-load.mjs';
+import { parseCwds, parseProcessTable, runLoadWatch, sampleProcesses } from '../unclaimed-load-watch.mjs';
+
+const MIN = 60_000, base = Date.parse('2026-12-17T09:00:00Z');
+const host = mainMiniHostname, cwd = '/synthetic/repo/task/worktree/src';
+const turn = { account: 'trae', thread: 'worker-thread', turn: 'turn-1', runId: 'run-1', event: 'running',
+  t: base - MIN, owner: 'orch-owner', project: 'lynx', task: 'T443', taskDir: '/synthetic/repo/task', cwd: path.dirname(cwd) };
+const proc = { pid: 48, ppid: 1, name: 'llvm-nm', started: 'one', startedAt: base, cpuSeconds: 0, cpuPct: 0 };
+const rootsOf = (...events) => indexWorkspaces(events, () => null, os.homedir());
+const evaluate = (now, overrides = {}) => classifyUnclaimed({ now, roots: rootsOf(turn), rows: [proc], cwds: new Map([[proc.pid, cwd]]), leases: [], host, ...overrides });
+
+// CPU is delta(cpu time)/delta(wall time), not the latest instantaneous ps value.
+let prior;
+for (let m = 0; m <= 30; m += 5) {
+  const next = evaluate(base + m * MIN, { previous: prior, rows: [{ ...proc, cpuSeconds: m * 30 }] });
+  assert.equal(next.offenders.length, m === 30 ? 1 : 0);
+  prior = next;
+}
+assert.deepEqual(prior.offenders.map(publicOffender), [{ pid: 48, name: 'llvm-nm', project: 'lynx', task: 'T443', cpu: 50, elapsedMinutes: 30, reason: 'cpu' }]);
+assert.equal(evaluate(base + 35 * MIN, { previous: prior, rows: [{ ...proc, cpuSeconds: 31 * 30 }] }).offenders.length, 0, 'one low interval resets sustained CPU');
+assert.equal(evaluate(base + 45 * MIN, { previous: prior, rows: [{ ...proc, cpuSeconds: 45 * 30 }] }).offenders.length, 0, 'a sleep/missed sampling gap resets sustained CPU');
+assert.equal(evaluate(base + 35 * MIN, { previous: prior, rows: [{ ...proc, started: 'reused', startedAt: base + 34 * MIN, cpuSeconds: 10_000 }] }).offenders.length, 0);
+assert.equal(evaluate(base + 120 * MIN - 1).offenders.length, 0);
+assert.equal(evaluate(base + 120 * MIN).offenders[0].reason, 'elapsed');
+
+const endedAt = base + MIN;
+const terminal = { ...turn, t: endedAt, event: 'finished', status: 'completed' };
+const resumed = { ...turn, turn: 'turn-2', runId: 'run-2', t: endedAt + MIN, mayRun: true };
+const endedRoots = rootsOf(turn, terminal, resumed);
+assert.equal(evaluate(endedAt + 10 * MIN - 1, { roots: endedRoots }).offenders.length, 0);
+const orphan = evaluate(endedAt + 10 * MIN, { roots: endedRoots }).offenders[0];
+assert.equal(orphan.reason, 'orphan');
+assert.equal(orphan.turn, 'turn-1', 'an ended worker cannot be confused with a later turn in the same worktree');
+assert.equal(evaluate(endedAt + 10 * MIN, { roots: rootsOf(turn, { ...terminal, mayRun: true }) }).offenders.length, 0, 'a lost follower is not an ended turn');
+assert.equal(evaluate(endedAt + 10 * MIN, { roots: rootsOf(turn, terminal, { ...resumed, t: base - MIN }) }).offenders.length, 0, 'overlap does not prove an orphan');
+assert.equal(evaluate(base + 120 * MIN, { roots: rootsOf(turn, { ...resumed, t: base - MIN, owner: 'other-owner' }) }).offenders.length, 0, 'never assign a contested worktree across owners');
+assert.equal(evaluate(base + 120 * MIN, { cwds: new Map([[proc.pid, '/synthetic/repo/tasks/elsewhere']]) }).offenders.length, 0, 'path component boundaries matter');
+const repo = { ...turn, runId: 'parent-run', thread: 'parent-thread', owner: 'parent-owner', task: 'T100', taskDir: null, cwd: '/synthetic/repo' };
+assert.equal(evaluate(base + 120 * MIN, { roots: rootsOf(turn, repo) }).offenders[0].task, 'T443');
+assert.equal(evaluate(base + 120 * MIN, { roots: rootsOf({ ...repo, t: base + MIN }) }).offenders.length, 0, 'do not attribute a preexisting process to a later worker in a shared checkout');
+
+const parent = { ...proc, ppid: 1, pid: 45, startedAt: base - MIN, started: 'parent' };
+const local = { host, pid: parent.pid, startMs: base - 1000 };
+const family = [parent, { ...proc, ppid: parent.pid }];
+assert.equal(evaluate(base + 120 * MIN, { rows: family, leases: [local] }).offenders.length, 0, 'a real compute wrapper covers descendants');
+for (const lease of [{ ...local, host: 'remote' }, { ...local, startMs: base - 2 * MIN }, { ...local, pid: 55 }]) {
+  assert.equal(evaluate(base + 120 * MIN, { rows: family, leases: [lease] }).offenders.length, 1, 'foreign, reused and unrelated PIDs do not cover the work');
+}
+
+const psRow = (pid, { time = '1:20.25', start = 'Thu Dec  3 04:05:06 2026', state = 'S', uid = 501 } = {}) =>
+  `${pid} 1 ${uid} ${state} ${start} ${time} 99.0 nm`;
+const table = [psRow(111), psRow(112, { uid: 502 }), psRow(113, { state: 'Z' }), `${psRow(114)} unexpected arguments`].join('\n');
+assert.deepEqual(parseProcessTable(table, 501).map(row => [row.pid, row.cpuSeconds, row.name]), [[111, 80.25, 'nm']]);
+const cwdFields = `p111\0\nfcwd\0n${cwd}\0\nftxt\0n/should-not-be-read\0\np112\0\nfcwd\0n/synthetic/with\nnewline\0\n`;
+assert.deepEqual([...parseCwds(cwdFields)], [[111, cwd], [112, '/synthetic/with\nnewline']]);
+const pidStale = process.pid + 1, pidStable = process.pid + 2;
+let psCalls = 0;
+const probes = sampleProcesses({ now: base, uid: 501, exec: (bin, args) => {
+  if (bin === '/bin/ps') {
+    assert.match(args.join(' '), /ucomm=/);
+    assert.doesNotMatch(args.join(' '), /\b(?:command|args|comm)=/);
+    return [psRow(process.pid), psRow(pidStable), psRow(pidStale, psCalls++ > 0 ? { start: 'Fri Dec  4 05:06:07 2026' } : {})].join('\n');
+  }
+  assert.deepEqual(args.slice(0, 4), ['-nP', '-a', '-d', 'cwd']);
+  return [process.pid, pidStable, pidStale].map(pid => `p${pid}\0\nfcwd\0n${cwd}\0\n`).join('');
+} });
+assert.deepEqual([...probes.cwds], [[pidStable, cwd]], 'reuse between ps and cwd probes is discarded');
+
+const shared = fs.mkdtempSync(path.join(os.tmpdir(), 'unclaimed-load-'));
+const previousShared = process.env.RULES_SHARED;
+process.env.RULES_SHARED = shared;
+try {
+  if (process.platform === 'darwin') {
+    fs.mkdirSync(path.join(shared, 'locks'));
+    fs.writeFileSync(path.join(shared, 'resources.tsv'), 'heavy-build\tslot\topen\t-\tlocal\n');
+    const config = { shared, resRoot: shared, host, sample: () => ({ rows: [proc], cwds: new Map([[proc.pid, cwd]]) }), history: () => [turn, terminal, resumed] };
+    const now = endedAt + 10 * MIN;
+    assert.equal(runLoadWatch({ ...config, host: 'non-main', write: true, now }).status, 'not-main-mini');
+    assert.equal(runLoadWatch({ ...config, now }).offenders.length, 1);
+    assert.equal(fs.existsSync(loadWatchFile(shared)), false, 'preview never writes the incident snapshot');
+    assert.equal(readEvents().length, 0, 'preview never appends an alert');
+    runLoadWatch({ ...config, write: true, now });
+    runLoadWatch({ ...config, write: true, now: now + MIN });
+    const pending = inbox(readEvents(), turn.owner).pending;
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].kind, 'unclaimed-load');
+    assert.match(pending[0].text, /PID 48 \(llvm-nm\).*lynx\/T443.*CPU 0%.*elapsed 11m.*res place/);
+    assert.doesNotMatch(pending[0].text, /worktree\/src|worker-thread/);
+  } else fs.writeFileSync(loadWatchFile(shared), JSON.stringify({ schema: 1, at: endedAt + 10 * MIN, tracks: {}, offenders: [orphan] }));
+  const now = endedAt + 11 * MIN;
+  const { ids, message } = workerLoadNudge(shared, turn, { now, exactTurn: true });
+  assert.equal(ids.length, 1);
+  assert.match(message, /Main-mini res reminder.*\n- PID 48/);
+  assert.equal(workerLoadNudge(shared, turn, { now, exactTurn: true, seen: ids }).message, null);
+  assert.equal(workerLoadNudge(shared, resumed, { now, exactTurn: true }).message, null);
+  assert.match(workerLoadNudge(shared, resumed, { now }).message, /PID 48/, 'next turn in the same thread may see the prior-turn orphan');
+  assert.equal(workerLoadNudge(shared, { ...turn, owner: 'other-owner' }, { now }).message, null);
+  assert.equal(workerLoadNudge(shared, turn, { now: now + 13 * MIN }).message, null);
+} finally {
+  if (previousShared === undefined) delete process.env.RULES_SHARED; else process.env.RULES_SHARED = previousShared;
+  fs.rmSync(shared, { recursive: true, force: true });
+}
+console.log('unclaimed main-mini load fixtures passed');
