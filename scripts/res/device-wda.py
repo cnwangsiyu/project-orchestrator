@@ -514,14 +514,14 @@ class TestTap(BoundWda):
         return source_alerts(ET.fromstring(source), sheets=sheets)
 
     @staticmethod
-    def add_source_evidence(readback, tree):
+    def add_source_evidence(readback, tree, name=''):
         roots, alerts = tree
         readback['sourceRoots'] = [(root.get('name') or '')[:120] for root in roots[:8]]
         if len(alerts) != 1:
             readback['alert'] = dict(present=bool(alerts), source='wda-source', count=len(alerts))
             return
         _, node, _, lines, labels = alerts[0]
-        summary = alert_summary(lines, '')
+        summary = alert_summary(lines, name)
         private = blocked_kind(' '.join([*lines, *(label or '' for label in labels)])) or any(child.tag in (
             'XCUIElementTypeTextField', 'XCUIElementTypeSecureTextField',
             'XCUIElementTypeTextView', 'XCUIElementTypeSearchField') for child in node.iter())
@@ -530,7 +530,7 @@ class TestTap(BoundWda):
                                  text='[MASKED]' if private else summary['alertText'],
                                  buttons=['[MASKED]'] if private else [(label or '')[:100] for label in labels[:8]])
 
-    def mismatch_evidence(self, bundle, apps, locked):
+    def mismatch_evidence(self, bundle, apps, locked, name=''):
         result = self.foreground_evidence(bundle, apps, locked, dict(present='UNVERIFIED'), None)
         if locked is not False:
             return result
@@ -545,7 +545,7 @@ class TestTap(BoundWda):
         except wda_errors:
             pass
         try:
-            self.add_source_evidence(readback, self.read_source_alerts(sheets=True))
+            self.add_source_evidence(readback, self.read_source_alerts(sheets=True), name)
         except wda_errors + (ET.ParseError,):
             pass
         return result
@@ -846,6 +846,10 @@ class SystemAlert(TestTap):
         alert = self.call('/alert/text', no_alert_ok=True)
         tree = None
         if alert is no_alert:
+            if req.get('aliasContacts') and active_application == 'auto':
+                tree = self.read_source_alerts(sheets=True)
+                if tree[1]:
+                    return self.alias_contacts(req, tree)
             if req.get('mixedPermissionTree'):
                 tree = self.read_source_alerts(sheets=True)
             if not tree or not tree[1]:
@@ -861,6 +865,46 @@ class SystemAlert(TestTap):
             raise
         except wda_errors + (ET.ParseError,):
             raise TapRefused('ALERT_PRESENT', **alert_summary(lines, req['name'])) from None
+
+    def alias_contacts(self, req, tree):
+        # iOS 18.5 can expose this sheet in SpringBoard source while the alert
+        # endpoint says no such alert. Never use source alone to identify it.
+        roots, alerts = tree
+        if len(roots) != 1 or len(alerts) != 1:
+            raise TapRefused('ALERT_PRESENT', alertKind='unverified-owner')
+        source_app, alert, _, lines, labels = alerts[0]
+        title, *body = lines or ['']
+        summary = alert_summary(lines, req['name'])
+
+        def refuse():
+            raise TapRefused('ALERT_PRESENT', **summary)
+
+        root_name = source_app.get('name')
+        if (root_name is None or root_name.strip() not in ('', 'SpringBoard', 'com.apple.springboard')
+                or exact_permission_kind(title, req['name'], ('contacts',)) != 'contacts'
+                or not all(isinstance(label, str) for label in labels)
+                or len(labels) != 2 or labels.count('Continue') != 1
+                or not any(label in ("Don't Allow", 'Don’t Allow') for label in labels)
+                or blocked_kind(' '.join([*lines, *labels])) or test_prompt_block(title, body, labels)
+                or any(node.tag in ('XCUIElementTypeTextField', 'XCUIElementTypeSecureTextField',
+                                    'XCUIElementTypeTextView', 'XCUIElementTypeSearchField') for node in alert.iter())):
+            refuse()
+        apps = self.call('/wda/apps/list')
+        active = self.call('/wda/activeAppInfo')
+        if (not isinstance(apps, list) or len(apps) != 1 or not isinstance(apps[0], dict)
+                or apps[0].get('bundleId') != 'com.apple.springboard'
+                or type(apps[0].get('pid')) is not int or apps[0]['pid'] <= 0
+                or not isinstance(active, dict) or active.get('bundleId') != apps[0]['bundleId']
+                or type(active.get('pid')) is not int or active['pid'] != apps[0]['pid']
+                or self.call('/wda/locked') is not False):
+            refuse()
+        handle = self.alert_control(root_name, alert.tag, title, 'Continue')
+        if not handle:
+            refuse()
+        proof = hashlib.sha256(json.dumps([apps[0]['pid'], req['bundle'], req['pid'], req['launchedAtMs'],
+                                          root_name, alert.tag, handle, lines, labels]).encode('ascii')).hexdigest()
+        return dict(proof=proof, handle=handle, kind='contacts', button='Continue', buttons=labels, testPrompt=True,
+                    alertTitle=summary['alertTitle'], alertText=summary['alertText'])
 
     def chosen_test_prompt(self, req, lines, labels):
         title, *body = lines or ['']
@@ -1010,19 +1054,23 @@ class SystemAlert(TestTap):
             refuse(kind)
         if kind == 'open-in' and req.get('proof') and req.get('openInTargetVerified') is not True:
             refuse(kind, reason='open-in destination not verified by installed-app inventory')
-        app_name = literal(source_app.get('name'))
-        expr = (f'//XCUIElementTypeApplication[@name={app_name}]'
-                f'//{alert.tag}[@visible="true" and .//XCUIElementTypeStaticText[@label={literal(title)} and @visible="true"]]'
-                f'//{control}[@label={literal(button)} and @visible="true" and @enabled="true"]')
-        matches = self.call('/elements', {'using': 'xpath', 'value': expr})
-        if not isinstance(matches, list) or len(matches) != 1:
-            refuse(kind)
-        handle = element_id(matches[0])
-        if self.call('/element/' + handle + '/attribute/hittable') is not True:
+        handle = self.alert_control(source_app.get('name'), alert.tag, title, button, control)
+        if not handle:
             refuse(kind)
         proof = hashlib.sha256(json.dumps([apps, source_app.get('name'), alert.tag, source_only, handle, kind, button, lines, labels], ensure_ascii=True).encode('ascii')).hexdigest()
         return dict(proof=proof, handle=handle, kind=kind, button=button, buttons=labels, testPrompt=test_prompt,
                     alertText=summary['alertText'], alertTitle=title[:256])
+
+
+    def alert_control(self, app_name, tag, title, button, control='XCUIElementTypeButton'):
+        expr = (f'//XCUIElementTypeApplication[@name={literal(app_name)}]'
+                f'//{tag}[@visible="true" and .//XCUIElementTypeStaticText[@label={literal(title)} and @visible="true"]]'
+                f'//{control}[@label={literal(button)} and @visible="true" and @enabled="true"]')
+        matches = self.call('/elements', {'using': 'xpath', 'value': expr})
+        if isinstance(matches, list) and len(matches) == 1:
+            handle = element_id(matches[0])
+            if self.call('/element/' + handle + '/attribute/hittable') is True:
+                return handle
 
 
 def run_alert(target, session, request, width, height):
@@ -1114,7 +1162,7 @@ def observe_bound(target, session, request, width, height):
                         or type(front.get('pid')) is not int or front['pid'] <= 0
                         or (expected is not None and front['pid'] != expected)
                         or locked is not False):
-                    evidence = client.mismatch_evidence(bundle, apps, locked)
+                    evidence = client.mismatch_evidence(bundle, apps, locked, request.get('name', ''))
                     if op == 'screenshot':
                         evidence['captureStage'] = capture_stage
                     raise TapRefused('FOREGROUND_MISMATCH', **evidence)
@@ -1127,7 +1175,7 @@ def observe_bound(target, session, request, width, height):
                 result = owned_tree(ET.fromstring(client.call('/source')), bundle, ios=True)
                 if not result['ownedRoot']:
                     raise TapRefused('FOREGROUND_MISMATCH', **client.mismatch_evidence(
-                        bundle, client.call('/wda/apps/list'), client.call('/wda/locked')))
+                        bundle, client.call('/wda/apps/list'), client.call('/wda/locked'), request.get('name', '')))
                 windows = [n for n in result['hierarchy'] if n['type'] == 'XCUIElementTypeWindow' and n['visible']]
                 result['window'] = (windows[0]['id'] or 'window@' + windows[0]['path']) if len(windows) == 1 else None
             else:

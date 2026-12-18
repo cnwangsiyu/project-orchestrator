@@ -789,6 +789,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   const registryRows = () => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]));
   const registryRow = bundle => registryRows().find(row => row.bundle === bundle);
+  function registeredIosAlias(bundle, row) {
+    if (!ios || row?.project !== context.project || row.replacement || row.reclaim) return;
+    const aliases = profile.appRegistryNameAliases?.[bundle];
+    if (!aliases) return;
+    // Install readback stores the actual name, so both registry forms can
+    // identify the alias. Only the installed name should match a prompt title.
+    return Object.hasOwn(aliases, row.name) ? aliases[row.name]
+      : Object.values(aliases).includes(row.name) ? row.name : undefined;
+  }
 
   async function updateDeviceApp(bundle, expected, update) {
     const { readState, withLock, writeState } = deviceAppState(root,
@@ -1765,8 +1774,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return wdaHelper(await selectIosRunner(opts, bundle), session);
   }
 
-  async function observeWda(backend, op, bundle, pid) {
-    const view = await backend('observe', { op, bundle, pid });
+  async function observeWda(backend, op, bundle, pid, name) {
+    const view = await backend('observe', { op, bundle, pid, name });
     if (view.status !== 'PASS') fail(view.status, `iOS WDA ${op}: ${view.status}`, {
       ...iosForegroundEvidence(view), ...(view.captureStage && { captureStage: view.captureStage }),
     });
@@ -1813,9 +1822,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const testClaim = !app.alertTransfer && !dismiss && ownPermissionClaim(app);
     const lastLaunch = testClaim && recentIosLaunch(app);
     const testPrompt = !!lastLaunch && (pid === undefined || lastLaunch.pid === pid);
+    const aliasContacts = testPrompt && opts.button === 'Continue' && registeredIosAlias(app.bundle, testClaim) === app.name;
     const name = app.alertName ?? (scoped || testPrompt ? iosAlertDisplayName(app.name, app.version) : app.name);
     const base = { bundle: app.bundle, name, pid: testPrompt ? lastLaunch.pid : pid, button: opts.button, dismiss,
       verifyForeground: !!launchReadback,
+      ...(aliasContacts && { aliasContacts }),
       ...(testPrompt && { testPrompt, ...(id === 'iphone11' && { springboardEndpoint: true }),
         launchedAtMs: lastLaunch.launchedAtMs }),
       ...(launchReadback && !testPrompt && { launchedAtMs: launchReadback.launchedAtMs }),
@@ -3248,7 +3259,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   function ownPermissionClaim({ bundle, name, version }) {
     const claim = registryRow(bundle);
-    if (claim?.project === context.project && claim.name === name && claim.version === version
+    if (claim?.project === context.project && claim.version === version
+      && (claim.name === name || registeredIosAlias(bundle, claim) === name)
       && !claim.replacement && !claim.reclaim && !claim.iosInstallPending && !protectedIdentity(bundle, name)) return claim;
   }
 
@@ -4712,7 +4724,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         const app = await owned(opts, 'ui-dump');
         const warm = opts['wda-session'] !== undefined;
         const backend = await (warm ? boundWda : iosWda)(opts, app.bundle);
-        const { hierarchy } = await observeWda(backend, 'tree', app.bundle);
+        const claim = ownPermissionClaim(app);
+        const name = registeredIosAlias(app.bundle, claim) === app.name ? iosAlertDisplayName(app.name, app.version) : undefined;
+        const { hierarchy } = await observeWda(backend, 'tree', app.bundle, undefined, name);
         if (!Array.isArray(hierarchy) || !hierarchy.length) fail('UI_DUMP_UNAVAILABLE', 'missing owned WDA tree');
         writeNew(out, json({ bundle: app.bundle, hierarchy }));
         return { bundle: app.bundle, out, foreground: true, source: warm ? 'bound-wda' : 'wda' };
@@ -5315,9 +5329,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       if (sha256 !== opts.sha256) fail('ARTIFACT_MISMATCH', `artifact SHA-256 mismatch (computed ${sha256})`);
       const candidate = inferred && !replacement && !previous ? inferred : await device.artifact(installPath, !!replacement || !!previous);
-      const registeredAlias = device.ios && !replacement && registration?.project === context.project
-        && registration.name === opts.name && !registration.replacement && !registration.reclaim
-        && profile.appRegistryNameAliases?.[opts.bundle]?.[registration.name] === candidate.name;
+      const registeredAlias = !replacement && registration?.name === opts.name && candidate.name
+        && registeredIosAlias(opts.bundle, registration) === candidate.name;
       if (candidate.bundle !== opts.bundle || candidate.name !== opts.name && !registeredAlias) {
         fail('ARTIFACT_MISMATCH', 'artifact ID or display name mismatch');
       }
