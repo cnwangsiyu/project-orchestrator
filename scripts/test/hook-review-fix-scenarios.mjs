@@ -128,6 +128,9 @@ try {
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'rules-seen.json')))[owner].version, v1,
     'a history read beyond the rules budget defers the new version without acknowledging it');
   assert.equal(fs.existsSync(ackFile(owner)), false);
+  // A cold history lookup waits for the Input heartbeat before reading the
+  // source. A cached identity can otherwise leave that I/O inside the 15 ms race.
+  fs.rmSync(sessionIndexFile(owner), { force: true });
   const rules = hook({ imports: [readyHistory] });
   assert.match(rules.reason, /New rule/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'rules-seen.json')))[owner].version, v2);
