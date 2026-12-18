@@ -157,12 +157,12 @@ try {
   const otherSuite = own(spawn(process.execPath, [fileURLToPath(new URL('./fixtures/worker-process-nested-suite.mjs', import.meta.url))],
     { cwd: source, env: { ...process.env, KIT_WORKER_PROCESS_SCOPE: '', KIT_WORKER_HYGIENE: '' },
       stdio: ['ignore', 'ignore', 'pipe', 'ipc'] }));
+  otherSuite.ref();
+  const otherExit = once(otherSuite, 'exit');
   let nestedError = '';
   otherSuite.stderr.setEncoding('utf8').on('data', data => { nestedError += data; });
-  const [ready] = await Promise.race([once(otherSuite, 'message'), once(otherSuite, 'exit').then(result => {
-    assert.fail(`nested fixture exited before readiness: ${JSON.stringify(result)} ${nestedError}`);
-  })]);
-  assert.equal(ready.event, 'nested-ready');
+  const [ready] = await Promise.race([once(otherSuite, 'message'), otherExit.then(result => [{ event: 'exited', result }])]);
+  assert.equal(ready.event, 'nested-ready', nestedError);
   processes.add(ready.pid);
   const nestedRecords = [];
   assert.equal(await reapProcessScope(nestedScope, { note: line => nestedRecords.push(JSON.parse(line)) }), true);
@@ -171,7 +171,7 @@ try {
   assert.ok(nestedRecords.some(row => row.pid === ready.pid && row.event === 'worker-process-unowned'));
   assert.ok(nestedRecords.every(row => ![otherSuite.pid, ready.pid].includes(row.pid) || !row.signal));
   otherSuite.send('release');
-  assert.deepEqual(await once(otherSuite, 'exit'), [0, null], nestedError);
+  assert.deepEqual(await otherExit, [0, null], nestedError);
   const scope = processScope({ cwd, shared, env, temp });
   recordProcessTurn(scope, 'trae', 'thread-test', 'turn-1');
   await reapProcessTurn('trae', 'thread-test', 'unrelated-turn', shared);
