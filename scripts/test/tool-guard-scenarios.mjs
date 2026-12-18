@@ -132,9 +132,17 @@ try {
   assert.equal(JSON.parse(call(['--native'], event('pkill fixture')).stdout).hookSpecificOutput.permissionDecision, 'deny');
   fs.unlinkSync(cfgFile);
 
-  // Exercise the registered pre-push protocol directly. No git push and no transport.
+  // Exercise the registered pre-push protocol directly, without git push or network I/O.
   const integration = path.join(temp, 'integration'), hooks = path.join(temp, 'hooks');
-  git(temp, 'clone', '--quiet', '--shared', '--no-checkout', root, integration);
+  // Exercise real ancestry in an independent Git directory with a two-commit
+  // graph. The hook's short Git budget must not depend on the kit's history size.
+  const kitAncestor = 'ca836389ae2f5e693fb3b1f1e92c6fe273290563';
+  fs.mkdirSync(integration);
+  git(integration, 'init', '-q');
+  git(integration, 'fetch', '--quiet', '--depth=1', '--no-tags', root, kitAncestor);
+  const tip = git(integration, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    'commit-tree', 'FETCH_HEAD^{tree}', '-p', 'FETCH_HEAD', '-m', 'Fixture integration tip');
+  git(integration, 'update-ref', 'HEAD', tip);
   fs.mkdirSync(hooks); fs.writeFileSync(path.join(hooks, 'pre-push'), prePushHook(cli), { mode: 0o755 });
   git(integration, 'config', '--local', 'core.hooksPath', hooks);
   const registeredHook = git(integration, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks/pre-push');
@@ -145,8 +153,9 @@ try {
     cwd, input: body, env: { ...selfTest, ...extra }, encoding: 'utf8',
   });
   function checkHook(run, status, reason) {
-    assert.equal(run.status, status, run.stderr);
-    const { surface, rule, reasonCode, outcome, selfTest } = receipts().at(-1);
+    const last = receipts().at(-1);
+    assert.equal(run.status, status, run.stderr || `expected ${reason}; last receipt: ${last?.outcome}/${last?.reasonCode}`);
+    const { surface, rule, reasonCode, outcome, selfTest } = last;
     assert.deepEqual({ surface, rule, reasonCode, outcome, selfTest }, {
       surface: 'git-pre-push', rule: 'H2', reasonCode: reason, outcome: status ? 'block' : 'allow', selfTest: true,
     });
