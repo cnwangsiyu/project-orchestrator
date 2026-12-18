@@ -1121,6 +1121,7 @@ const workerConfig = (config, env) => {
   if (!toolProcessScope && ['start', 'turn'].includes(cmd)) {
     const prior = opts.thread ? workerContext(account ?? 'main', opts.thread, true) : null;
     toolProcessScope = processScope({ cwd: opts.cwd ?? prior?.cwd, taskDir: opts['task-dir'] ?? prior?.taskDir,
+      project: opts.project ?? prior?.project, task: opts.task ?? prior?.task ?? opts.name,
       env: processWorkerEnv({ ...base, ...sharedCliEnv }), temp: base.RES_QUERY_SCRATCH ?? opts['task-dir'] });
   }
   return { ...config, ...workerShellConfig(), ...contextPolicy, ...resSandboxConfig,

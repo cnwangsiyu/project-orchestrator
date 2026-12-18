@@ -3,7 +3,7 @@ import { readProjectAliases } from './lib/project-aliases.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -38,6 +38,8 @@ import { lastDeviceAppVersion, logDeviceAppVersion } from './res/device-app-hist
 import { appProjectView, deviceAppState, loanWindowInstant, outstandingLoanMessage } from './res/device-app-state.mjs';
 import { dvtInstallProgress, dvtInstallReconcileMs, dvtInstallTotalMs, dvtTimeoutIdentity } from './res/device-dvt-install.mjs';
 import { readUnattendedProof } from './lib/tiktok-unattended-proof.mjs';
+import { deviceLeaseStamp } from './res/device-lease.mjs';
+import { recordDeviceProcess } from './lib/worker-process.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const res = path.join(here, 'res/res');
@@ -187,19 +189,14 @@ function leaseReader(id, context, profile) {
       fail('PREEMPTED', `queued normal-priority holder ${observed.preemptWaiter}; restore the declared baseline and res return ${id}`);
     }
     if (!/^[A-Za-z0-9-]{4,80}$/.test(observed.target)) fail('LEASE_REQUIRED', 'invalid registered device selector');
-    const relative = observed.until?.match(/^\+(\d+)([mh])$/);
-    const deadline = relative ? (observed.start + Number(relative[1]) * (relative[2] === 'm' ? 60 : 3600)) * 1000
-      : observed.until ? Date.parse(observed.until) : NaN;
-    if (Number.isFinite(deadline) && deadline <= Date.now()) fail('LEASE_EXPIRED', 'recorded lease deadline passed');
     const hold = fs.lstatSync(path.join(root, 'locks', id + '.d'), { bigint: true, throwIfNoEntry: false });
     if (!hold?.isDirectory()) fail('LEASE_CHANGED', 'device hold disappeared during lease readback');
-    const current = JSON.stringify([id, observed.target, observed.pid, observed.start, observed.policy,
-      context.by, observed.project, context.task, String(hold.ino), String(hold.birthtimeNs)]);
-    if (generation && generation !== current) fail('LEASE_CHANGED', 'lease generation changed during device operation');
-    generation = current;
-    return { ...observed, generation: createHash('sha256').update(current).digest('hex'), radioLeaseInstance: radioLeaseInstance(hold),
-      startedAtMs: Math.max(observed.start * 1000, Number(hold.birthtimeNs / 1_000_000n)),
-      deadline: Math.min((observed.start + 7200) * 1000, Number.isFinite(deadline) ? deadline : Infinity) };
+    const stamp = deviceLeaseStamp(id, observed, hold);
+    if (stamp.deadline <= Date.now()) fail('LEASE_EXPIRED', 'recorded lease deadline passed');
+    if (generation && generation !== stamp.generation) fail('LEASE_CHANGED', 'lease generation changed during device operation');
+    generation = stamp.generation;
+    return { ...observed, ...stamp, radioLeaseInstance: radioLeaseInstance(hold),
+      startedAtMs: Math.max(observed.start * 1000, Number(hold.birthtimeNs / 1_000_000n)) };
   };
 }
 
@@ -245,11 +242,12 @@ async function lock(name, checkLease, action, { label = 'transport', mode = 'exc
 }
 
 function capture(exe, args, { timeout = 25_000, checkLease, logGrep, logFormat, systemLog, transportFds = [], onStdout, onInput, onCancel, outputFd,
-  outputLimit = nativeOutputLimit, truncateLogs = false, progress, env, abortSignal }) {
+  outputLimit = nativeOutputLimit, truncateLogs = false, progress, env, abortSignal, managedLease }) {
   return new Promise((resolve, reject) => {
     const executedAt = new Date().toISOString();
     const child = spawn(process.execPath, [path.join(here, 'res/device-capture-child.mjs'), String(process.pid), String(transportFds.length), exe, ...args],
       { detached: true, stdio: [onInput ? 'pipe' : 'ignore', 'pipe', 'pipe', ...transportFds], env: env && { ...process.env, ...env } });
+    recordDeviceProcess(child, managedLease);
     if (onInput) { child.stdin.on('error', () => {}); onInput(child.stdin); }
     const stdout = [], stderr = [];
     let size = 0, timeoutReason, idleTimer, error, truncated = false, lastWatchdogThermal;
@@ -359,8 +357,8 @@ function transport(profile, checkLease, transportFds) {
       command = '/usr/bin/ssh';
     }
     const call = async () => {
-      checkLease();
-      const result = await capture(command, argv, { ...config, checkLease, transportFds });
+      const lease = checkLease();
+      const result = await capture(command, argv, { ...config, checkLease, transportFds, managedLease: config.leaseHelper ? lease : undefined });
       checkLease();
       return result;
     };
@@ -1528,7 +1526,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (!runner) {
       for (const row of rows) {
         const status = await invoke('python3', ['-B', '-c', source, lease.target, row.bundle,
-          ...profile.wda.viewport.map(String), toolLookup, 'runner-status'], { timeout: 10_000 });
+          ...profile.wda.viewport.map(String), toolLookup, 'runner-status'], { timeout: 10_000, leaseHelper: true });
         if (status.code === 0 && !status.timedOut) { runner = row; break; }
       }
       if (!runner) fail('WDA_UNAVAILABLE', 'no registered WDA runner answered with its identity');
@@ -1568,7 +1566,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       };
       const result = await invoke('python3', ['-B', '-c', extra + '\n' + alerts + '\n' + source,
         lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, runnerMarker, pinnedDvt, toolLookup, ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode],
-      { ...gate, timeout, operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
+      { ...gate, timeout, leaseHelper: true, operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
       if (dispatchGateError) throw dispatchGateError;
       if (readBudgetMs !== undefined && result.timedOut) return request.alertTextOnly
         ? { status: 'IOS_TAP_UNAVAILABLE', reasonCode: 'WDA_ALERT_TEXT_TIMEOUT' } : { status: 'FOREGROUND_SETTLE_TIMEOUT' };
@@ -1634,7 +1632,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     let boundRunnerPid = pids.length === 1 ? pids[0] : undefined;
     const invokeWda = (mode, request, timeout = 55_000) => invoke('python3', ['-B', '-c', alerts + '\n' + source,
       lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, pinnedDvt, runnerMarker, toolLookup,
-        ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode], { timeout });
+        ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode], { timeout, leaseHelper: true });
     for (let attempt = 0; attempt < 2; attempt++) {
       let failure;
       if (!session || cold) {
@@ -1645,7 +1643,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         const args = [lease.target, session || '', JSON.stringify({ runner: wda.bundle, cold, legacy: device.legacy, pinnedDvt, toolLookup, idleFree }), ...profile.wda.viewport.map(String), 'session'];
         const sessionSource = pinnedDvt ? fs.readFileSync(path.join(here, 'res/device-wda-dvt.py'), 'utf8') + '\n' + source : source;
         const job = invoke('sh', ['-c', 'exec python3 -B -c "$1" "$device_tool" "$2" "$3" "$4" "$5" "$6" "$7"',
-          'wda-session', sessionSource, ...args], { deviceTool: 'pymobiledevice3', timeout: idleFree ? Math.max(160_000, lease.deadline - Date.now()) : 160_000,
+          'wda-session', sessionSource, ...args], { deviceTool: 'pymobiledevice3', leaseHelper: true,
+          timeout: idleFree ? Math.max(160_000, lease.deadline - Date.now()) : 160_000,
           onInput: value => { pipe = value; }, onStdout: chunk => {
             buffer += chunk.toString();
             if (buffer.includes('\n')) ready.resolve(buffer.split('\n')[0]);
@@ -5603,7 +5602,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         const app = await withLogPreparation(() => owned(opts, 'logs'));
         checkLifecycleClaim(app);
         if (Date.now() + timeout >= checkLease().deadline) fail('USAGE', 'log duration must fit within the current device lease');
-        const result = await device.iosSystemLog({ timeout, operation: true, truncateLogs: true, outputLimit: iosSystemLogLimit,
+        const result = await device.iosSystemLog({ timeout, operation: true, leaseHelper: true, truncateLogs: true, outputLimit: iosSystemLogLimit,
           systemLog: { bundle: opts.bundle, processes: opts.process }, logGrep: opts.grep });
         if (!result.timedOut && result.code !== 0) fail(diagnose(result), 'iOS system log capture failed', { exitCode: result.code });
         checkLifecycleClaim(app);
@@ -5630,7 +5629,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         checkLaunchOnlyClaim(app);
         return { app, pid };
       });
-      const capture = { timeout, operation: true,
+      const capture = { timeout, operation: true, leaseHelper: true,
         ...(opts.grep && { logGrep: opts.grep, logFormat: device.ios ? 'ios' : 'android' }) };
       let source, result, receiptSince;
       if (device.ios) {

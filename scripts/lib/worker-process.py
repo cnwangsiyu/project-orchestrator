@@ -188,6 +188,61 @@ def detach(state, claim):
     save(state / f'watch-{row["pid"]}.json', dict(row=row, claim=claim, generation=active[0], holder=active[1]))
 
 
+def record_device(state, pid, lease):
+    info = state.lstat()
+    if not state.name.startswith('kit-worker-process-') or not stat.S_ISDIR(info.st_mode) or info.st_uid != UID or info.st_mode & 0o077:
+        raise ValueError('invalid worker process scope')
+    row = identity(pid)
+    holder = identity(lease['pid'])
+    if (not row or row['ppid'] != os.getppid() or row['sid'] != pid
+            or not holder or holder['born'] >= lease['start'] + 1):
+        return
+    # The controller has already verified the holder, project and task. Bind
+    # its host helper to both the turn and that exact device lease generation.
+    file = state / f'device-{pid}-{row["gen"].replace(":", "-")}.json'
+    save(file, dict(row=row, lease=lease, holder=holder))
+    print(file.name)
+
+
+def live_device_helpers(state, res_root, rows, family, node, task_owner):
+    if not task_owner:
+        return {}
+    records = []
+    for file in state.glob('device-*.json'):
+        record = load(file)
+        if not isinstance(record, dict):
+            continue
+        row, lease, holder = (record.get(key) for key in ('row', 'lease', 'holder'))
+        if not all(isinstance(item, dict) for item in (row, lease, holder)):
+            continue
+        current = family.get(row.get('pid')) if type(row.get('pid')) is int else None
+        owner = rows.get(holder.get('pid')) if type(holder.get('pid')) is int else None
+        if (current and current['gen'] == row.get('gen') and owner and owner['gen'] == holder.get('gen')
+                and isinstance(lease.get('generation'), str) and re.fullmatch('[a-f0-9]{64}', lease['generation'])):
+            records.append((current, lease, owner))
+    if not records:
+        return {}
+    try:
+        helper = Path(__file__).resolve().parent.parent / 'res' / 'device-lease.mjs'
+        live = json.loads(subprocess.check_output([node, str(helper), res_root],
+                          input=json.dumps(dict(taskOwner=task_owner, leases=[lease for _, lease, _ in records])), text=True,
+                          stderr=subprocess.DEVNULL, timeout=3.5))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    seeds = [row for index, (row, _, holder) in enumerate(records)
+             if index in live and same(holder, identity(holder['pid'])) and same(row, identity(row['pid']))]
+    protected = lineage(rows, seeds)
+    for row in seeds:
+        # A capture's controller, shell and forwarding bootstrap must survive
+        # too. Keep only the ancestor chain, not sibling tools in that turn.
+        while (parent := rows.get(row['ppid'])) and parent['pid'] not in protected:
+            if parent['born'] > row['born'] or DARWIN and row['parent'] != parent['gen']:
+                break
+            protected[parent['pid']] = parent
+            row = parent
+    return protected
+
+
 def task_boundary(cwd):
     parts = Path(cwd).parts
     try:
@@ -248,7 +303,7 @@ def other_turns(res_root, state):
     return records
 
 
-def reap(state, res_root, started, roots, grace, registry_root=None, close=True):
+def reap(state, res_root, started, roots, grace, registry_root, node, task_owner, close=True):
     # Stop and SessionEnd may arrive independently. Only SessionEnd closes
     # admission: a later turn in the same Claude background session can work.
     try:
@@ -265,7 +320,7 @@ def reap(state, res_root, started, roots, grace, registry_root=None, close=True)
             # A bootstrap publishes before releasing its child and rechecks
             # this fence, so a late tool cannot escape a terminal census.
             (state / 'closed').touch(mode=0o600, exist_ok=True)
-        reap_owned(state, res_root, started, roots, grace, registry_root)
+        reap_owned(state, res_root, started, roots, grace, registry_root, node, task_owner)
         if not close:
             # A long-lived Claude session can span many turns. Do not leave
             # empty session seeds around for a much later SID reuse.
@@ -278,7 +333,7 @@ def reap(state, res_root, started, roots, grace, registry_root=None, close=True)
         os.close(lock)
 
 
-def reap_owned(state, res_root, started, roots, grace, registry_root):
+def reap_owned(state, res_root, started, roots, grace, registry_root, node, task_owner):
     paths = [Path(root) for root in roots if root]
     task_boundaries = {task_boundary(root) for root in paths} - {None}
     seen = set()
@@ -318,6 +373,7 @@ def reap_owned(state, res_root, started, roots, grace, registry_root):
                    and (boundary := task_boundary(cwd)) and boundary not in task_boundaries]
         protected.update(lineage(rows, foreign))
         protect_bootstraps(rows, seeds, protected)
+        protected.update(live_device_helpers(state, res_root, rows, family, node, task_owner))
         for pid, row in sorted(rows.items()):
             if (pid not in family and pid not in protected and row['born'] >= started
                     and inside(cwds.get(pid), paths) and row['gen'] not in reported and same(row, identity(pid))):
@@ -431,8 +487,10 @@ if __name__ == '__main__':
         if mode == 'exec-session':
             sys.exit(exec_session(state, args))
         if mode in ('reap', 'sweep'):
-            res_root, started, grace, registry_root, *roots = args
-            reap(state, res_root, float(started), roots, float(grace), registry_root, close=mode == 'reap')
+            res_root, started, grace, registry_root, node, task_owner, *roots = args
+            reap(state, res_root, float(started), roots, float(grace), registry_root, node, json.loads(task_owner), close=mode == 'reap')
+        elif mode == 'record-device':
+            record_device(state, int(args[0]), json.loads(args[1]))
         elif mode == 'detach':
             detach(state, args[0])
         else:

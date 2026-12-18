@@ -1,14 +1,16 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { fail } from './device-observe-common.mjs';
+import { recordDeviceProcess } from './worker-process.mjs';
 
 const supervisor = fileURLToPath(new URL('./device-observe-child.mjs', import.meta.url));
 
 export function startStream(exe, args, { checkLease, fds = [], signal, timeout, graceful = true, env, onData } = {}) {
-  checkLease?.();
+  const lease = checkLease?.();
   const child = spawn(process.execPath, [supervisor, String(fds.length), exe, ...args], {
     detached: true, stdio: ['pipe', 'pipe', 'pipe', ...fds], env: env && { ...process.env, ...env },
   });
+  recordDeviceProcess(child, lease);
   let issue, graceTimer, stoppedAt, closed = false;
   const chunks = [];
   let bytes = 0;

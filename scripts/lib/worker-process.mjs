@@ -46,13 +46,14 @@ export function processWorkerEnv(base, { note = console.error, probe = gitSuppor
   };
 }
 
-export function processScope({ cwd, taskDir, shared = rulesShared(), env, temp = os.tmpdir() }) {
+export function processScope({ cwd, taskDir, project, task, shared = rulesShared(), env, temp = os.tmpdir() }) {
   const state = fs.mkdtempSync(path.join(fs.realpathSync(temp), 'kit-worker-process-'));
   const roots = [...new Set([cwd, taskDir].flatMap(dir => {
     try { return [canonical(dir)].filter(Boolean); } catch { return []; }
   }))];
   const started = Date.now() / 1000;
-  return { state, started, roots, shared, resRoot: env?.RES_DIR ?? shared,
+  const taskOwner = typeof project === 'string' && project && typeof task === 'string' && task ? { project, task } : null;
+  return { state, started, roots, shared, resRoot: env?.RES_DIR ?? shared, taskOwner,
     env: { ...env, KIT_WORKER_PROCESS_SCOPE: state } };
 }
 
@@ -64,14 +65,28 @@ function turnFile(account, thread, turn, shared) {
 export function recordProcessTurn(scope, account, thread, turn) {
   const file = scope && turnFile(account, thread, turn, scope.shared);
   if (!file) return;
-  const { state, started, roots, resRoot } = scope;
+  const { state, started, roots, resRoot, taskOwner } = scope;
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  writeJson(file, { state, started, roots, resRoot });
+  writeJson(file, { state, started, roots, resRoot, taskOwner });
   return true;
 }
 
 export const recordedSessionCommand = (scope, command, args) =>
   ['python3', ['-B', helper, 'exec-session', scope.state, command, ...args]];
+
+export function recordDeviceProcess(child, lease, state = process.env.KIT_WORKER_PROCESS_SCOPE) {
+  if (!state || !child.pid || !lease?.generation) return;
+  const { id, holder, pid, start, generation } = lease;
+  try {
+    const name = execFileSync('python3', ['-B', helper, 'record-device', state, String(child.pid),
+      JSON.stringify({ id, holder, pid, start, generation })],
+    { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    if (!/^device-\d+-[\d-]+\.json$/.test(name)) return;
+    child.once('close', () => {
+      try { fs.unlinkSync(path.join(state, name)); } catch { /* A closed turn may already have removed its state. */ }
+    });
+  } catch { /* A process without a verified receipt is not exempt. */ }
+}
 
 export function processTurnReaped(account, thread, turn, shared = rulesShared()) {
   const file = turnFile(account, thread, turn, shared);
@@ -88,8 +103,9 @@ export async function reapProcessScope(scope, { note = console.error, close = tr
   try { info = fs.lstatSync(state); } catch (error) { return error.code === 'ENOENT'; }
   if (!info.isDirectory() || info.uid !== process.getuid() || info.mode & 0o077) return false;
   try {
-    const { stdout } = await run('python3', ['-B', helper, close ? 'reap' : 'sweep', state, scope.resRoot ?? shared, String(started), '1', shared, ...roots],
-      { encoding: 'utf8', timeout: 12000, maxBuffer: 1024 * 1024 });
+    const { stdout } = await run('python3', ['-B', helper, close ? 'reap' : 'sweep', state, scope.resRoot ?? shared,
+      String(started), '1', shared, process.execPath, JSON.stringify(scope.taskOwner ?? null), ...roots],
+    { encoding: 'utf8', timeout: 16000, maxBuffer: 1024 * 1024 });
     for (const line of stdout.trim().split('\n').filter(Boolean)) note(line);
     return true;
   } catch (error) {

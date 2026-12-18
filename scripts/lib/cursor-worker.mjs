@@ -56,7 +56,7 @@ export async function runCursor({ bin, opts, tracker, claim, prompt, onThread, o
   let failure, exit;
   try {
     if (!fs.fstatSync(log).isFile() || fs.fstatSync(log).nlink !== 1) throw Error('Cursor log must be a single-link regular file');
-    scope = processScope({ cwd: opts.cwd, taskDir: path.dirname(opts.log),
+    scope = processScope({ cwd: opts.cwd, taskDir: path.dirname(opts.log), project: opts.project, task: opts.task ?? opts.name,
       env: processWorkerEnv({ ...process.env, ...sharedCliEnv, KIT_WORKER_CLAUDE: '' }) });
     if (!recordProcessTurn(scope, 'cursor', 'oneshot', runId)) throw Error('Invalid Cursor turn process identity');
     const [exe, argv] = recordedSessionCommand(scope, bin, args);

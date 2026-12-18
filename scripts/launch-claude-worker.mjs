@@ -82,7 +82,7 @@ if (browserOrigins !== undefined) {
     + 'Names, isLocal, remembered ids and a sole listed browser do not prove identity. After proof, stay on that browser and use task-created tabs only.';
 }
 const shared = path.resolve(rulesShared());
-const scope = processScope({ cwd: row.cwd, taskDir: reportFile && path.dirname(reportFile), shared,
+const scope = processScope({ cwd: row.cwd, taskDir: reportFile && path.dirname(reportFile), shared, project, task: task ?? name,
   env: nodeCliEnv(processWorkerEnv({ ...process.env, ...sharedCliEnv, KIT_WORKER_CLAUDE: '1' })) });
 if (!recordProcessTurn(scope, row.account, thread, row.runId)) throw Error('Invalid Claude worker process identity');
 const quote = arg => `'${arg.replaceAll("'", "'\\''")}'`;

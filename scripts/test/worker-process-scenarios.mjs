@@ -6,7 +6,8 @@ import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { heavyCommandAllowed, gitSupportsNoLazyFetch, processScope, processTurnReaped, processWorkerEnv, reapProcessScope, recordProcessTurn, reapProcessTurn } from '../lib/worker-process.mjs';
+import { heavyCommandAllowed, gitSupportsNoLazyFetch, processScope, processTurnReaped, processWorkerEnv, reapProcessScope, recordProcessTurn, reapProcessTurn, recordedSessionCommand } from '../lib/worker-process.mjs';
+import { deviceLeaseStamp } from '../res/device-lease.mjs';
 import { runCursor } from '../lib/cursor-worker.mjs';
 
 const temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'kit-turn-test-'));
@@ -131,6 +132,69 @@ try {
     for (const pid of [preexisting.pid, outside.pid, foreignOutside.pid, peerPid, foreignPid]) process.kill(pid, 'SIGKILL');
     fs.rmSync(peerScope.state, { recursive: true, force: true });
   }
+  // Use a real res lease readback and the device stream supervisor, without a phone.
+  const deviceScope = processScope({ cwd, shared, env, temp, project: 'fixture', task: 'job' });
+  const holdPath = id => path.join(shared, 'locks', id + '.d');
+  const takeFixture = (id, target, task) => {
+    const hold = holdPath(id);
+    const lease = { id, holder: 'fixture', target, policy: 'open', project: 'fixture', task,
+      pid: process.pid, start: Math.floor(Date.now() / 1000), until: '+30m' };
+    fs.appendFileSync(path.join(shared, 'resources.tsv'), `${id}\tdevice\t${lease.policy}\t${target}\tFixture\n`);
+    fs.mkdirSync(hold);
+    fs.writeFileSync(path.join(hold, 'info'), Object.entries({ by: lease.holder, host: os.hostname(), ...lease })
+      .map(([key, value]) => `${key}\t${value}\n`).join(''));
+    return { ...lease, ...deviceLeaseStamp(id, lease, fs.lstatSync(hold, { bigint: true })) };
+  };
+  const lease = takeFixture('iphone11', 'FAKEIOS11', 'job');
+  const otherTask = takeFixture('iphone8', 'FAKEIOS8', 'other');
+  const streamModule = new URL('../lib/device-observe-stream.mjs', import.meta.url).href;
+  const [controller, controllerArgs] = recordedSessionCommand(deviceScope, process.execPath, ['--input-type=module', '-e', `
+    import { spawn } from 'node:child_process';
+    import { startStream } from ${JSON.stringify(streamModule)};
+    const lease = ${JSON.stringify(lease)};
+    const start = (value, onData) => startStream('/bin/sh', ['-c', 'printf "%s\\n" "$$"; exec /bin/sleep 90'], {
+      checkLease: () => value, onData,
+    });
+    const managed = start(lease, (chunk, channel) => {
+      if (channel === 'stdout') console.log(JSON.stringify({ managed: managed.pid, native: Number(chunk), stale: stale.pid,
+        wrongTask: wrongTask.pid, unrelated: unrelated.pid }));
+    });
+    const stale = start(lease);
+    const wrongTask = start(${JSON.stringify(otherTask)});
+    const unrelated = spawn('/bin/sleep', ['90'], { detached: true, stdio: 'ignore' });
+  `]);
+  const deviceController = own(spawn(controller, controllerArgs, { cwd, env: deviceScope.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] }));
+  deviceController.ref();
+  let readyOutput = '', deviceError = '';
+  deviceController.stdout.on('data', data => { readyOutput += data; });
+  deviceController.stderr.on('data', data => { deviceError += data; });
+  const { managed, native, stale, wrongTask, unrelated } = await waitFor(() => {
+    assert.equal(deviceController.exitCode, null, deviceError);
+    return readyOutput.includes('\n') && JSON.parse(readyOutput);
+  });
+  for (const pid of [managed, native, stale, wrongTask, unrelated]) processes.add(pid);
+  const receiptFor = pid => path.join(deviceScope.state, fs.readdirSync(deviceScope.state).find(name => name.startsWith(`device-${pid}-`)));
+  const staleFile = receiptFor(stale);
+  const staleRecord = JSON.parse(fs.readFileSync(staleFile, 'utf8'));
+  staleRecord.row.gen += '0'; // A stale generation cannot retain a reused PID.
+  fs.writeFileSync(staleFile, JSON.stringify(staleRecord));
+  const deviceEvents = [];
+  const sweepDevice = () => reapProcessScope(deviceScope, { close: false, note: line => deviceEvents.push(JSON.parse(line)) });
+  assert.equal(await sweepDevice(), true);
+  for (const pid of [deviceController.pid, managed, native]) {
+    assert.ok(alive(pid), 'live lease keeps the recorded helper, its native process and its controller');
+    assert.ok(deviceEvents.every(event => event.pid !== pid || !event.signal));
+  }
+  for (const pid of [stale, wrongTask, unrelated]) {
+    await waitFor(() => !alive(pid));
+    assert.ok(deviceEvents.some(event => event.pid === pid && event.signal));
+  }
+  fs.rmSync(holdPath(lease.id), { recursive: true });
+  assert.equal(await sweepDevice(), true);
+  await waitFor(() => !alive(managed) && !alive(native));
+  assert.ok(deviceEvents.some(event => event.pid === managed && event.signal), 'the same helper is reaped after lease removal');
+  console.log('PASS recorded device stream and native child survive a live lease; stale and unrelated helpers do not');
+
   // Without a recorded seed/session, cwd is report-only even when no peer
   // registry exists or its overlapping scope has already ended.
   const scopeOnly = processScope({ cwd, shared, env, temp });
