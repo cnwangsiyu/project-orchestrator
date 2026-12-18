@@ -118,7 +118,9 @@ export function maskDeviceTestLog(text, platform, pid, mask) {
   const markers = [];
   // Preserve the masker’s whole-stream behavior (including multiline blocks).
   // Only placeholders we inserted on exact, complete records can be restored.
-  const prefix = `__RES_DEVICE_MARKER_${randomUUID().replaceAll('-', '')}_`;
+  // Keep the full UUID entropy without producing strings like `2fa` that the masker can erase.
+  const nonce = randomUUID().replaceAll('-', '').replace(/[0-9]/g, digit => 'ghijklmnop'[digit]);
+  const prefix = `__RES_DEVICE_MARKER_${nonce}_`;
   const lines = text.split(/\r?\n/);
   const input = lines.map((line, i) => {
     if (!marker.test(line)) return line;

@@ -1,7 +1,9 @@
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { backfillT426, t426Receipts } from '../res/dora-idc-backfill.mjs';
 import { idcInstallHistory, installHealthWindowMs, installSizeBucket } from '../res/dora-idc-health.mjs';
 import path from 'node:path';
@@ -642,8 +644,17 @@ try {
 
   startupMode = 'failed-launch';
   const failedStartupLog = path.join(root, 'failed-startup.log');
-  await assert.rejects(run('launch', { bundle, 'log-out': failedStartupLog, 'observe-seconds': '0' }), /launch was not confirmed/);
-  assert.match(fs.readFileSync(failedStartupLog, 'utf8'), /bootstrap_enter/);
+  const randomUUID = crypto.randomUUID;
+  // A raw hex nonce containing 2fa makes the generic masker remove every placeholder.
+  crypto.randomUUID = () => '12fa0000-0000-4000-8000-000000000000';
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(run('launch', { bundle, 'log-out': failedStartupLog, 'observe-seconds': '0' }), /launch was not confirmed/);
+    assert.match(fs.readFileSync(failedStartupLog, 'utf8'), /bootstrap_enter/);
+  } finally {
+    crypto.randomUUID = randomUUID;
+    syncBuiltinESMExports();
+  }
   assert.equal(streamFinishes, 3);
   assert.equal(streamWrite, undefined);
   startupMode = 'logcat-exit';
