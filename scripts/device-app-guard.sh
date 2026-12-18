@@ -83,24 +83,28 @@ if (!(row?.project === borrower && row.name === expected && loan?.phase === "act
       echo 'DEVICE-APP-GUARD REFUSED: observed app does not match the prepared reclaim' >&2
       exit 3
     fi
+    # Recheck ownership and compare both names against the same registry row.
+    registered=$("$res" device-app list --device "$device" 2>/dev/null | node --input-type=module -e '
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+const [scripts, device, bundle, project, expected, actual, operation] = process.argv.slice(1);
+const { registeredAppNameMatches } = await import(pathToFileURL(scripts + "/res/device-app-names.mjs"));
+const row = JSON.parse(fs.readFileSync(0, "utf8")).find(value => value.bundle === bundle);
+if (!row) process.exit(3);
+const matches = name => registeredAppNameMatches(device, bundle, project, row, name);
+const empty = operation === "install" && actual === "-";
+const pass = matches(expected) && (empty ? !row.replacement && !row.reclaim : matches(actual));
+process.stdout.write(`${pass ? "MATCH" : "MISMATCH"}\n${row.version}`);
+' "$scripts" "$device" "$bundle" "$project" "$expected" "$actual_name" "$operation") || registered=
+    match=${registered%%$'\n'*}; registered_version=${registered#*$'\n'}
     if [ "$operation" = install ] && [ "$actual_name" = - ]; then
-      if "$res" device-app list --device "$device" 2>/dev/null | node -e '
-const [bundle, project, expected] = process.argv.slice(1);
-const row = JSON.parse(require("fs").readFileSync(0, "utf8")).find(value => value.bundle === bundle);
-if (!(row?.project === project && row.name === expected && !row.replacement && !row.reclaim)) process.exit(3);
-' "$bundle" "$project" "$expected"; then
+      if [ "$match" = MATCH ]; then
         echo "DEVICE-APP-GUARD PASS: $project owns the empty install slot for $bundle"
         exit 0
       fi
       echo 'DEVICE-APP-GUARD REFUSED: empty install needs a verified own claim without a pending transfer' >&2
       exit 3
     fi
-    # Check returns OUR ownership and the expected registered display name.
-    # The registry is JSON so ask list for the last registered version only.
-    registered=$("$res" device-app list --device "$device" 2>/dev/null | node -e '
-const [bundle] = process.argv.slice(1); let rows; try { rows=JSON.parse(require("fs").readFileSync(0,"utf8")); } catch { process.exit(2); }
-const row=rows.find(value=>value.bundle===bundle); if (!row) process.exit(3); process.stdout.write(`${row.name}\n${row.version}`);' "$bundle") || registered=
-    registered_name=${registered%%$'\n'*}; registered_version=${registered#*$'\n'}
     normalize_version() {
       if [[ "$1" =~ ^([^/]+)\ \(([^/\(\)]+)\)$ ]]; then
         printf '%s/%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
@@ -108,7 +112,7 @@ const row=rows.find(value=>value.bundle===bundle); if (!row) process.exit(3); pr
         printf '%s' "$1"
       fi
     }
-    if [ "$actual_name" = "$expected" ] && [ "$registered_name" = "$expected" ] && [ "$(normalize_version "$actual_version")" = "$(normalize_version "$registered_version")" ]; then
+    if [ "$match" = MATCH ] && [ "$(normalize_version "$actual_version")" = "$(normalize_version "$registered_version")" ]; then
       echo "DEVICE-APP-GUARD PASS: $project owns $bundle ($actual_name $actual_version)"
       exit 0
     fi
