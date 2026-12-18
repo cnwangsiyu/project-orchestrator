@@ -2974,6 +2974,7 @@ import datetime, fcntl, hashlib, json, math, os, re, shutil, signal, socket, sta
 from contextlib import contextmanager
 sys.path.insert(0, os.path.dirname(os.path.realpath(os.environ['RES_SELF_COMMAND'])))
 from host_records import decision as record_decision, evidence, completion
+from devbox_disk import employee_disk_reserve_gib
 from host_samples import shared, basis, small_file
 exec(os.environ['RES_DEVBOX_TOOLCHAIN_SOURCE'])
 from pathlib import Path
@@ -3404,6 +3405,34 @@ try:
                 return value
         except (OSError, ValueError): pass
         return {}
+    host_probes = None
+    def hardware_probes():
+        global host_probes
+        if host_probes is None:
+            try:
+                value = json.loads(regular_text(os.path.join(root, 'devbox-hosts.json')))
+                host_probes = value if isinstance(value, dict) else {}
+            except (OSError, ValueError): host_probes = {}
+        return host_probes
+    def employee_disk(box, value, current):
+        free = value.get('freeGiB')
+        floor = employee_disk_reserve_gib(value.get('diskTotalGiB'))
+        if floor is not None: return free, floor
+        # During sampler rollout the hardware probe can supply the size of the
+        # same registered mount. Never substitute RAM or a different mount.
+        if box in host_rows:
+            match = re.search(r'(?:^|\s)root=(\S+)', rows[host_rows[box]][3])
+            probe = hardware_probes().get(box)
+            if match and isinstance(probe, dict) and probe.get('root') == match[1]:
+                try:
+                    stamp = datetime.datetime.fromisoformat(probe['probedAt'].replace('Z', '+00:00'))
+                    if stamp.tzinfo is not None and 0 <= current-stamp.timestamp() <= 3600:
+                        floor = employee_disk_reserve_gib(probe.get('totalGiB'))
+                        if floor is not None:
+                            if free is None: free = probe.get('freeGiB')
+                            if number(free) and free >= 0: return free, floor
+                except (KeyError, AttributeError, TypeError, ValueError, OverflowError): pass
+        return None, None
     def reservations(box, current):
         try:
             values = json.loads(regular_text(os.path.join(reserve_dir, box + '.json')))
@@ -3565,7 +3594,7 @@ try:
                 input_placement['slots'][id] = dict(template, warm=False, waitSec=0,
                     holderStart='', rebuildSec=template.get('coldRebuildSec', template['rebuildSec'])) if wait_cap else dict(template)
     def gate(box, kind, settings, current, only_dynamic=False, override=False, id=None, weights=None, claimed=False, observed=None, claim_count=1, released=()):
-        value = sample(box, current) if settings else {}
+        value = sample(box, current)
         entries = reservations(box, current) if settings else []
         ignored = set(released)
         if claimed: ignored.add(id)
@@ -3591,7 +3620,15 @@ try:
         detail += ' io_some_avg60=%s io_full_avg10=%s io=%s' % (
             some if some is not None else '?', full if full is not None else '?',
             'unknown' if some is None or full is None else 'known')
-        if not value:
+        free, employee_floor = employee_disk(box, value, current)
+        if employee_floor is not None:
+            detail += ' employee_disk_free_gib=%g employee_disk_reserve_gib=%g' % (free, employee_floor)
+            if observed is not None: observed['employeeDiskReserveGiB'] = employee_floor
+            # Neither the CPU load override nor the static fallback may admit
+            # known disk pressure. Cleanup-only leases retain their exemption.
+            if not maintenance and free - disk - (cost[2] if cost else 0) <= employee_floor:
+                return 'employee-disk-reserve', detail, entries, cost
+        if not settings or not value:
             reason = 'stale-or-missing-metrics' if settings else 'disabled'
             return ('closed-' if only_dynamic else 'static-') + reason, detail, entries, cost
         if box in host_rows:
@@ -3647,10 +3684,13 @@ try:
                 disk=sum(entry[3] for entry in entries if len(entry)>=4)
                 maximum=int(settings['MAX_CLAIMS']) or math.inf
                 held=sum(os.path.isdir(os.path.join(locks,id+'.d')) for id,member in remote.items() if member[1]==box and not id.startswith('devbox-host-'))
+                free, employee_floor = employee_disk(box, value, current)
+                employee_slots = (math.ceil((free-disk-employee_floor)/cost[2])-1
+                                  if employee_floor is not None and cost[2] else maximum)
                 count=max(0,min(math.floor((value['cores']*settings['LOAD_PER_CORE']-charged)/cost[0]),
                                 math.floor((available-settings['MIN_AVAIL_GIB'])/cost[1]),
                                 math.floor((value['freeGiB']-disk-53)/cost[2]) if cost[2] else maximum,
-                                maximum-held))
+                                employee_slots, maximum-held))
             result[box]=dict(claims=count,gate=reason)
         print(json.dumps(json_safe(result),allow_nan=False)); committed=True; sys.exit(0)
     def capacity(hosts):
@@ -4296,11 +4336,12 @@ try:
             elif required - caps: reason = 'missing-cap:' + ','.join(sorted(required - caps))
             elif scores[box]['probeStale']: reason = 'facts-stale'
             elif quarantined(id, state): reason = 'quarantined'
-            elif os.path.isdir(os.path.join(locks, id + '.d')): reason = 'held'
-            elif os.path.lexists(pending_file(id)): reason = 'cleanup-pending'
             else:
                 reason = evaluate(id, box, diagnostic=True)[0]
-                if gate_open(reason): reason = 'open' if fifo_allows(id,state) else 'fifo'
+                if reason != 'employee-disk-reserve':
+                    if os.path.isdir(os.path.join(locks, id + '.d')): reason = 'held'
+                    elif os.path.lexists(pending_file(id)): reason = 'cleanup-pending'
+                    elif gate_open(reason): reason = 'open' if fifo_allows(id,state) else 'fifo'
             tier = preference_tier(id)
             spare = scores[box]['spareCores']
             if reason == 'open' and spare is not None: best_spare[tier] = max(best_spare.get(tier, 0), spare)

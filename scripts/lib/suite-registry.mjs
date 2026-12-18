@@ -72,8 +72,9 @@ export function suiteRegistry(root, resTimeouts = {}) {
       ...(f === 'pipeline-invariants.mjs' ? { timeout: 600_000 } : {}),
     }));
   const devbox = suites.find(suite => suite.name === 'devbox-run-scenarios.mjs');
-  if (devbox) suites.push({ ...devbox, name: 'devbox-run-scenarios.mjs:concurrency', targeted: true,
-    overrides: { DEVBOX_TEST_CASE: 'concurrency' } });
+  if (devbox) for (const group of ['concurrency', 'employee-disk-reserve']) {
+    suites.push({ ...devbox, name: `${devbox.name}:${group}`, targeted: true, overrides: { DEVBOX_TEST_CASE: group } });
+  }
   const queue = suites.find(suite => suite.name === 'queue-decision-scenarios.mjs');
   if (queue) {
     suites.push({ ...queue, name: `${queue.name}:contracts`, args: [...queue.args, '--contracts-only'], targeted: true });

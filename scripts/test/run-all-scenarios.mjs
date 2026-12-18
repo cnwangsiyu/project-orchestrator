@@ -97,7 +97,14 @@ import fs from 'node:fs';
 import { execFile } from 'node:child_process';
 const at = process.argv.indexOf('--');
 fs.appendFileSync(${JSON.stringify(devboxCalls)}, JSON.stringify(process.argv.slice(2)) + '\\n');
-if (process.env.FAKE_SHARD_EMPTY) {
+if (process.env.FAKE_SHARD_RESERVE) {
+  const out = process.argv[process.argv.indexOf('--out') + 1];
+  fs.mkdirSync(out, { recursive: true });
+  fs.writeFileSync(out + '/summary.json', JSON.stringify({ shards: [
+    { shard: 1, exit: 75, outcome: 'infra', reason: 'employee_disk_reserve' },
+  ] }));
+  process.exitCode = 75;
+} else if (process.env.FAKE_SHARD_EMPTY) {
   process.exitCode = 0;
 } else if (process.env.FAKE_SHARD_PASSES) {
   const results = process.env.FAKE_SHARD_PASSES.split(',').map(file => ({ file, pass: true, exit: 0, error: null, durationSec: 0.1, log: '/remote/fixture.log',
@@ -567,6 +574,12 @@ assert.match(fs.readFileSync(calls, 'utf8'), /return fixture-lane/);
 result = run(['--on', 'devbox', '--files', 'mini2-scenarios.mjs'], { FAKE_MINI2_UNAVAILABLE: '1' });
 assert.equal(result.status, 75, result.stderr);
 assert.match(result.stdout, /INFRA RETRYABLE \[mini2\].*reason=transport-no-receipt/);
+result = run(['--on', 'devbox', '--files', 'pipeline-invariants.mjs'], {
+  SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_RESERVE: '1',
+});
+assert.equal(result.status, 75, result.stdout + result.stderr);
+assert.match(result.stdout, /INFRA RETRYABLE \[devbox\] pipeline-invariants\.mjs:.*reason=employee_disk_reserve/);
+assert.doesNotMatch(result.stdout + result.stderr, /FAIL \[devbox\]|falling back to local/);
 for (const rows of [[], [{ file: 'foreign', pass: true, durationSec: 1 }], [{ file: 'mini2-scenarios.mjs', pass: true, durationSec: null }], Array(2).fill({ file: 'mini2-scenarios.mjs', pass: true, exit: 0, error: null, durationSec: 1 })]) {
   result = run(['--on', 'devbox', '--files', 'mini2-scenarios.mjs'], { FAKE_MINI2_RESULTS: JSON.stringify(rows) });
   assert.notEqual(result.status, 0);
