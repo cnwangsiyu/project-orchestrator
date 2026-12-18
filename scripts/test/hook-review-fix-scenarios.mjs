@@ -19,6 +19,29 @@ const owner = '9850afbb-abcd-4aaa-8bbb-000000000001', other = '11111111-abcd-4aa
 const v1 = '2030-01-01.1', v2 = '2030-01-01.2';
 const clock = path.join(root, 'clock.mjs');
 fs.writeFileSync(clock, 'process.env.HOOK_DEADLINE_MS = "5000"; const timer = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...args) => timer(f, ms === 20 ? 1000 : ms, ...args);');
+// This functional check needs a ready history read. Keep the hook's 15 ms
+// rules budget intact while removing thread-pool scheduling from that read.
+// Use the real fixture file and descriptor operations so parsing and bounds
+// still run through readSmall; leave every other I/O path unchanged.
+const readyHistory = path.join(root, 'ready-history.mjs');
+fs.writeFileSync(readyHistory, `import fs from 'node:fs'; import fsp from 'node:fs/promises'; import path from 'node:path';
+const open = fsp.open;
+fsp.open = async (file, ...args) => {
+  if (file !== path.join(process.env.RULES_SHARED, 'rules-seen.json')) return open(file, ...args);
+  const fd = fs.openSync(file, ...args);
+  return {
+    stat: async () => fs.fstatSync(fd),
+    read: async (buffer, offset, length, position) => ({ bytesRead: fs.readSync(fd, buffer, offset, length, position), buffer }),
+    close: async () => fs.closeSync(fd),
+  };
+};`);
+const delayedHistory = path.join(root, 'delayed-history.mjs');
+fs.writeFileSync(delayedHistory, `import fs from 'node:fs/promises'; import path from 'node:path';
+const open = fs.open;
+fs.open = async (file, ...args) => {
+  if (file === path.join(process.env.RULES_SHARED, 'rules-seen.json')) await new Promise(resolve => setTimeout(resolve, 30));
+  return open(file, ...args);
+};`);
 let dir, env;
 function setup(name, title = 'Fixture 主对话') {
   dir = path.join(root, name); fs.mkdirSync(dir);
@@ -99,7 +122,13 @@ try {
   assert.equal(hook({ extra: { stop_hook_active: true, background_tasks: [{ id: 'live-task', status: 'running' }] } }), null);
   assert.equal(JSON.parse(fs.readFileSync(stopState)).registrations[live.runId].id, 'live-task');
   fs.writeFileSync(env.RULES_DIGEST, `# Global Rules\nversion: ${v2}\n\n## Orchestrator Rules\n- New rule.\n\n## Worker Rules\n- Worker rule.\n`);
-  const rules = hook();
+  const deferredRules = hook({ imports: [delayedHistory] });
+  assert.match(deferredRules.reason, /arm the watcher/);
+  assert.doesNotMatch(deferredRules.reason, /New rule/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'rules-seen.json')))[owner].version, v1,
+    'a history read beyond the rules budget defers the new version without acknowledging it');
+  assert.equal(fs.existsSync(ackFile(owner)), false);
+  const rules = hook({ imports: [readyHistory] });
   assert.match(rules.reason, /New rule/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'rules-seen.json')))[owner].version, v2);
   assert.equal(fs.existsSync(ackFile(owner)), false);
