@@ -266,6 +266,14 @@ def reap(state, res_root, started, roots, grace, registry_root=None, close=True)
             # this fence, so a late tool cannot escape a terminal census.
             (state / 'closed').touch(mode=0o600, exist_ok=True)
         reap_owned(state, res_root, started, roots, grace, registry_root)
+        if not close:
+            # A long-lived Claude session can span many turns. Do not leave
+            # empty session seeds around for a much later SID reuse.
+            receipts = [(file, load(file)) for file in state.glob('root-*.json')]
+            rows = snapshot()
+            for file, seed in receipts:
+                if isinstance(seed, dict) and in_scope(seed, started) and not lineage(rows, [seed], sessions=True):
+                    file.unlink(missing_ok=True)
     finally:
         os.close(lock)
 

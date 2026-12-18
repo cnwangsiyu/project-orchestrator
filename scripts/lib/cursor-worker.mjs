@@ -130,11 +130,11 @@ export async function runCursor({ bin, opts, tracker, claim, prompt, onThread, o
   if (failure === 'thread-too-large') final = 'Cursor rejected the context size; in-place compaction is unavailable in the non-interactive CLI. Continue with a fresh thread and handoff.';
   if (signal) final = 'Cursor turn cancelled.';
   if (timedOut) final = 'Cursor turn stopped after the inactivity deadline.';
-  if (!cleanupConfirmed) final += '\nCursor process group cleanup is unverified.';
+  if (!cleanupConfirmed) final += '\nCursor turn cleanup is unverified.';
   const maskedFinal = maskLogText(final);
   final = maskedFinal.text;
-  if (success) accept();
-  if ((!onAccepted || accepted) && (!beforePublish || await beforePublish({success:!!success,accepted})))
+  if (success && cleanupConfirmed) accept();
+  if ((!onAccepted || accepted) && (!beforePublish || await beforePublish({success:!!success && cleanupConfirmed,accepted})))
     replaceRegularFile(opts.out, final.trimEnd() + '\n');
   let maskedLog = 0;
   if (cleanupConfirmed) {

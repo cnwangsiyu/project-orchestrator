@@ -204,6 +204,8 @@ try {
   hook('Stop');
   await waitFor(() => !alive(orphan));
   assert.ok(alive(otherHook.pid), 'parallel hook shell is not a Bash tool');
+  assert.ok(!fs.readdirSync(settings.env.KIT_WORKER_PROCESS_SCOPE).some(name => name.startsWith('root-')),
+    'a completed Bash session does not leave a seed for later SID reuse');
   const next = spawnSync('/bin/bash', ['-c', '(exec /bin/sleep 60) </dev/null >/dev/null 2>&1 & printf %s "$!"'],
     { cwd, env: toolEnv, encoding: 'utf8', timeout: 5000 });
   assert.equal(next.status, 0, next.stderr);
@@ -239,10 +241,10 @@ try {
       try { return JSON.parse(fs.readFileSync(pidFile, 'utf8')); } catch {}
     });
     for (const name of ['plain', 'claimed', 'shell']) if (pids[name]) processes.add(pids[name]);
-    assert.equal(pids.leakedEnv, false);
-    assert.equal(pids.recordedRoots, 2, 'both provider session and independent Bash session are recorded');
     if (prompt === 'cancel') process.kill(process.pid, 'SIGTERM');
     const result = await run;
+    assert.equal(pids.leakedEnv, false);
+    assert.equal(pids.recordedRoots, 2, 'both provider session and independent Bash session are recorded');
     assert.equal(result.exit, prompt === 'cancel' ? 143 : 0, result.final);
     assert.equal(result.cleanupConfirmed, true);
     assert.equal(processTurnReaped('cursor', 'oneshot', runId), true);

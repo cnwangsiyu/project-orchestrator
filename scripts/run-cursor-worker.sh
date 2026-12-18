@@ -8,9 +8,10 @@ test -d "$cursor_state" || { echo 'Cursor state directory is unavailable' >&2; e
 cursor_path=/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin
 set -- "$prefix/versions/2026.12.02-8b70b6c/cursor-agent" --disable-auto-update "$@"
 # Keep the installed login wrapper isolated. The kit's one-shot launcher
-# forwards only its own shell bootstrap and fixed Git defaults.
+# forwards only its own shell bootstrap and fixed Git defaults. Apple's Bash
+# skips BASH_ENV at its first shell level, so seed SHLVL after env -i.
 if [ "${KIT_WORKER_HYGIENE:-}" = 1 ] && [ -n "${KIT_WORKER_PROCESS_SCOPE:-}" ]; then
-  set -- "BASH_ENV=$BASH_ENV" "ZDOTDIR=$ZDOTDIR" "KIT_WORKER_NODE=$KIT_WORKER_NODE" \
+  set -- SHLVL=1 "BASH_ENV=$BASH_ENV" "ZDOTDIR=$ZDOTDIR" "KIT_WORKER_NODE=$KIT_WORKER_NODE" \
     "KIT_WORKER_PYTHON=$KIT_WORKER_PYTHON" KIT_WORKER_HYGIENE=1 KIT_WORKER_SHELL_ACTIVE=0 \
     "KIT_WORKER_PROCESS_SCOPE=$KIT_WORKER_PROCESS_SCOPE" \
     GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=maintenance.auto GIT_CONFIG_VALUE_0=false \
