@@ -74,6 +74,7 @@ const options = {
   'reprove-own-build': ['bundle', 'artifact', 'sha256', 'approved-card', 'transfer-approved-by', 'reason', 'receipt'],
   'fresh-container-reinstall': ['bundle', 'artifact', 'sha256', 'approved-card', 'backup-artifact', 'receipt'],
   'replacement-status': ['bundle'],
+  'backup-apk': ['bundle', 'out'],
   uninstall: ['bundle', 'name', 'approved-card', 'backup-artifact'],
   install: ['bundle', 'name', 'artifact', 'sha256', 'signer', 'receipt', 'replace-approved-by', 'restore-for', 'reclaim-for', 'approved-card', 'unattended-proof', 'fresh-container', 'backup-artifact', 'owner-waived-restore', 'waiver-reason', 'no-auto-alerts'],
   launch: ['bundle', 'name', 'activity', 'env', 'arg', 'payload-url', 'terminate-existing', 'out', 'receipt', 'seconds', 'approved-card', 'offline-ok', 'check-alerts-only', 'wda-idle-free', ...alertOptions],
@@ -5303,6 +5304,32 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return { device: id, bundle, owner: row.project, borrower: context.project, task: context.task, launchOnly: true,
         appActions: false, sha256: proof.sha256, ...(artifactEquivalence && { artifactEquivalence }) };
     },
+    'backup-apk': async opts => {
+      const { bundle, out } = opts;
+      if (id !== 's21' || device.ios) fail('DEVICE_UNSUPPORTED', 'APK backup is only supported on S21');
+      if (!bundlePattern.test(bundle ?? '') || !out || !path.isAbsolute(out) || path.extname(out) !== '.apk') {
+        fail('USAGE', 'backup-apk requires --bundle and an absolute new --out APK');
+      }
+      taskOutputAvailable(out);
+      const row = registryRow(bundle);
+      if (protectedIdentity(bundle, row?.name, row?.project) || row?.s21FreshInstall) {
+        fail('PROTECTED_APP', 'APK backup is limited to ordinary registered test apps');
+      }
+      if (!row || row.project !== context.project || row.replacement || row.reclaim || row.returnedLoan) {
+        fail('WRONG_OWNER', 'APK backup requires the registered owner and no outstanding loan');
+      }
+      const apk = await device.androidBackupApk(bundle, out, seen => {
+        const versionName = seen.version.slice(0, seen.version.lastIndexOf('/'));
+        if (seen.name !== row.name || row.version !== seen.version && row.version !== versionName) {
+          fail('APP_GUARD_REFUSED', 'pulled APK label or version does not match the registered owner row');
+        }
+        checkLease();
+        if (JSON.stringify(registryRow(bundle)) !== JSON.stringify(row)) {
+          fail('APP_GUARD_REFUSED', 'APK ownership changed during backup');
+        }
+      });
+      return { device: id, project: context.project, task: context.task, artifact: out, ...apk };
+    },
     install: opts => withCoreIPA(opts, async (opts, stagedApp) => {
       if (!opts.artifact || !path.isAbsolute(opts.artifact) || opts.sha256 !== undefined && !provenancePattern.test(opts.sha256)) {
         fail('USAGE', 'install needs an absolute host-side --artifact and, if supplied, a SHA-256 digest');
@@ -5383,7 +5410,20 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         || previous.name !== app.name && !registeredNames.includes(app.name))) {
         fail('FRESH_CONTAINER_FORBIDDEN', 'fresh-container requires verified non-account installed and incoming builds; never on S21');
       }
-      const original = replacement?.loan.original;
+      let original = replacement?.loan.original;
+      if (id === 's21' && !device.ios && opts['backup-artifact']) {
+        const backup = opts['backup-artifact'];
+        if (replacement?.loan.phase !== 'pending' || replacement.restoreFor || replacement.row.project === context.project
+          || protectedIdentity(opts.bundle, replacement.row.name, replacement.row.project)) {
+          fail('USAGE', 'S21 install --backup-artifact requires a prepared cross-project test loan');
+        }
+        if (!path.isAbsolute(backup) || path.extname(backup) !== '.apk' || !fs.lstatSync(backup, { throwIfNoEntry: false })?.isFile()
+          || !app || app.split || !provenancePattern.test(app.sha256 ?? '') || !app.signers.length || await device.hash(backup) !== app.sha256) {
+          fail('BACKUP_REQUIRED', 'use the byte-identical single APK of the installed owner build');
+        }
+        original ??= { name: app.name, version: app.version, sha256: app.sha256, signers: app.signers };
+        if (sha256 === original.sha256) fail('ARTIFACT_MISMATCH', 'test APK must differ from the original');
+      }
       const swapEnabledAndroid = !device.ios && replacement?.loan.swapShas && !replacement.reclaimFor;
       if (swapEnabledAndroid && (app.split || !provenancePattern.test(app.sha256 ?? ''))) {
         fail('ARTIFACT_MISMATCH', 'swap-enabled Android loans require a verified single APK');
@@ -5580,7 +5620,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             expected: replacement.row, previousName: receipt.replacement.previousName, reclaiming: !!replacement.reclaimFor,
             approvedCard: opts['approved-card'], sha256, artifact: ipaArtifact, swapping: !!replacement.swap,
             ...(!device.ios && { apkSigners: candidate.signers }),
-            original: replacement.loan.original ?? { name: app?.name ?? replacement.row.name, version: app?.version ?? replacement.row.version, ...(!device.ios && { sha256: app?.sha256, signers: app?.signers }) },
+            original: original ?? { name: app?.name ?? replacement.row.name, version: app?.version ?? replacement.row.version, ...(!device.ios && { sha256: app?.sha256, signers: app?.signers }) },
           })], receipt);
         }
         const row = registryRow(actual.bundle);

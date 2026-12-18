@@ -10,8 +10,63 @@ import { withDeviceFixture } from './fixtures/device-kit.mjs';
 withDeviceFixture(({
   res, rulesOwner, dir, bin, env, context, app, bundle, by, project, task, read, update, calls, pass,
   blocked, blockedAfterForegroundWait, register, sha256, approval, readOnlyUrl, cards, card, appendCards, commandWithEnv, expectBlocked,
-  addCard, isAndroidForeground, isUiDump, apk, digest, registryPath, setupAndroidAccount
+  addCard, isAndroidForeground, isUiDump, apk, digest, registryPath, setupAndroid, setupAndroidAccount
 }) => {
+  setupAndroid();
+  const originalFixtureAPK = path.join(dir, 'original.apk');
+  const backup = ['--bundle', bundle, '--out', originalFixtureAPK];
+  register('s21', 'previous-owner', '2.0/2', 'previous-android-task');
+  blocked('WRONG_OWNER', 'backup-apk', 's21', ...backup);
+  register('s21', project, '2.0');
+  update({ splitApk: true });
+  assert.match(blocked('FAILED', 'backup-apk', 's21', ...backup).stderr, /verified single/);
+  assert.equal(fs.existsSync(originalFixtureAPK), false);
+  update({ splitApk: false });
+  const baseline = pass('backup-apk', 's21', ...backup);
+  assert.equal(baseline.code, '2');
+  assert.equal(baseline.sha256, digest());
+  assert.deepEqual(baseline.signers, ['ab'.repeat(32)]);
+  assert.equal(fs.readFileSync(originalFixtureAPK, 'utf8'), 'version-two');
+  assert.equal(fs.statSync(originalFixtureAPK).mode & 0o777, 0o600);
+  blocked('EVIDENCE_PATH', 'backup-apk', 's21', ...backup);
+
+  register('s21', 'previous-owner', baseline.version, 'previous-android-task');
+  const candidate = path.join(dir, 'replacement.apk');
+  const replacementName = 'Replacement';
+  const prepare = (version, pin) => {
+    const got = spawnSync(res, ['device-app', 'claim', '--device', 's21', '--bundle', bundle,
+      ...context, '--name', replacementName, '--version', version, '--transfer-approved-by', 'previous-owner',
+      '--reason', 'Android fixture loan with original APK', '--prepare-replacement', pin], { cwd: dir, env, encoding: 'utf8' });
+    assert.equal(got.status, 0, got.stderr);
+  };
+  const bindBackup = ['--bundle', bundle, '--name', replacementName, '--backup-artifact', originalFixtureAPK,
+    '--replace-approved-by', 'previous-owner', '--artifact', candidate, '--no-auto-alerts'];
+  update({ androidPID: 0 });
+  fs.writeFileSync(candidate, 'version-three|' + replacementName);
+  const upgradePin = sha256(fs.readFileSync(candidate));
+  prepare('3.0/3', upgradePin);
+  const beforeLoan = calls().length;
+  blocked('SIGNATURE_OR_VERSION', 'install', 's21', ...bindBackup, '--sha256', upgradePin);
+  fs.writeFileSync(candidate, 'version-two|' + replacementName);
+  const replacementPin = sha256(fs.readFileSync(candidate));
+  prepare('2.0/2', replacementPin);
+  update({ androidAPK: 'version-two|' + baseline.name });
+  blocked('BACKUP_REQUIRED', 'install', 's21', ...bindBackup, '--sha256', replacementPin);
+  assert.ok(!calls().slice(beforeLoan).some(row => row.tool === 'adb' && row.args[2] === 'install'));
+  update({ androidAPK: 'version-two' });
+  const installed = pass('install', 's21', ...bindBackup, '--sha256', replacementPin);
+  assert.equal(installed.sha256, replacementPin);
+  assert.equal(JSON.parse(fs.readFileSync(registryPath)).devices.s21[bundle].replacement.original.sha256, baseline.sha256);
+  const restored = pass('install', 's21', '--bundle', bundle, '--name', baseline.name,
+    '--restore-for', 'previous-owner', '--artifact', originalFixtureAPK, '--sha256', baseline.sha256, '--no-auto-alerts');
+  assert.equal(restored.sha256, baseline.sha256);
+  assert.equal(restored.version, baseline.version);
+  assert.deepEqual(restored.signers, baseline.signers);
+  assert.equal(restored.replacement.project, 'previous-owner');
+  assert.equal(restored.replacement.task, 'previous-android-task');
+  assert.deepEqual(calls().slice(beforeLoan).filter(row => row.tool === 'adb' && row.args[2] === 'install').map(row => row.args.slice(2)),
+    [['install', '-r', candidate], ['install', '-r', originalFixtureAPK]]);
+
   const { accountName, androidAccount, accountCard, androidScopes, androidInstallCard, androidApproved } = setupAndroidAccount();
   const androidEvidence = name => path.join(dir, name + '.log');
   const androidSwapName = 'TikTok Q2';
