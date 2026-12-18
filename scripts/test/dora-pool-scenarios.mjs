@@ -5,7 +5,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { doraPool, startController } from '../res/dora-pool.mjs';
-import { doraDeviceCommand, DoraError, occupiedCount, parseDoraResult } from '../res/dora-common.mjs';
+import { doraDeviceCommand, DoraError, findOccupied, occupiedCount, parseDoraResult, readInventory } from '../res/dora-common.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dora-pool-test-'));
 const context = { by: 'holder', project: 'fixture', task: 'pool' };
@@ -51,6 +51,54 @@ try {
   assert.throws(() => parseDoraResult('occupy', 1, JSON.stringify({ status: 'error', error: { message: 'Over Max Debugging Device Count: current=10, limit=10' } })), error => error.code === 'QUOTA' && error.current === 10 && error.limit === 10);
   await assert.rejects(occupiedCount(async () => ({ page: 1, page_size: 0, total: 0, devices: [] })), /incomplete/);
   await assert.rejects(occupiedCount(async () => ({ page: 1, page_size: 100, total: 2, devices: [{ serial: 'same' }, { serial: 'same' }] })), /ambiguous/);
+  {
+    const a = { serial: 'FAKE-A', sessionUsage: 2 }, b = { serial: 'FAKE-B', sessionUsage: 2 }, c = { serial: 'FAKE-C', sessionUsage: 2 };
+    const listing = (page, total, devices, page_size = 1) => ({ page, total, devices, page_size });
+    const sequence = replies => {
+      let calls = 0;
+      return { calls: () => calls, call: async (verb, ...args) => {
+        assert.equal(verb, 'list'); assert.equal(args[1], 'occupied');
+        const next = replies[calls++];
+        assert(next, 'occupied enumeration must stay bounded');
+        assert.equal(Number(args[args.indexOf('--page') + 1]), next.page);
+        return next;
+      } };
+    };
+    const shrink = sequence([listing(1, 3, [a, b], 2), listing(2, 2, [], 2), listing(2, 2, [], 2), listing(1, 2, [a, b], 2)]);
+    assert.equal(await occupiedCount(shrink.call), 2);
+    assert.equal(shrink.calls(), 4);
+    const grow = sequence([listing(1, 2, [a]), listing(2, 3, [b]), listing(2, 3, [b]),
+      listing(1, 3, [a]), listing(2, 3, [b]), listing(3, 3, [c])]);
+    assert.deepEqual(await findOccupied(grow.call, c.serial), c);
+    const repaired = sequence([listing(1, 2, [c], 24), listing(1, 2, [a, b], 24)]);
+    assert.equal(await findOccupied(repaired.call, c.serial), null, 'a discarded page cannot prove occupation');
+    const shifted = sequence([listing(1, 2, [a]), listing(2, 2, [a]), listing(2, 2, [a]),
+      listing(1, 2, [a]), listing(2, 2, [b])]);
+    const result = await readInventory(shifted.call, { scope: 'occupied', wait: async () => {} });
+    assert.deepEqual(result.devices, [a, b]);
+    assert.equal(result.inventoryDrift.restarts, 1);
+    for (const serial of [a.serial, 'FAKE-ABSENT']) {
+      let calls = 0;
+      await assert.rejects(findOccupied(async () => { calls++; return listing(1, 2, [a], 24); }, serial), /drift exceeded/);
+      assert.equal(calls, 6, 'persistent drift proves neither presence nor absence');
+    }
+    let calls = 0;
+    await assert.rejects(occupiedCount(async () => { calls++; return listing(1, 2, [a], 100); }), /drift exceeded/);
+    assert.equal(calls, 6, 'persistent drift cannot under-count quota');
+    await assert.rejects(readInventory(async (_verb, ...args) => listing(Number(args[args.indexOf('--page') + 1]), 100, [a]),
+      { scope: 'occupied', maxPages: 1, wait: async () => {} }), /readback limit/);
+    const partial = await readInventory(async (_verb, ...args) => listing(Number(args[args.indexOf('--page') + 1]), 100, [a]),
+      { scope: 'public', maxPages: 1, wait: async () => {} });
+    assert.deepEqual(partial.devices, [a]); assert.equal(partial.inventoryDrift.incomplete, true);
+    for (const bad of [null, listing(2, 1, [a]), listing(1, 1, [null]), listing(1, 1, [a], 0)]) {
+      let calls = 0;
+      await assert.rejects(readInventory(async () => { calls++; return bad; }, { scope: 'occupied', wait: assert.fail }), /incomplete/);
+      assert.equal(calls, 1);
+    }
+    await assert.rejects(doraPool([...identity, '--count', '1', '--platform', 'android'], {
+      dir, call: async () => listing(1, 10, [a], 100), start: assert.fail,
+    }), /drift exceeded/);
+  }
   const quota = await doraPool([...identity, '--count', '3', '--platform', 'android'], { dir, call: count(8), start: assert.fail });
   assert.deepEqual(quota, { status: 'QUOTA', current: 8, limit: 10, requested: 3 });
 

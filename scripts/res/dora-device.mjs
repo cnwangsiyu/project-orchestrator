@@ -205,6 +205,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
   call = dora, startAdb = privateAdb, assertRunning = () => {}, now = Date.now, guard, authorize = () => {},
 } = {}) {
   const receipt = { status: 'FAILED', kind: profile.kind, serial, model, sdk, idc: deviceIdc(session?.idc), idcSelection: session?.idcSelection, leaseVerified: false, timingsMs: {}, cleanup: {},
+    ...(session?.inventoryDrift && { inventoryDrift: session.inventoryDrift }),
     outcomes: { install: 'NOT_DISPATCHED', cleanup: 'NOT_ATTEMPTED' } };
   const { timingsMs, cleanup, outcomes } = receipt;
   const timed = async (name, fn) => {
@@ -740,6 +741,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         return data;
       };
       await session.serve({ serial, model, sdk, idc: receipt.idc, idcSelection: receipt.idcSelection, deadline: () => deadline, remaining, reserve, assertBudget, checkpoint,
+        ...(receipt.inventoryDrift && { inventoryDrift: receipt.inventoryDrift }),
         checkedUsers, assertAbsent, recover, verify, install, renew, prepareScreen, foreground, shell, device, dump, screenState,
         nativeInput, nativeScreen, resizeMainLog, restoreMainLog, startLogStream, stopLogStream, markLogPhase, hasMarkerException: () => [...ownedInstalls.values()].some(app => app.markerException),
         markPower: state => { screenBeforeWake ??= state; screenChanged = true; } });

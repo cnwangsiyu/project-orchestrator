@@ -57,9 +57,50 @@ try {
   const selected = await discover(profile, { model: 'Pixel 9', sdk: '34' }, value => candidateGuard(root, value), async (verb, ...args) => {
     assert.equal(verb, 'list');
     assert(args.includes('public') && args.includes('physical') && args.includes('online') && args.includes('idle'));
-    return { page: 1, page_size: 24, total: 3, devices: [{ ...row, serial: 'registered-1234' }, { ...row, sdk: 35 }, row] };
+    return { page: 1, page_size: 24, total: 3, devices: [{ ...row, serial: 'registered-1234' }, { ...row, serial: 'DORA-SDK35', sdk: 35 }, row] };
   });
   assert.equal(selected.serial, row.serial);
+  assert.equal(selected.inventoryDrift, undefined);
+  {
+    const a = { ...row, serial: 'DORA-AAA', sdk: 35 }, b = { ...a, serial: 'DORA-BBB' }, c = { ...a, serial: 'DORA-000' };
+    const listing = (page, total, devices, page_size = 1) => ({ page, total, devices, page_size });
+    const choose = async (replies, check = () => {}) => {
+      let calls = 0;
+      const value = await discover(profile, { sdk: '35' }, check, async (verb, ...args) => {
+        assert.equal(verb, 'list');
+        const next = replies[calls++];
+        assert(next, 'enumeration must stay bounded');
+        assert.equal(Number(args[args.indexOf('--page') + 1]), next.page);
+        assert.equal(args.filter(arg => arg === '--page').length, 1);
+        return next;
+      });
+      assert.equal(calls, replies.length);
+      return value;
+    };
+    const shrink = await choose([listing(1, 3, [a, b], 2), listing(2, 2, [], 2), listing(2, 2, [], 2), listing(1, 2, [b, a], 2)]);
+    assert.equal(shrink.serial, a.serial);
+    assert.deepEqual(shrink.inventoryDrift, { scope: 'public', attempts: 2, pageRetries: 1, restarts: 1, incomplete: false });
+    const grow = await choose([listing(1, 2, [a]), listing(2, 3, [b]), listing(2, 3, [b]),
+      listing(1, 3, [a]), listing(2, 3, [b]), listing(3, 3, [c])]);
+    assert.equal(grow.serial, c.serial);
+    assert.equal(grow.inventoryDrift.incomplete, false);
+    const short = await choose([listing(1, 2, [c], 24), listing(1, 2, [a, b], 24)]);
+    assert.equal(short.serial, a.serial, 'a repaired page must discard its earlier rows');
+    assert.equal(short.inventoryDrift.restarts, 0);
+    const checked = [];
+    const drifting = await choose([listing(1, 3, [b], 2), listing(1, 3, [b], 2),
+      listing(1, 3, [b], 2), listing(1, 3, [b], 2), listing(1, 3, [b], 2), listing(1, 3, [b], 2),
+      listing(2, 4, [b, c], 2), listing(2, 4, [b, c], 2)], value => checked.push(value.serial));
+    assert.equal(drifting.serial, c.serial);
+    assert.deepEqual(checked.sort(), [b.serial, c.serial].sort(), 'fallback rows are deduplicated');
+    assert.deepEqual(drifting.inventoryDrift, { scope: 'public', attempts: 3, pageRetries: 4, restarts: 2, incomplete: true });
+    for (const bad of [null, {}, listing(2, 1, [a]), listing(1, -1, [a]), listing(1, 1.5, [a]),
+      listing(1, 1, [a], 0), listing(1, 1, [a], 1.5), listing(1, 1, {}), listing(1, 1, [null])]) {
+      let calls = 0;
+      await assert.rejects(discover(profile, { sdk: '35' }, () => {}, async () => { calls++; return bad; }), /inventory is incomplete/);
+      assert.equal(calls, 1, 'malformed shapes fail immediately');
+    }
+  }
   await assert.rejects(discover(profile, { os: '15' }, () => {}, async () => ({ page: 1, page_size: 24, total: 1, devices: [{ ...row, version: '14' }] })), /no eligible idle/);
   fs.mkdirSync(path.join(root, 'locks'));
   {
