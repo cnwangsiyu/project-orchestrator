@@ -50,6 +50,8 @@ try {
   assert.ok(digest.worker.includes("ask `res place` (or use `claim-any`) instead of naming a machine; name a machine only with a stated reason"));
   assert.match(digest.worker, /process checks list PID and process name only.*pgrep -l.*ps -o pid,comm/);
   assert.match(digest.worker, /never print other tools' full command lines.*pgrep -a\/-f.*args\/command/);
+  assert.match(digest.worker, /Search source directories only: exclude `\.git` \(including LFS\), `build\/`, `DerivedData`, Gradle caches and outputs, and `node_modules`\./);
+  assert.match(digest.worker, /Prefer `rg` with `-g` globs or `git grep`; never run `find` over `\/`, a whole repo or `\.git`\. Stop your own long scans by exact PID\./);
   assert.match(digest.worker,/Declare host-bound inputs with --input/);
   assert.match(digest.worker,/never edit a slot worktree in place/);
   assert.match(digest.worker, /--exclude-host.*--exclude-slot.*--prefer-slot.*--exclude-reason.*in their report.*Declare host-bound inputs with --input/);

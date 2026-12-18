@@ -42,8 +42,9 @@ async function readPrevious(data) {
   } catch (error) { if (error.code === 'ENOENT' || error instanceof SyntaxError) return {}; throw error; }
 }
 
-function errorMessage(error, signal) {
-  if (signal.aborted || error?.killed || error?.code === 'ETIMEDOUT') return '读取超时（10 秒）';
+function errorMessage(error, signal, timeout) {
+  if (signal.aborted || error?.name === 'TimeoutError' || error?.cause?.name === 'TimeoutError'
+    || error?.killed || error?.code === 'ETIMEDOUT') return `读取超时（${timeout / 1000} 秒）`;
   if (error?.boardMessage) return error.boardMessage;
   if (error?.code === 'ENOENT') return '找不到数据来源';
   if (error?.code === 'EACCES' || error?.code === 'EPERM') return '无法读取数据来源';
@@ -56,12 +57,17 @@ async function block(id, read, before, now, timeout, workers) {
   const signal = controller.signal;
   let timer;
   try {
-    const deadline = new Promise((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(signal.reason); }, timeout); });
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort(new DOMException('Source deadline exceeded', 'TimeoutError'));
+        reject(signal.reason);
+      }, timeout);
+    });
     const data = await Promise.race([Promise.resolve().then(() => read(signal, workers)), deadline]);
     return { data: clean(data, '', id), updatedAt: now, stale: false };
   } catch (error) {
     return { data: before?.data ?? emptySource(id), updatedAt: before?.updatedAt ?? null, stale: true,
-      since: before?.since ?? now, error: errorMessage(error, signal) };
+      since: before?.since ?? now, error: errorMessage(error, signal, timeout) };
   } finally { clearTimeout(timer); }
 }
 

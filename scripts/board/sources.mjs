@@ -488,16 +488,17 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
   const projectRow = row => row.project ? { ...row, project: aliases.resolve(row.project) } : row;
   const resourceTool = publicKitPath(bundledRes) === bundledRes ? path.join(shared, 'res') : bundledRes;
   const res = (...args) => command(resourceTool, args.slice(1), args[0]);
-  // Share these subprocesses across sources; each consumer still has its own
-  // stale block and the subprocess itself has a ten-second deadline.
+  // Share these subprocesses across sources; each consumer still has its own stale block.
   let registry, status, routes;
   const readRoutes = () => routes ??= routeFeed(path.join(shared, 'route-log.jsonl'), now, AbortSignal.timeout(9000));
   const getRegistry = () => registry ??= res(AbortSignal.timeout(10_000), 'devbox-registry').then(JSON.parse).then((v) => rows(v, '资源目录'));
   const names = async () => ({ local: labels.local, mini2: labels['mini2-exec-1'], remote: hostAliases(await getRegistry(), labels) });
-  const getStatus = () => status ??= (async () => {
-    const signal = AbortSignal.timeout(10_000);
+  // Devices and local leases start together with the same budget. Use the
+  // first caller's deadline for both commands, including the legacy retry.
+  const getStatus = (signal) => status ??= (async () => {
     try { return parseStatus(await res(signal, 'status', '--json')).map(projectRow); }
     catch (error) {
+      signal.throwIfAborted();
       if (!/unknown resource|unrecognized arguments|unsupported|usage/i.test(string(error.stderr))) throw error;
       return parseStatus(await res(signal, 'status')).map(projectRow);
     }
@@ -549,7 +550,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       .then(parseWorkerOutput).then(data => parseWorkers(data, aliases)),
     quota: (signal) => quotaSource(signal, now),
     companyLogins: () => companyLoginBanner(shared, now),
-    devices: async () => (await getStatus()).filter((row) => row.kind === 'device' && Object.hasOwn(deviceNames, row.id))
+    devices: async (signal) => (await getStatus(signal)).filter((row) => row.kind === 'device' && Object.hasOwn(deviceNames, row.id))
       .map((row) => row.policy === 'open' ? { ...row, label: deviceNames[row.id] } : { label: '不可用', state: 'unavailable' }),
     audit: async (signal) => {
       const [raw, name] = await Promise.all([res(signal, 'audit', '--json').then(JSON.parse), names()]);
@@ -608,7 +609,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       return { holds, load };
     },
     localLeases: async (signal) => {
-      return (await getStatus()).filter((row) => row.held && /^(?:heavy-(?:build(?:-\d+)?|lane-\d+)|mini2-exec-\d+)$/.test(row.id))
+      return (await getStatus(signal)).filter((row) => row.held && /^(?:heavy-(?:build(?:-\d+)?|lane-\d+)|mini2-exec-\d+)$/.test(row.id))
         .map((row) => ({ ...row, host: row.id.startsWith('mini2') ? labels['mini2-exec-1'] : labels.local,
           label: row.id.startsWith('mini2') ? '租约' : row.id.startsWith('heavy-build') ? '构建租约' : '计算租约' }));
     },

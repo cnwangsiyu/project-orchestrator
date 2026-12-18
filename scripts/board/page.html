@@ -480,7 +480,10 @@ function notices(target, ids, extra = '') {
     const block = snapshot.blocks[id];
     if (!block?.stale) return [];
     const name = sources[id] ?? (id.startsWith('pool:') ? `${poolLabels[id.slice(5)]}容量` : `${projects[id.slice(6)]} 任务说明`);
-    return [`${name}：${block.updatedAt ? `数据已过期 ${duration(age(block.updatedAt))}` : '暂无数据'}（${block.error}）`];
+    if (!block.updatedAt) return [`${name}：暂无数据（${block.error}）`];
+    const elapsed = age(block.updatedAt);
+    const ago = elapsed < 60_000 ? `${Math.floor(elapsed / 1000)} 秒` : duration(elapsed);
+    return [`${name}：显示上次成功数据 · ${ago}前（${block.error}）`];
   });
   if (extra) messages.push(extra);
   update($(target), messages, (messages) => messages.map((message) => el('p', 'notice', message)));

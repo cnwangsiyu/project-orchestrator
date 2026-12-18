@@ -604,6 +604,70 @@ try {
   assert.ok(resFailure.machines.find((m) => m.name === '开发机 9').faults.includes('res-failed'));
   assert.ok(resFailure.health.reasons.some(reason => reason.includes('资源状态读取失败')));
   fault = undefined;
+
+  const statusCache = path.join(root, 'status-cache');
+  const statusBlocks = ['devices', 'localLeases', 'devboxLeases'];
+  const statusReads = [];
+  let statusMode = 'fresh';
+  const statusCommand = (bin, args, signal, timeout) => {
+    if (bin === process.execPath || args[0] !== 'status') return command(bin, args, signal, timeout);
+    const view = args[1] ?? 'legacy';
+    statusReads.push({ view, signal });
+    if (statusMode === 'recovered') {
+      if (view === '--json') return JSON.stringify({ rows: [{ id: 'iphone11', kind: 'device', policy: 'open', link: 'connected' }] });
+      assert.equal(view, 'devbox-cn');
+      return lockHeader;
+    }
+    if (statusMode === view || (statusMode !== 'fresh' && view === 'devbox-cn')) {
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    }
+    return command(bin, args, signal, timeout);
+  };
+  const statusOptions = { ...options, data: statusCache, command: statusCommand, prune: false };
+  const goodStatus = await collect(statusOptions);
+  assert.equal(goodStatus.devices.find(d => d.label === 'iPhone 11').held, true);
+  assert.ok(goodStatus.machines.find(m => m.name === '主 mini').holders.length > 0);
+  assert.ok(goodStatus.machines.find(m => m.name === '开发机 9').holders.length > 0);
+  const [staleStatus, olderStatus, coldStatus] = await (async () => {
+    const result = [];
+    for (const [view, age, target] of [
+      ['--json', 12_000, statusCache], ['legacy', 130_000, statusCache], ['legacy', 130_000, path.join(root, 'status-cold')],
+    ]) {
+      statusMode = view;
+      statusReads.length = 0;
+      const sample = await collect({ ...statusOptions, data: target, now: now + age, timeout: 180 });
+      assert.deepEqual(statusReads.map(r => r.view).sort(), view === '--json' ? ['--json', 'devbox-cn'] : ['--json', 'devbox-cn', 'legacy'],
+        'both consumers share the status read and fallback; a timeout never triggers a retry');
+      assert.ok(statusReads.every(r => r.signal.aborted), 'the collector aborts timed-out status commands');
+      for (const id of statusBlocks) assert.deepEqual(sample.blocks[id], {
+        data: target === statusCache ? goodStatus.blocks[id].data : id === 'devboxLeases' ? { holds: [], load: {} } : [],
+        updatedAt: target === statusCache ? goodStatus.at : null,
+        stale: true, since: target === statusCache ? new Date(now + 12_000).toISOString() : sample.at,
+        error: '读取超时（0.18 秒）',
+      });
+      assert.equal(sample.blocks['pool:local'].updatedAt, sample.at, 'unrelated sources still update');
+      if (target === statusCache) {
+        assert.deepEqual(sample.devices, goodStatus.devices);
+        for (const name of ['主 mini', '开发机 9']) {
+          const machine = sample.machines.find(m => m.name === name);
+          assert.deepEqual(machine.holders, goodStatus.machines.find(m => m.name === name).holders);
+          assert.ok(machine.faults.includes('res-failed'));
+        }
+      } else assert.deepEqual(sample.devices, []);
+      result.push(sample);
+    }
+    return result;
+  })();
+  statusMode = 'recovered';
+  const recoveredStatus = await collect({ ...statusOptions, now: now + 140_000 });
+  for (const id of statusBlocks) {
+    assert.equal(recoveredStatus.blocks[id].stale, false);
+    assert.equal(recoveredStatus.blocks[id].updatedAt, recoveredStatus.at);
+    assert.equal(recoveredStatus.blocks[id].error, undefined);
+  }
+  assert.equal(recoveredStatus.devices.find(d => d.label === 'iPhone 11').held, false);
+  assert.ok(recoveredStatus.machines.every(m => !m.holders.length && !m.faults.includes('res-failed')));
+
   fault = 'pool';
   const second = await collect({ ...options, now: now + 70_000, timeout: 180 });
   const pool = 'pool:devbox-cn-light';
@@ -773,10 +837,30 @@ try {
   assert.match(page.body, /持有者未知/);
   assert.match(page.body, /需要登录（Kerberos 票据过期）/);
   const [, script] = /<script>([\s\S]*?)<\/script>/.exec(page.body);
-  const document = { createElement: tag => ({ tag, dataset: {}, children: [], append(...children) { this.children.push(...children); },
-    get textContent() { return this.children.map(child => child.textContent ?? child).join(''); } }) };
+  const noticeNodes = new Map();
+  const document = {
+    getElementById(id) {
+      if (!noticeNodes.has(id)) noticeNodes.set(id, { replaceChildren(...children) { this.children = children; } });
+      return noticeNodes.get(id);
+    },
+    createElement: tag => ({ tag, dataset: {}, children: [], append(...children) { this.children.push(...children); },
+      get textContent() { return this.children.map(child => child.textContent ?? child).join(''); } }),
+  };
   const context = vm.createContext({ checkedAt: fallback.quota.checkedAt, document, now, followUpRows: first.continuation });
   vm.runInContext(script.split("$('tabs').addEventListener")[0], context);
+  for (const [board, expected] of [
+    [staleStatus, '显示上次成功数据 · 12 秒前'], [olderStatus, '显示上次成功数据 · 2 分前'],
+    [coldStatus, '暂无数据'], [recoveredStatus, null],
+  ]) {
+    context.fixtureStatus = board;
+    vm.runInContext(`snapshot = fixtureStatus; historyTarget = snapshot.at;
+      notices('machinesNotice', ['devboxLeases', 'localLeases']); notices('devicesNotice', ['devices'])`, context);
+    for (const id of ['machinesNotice', 'devicesNotice']) {
+      const messages = noticeNodes.get(id).children;
+      assert.equal(messages.length, expected ? id === 'machinesNotice' ? 2 : 1 : 0);
+      for (const message of messages) assert.ok(message.textContent.endsWith(`${expected}（读取超时（0.18 秒））`));
+    }
+  }
   const [vakFollowUp, globalFollowUp, quiet] = vm.runInContext('renderContinuation(followUpRows, now)', context);
   assert.equal(quiet.textContent, 'Webview、Lynx：一切正常');
   assert.match(globalFollowUp.children[0].textContent, /^全局规则：2 件就绪未开工 · 1 个结果待处理（等了 40 分钟）/);
