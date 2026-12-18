@@ -244,7 +244,17 @@ def reap(state, res_root, started, roots, grace, registry_root=None):
         cwds = cwd_paths([pid for pid, row in rows.items() if row['born'] >= started])
         peers = other_turns(registry_root or res_root, state)
         peer_roots = [root for roots, _ in peers for root in roots]
-        peer_family = lineage(rows, [seed for _, seeds in peers for seed in seeds], sessions=True)
+        peer_seeds = [seed for _, seeds in peers for seed in seeds]
+        # A bootstrap supervisor sits outside its child's new session. Killing
+        # it forwards TERM into the protected peer, so protect its exact identity.
+        supervisors = []
+        for seed in peer_seeds:
+            parent = rows.get(seed['ppid'])
+            current = rows.get(seed['pid'])
+            if parent and (seed['parent'] == parent['gen'] or not DARWIN and same(seed, current)
+                           and current['ppid'] == parent['pid'] and parent['born'] <= seed['born']):
+                supervisors.append(parent)
+        peer_family = lineage(rows, peer_seeds + supervisors, sessions=True)
         cwd_family = {pid: row for pid, row in rows.items() if row['born'] >= started
                       and inside(cwds.get(pid), paths) and not inside(cwds.get(pid), peer_roots)}
         family.update(lineage(rows, list(cwd_family.values())))
