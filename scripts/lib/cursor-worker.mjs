@@ -1,10 +1,12 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { processWorkerEnv } from './worker-process.mjs';
+import { randomUUID } from 'node:crypto';
+import { processScope, processWorkerEnv, reapProcessTurn, recordedSessionCommand, recordProcessTurn } from './worker-process.mjs';
 import { sharedCliEnv } from './worker-launch.mjs';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { processAlive, processIdentity } from './process-identity.mjs';
+import { processIdentity } from './process-identity.mjs';
 import { redactLogFile } from './log-redaction.mjs';
 import { maskLogText } from './nightly-audit.mjs';
 import { replaceRegularFile } from './shared-file.mjs';
@@ -22,12 +24,7 @@ function providerFailure(diagnostic) {
   return 'failed';
 }
 
-const signalGroup = (pid, signal) => {
-  if (!pid) return;
-  try { process.kill(-pid, signal); } catch (error) { if (error.code !== 'ESRCH') throw error; }
-};
-
-export async function runCursor({ bin, opts, tracker, claim, prompt, onThread, onAccepted, beforePublish, stallMin }) {
+export async function runCursor({ bin, opts, tracker, claim, prompt, onThread, onAccepted, beforePublish, stallMin, runId = randomUUID() }) {
   const args = ['-p', '--workspace', opts.cwd, '--model', `${opts.model}-${opts.effort}`,
     '--output-format', 'stream-json', '--trust', '--sandbox', 'enabled'];
   if (opts.sandbox === 'read-only') args.push('--mode', 'ask');
@@ -36,7 +33,7 @@ export async function runCursor({ bin, opts, tracker, claim, prompt, onThread, o
 
   const log = fs.openSync(opts.log, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND
     | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
-  let child, timedOut = false, signal, watchdog, escalation;
+  let child, scope, ended, closed, lines, finished = false, timedOut = false, signal, watchdog, escalation;
   let thread = opts.thread, actualModel, result, stderr = '', observedWork = false, parseError;
   let cleanupConfirmed = true, accepted = false;
   const accept = () => {
@@ -46,23 +43,30 @@ export async function runCursor({ bin, opts, tracker, claim, prompt, onThread, o
     }
   };
   const stop = () => {
-    signalGroup(child?.pid, 'SIGTERM');
-    escalation ??= setTimeout(() => signalGroup(child?.pid, 'SIGKILL'), 1000);
+    if (finished || !child?.pid) return;
+    child.kill('SIGTERM');
+    escalation ??= setTimeout(() => { if (!finished) child.kill('SIGKILL'); }, 1000);
   };
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
   const handlers = signals.map(name => () => { signal = name; stop(); });
   const resetWatchdog = () => {
     clearTimeout(watchdog);
-    if (stallMin > 0) watchdog = setTimeout(() => { timedOut = true; stop(); }, stallMin * 60000);
+    if (!finished && stallMin > 0) watchdog = setTimeout(() => { timedOut = true; stop(); }, stallMin * 60000);
   };
   let failure, exit;
   try {
     if (!fs.fstatSync(log).isFile() || fs.fstatSync(log).nlink !== 1) throw Error('Cursor log must be a single-link regular file');
-    child = spawn(bin, args, { cwd: opts.cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
-      env: processWorkerEnv({ ...process.env, ...sharedCliEnv }) });
-    const closed = new Promise(resolve => {
-      child.once('error', error => { parseError = error; });
-      child.once('close', resolve);
+    scope = processScope({ cwd: opts.cwd, taskDir: path.dirname(opts.log),
+      env: processWorkerEnv({ ...process.env, ...sharedCliEnv, KIT_WORKER_CLAUDE: '' }) });
+    if (!recordProcessTurn(scope, 'cursor', 'oneshot', runId)) throw Error('Invalid Cursor turn process identity');
+    const [exe, argv] = recordedSessionCommand(scope, bin, args);
+    child = spawn(exe, argv, { cwd: opts.cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'], env: scope.env });
+    // A tool descendant can hold these streams after the CLI itself exits.
+    closed = new Promise(resolve => child.once('close', resolve));
+    ended = new Promise(resolve => {
+      const done = code => { finished = true; clearTimeout(watchdog); resolve(code); };
+      child.once('exit', done);
+      child.once('error', error => { parseError = error; if (!child.pid) done(null); });
     });
     signals.forEach((name, i) => process.on(name, handlers[i]));
     if (child.pid) {
@@ -70,7 +74,7 @@ export async function runCursor({ bin, opts, tracker, claim, prompt, onThread, o
       tracker.update({ childPid: child.pid, childPgid: child.pid, childIdentity: processIdentity(child.pid) });
     }
     child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-16384); });
-    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     lines.on('line', line => {
       if (parseError) return;
       try {
@@ -98,25 +102,26 @@ export async function runCursor({ bin, opts, tracker, claim, prompt, onThread, o
       } catch (error) { parseError = error; stop(); }
     });
     resetWatchdog();
-    exit = await closed;
-    const providerError = result?.is_error === true || result?.subtype === 'error';
-    if (providerError || exit !== 0)
-      failure = providerFailure(providerError ? JSON.stringify(result.error ?? result.result ?? result.subtype) : stderr);
+    exit = await ended;
   } finally {
     clearTimeout(watchdog);
+    if (child && !finished) { stop(); await ended; }
     clearTimeout(escalation);
-    // A shell tool can leave descendants even after the CLI closes its streams.
-    if (child?.pid && processAlive(-child.pid)) {
-      signalGroup(child.pid, 'SIGKILL');
-      const deadline = Date.now() + 1000;
-      while (processAlive(-child.pid) && Date.now() < deadline) await delay(50);
-      cleanupConfirmed = !processAlive(-child.pid);
+    if (scope) cleanupConfirmed = await reapProcessTurn('cursor', 'oneshot', runId, scope.shared);
+    if (closed && !await Promise.race([closed.then(() => true), delay(500, false, { ref: false })])) {
+      // A protected or unowned process may still have inherited the pipes.
+      lines?.close();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      await closed;
     }
     signals.forEach((name, i) => process.off(name, handlers[i]));
     fs.closeSync(log);
-
   }
 
+  const providerError = result?.is_error === true || result?.subtype === 'error';
+  if (providerError || exit !== 0)
+    failure = providerFailure(providerError ? JSON.stringify(result.error ?? result.result ?? result.subtype) : stderr);
   const success = !signal && !timedOut && !parseError && exit === 0 && thread && actualModel
     && result?.subtype === 'success' && result.is_error !== true && typeof result.result === 'string' && result.result.trim();
   let final = success ? result.result : 'Cursor did not return a successful terminal result.';
