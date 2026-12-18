@@ -52,8 +52,9 @@ const legacyOriginalNote = 'original not recorded (loan predates proof recording
 const wdaOptions = ['wda-session', 'wda-bundle', 'wda-name'];
 const alertOptions = ['auto-alerts', 'no-auto-alerts', ...wdaOptions];
 const runOptions = ['bundle', 'artifact', 'sha256', 'terminate', 'fresh-container', 'approved-card', ...alertOptions];
+const uiInteractionOptions = interactionOptions(wdaOptions);
 const options = {
-  ...interactionOptions(wdaOptions),
+  ...uiInteractionOptions,
   'run-test': [...runOptions, 'tap', 'screenshot', 'region-check', 'expect-region', ...runChecks],
   'reclaim-run': [...runOptions, 'owner-attests-release'],
   region: ['bundle', 'expect-region', 'out'],
@@ -1949,7 +1950,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
               // starting it on timeout would miss the post-dismissal event.
               try {
                 backboardPid = await device.backboardPid();
-                observer = iosFocusObserver(native, lease.target, backboardPid);
+                // The native observer uses the same relay as logs. Do not wait
+                // here: a logs holder may be waiting for our active lock during
+                // preflight. WDA and frame clearance remain available.
+                const invoke = (...args) => lock('ios-syslog-' + id, checkLease, (_label, relayFds) =>
+                  transport(profile, checkLease, [...fds, ...relayFds])(...args), { label: 'alert-focus', immediate: true });
+                observer = iosFocusObserver(invoke, lease.target, backboardPid);
                 if (!await observer.arm()) backboardPid = undefined;
               } catch (error) {
                 if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;
@@ -6147,12 +6153,16 @@ async function operate(verb, id, opts, profile, context, leased) {
     return iosLogs ? lock('ios-syslog-' + id, checkLease, (_label, fds) => run(mode, setAction, [...endpointFds, ...fds]), { label: 'logs' })
       : run(mode, setAction, endpointFds);
   }, { mode, label: verb, immediate });
+  // Standalone UI actions need the active transport, not an idle endpoint.
+  // Explicit ownership handoffs and whole plans still require exclusivity.
+  const standaloneUi = Object.hasOwn(uiInteractionOptions, verb) || verb === 'ui-dump'
+    || verb === 'alert' && !opts['transfer-approved-by'];
   let mode = 'exclusive';
   if (iosLogs) mode = 'passive';
   else if (profile.platform === 'ios' && !plan) {
     if (verb === 'wda-status' && opts['reuse-only']
       || ['screenshot', 'ui-dump', 'snapshot'].includes(verb) && opts['wda-session'] !== undefined && !opts.wda && !opts.wake) mode = 'shared';
-    else if (['launch', 'screenshot', 'tap', 'ui-dump', 'snapshot', 'wda-status'].includes(verb)
+    else if (standaloneUi || ['launch', 'screenshot', 'tap', 'text', 'wda-status'].includes(verb)
       || verb === 'terminate' && !opts['replace-approved-by'] && !opts['reclaim-for']) mode = 'mutation';
   }
   else if (profile.platform === 'android' && !plan) {
@@ -6161,7 +6171,7 @@ async function operate(verb, id, opts, profile, context, leased) {
     // App mutations still perform all existing ownership and approval checks.
     // Lease/ownership handoffs and plans always take the full exclusive lock.
     else if (!cleanup && !opts['replace-approved-by'] && !opts['restore-for'] && !opts['reclaim-for']
-      && ['open-url', 'launch', 'terminate', 'install', 'dismiss-debug-dialog', 'tap', 'text', 'keyevent'].includes(verb)) {
+      && (standaloneUi || ['open-url', 'launch', 'terminate', 'install', 'dismiss-debug-dialog', 'tap', 'text', 'keyevent'].includes(verb))) {
       mode = 'mutation';
     }
   }

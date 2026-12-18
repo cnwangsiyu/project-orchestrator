@@ -7,7 +7,8 @@ import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
-await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, update, calls, lease, register, setupAndroid, setupAndroidAccount, short, readOnlyUrl }) => {
+await withDeviceFixture(async ({ res, env, context, dir, task, app, bundle, label, update, calls, lease, register, registryPath,
+  setupAndroid, setupAndroidAccount, short, readOnlyUrl, androidDumps }) => {
   const { androidApproved } = setupAndroidAccount();
   const live = new Set();
   const command = (verb, id, ...args) => {
@@ -22,6 +23,7 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, upd
       child.on('close', status => { live.delete(child); resolve({ status, stdout, stderr }); });
     });
     child.finished = result;
+    result.child = child;
     return result;
   };
   const waitFile = async (file, running) => {
@@ -160,9 +162,100 @@ await withDeviceFixture(async ({ res, env, context, dir, app, bundle, label, upd
     assert.ok(Number(fs.readFileSync(next.start)) >= Number(fs.readFileSync(ios.end)));
     fs.writeFileSync(next.release, '');
     pass(await nextLogs);
+
+    const taskDir = path.join(dir, '.claude', 'orchestrator', 'tasks', task);
+    fs.mkdirSync(taskDir, { recursive: true });
+    setupAndroid();
+    const android = configure('android-ui');
+    const androidLogs = command('logs', 's21', ...app, '--seconds', '120', '--out', path.join(dir, 'android-ui.log'));
+    await waitFile(android.start, androidLogs);
+    const permission = 'com.google.android.permissioncontroller';
+    update({ launchWindow: androidDumps.permissionWindowList, launchWindowDisplays: androidDumps.permissionDisplays,
+      launchActivities: androidDumps.activities, permissionPoint: '60,20',
+      permissionXml: `<hierarchy><node package="${permission}"><node package="${permission}" class="android.widget.TextView" resource-id="${permission}:id/permission_message" text="Allow ${label} to send you notifications?"/>` +
+        `<node package="${permission}" class="android.widget.Button" text="Allow" enabled="true" clickable="true" bounds="[20,0][100,40]"/></node></hierarchy>` });
+    assert.equal(pass(await command('alert', 's21', ...app, '--button', 'Allow')).alerts[0].button, 'Allow');
+    update({ uiXml: `<hierarchy><node package="${bundle}" bounds="[0,0][400,700]"/></hierarchy>` });
+    assert.equal(pass(await command('ui-dump', 's21', ...app, '--task-dir', taskDir, '--out', path.join(taskDir, 'android.xml'))).foreground, true);
+    assert.equal(pass(await command('tap', 's21', ...app, '--target', 'point:100,200')).tapped, true);
+    assert.ok(!fs.existsSync(android.end), 'Android UI completed before logcat was released');
+    fs.writeFileSync(android.release, '');
+    pass(await androidLogs);
+
+    // T450: an owned iPhone 11 app resolves Notifications and performs
+    // recording-button taps without losing the PID-scoped syslog relay.
+    const id = 'iphone11', runner = 'org.example.fixture.wda', version = '48.1.0/481000';
+    const mApp = ['--bundle', 'com.zhiliaoapp.musically.ep', '--name', 'TikTok'];
+    env.FIXTURE_BUNDLE = mApp[1]; env.FIXTURE_NAME = mApp[3];
+    lease(id);
+    register(id, undefined, version, task, { name: 'TikTok M-Staff' });
+    const registry = JSON.parse(fs.readFileSync(registryPath));
+    registry.devices[id][runner] = { project: 'shared', task: 'fixture', name: 'Fixture WDA', version: '1.0/1', at: 1 };
+    fs.writeFileSync(registryPath, JSON.stringify(registry));
+    const springboard = { bundleId: 'com.apple.springboard', pid: 35 };
+    const scene = { buttons: ['Don’t Allow', 'Allow'], activeApps: [springboard] };
+    const wda = ['--wda-session', 'FWDA'];
+    update({ coreVersion: version, iosPID: 9729, coreLaunchReadback: 9729, wdaTap: true,
+      wdaBundle: runner, wdaRunnerPid: 201, wdaDefault: 'auto', wdaActiveAppInfo: springboard });
+    pass(await command('launch', id, ...mApp, ...wda, '--no-auto-alerts'));
+    const race = configure('ios-ui');
+    const logOut = path.join(dir, 'ios-ui.log');
+    update({ logTail: 'fixture app syslog after UI' });
+    const running = command('logs', id, ...mApp, '--seconds', '120', '--out', logOut);
+    await waitFile(race.start, running);
+    const dispatches = calls().length;
+    const foreignAlert = await command('alert', id, ...mApp, ...wda, '--button', 'Allow', '--task', 'other-task');
+    assert.equal(JSON.parse(foreignAlert.stdout).status, 'LEASE_REQUIRED');
+    assert.equal(calls().length, dispatches, 'another task cannot dispatch under the capture lease');
+    update({ wdaSystemAlerts: [{ ...scene, title: '“TikTok” Would Like to Send You Notifications' }] });
+    const alerts = await command('alert', id, ...mApp, ...wda, '--button', 'Allow');
+    assert.deepEqual(pass(alerts).alerts.map(({ kind, button, clearance }) => [kind, button, clearance?.state]),
+      [['notifications', 'Allow', 'CLEAR']]);
+
+    // The optional local-network focus observer must not open a second relay.
+    update({ nativeFocusFixture: true, nativeFocusMode: 'alert-transition',
+      wdaSystemAlerts: [{ ...scene, title: 'Allow “TikTok” to find devices on local networks?' }] });
+    const network = pass(await command('alert', id, ...mApp, ...wda, '--button', 'Allow'));
+    assert.equal(network.alerts[0].clearance.state, 'CLEAR');
+    assert.ok(!calls().slice(dispatches).some(({ tool }) => tool === 'native-focus'));
+    update({ wdaActiveAppInfo: { bundleId: mApp[1], pid: 9729 }, wdaDefault: undefined,
+      interactionXml: '<AppiumAUT><XCUIElementTypeApplication name="TikTok" visible="true" width="414" height="896"><XCUIElementTypeWindow name="main-window" visible="true" width="414" height="896"/></XCUIElementTypeApplication></AppiumAUT>' });
+    assert.equal(pass(await command('ui-dump', id, ...mApp, ...wda, '--task-dir', taskDir, '--out', path.join(taskDir, 'ios.json'))).foreground, true);
+    for (const button of ['Start Recording', 'Stop Recording']) {
+      update({ wdaLabel: button });
+      assert.equal(pass(await command('tap', id, ...mApp, ...wda, '--target', 'text:' + button, '--no-auto-alerts')).tapped, true);
+    }
+    assert.ok(!fs.existsSync(race.end), 'iPhone 11 UI completed before syslog was released');
+    fs.writeFileSync(race.release, '');
+    assert.equal(pass(await running).pid, 9729);
+    assert.match(fs.readFileSync(logOut, 'utf8'), /fixture app syslog\nfixture app syslog after UI/);
+
+    const old = configure('ios-old-generation');
+    const previous = command('logs', id, ...mApp, '--seconds', '120', '--out', path.join(dir, 'ios-old.log'));
+    await waitFile(old.start, previous);
+    assert.ok(previous.child.kill('SIGSTOP'), 'old controller must still hold its endpoint lock');
+    try {
+      lease(id, { start: short() - 60 });
+      const before = calls().length;
+      const rejected = await command('alert', id, ...mApp, ...wda, '--button', 'Allow');
+      assert.equal(JSON.parse(rejected.stdout).status, 'DEVICE_BUSY');
+      assert.equal(calls().length, before, 'a replacement lease cannot dispatch while the old generation holds the endpoint');
+    } finally { previous.child.kill('SIGCONT'); }
+    assert.equal(JSON.parse((await previous).stdout).status, 'LEASE_CHANGED');
+
+    const active = configure('ios-active-plan');
+    fs.writeFileSync(planFile, JSON.stringify([['logs', ...mApp, '--seconds', '120', '--out', path.join(dir, 'ios-active.log')]]));
+    const activePlan = command('run', id, '--plan', planFile);
+    await waitFile(active.start, activePlan);
+    const blockedTap = await command('tap', id, ...mApp, ...wda, '--target', 'text:Stop Recording', '--no-auto-alerts');
+    const contention = JSON.parse(blockedTap.stdout);
+    assert.equal(contention.status, 'DEVICE_BUSY');
+    assert.equal(contention.details.mode, 'exclusive');
+    fs.writeFileSync(active.release, '');
+    pass(await activePlan);
   } finally {
     for (const child of live) child.kill('SIGTERM');
     await Promise.allSettled([...live].map(child => child.finished));
   }
-});
+}, { nativeFocus: true });
 console.log('device-kit read-concurrency scenarios passed');
