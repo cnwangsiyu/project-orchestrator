@@ -5,6 +5,9 @@ if [[ ${KIT_WORKER_HYGIENE:-} == 1 ]]; then
     "$KIT_WORKER_NODE" "${BASH_ENV%/*}/../../lib/worker-command-gate.mjs" gradlew && command ./gradlew "$@"
   }
 fi
-if [[ -n ${KIT_WORKER_PROCESS_SCOPE:-} && ${KIT_WORKER_SHELL_ACTIVE:-} != 1 && -n ${BASH_EXECUTION_STRING:-} ]]; then
+# Claude sets CLAUDE_PROJECT_DIR for command hooks and MCP/LSP servers.
+# These are not Bash tool workloads; Stop must not signal a parallel hook.
+if [[ -n ${KIT_WORKER_PROCESS_SCOPE:-} && ${KIT_WORKER_SHELL_ACTIVE:-} != 1 && -n ${BASH_EXECUTION_STRING:-}
+      && ( ${KIT_WORKER_CLAUDE:-} != 1 || -z ${CLAUDE_PROJECT_DIR:-} ) ]]; then
   trap 'trap - DEBUG; exec "$KIT_WORKER_PYTHON" -B "${BASH_ENV%/*}/../../lib/worker-process.py" launch "$KIT_WORKER_PROCESS_SCOPE" "$BASH" -c "$BASH_EXECUTION_STRING" "$0" "$@"' DEBUG
 fi

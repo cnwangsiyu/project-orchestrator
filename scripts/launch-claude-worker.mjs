@@ -2,12 +2,14 @@
 import { sharedCliEnv } from './lib/worker-launch.mjs';
 import { nodeCliCommand, nodeCliEnv } from './lib/node-cli-env.mjs';
 import { execFile, spawnSync } from 'node:child_process';
-import { processWorkerEnv } from './lib/worker-process.mjs';
+import { processScope, processWorkerEnv, reapProcessTurn, recordProcessTurn } from './lib/worker-process.mjs';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isBrowserHostMachine, mainMiniHostname } from './lib/browser-host.mjs';
 import { serveIdentity } from './browser-identity.mjs';
-import { loadDigest, workerInstructions } from './lib/global-rules.mjs';
+import { loadDigest, rulesShared, workerInstructions } from './lib/global-rules.mjs';
 import { appendEvent, launcherIdentity, resolveOwner, saveWorkerContext } from './lib/worker-events.mjs';
 import { acquireWorkerStart } from './lib/worker-start-guard.mjs';
 
@@ -51,6 +53,11 @@ if (browserHost !== undefined && (!browserOrigins || !isBrowserHostMachine(brows
   console.error(`BLOCKED: host-bound Claude browser launch must run on the main mini (${mainMiniHostname}) with explicit browser origins.\nWORKER-RESULT: blocked-environment`);
   process.exit(2);
 }
+const launchArgs = args.slice(0, -1);
+if (launchArgs.some(arg => arg === '--settings' || arg.startsWith('--settings='))) {
+  console.error('Claude worker launcher reserves --settings for worker-scoped hooks. Use project settings for other hooks.');
+  process.exit(2);
+}
 const owner = resolveOwner(explicitOwner);
 try {
   const start = await acquireWorkerStart({ name, project, replace: !!JSON.parse(metadata).replace });
@@ -74,9 +81,20 @@ if (browserOrigins !== undefined) {
     + 'Continue only on the browser whose page shows the exact expected marker; otherwise report BLOCKED. '
     + 'Names, isLocal, remembered ids and a sole listed browser do not prove identity. After proof, stay on that browser and use task-created tabs only.';
 }
-const options = { encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL',
-  env: nodeCliEnv(processWorkerEnv({ ...process.env, ...sharedCliEnv })) };
-const childArgs = [...args, '--session-id', thread, '--append-system-prompt', workerInstructions(digest, { vendor: 'claude' }), prompt];
+const shared = path.resolve(rulesShared());
+const scope = processScope({ cwd: row.cwd, taskDir: reportFile && path.dirname(reportFile), shared,
+  env: nodeCliEnv(processWorkerEnv({ ...process.env, ...sharedCliEnv, KIT_WORKER_CLAUDE: '1' })) });
+if (!recordProcessTurn(scope, row.account, thread, row.runId)) throw Error('Invalid Claude worker process identity');
+const quote = arg => `'${arg.replaceAll("'", "'\\''")}'`;
+const hook = [{ hooks: [{ type: 'command', timeout: 20, command: 'exec ' + [process.execPath,
+  fileURLToPath(new URL('./hooks/claude-worker-process.mjs', import.meta.url)), thread, row.runId, shared].map(quote).join(' ') }] }];
+// Scope only this launch. Settings carry the bootstrap through --bg without
+// installing hooks in user settings or enrolling existing Claude sessions.
+const shellEnv = Object.fromEntries(['BASH_ENV', 'ZDOTDIR', 'KIT_WORKER_NODE', 'KIT_WORKER_PYTHON', 'KIT_WORKER_HYGIENE',
+  'KIT_WORKER_CLAUDE', 'KIT_WORKER_SHELL_ACTIVE', 'KIT_WORKER_PROCESS_SCOPE'].map(name => [name, scope.env[name]]));
+const settings = JSON.stringify({ env: shellEnv, hooks: { Stop: hook, SessionEnd: hook } });
+const options = { encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL', env: scope.env };
+const childArgs = [...args, '--settings', settings, '--session-id', thread, '--append-system-prompt', workerInstructions(digest, { vendor: 'claude' }), prompt];
 let child;
 try {
   // Browser startup must leave the event loop free to serve the proof page,
@@ -99,7 +117,12 @@ try {
   identity?.close();
   throw error;
 }
-if (child.status !== 0 && /workspace (?:is )?not trusted/i.test(`${child.stdout ?? ''}\n${child.stderr ?? ''}`)) {
+const untrusted = child.status !== 0 && /workspace (?:is )?not trusted/i.test(`${child.stdout ?? ''}\n${child.stderr ?? ''}`);
+// --bg ends the launcher, not the worker. In that mode only its own hooks
+// (or a launch known not to have started) can close the scope.
+if (!args.some(arg => arg === '--bg' || arg === '--background') || untrusted || child.error?.code === 'ENOENT')
+  await reapProcessTurn(row.account, thread, row.runId, shared);
+if (untrusted) {
   appendEvent({ ...row, event: 'failed', reason: 'workspace not trusted', settled: true, mayRun: false });
   console.error(`BLOCKED: Claude task directory is not trusted: ${JSON.stringify(row.cwd)}. The user must approve workspace trust.`);
   process.exitCode = 1;

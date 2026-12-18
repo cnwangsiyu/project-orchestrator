@@ -67,9 +67,20 @@ export function recordProcessTurn(scope, account, thread, turn) {
   const { state, started, roots, resRoot } = scope;
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   writeJson(file, { state, started, roots, resRoot });
+  return true;
 }
 
-export async function reapProcessScope(scope, { note = console.error } = {}) {
+export const recordedSessionCommand = (scope, command, args) =>
+  ['python3', ['-B', helper, 'exec-session', scope.state, command, ...args]];
+
+export function processTurnReaped(account, thread, turn, shared = rulesShared()) {
+  const file = turnFile(account, thread, turn, shared);
+  if (!file) return null;
+  try { return Number.isFinite(JSON.parse(fs.readFileSync(file, 'utf8')).reapedAt); }
+  catch (error) { return error.code === 'ENOENT' ? null : false; }
+}
+
+export async function reapProcessScope(scope, { note = console.error, close = true } = {}) {
   if (!scope) return false;
   const { state, started, roots, shared } = scope;
   if (!path.basename(state).startsWith('kit-worker-process-') || !Number.isFinite(started) || !Array.isArray(roots)) return false;
@@ -77,7 +88,7 @@ export async function reapProcessScope(scope, { note = console.error } = {}) {
   try { info = fs.lstatSync(state); } catch (error) { return error.code === 'ENOENT'; }
   if (!info.isDirectory() || info.uid !== process.getuid() || info.mode & 0o077) return false;
   try {
-    const { stdout } = await run('python3', ['-B', helper, 'reap', state, scope.resRoot ?? shared, String(started), '1', shared, ...roots],
+    const { stdout } = await run('python3', ['-B', helper, close ? 'reap' : 'sweep', state, scope.resRoot ?? shared, String(started), '1', shared, ...roots],
       { encoding: 'utf8', timeout: 12000, maxBuffer: 1024 * 1024 });
     for (const line of stdout.trim().split('\n').filter(Boolean)) note(line);
     return true;
@@ -88,22 +99,31 @@ export async function reapProcessScope(scope, { note = console.error } = {}) {
   }
 }
 
-export function reapProcessTurn(account, thread, turn, shared = rulesShared()) {
+export function reapProcessTurn(account, thread, turn, shared = rulesShared(), { close = true } = {}) {
   const file = turnFile(account, thread, turn, shared);
-  if (!file) return Promise.resolve();
-  if (!attempts.has(file)) attempts.set(file, (async () => {
+  if (!file) return Promise.resolve(false);
+  const attempt = `${file}:${close}`;
+  if (!attempts.has(attempt)) attempts.set(attempt, (async () => {
     let record;
     try { record = JSON.parse(fs.readFileSync(file, 'utf8')); }
-    catch (error) { if (error.code !== 'ENOENT') console.error('worker-process: turn receipt unreadable'); return; }
-    if (record.reapedAt) return;
-    if (await reapProcessScope({ ...record, shared })) {
+    catch (error) {
+      if (error.code !== 'ENOENT') console.error('worker-process: turn receipt unreadable');
+      return false;
+    }
+    if (record.reapedAt) return true;
+    if (!await reapProcessScope({ ...record, shared }, { close })) return false;
+    if (close) {
       // A missing scope also closes admission, so a late bootstrap cannot
       // recreate it. Keep the exact-turn receipt for reattached observers.
       writeJson(file, { ...record, reapedAt: Date.now() });
       fs.rmSync(record.state, { recursive: true, force: true });
     }
-  })().catch(() => console.error('worker-process: turn cleanup receipt unverified')).finally(() => attempts.delete(file)));
-  return attempts.get(file);
+    return true;
+  })().catch(() => {
+    console.error('worker-process: turn cleanup receipt unverified');
+    return false;
+  }).finally(() => attempts.delete(attempt)));
+  return attempts.get(attempt);
 }
 
 export function heavyCommandAllowed(tool, { env = process.env, hostname = os.hostname(), load5 = os.loadavg()[1],

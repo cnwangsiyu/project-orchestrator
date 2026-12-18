@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { rulesShared } from './global-rules.mjs';
 import { acquireLock, writeJson } from './shared-file.mjs';
 import { processAlive, sameProcessIdentity } from './process-identity.mjs';
+import { processTurnReaped } from './worker-process.mjs';
 import { hubRPC } from './hub-state.mjs';
 import { workerHub } from './worker-running.mjs';
 import { savedLaunch, ownerInterruptAt, turnInterruptRequest, recordTurnInterruptRequest } from './worker-launch.mjs';
@@ -73,9 +74,12 @@ export const readQueueCutoverTurn = async target => {
     const worker=target.worker;
     if(!worker?.pid)return null;
     const wrapperAlive=worker.pidIdentity?sameProcessIdentity(worker.pidIdentity):processAlive(worker.pid);
+    if(wrapperAlive)return {status:'inProgress',items:[{type:'agentMessage'}]};
+    const reaped=processTurnReaped('cursor','oneshot',worker.runId??target.turn);
+    if(reaped!==null)return reaped?{status:'cancelled',items:[]}:null;
     let groupAlive=false;if(Number.isSafeInteger(worker.childPgid)&&worker.childPgid>0)
       try{process.kill(-worker.childPgid,0);groupAlive=true;}catch(error){groupAlive=error.code==='EPERM';}
-    return {status:wrapperAlive||groupAlive?'inProgress':'cancelled',items:wrapperAlive||groupAlive?[{type:'agentMessage'}]:[]};
+    return {status:groupAlive?'inProgress':'cancelled',items:groupAlive?[{type:'agentMessage'}]:[]};
   }
   if (target.account==='claude') {
     const {activeClaudeWorkers}=await import('./worker-rules-push.mjs');
