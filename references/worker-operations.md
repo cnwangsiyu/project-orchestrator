@@ -273,6 +273,14 @@ Install from the existing pilot with `sh scripts/install-cursor-worker.sh /absol
 
 Use `codex-worker --account cursor interrupt --owner <session-id> --thread <chat-id>` to cancel a live turn. Use `codex-worker --account cursor turn --owner <session-id> --thread <chat-id> '<follow-up>'` for a new one-shot turn with the original routed workspace, model, effort and sandbox. The task board and `codex-worker mine` report the chat ID.
 
+### Worker process cleanup
+
+Kit-launched Claude workers get launch-scoped `Stop` and `SessionEnd` hooks; no user settings merge is needed. `Stop` reaps leftover recorded Bash tool sessions, including background Bash, without closing admission for a later turn. `SessionEnd` closes the worker's scope. A successful `--bg` launch does not close it.
+
+Cursor records its fresh CLI session and the shell sessions admitted during each one-shot turn. The follower reaps them when the CLI exits, before declaring cleanup verified. For an existing Cursor installation, the owner must refresh only its wrapper from the landed kit (`install -m 700 scripts/run-cursor-worker.sh "$RULES_SHARED/cursor-worker/bin/run-cursor"`, using the default shared path if unset). Do not reinstall the payload or change `state-path`. The updated wrapper carries the scoped shell bootstrap through the isolated environment; the old wrapper drops it and only the CLI session can be recorded.
+
+Both lanes signal only PIDs with matching recorded session or lineage evidence. Live `res` claims and other workers are protected. A cwd-only match is diagnostic and remains the unclaimed-load watchdog's responsibility.
+
 ### Worker context and compaction
 
 Codex hub workers and one-shot exec use the same client policy in `scripts/lib/worker-context-policy.mjs`: set `model_context_window` to the catalog ceiling and `model_auto_compact_token_limit` to 90% of that raw window, rounded down. The limits below describe catalog/configuration support, not a guarantee that a backend will accept an input at that size. New or unlisted models keep provider defaults. `--context large` is retained for existing routes, but known model policies apply without it and do not change routing, quota, or approval.

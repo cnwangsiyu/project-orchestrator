@@ -6,9 +6,10 @@ import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { heavyCommandAllowed, gitSupportsNoLazyFetch, processScope, processWorkerEnv, reapProcessScope, recordProcessTurn, reapProcessTurn } from '../lib/worker-process.mjs';
+import { heavyCommandAllowed, gitSupportsNoLazyFetch, processScope, processTurnReaped, processWorkerEnv, reapProcessScope, recordProcessTurn, reapProcessTurn } from '../lib/worker-process.mjs';
+import { runCursor } from '../lib/cursor-worker.mjs';
 
-const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-turn-test-'));
+const temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'kit-turn-test-'));
 const shared = path.join(temp, 'res'), cwd = path.join(temp, 'tasks/job/worktree');
 const foreignCwd = path.join(temp, 'tasks/foreign/worktree');
 const tools = path.join(temp, 'tools');
@@ -179,6 +180,80 @@ try {
   await reapProcessTurn('trae', 'thread-test', 'turn-1', shared);
   assert.ok(!fs.existsSync(scope.state));
   assert.match(fs.readFileSync(path.join(shared, 'worker-process-turns/trae/thread-test/turn-1.json'), 'utf8'), /reapedAt/);
+  const fixture = name => fileURLToPath(new URL(`./fixtures/worker-process-${name}.mjs`, import.meta.url));
+  const claude = spawnSync(process.execPath, [path.join(source, 'scripts/launch-claude-worker.mjs'),
+    JSON.stringify({ name: 'claude-reaper-fixture' }), process.execPath, fixture('claude'), '--bg', 'fixture'],
+  { cwd, env: { ...env, ORCHESTRATOR_OWNER: '', CLAUDE_PROJECT_DIR: '', HOME: temp }, encoding: 'utf8', timeout: 15000 });
+  assert.equal(claude.status, 0, claude.stderr);
+  const { thread, settings, orphan } = JSON.parse(fs.readFileSync(path.join(cwd, 'claude-fixture.json'), 'utf8'));
+  processes.add(orphan);
+  assert.ok(alive(orphan), 'background launch returning does not reap a live worker');
+  const toolEnv = { ...env, ...settings.env, CLAUDE_PROJECT_DIR: '' };
+  const hookEnv = { ...toolEnv, CLAUDE_PROJECT_DIR: cwd };
+  const otherHook = own(spawn('/bin/bash', ['-c', 'exec /bin/sleep 60'], { cwd, env: hookEnv, stdio: 'ignore' }));
+  const hook = (event, session_id = thread, extra) => {
+    const command = settings.hooks[event][0].hooks[0].command;
+    const result = spawnSync('/bin/bash', ['-c', command], { cwd, env: hookEnv, encoding: 'utf8', timeout: 15000,
+      input: JSON.stringify({ session_id, hook_event_name: event, ...extra }) });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stderr;
+  };
+  hook('Stop', 'another-session');
+  hook('Stop', thread, { agent_id: 'subagent' });
+  assert.ok(alive(orphan), 'wrong session and agent stops do not touch the scope');
+  hook('Stop');
+  await waitFor(() => !alive(orphan));
+  assert.ok(alive(otherHook.pid), 'parallel hook shell is not a Bash tool');
+  assert.ok(!fs.readdirSync(settings.env.KIT_WORKER_PROCESS_SCOPE).some(name => name.startsWith('root-')),
+    'a completed Bash session does not leave a seed for later SID reuse');
+  const next = spawnSync('/bin/bash', ['-c', '(exec /bin/sleep 60) </dev/null >/dev/null 2>&1 & printf %s "$!"'],
+    { cwd, env: toolEnv, encoding: 'utf8', timeout: 5000 });
+  assert.equal(next.status, 0, next.stderr);
+  const nextPid = Number(next.stdout);
+  processes.add(nextPid);
+  assert.ok(alive(nextPid), 'a later turn can still open Bash sessions after Stop');
+  hook('SessionEnd');
+  await waitFor(() => !alive(nextPid));
+  assert.ok(!fs.existsSync(settings.env.KIT_WORKER_PROCESS_SCOPE));
+  assert.ok(alive(otherHook.pid));
+  hook('SessionEnd');
+  assert.equal(spawnSync('/bin/bash', ['-c', 'exit 0'], { cwd, env: toolEnv, timeout: 5000 }).status, 143);
+  console.log('PASS Claude worker-scoped Stop/SessionEnd reap background Bash without touching other hooks or closing later turns');
+
+  process.env.RULES_SHARED = shared;
+  process.env.RES_DIR = shared;
+  process.env.UNRELATED_WORKER_ENV = 'do not forward';
+  const prefix = path.join(shared, 'cursor-worker');
+  const agentDir = path.join(prefix, 'versions/2026.12.02-8b70b6c');
+  for (const dir of ['bin', 'tmp', 'fixture-state']) fs.mkdirSync(path.join(prefix, dir), { recursive: true });
+  fs.mkdirSync(agentDir, { recursive: true });
+  const bin = path.join(prefix, 'bin/run-cursor');
+  fs.copyFileSync(path.join(source, 'scripts/run-cursor-worker.sh'), bin);
+  fs.chmodSync(bin, 0o700);
+  fs.writeFileSync(path.join(prefix, 'state-path'), path.join(prefix, 'fixture-state') + '\n');
+  fs.writeFileSync(path.join(agentDir, 'cursor-agent'), `#!/bin/sh\nexec "${process.execPath}" "${fixture('cursor')}" "$@"\n`, { mode: 0o700 });
+  for (const prompt of ['finish', 'cancel']) {
+    const opts = { cwd, model: 'gpt-6.2-sol', effort: 'high', sandbox: 'read-only', log: path.join(temp, `cursor-${prompt}.log`),
+      out: path.join(temp, `cursor-${prompt}.txt`) };
+    const pidFile = path.join(cwd, 'cursor-pids.json'), runId = `cursor-test-${prompt}`;
+    const run = runCursor({ bin, opts, runId, prompt, tracker: { set() {}, update() {} }, claim: { thread() {}, child() {} }, onThread() {} });
+    const pids = await waitFor(() => {
+      try { return JSON.parse(fs.readFileSync(pidFile, 'utf8')); } catch {}
+    });
+    for (const name of ['plain', 'claimed', 'shell']) if (pids[name]) processes.add(pids[name]);
+    if (prompt === 'cancel') process.kill(process.pid, 'SIGTERM');
+    const result = await run;
+    assert.equal(pids.leakedEnv, false);
+    assert.equal(pids.recordedRoots, 2, 'both provider session and independent Bash session are recorded');
+    assert.equal(result.exit, prompt === 'cancel' ? 143 : 0, result.final);
+    assert.equal(result.cleanupConfirmed, true);
+    assert.equal(processTurnReaped('cursor', 'oneshot', runId), true);
+    await waitFor(() => !alive(pids.shell) && !alive(pids.plain));
+    assert.ok(alive(pids.claimed), 'live res claim survives even inside the provider session and holding both streams');
+    process.kill(pids.claimed, 'SIGKILL');
+    fs.unlinkSync(pidFile);
+  }
+  console.log('PASS Cursor installed wrapper and exact-turn cleanup on success and cancellation with a live res claim');
   console.log(`worker process fixtures passed (${shells.map(file => path.basename(file)).join(', ')})`);
 } finally {
   for (const pid of processes) if (pid && alive(pid)) {

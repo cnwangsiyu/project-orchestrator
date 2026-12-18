@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Per-turn tool sessions. Inspect kernel identity and cwd, never argv or process env."""
 import ctypes
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -204,6 +205,8 @@ def inside(cwd, roots):
 def protect_bootstraps(rows, seeds, protected):
     """Keep a protected session's supervisor from forwarding signals into it."""
     for seed in seeds:
+        if seed.get('exec_root'):
+            continue  # An exec-in-place CLI has no forwarding bootstrap.
         family = lineage(rows, [seed], sessions=True)
         if not protected.keys() & family.keys():
             continue
@@ -213,6 +216,12 @@ def protect_bootstraps(rows, seeds, protected):
                        and current['ppid'] == parent['pid'] and parent['born'] <= seed['born']):
             family.update(lineage(rows, [parent]))
         protected.update(family)
+
+
+def in_scope(row, started):
+    # Linux reports start time rounded down to a kernel tick. Allow that
+    # precision only for processes with recorded session/lineage evidence.
+    return row.get('born', 0) >= started - (1 / TICKS if sys.platform.startswith('linux') else 0)
 
 
 def other_turns(res_root, state):
@@ -234,15 +243,42 @@ def other_turns(res_root, state):
             continue
         roots = [Path(root) for root in record.get('roots', []) if isinstance(root, str) and Path(root).is_absolute()]
         seeds = [load(file) for file in directory.glob('root-*.json')]
-        seeds = [row for row in seeds if isinstance(row, dict) and row.get('born', 0) >= record.get('started', float('inf'))]
+        seeds = [row for row in seeds if isinstance(row, dict) and in_scope(row, record.get('started', float('inf')))]
         records.append((roots, seeds))
     return records
 
 
-def reap(state, res_root, started, roots, grace, registry_root=None):
-    # Closing admission before the census also fences late tool startup. The
-    # bootstrap publishes before releasing its child and rechecks this fence.
-    (state / 'closed').touch(mode=0o600, exist_ok=True)
+def reap(state, res_root, started, roots, grace, registry_root=None, close=True):
+    # Stop and SessionEnd may arrive independently. Only SessionEnd closes
+    # admission: a later turn in the same Claude background session can work.
+    try:
+        lock = os.open(state / 'reap.lock', os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except FileNotFoundError:
+        if not state.exists():
+            return
+        raise
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not state.exists() or (not close and (state / 'closed').exists()):
+            return
+        if close:
+            # A bootstrap publishes before releasing its child and rechecks
+            # this fence, so a late tool cannot escape a terminal census.
+            (state / 'closed').touch(mode=0o600, exist_ok=True)
+        reap_owned(state, res_root, started, roots, grace, registry_root)
+        if not close:
+            # A long-lived Claude session can span many turns. Do not leave
+            # empty session seeds around for a much later SID reuse.
+            receipts = [(file, load(file)) for file in state.glob('root-*.json')]
+            rows = snapshot()
+            for file, seed in receipts:
+                if isinstance(seed, dict) and in_scope(seed, started) and not lineage(rows, [seed], sessions=True):
+                    file.unlink(missing_ok=True)
+    finally:
+        os.close(lock)
+
+
+def reap_owned(state, res_root, started, roots, grace, registry_root):
     paths = [Path(root) for root in roots if root]
     task_boundaries = {task_boundary(root) for root in paths} - {None}
     seen = set()
@@ -252,7 +288,7 @@ def reap(state, res_root, started, roots, grace, registry_root=None):
     for sig in (signal.SIGTERM, signal.SIGKILL):
         rows = snapshot()
         seeds = [load(file) for file in state.glob('root-*.json')]
-        seeds = [s for s in seeds if isinstance(s, dict) and s.get('born', 0) >= started]
+        seeds = [s for s in seeds if isinstance(s, dict) and in_scope(s, started)]
         family = lineage(rows, seeds, sessions=True, seen=seen)
         # Cwd is diagnostic context, never evidence of turn ownership. Orphans
         # enter the signal family only through recorded sessions or lineage.
@@ -290,7 +326,7 @@ def reap(state, res_root, started, roots, grace, registry_root=None):
                                       ageSeconds=round(time.time()-row['born'], 3))), flush=True)
                 reported.add(row['gen'])
         for pid, row in sorted(family.items(), reverse=True):
-            if pid in protected or row['born'] < started or not same(row, identity(pid)):
+            if pid in protected or not in_scope(row, started) or not same(row, identity(pid)):
                 continue
             # A child can appear during the grace window. Give it TERM too.
             if sig == signal.SIGKILL and row['gen'] not in term:
@@ -318,6 +354,22 @@ def send(row, sig, cwd):
         return True
     except ProcessLookupError:
         return False
+
+
+def record_root(state, row):
+    save(state / f'root-{row["pid"]}-{row["gen"].replace(":", "-")}.json', row)
+
+
+def exec_session(state, args):
+    if not state.is_dir() or (state / 'closed').exists():
+        return 143
+    row = identity(os.getpid())
+    if not row or row['sid'] != row['pid']:
+        raise ValueError('expected a fresh detached CLI session')
+    record_root(state, {**row, 'exec_root': True})
+    if (state / 'closed').exists():
+        return 143
+    os.execvp(args[0], args)
 
 
 def launch(state, args):
@@ -355,7 +407,7 @@ def launch(state, args):
             row = identity(pid)
             if row and row['sid'] == pid:
                 try:
-                    save(state / f'root-{pid}-{row["gen"].replace(":", "-")}.json', row)
+                    record_root(state, row)
                 except OSError:
                     # Read-only sandboxes may allow exec but deny writing the
                     # receipt. Do not pretend that cwd is ownership evidence.
@@ -376,9 +428,11 @@ if __name__ == '__main__':
         state = Path(raw)
         if mode == 'launch':
             sys.exit(launch(state, args))
-        if mode == 'reap':
+        if mode == 'exec-session':
+            sys.exit(exec_session(state, args))
+        if mode in ('reap', 'sweep'):
             res_root, started, grace, registry_root, *roots = args
-            reap(state, res_root, float(started), roots, float(grace), registry_root)
+            reap(state, res_root, float(started), roots, float(grace), registry_root, close=mode == 'reap')
         elif mode == 'detach':
             detach(state, args[0])
         else:

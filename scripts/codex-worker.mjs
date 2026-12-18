@@ -90,7 +90,7 @@ import { admitHubTurn, hubDrainActive, terminalHubTurn } from './lib/hub-admissi
 import { hubCodeStatus } from './lib/hub-revision.mjs';
 import { enterCurrentWorker, reconcileHubDispatch } from './lib/hub-dispatch.mjs';
 import { settleKitTurn } from './lib/kit-turn-pins.mjs';
-import { processScope, processWorkerEnv, recordProcessTurn, reapProcessTurn } from './lib/worker-process.mjs';
+import { processScope, processTurnReaped, processWorkerEnv, recordProcessTurn, reapProcessTurn } from './lib/worker-process.mjs';
 import { cleanupTerminalLeases } from './lib/worker-terminal-cleanup.mjs';
 import { readTurnState, reconcileTurnEvents } from './lib/worker-turn.mjs';
 import { parseRouteArgs, routeFlag, rerouteWorker, REROUTE_EXIT, queueParkRelaunch, exclusionEvidence, turnHasWork, notificationHasWork, heldTaskResources, isToolItem, turnHasRunningTools } from './lib/worker-reroute.mjs';
@@ -908,8 +908,9 @@ if (account === 'cursor' && cmd !== 'note-failure') {
     const until = Date.now() + CONTROL_SEC * 1000;
     while (sameProcessIdentity(row.pidIdentity) && Date.now() < until)
       await new Promise(resolve => setTimeout(resolve, 50));
-    if (sameProcessIdentity(row.pidIdentity) || row.childPgid && processAlive(-row.childPgid))
-      die('Cursor process group cleanup is unverified', 1);
+    const reaped = processTurnReaped('cursor', 'oneshot', row.runId);
+    if (sameProcessIdentity(row.pidIdentity) || (reaped ?? !(row.childPgid && processAlive(-row.childPgid))) === false)
+      die('Cursor turn cleanup is unverified', 1);
     console.log(`Cancelled Cursor chat ${opts.thread}`);
     process.exit(0);
   }
@@ -952,7 +953,7 @@ if (account === 'cursor' && cmd !== 'note-failure') {
   const paths = [opts.log, opts.out];
   const maskAudit = captureMaskAudit({ cwd: opts.cwd, paths, taskDirectory: path.dirname(opts.log) });
   try {
-    result = await runCursor({ bin: profile.bin, opts, tracker, claim, stallMin: STALL_MIN,
+    result = await runCursor({ bin: profile.bin, opts, tracker, claim, runId, stallMin: STALL_MIN,
       prompt: [projectWorkerInstructions(digest),
         'This is an unattended one-shot turn. Work only in the named workspace. Use the final response for the result.',
         opts.sandbox === 'read-only' ? 'Read-only task. Make no edits.' : null, initialPrompt,
