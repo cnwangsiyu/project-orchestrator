@@ -92,7 +92,8 @@ export async function runningWorkers({ rows = readEvents(), profiles = {}, alive
     }
   }
   const unresolved = [];
-  const unknown = (row, reason) => unresolved.push({ account: row.account, thread: row.thread, owner: row.owner, reason });
+  const unknown = (row, reason) => unresolved.push({ account: row.account, thread: row.thread, owner: row.owner, runId: row.runId,
+    project: row.project, task: row.task ?? row.name, followerCommand: row.followerCommand, reason });
   const followerAttached = row => alive(row.pid) && (!row.pidIdentity || processIdentityActive(row.pidIdentity));
   const now = Date.now();
   const candidates = [...latest.values()].filter(runningRow);

@@ -22,7 +22,10 @@ import { iso, ndjson } from './read-data.mjs';
 import { pendingNightItems } from '../lib/night-queue.mjs';
 import { readContinuation, continuationCounts } from '../lib/continuation.mjs';
 import { timeOf } from '../lib/task-storage.mjs';
-import { readWorkerItems } from '../lib/worker-disposition.mjs';
+import { pendingWorkerItems, readWorkerItems } from '../lib/worker-disposition.mjs';
+import { readEvents, readInboxAsync, validOwner } from '../lib/worker-events.mjs';
+import { readHookHeartbeat, lastHookAttempt, lastSuccessfulHeartbeat } from '../lib/hook-heartbeat.mjs';
+import { reconcileBoard, workerStatus } from '../lib/board-reconcile.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
 import { freshLoadWatch, publicOffender, readLoadWatch } from '../lib/unclaimed-load.mjs';
 
@@ -469,7 +472,7 @@ function followUpItems(project, issues, tasks, results, nudges, aliases, now) {
     const nudge = nudges[task];
     const at = since(issue.readySince, kind === 'needs-card' ? row?.queueWait?.since ?? row?.userWaitSince : null,
       row?.stateUpdatedAt, nudge?.revision === issue.revision ? nudge?.firstAt : null, row?.orchestratorUpdatedAt, row?.updatedAt);
-    return { task, title: row?.title, kind, at };
+    return { task, title: row?.title, kind, at, ...(issue.unverified && { unverified: true }) };
   });
   const resultItems = results.map(row => {
     const task = boardTaskId(project, row.task, aliases);
@@ -490,7 +493,17 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
   const resourceTool = publicKitPath(bundledRes) === bundledRes ? path.join(shared, 'res') : bundledRes;
   const res = (...args) => command(resourceTool, args.slice(1), args[0]);
   // Share these subprocesses across sources; each consumer still has its own stale block.
-  let registry, status, routes;
+  let registry, status, routes, census, reconciliation, items, events;
+  // A slow worker/repair probe must not hold back verified pending results.
+  const advisory = async promise => {
+    let timer;
+    try { return await Promise.race([promise.catch(() => null), new Promise(resolve => { timer = setTimeout(resolve, 3000, null); })]); }
+    finally { clearTimeout(timer); }
+  };
+  const workerCensus = signal => census ??= command(process.execPath, [quotaScript, '--running', '--json'], signal).then(parseWorkerOutput);
+  const dispositions = signal => items ??= readWorkerItems({ shared, signal, includeDisposed: true });
+  const reconcile = signal => reconciliation ??= reconcileBoard({ shared, home, root, now, signal,
+    census: workerCensus(signal), workerItems: dispositions(signal), repo: sourcePaths.kitRepo });
   const readRoutes = () => routes ??= routeFeed(path.join(shared, 'route-log.jsonl'), now, AbortSignal.timeout(9000));
   const getRegistry = () => registry ??= res(AbortSignal.timeout(10_000), 'devbox-registry').then(JSON.parse).then((v) => rows(v, '资源目录'));
   const names = async () => ({ local: labels.local, mini2: labels['mini2-exec-1'], remote: hostAliases(await getRegistry(), labels) });
@@ -506,6 +519,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
   })();
   const sources = {
     modelCooldowns: () => activeModelCooldowns(shared, now),
+    reconciliation: reconcile,
     continuation: async (signal) => {
       const entries = await fs.readdir(root, { withFileTypes: true }).catch(error => {
         if (error.code === 'ENOENT') return [];
@@ -513,18 +527,20 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       });
       const ids = new Set([...idsForTabs, ...entries.filter(entry => entry.isDirectory() &&
         /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,199}$/.test(entry.name)).map(entry => aliases.resolve(entry.name))]);
-      const workerItems = (await readWorkerItems({ shared, signal })).filter(activeProjectRow);
+      const [census, allItems] = await Promise.all([advisory(workerCensus(signal)), dispositions(signal), advisory(reconcile(signal))]);
+      const workerItems = pendingWorkerItems(allItems).filter(activeProjectRow);
       for (const item of workerItems) if (item.project) ids.add(aliases.resolve(item.project));
       let cardLog;
       const resultRow = (project, results) => ({ project,
-        items: followUpItems(project, [], [], results, {}, aliases, now) });
+        resultsUnprocessed: results.length, items: followUpItems(project, [], [], results, {}, aliases, now) });
       const rows = await Promise.all([...ids].filter(project => !aliases.isRetired(project)).map(async project => {
         const results = workerItems.filter(item => aliases.same(item.project, project));
         try {
           const snapshot = await readBoardSnapshotAsync(project, { shared, root, withArchive: true, signal });
           if (!results.length && !snapshot.exists) return idsForTabs.includes(project) ? { project, unavailable: true } : null;
           cardLog ??= readCardLog(data, now, signal);
-          const continuation = await readContinuation(project, { shared, now, signal, cardLog, workerItems: results, snapshot });
+          const continuation = await readContinuation(project, { shared, now, signal, cardLog, workerItems: results, snapshot, capacity: {},
+            workerStateOf: task => workerStatus(census, task, project, aliases) });
           const { issues, nudges } = continuation;
           return { project, ...continuationCounts(continuation),
             items: followUpItems(project, issues, snapshot.board.tasks, results, nudges, aliases, now) };
@@ -545,10 +561,46 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       const { at, sessions } = record(JSON.parse(raw), '主对话健康');
       const age = now - Date.parse(at);
       if (!Number.isFinite(age) || age < 0 || age > 12 * 60_000) throw boardError('健康检查超过 12 分钟未更新');
-      return rows(sessions, '主对话健康').filter(activeProjectRow).map(projectRow);
+      return Promise.all(rows(sessions, '主对话健康').filter(activeProjectRow).map(projectRow).map(async row => {
+        const session = row.sessionId;
+        const observed = { ...row, observedAt: at };
+        if (!validOwner(session)) return { ...observed, inboxUnverified: true };
+        const heartbeat = await readHookHeartbeat(session, shared).catch(() => undefined);
+        const attempt = timeOf(lastHookAttempt(heartbeat, session));
+        const stop = (heartbeat?.event === 'Stop' || heartbeat?.lastSuccessEvent === 'Stop') && timeOf(lastSuccessfulHeartbeat(heartbeat, session));
+        if (attempt > Date.parse(at) && attempt <= now) {
+          observed.hooksDead = now - attempt > 30 * 60_000 && row.hooksDead;
+          observed.hookIdentityReason = heartbeat.event === 'identityUnknown' ? heartbeat.identityReason ?? 'identity-unavailable' : null;
+          observed.lastHookAttempt = iso(attempt);
+        }
+        if (stop > 0 && stop <= now && stop >= timeOf(row.lastRespawnAttempt)) {
+          observed.recoveryPending = false;
+          observed.manualRespawnReason = null;
+          observed.recoveryWorkers = [];
+        }
+        if (heartbeat === undefined) observed.hookUnverified = true;
+        try {
+          // Same owner inbox and disposition state as `codex-worker mine`.
+          events ??= readEvents(path.join(shared, 'worker-events.jsonl'));
+          const [inbox, items] = await Promise.all([readInboxAsync(session, { rows: events, shared, now }), dispositions(signal)]);
+          const disposed = new Set(items.filter(item => item.disposition).map(item => item.id));
+          const pending = inbox.pending.filter(item => !disposed.has(item.dispositionId) && now - item.t > 15 * 60_000 &&
+            (['finished', 'failed', 'needs-user', 'incomplete-report'].includes(item.event) ||
+              item.event === 'question' && (item.expiresAt == null || item.expiresAt > now) ||
+              item.event === 'message' && ['risk', 'scope'].includes(item.kind)));
+          const results = pending.filter(item => !['message', 'question'].includes(item.event));
+          const oldest = pending.reduce((min, item) => Math.min(min, item.t), Infinity);
+          if (!pending.length && !observed.hooksDead && observed.manualRespawnReason) {
+            observed.manualRespawnReason = null;
+            observed.recoveryPending = false;
+          }
+          return { ...observed, overdue: pending.length, oldestOverdueAt: iso(oldest), overdueResults: results.length,
+            oldestOverdueResultAt: iso(results.reduce((min, item) => Math.min(min, item.t), Infinity)),
+            overdueWorkers: [...new Set(pending.map(item => item.name).filter(Boolean))] };
+        } catch { return { ...observed, inboxUnverified: true }; }
+      }));
     },
-    workers: (signal) => command(process.execPath, [quotaScript, '--running', '--json'], signal)
-      .then(parseWorkerOutput).then(data => parseWorkers(data, aliases)),
+    workers: (signal) => workerCensus(signal).then(data => parseWorkers(data, aliases)),
     quota: (signal) => quotaSource(signal, now),
     companyLogins: () => companyLoginBanner(shared, now),
     unclaimedLoad: () => {

@@ -25,7 +25,7 @@ export const validOwner = (value) => typeof value === 'string' && /^[A-Za-z0-9][
 export const validWorkerIdentifier = value => validOwner(value) && !/^(?:true|false|undefined|null)$/i.test(value);
 export const signalExit = (signal) => ({ SIGINT: 130, SIGTERM: 143, SIGHUP: 129 })[signal] ?? 1;
 export const ownerKey = (owner) => createHash('sha256').update(owner).digest('hex');
-export const ackFile = (owner) => path.join(rulesShared(), 'worker-acks', `${ownerKey(owner)}.json`);
+export const ackFile = (owner, shared = rulesShared()) => path.join(shared, 'worker-acks', `${ownerKey(owner)}.json`);
 const receiptFile = (owner) => path.join(rulesShared(), 'worker-ack-history', `${ownerKey(owner)}.jsonl`);
 const watcherFile = (owner) => path.join(rulesShared(), 'worker-watchers', `${ownerKey(owner)}.claim`);
 const clean = (value, limit = 2000) => typeof value === 'string' ? value.replace(/[\r\n\t\x00-\x1f]/g, ' ').slice(0, limit) : '-';
@@ -676,14 +676,14 @@ export const createEventTail = (owner, { checkpoint } = {}) => {
       } finally { if (fd) await fd.close().catch(() => {}); }
     } };
 };
-export const readAckAsync = async (owner) => {
-  let raw = ''; try { raw = await fsp.readFile(ackFile(owner), 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+export const readAckAsync = async (owner, shared) => {
+  let raw = ''; try { raw = await fsp.readFile(ackFile(owner, shared), 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
   return parseAck(raw, owner);
 };
-export const readInboxAsync = async (owner, { rows } = {}) => {
+export const readInboxAsync = async (owner, { rows, shared, now } = {}) => {
   if(shortOwner(owner)) owner=eventOwner(owner,readEvents());
   if (!rows) { const tail = createEventTail(owner); await tail.read(); rows = tail.rows(); }
-  return inbox(rows, owner, await readAckAsync(owner));
+  return inbox(rows, owner, await readAckAsync(owner, shared), now);
 };
 const atomicAsync = async (file, value) => {
   const tmp = `${file}.${process.pid}.${randomUUID()}`; let fd;
