@@ -165,9 +165,19 @@ fs.rename = async (file, target) => {
   const slowPush = path.join(root, 'slow-push.mjs'), timers = path.join(root, 'timers.json');
   fs.writeFileSync(slowPush, `import fs from 'node:fs'; import cp from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
+import { mock } from 'node:test';
+// Let identity and rules history finish before advancing the stalled probe's timer.
+// The parent still enforces the subprocess timeout.
+mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+Object.defineProperty(performance, 'now', { value: () => 0 });
+process.env.HOOK_DEADLINE_MS = '2000';
 const timer = globalThis.setTimeout, calls = [];
 globalThis.setTimeout = (fn, ms, ...args) => { calls.push(ms); fs.writeFileSync(${JSON.stringify(timers)}, JSON.stringify(calls)); return timer(fn, ms, ...args); };
-cp.execFile = () => ({ kill() {} });
+cp.execFile = () => {
+  // The hook arms the fallback after calling the probe.
+  queueMicrotask(() => mock.timers.tick(40));
+  return { kill() {} };
+};
 syncBuiltinESMExports();`);
   const v1 = '2030-01-01.1', v2 = '2030-01-01.2';
   fs.writeFileSync(path.join(root, 'rules-seen.json'), JSON.stringify({ [owner]: { version: v1, orchestrator: true },
@@ -175,8 +185,10 @@ syncBuiltinESMExports();`);
   env.RULES_DIGEST = path.join(root, 'digest.md');
   fs.writeFileSync(env.RULES_DIGEST, `# Global Rules\nversion: ${v2}\n\n## Orchestrator Rules\n- New owner rule.\n\n## Worker Rules\n- Worker rule.\n`);
   writeEvents([row(5000, { event: 'running', pid: process.pid, followerCommand: 'claude', thread: 'fixture-live' })]);
-  assert.match(runHook({ imports: [clock, slowPush] }).reason, /UNCONFIRMED worker rules/);
+  const stalledPush = runHook({ imports: [slowPush] });
+  assert.match(stalledPush?.reason, /UNCONFIRMED worker rules/);
   const budgets = JSON.parse(fs.readFileSync(timers));
+  assert.ok(budgets.includes(40), 'the stalled probe uses the 40ms fallback');
   assert.ok(budgets.includes(2000));
   assert.ok(!budgets.includes(1600), 'a stalled worker-rule probe cannot replace the overridden 2000ms deadline');
   console.log('PASS stalled worker-rule probing retains the overridden 2000ms hook deadline');
