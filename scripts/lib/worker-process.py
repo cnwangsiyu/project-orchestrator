@@ -165,7 +165,7 @@ def live_claims(root, rows, ids=None):
             try:
                 holder = rows[int(lease['pid'])]
                 stamp = float(lease['start'])
-                if int(holder['born']) > stamp or not same(holder, identity(holder['pid'])):
+                if holder['born'] > stamp or not same(holder, identity(holder['pid'])):
                     continue
             except (KeyError, TypeError, ValueError):
                 continue
@@ -197,7 +197,35 @@ def task_boundary(cwd):
         return None
 
 
-def reap(state, res_root, started, roots, grace):
+def inside(cwd, roots):
+    return bool(cwd and any(Path(cwd) == root or root in Path(cwd).parents for root in roots))
+
+
+def other_turns(res_root, state):
+    """Read only the public turn registry, never other processes' argv/env."""
+    records = []
+    for file in (Path(res_root) / 'worker-process-turns').glob('*/*/*.json'):
+        record = load(file)
+        if not isinstance(record, dict) or record.get('reapedAt') or record.get('state') == str(state):
+            continue
+        raw = record.get('state')
+        if not isinstance(raw, str):
+            continue
+        directory = Path(raw)
+        try:
+            info = directory.lstat()
+            if not directory.name.startswith('kit-worker-process-') or not stat.S_ISDIR(info.st_mode) or info.st_uid != UID or info.st_mode & 0o077:
+                continue
+        except OSError:
+            continue
+        roots = [Path(root) for root in record.get('roots', []) if isinstance(root, str) and Path(root).is_absolute()]
+        seeds = [load(file) for file in directory.glob('root-*.json')]
+        seeds = [row for row in seeds if isinstance(row, dict) and row.get('born', 0) >= record.get('started', float('inf'))]
+        records.append((roots, seeds))
+    return records
+
+
+def reap(state, res_root, started, roots, grace, registry_root=None):
     # Closing admission before the census also fences late tool startup. The
     # bootstrap publishes before releasing its child and rechecks this fence.
     (state / 'closed').touch(mode=0o600, exist_ok=True)
@@ -205,11 +233,21 @@ def reap(state, res_root, started, roots, grace):
     task_boundaries = {task_boundary(root) for root in paths} - {None}
     seen = set()
     term = set()
+    signalled = {}
     for sig in (signal.SIGTERM, signal.SIGKILL):
         rows = snapshot()
         seeds = [load(file) for file in state.glob('root-*.json')]
         seeds = [s for s in seeds if isinstance(s, dict) and s.get('born', 0) >= started]
         family = lineage(rows, seeds, sessions=True, seen=seen)
+        # A detached process can lose its original session and parent. Include
+        # fresh task-cwd processes even when no shell receipt remains.
+        cwds = cwd_paths([pid for pid, row in rows.items() if row['born'] >= started])
+        peers = other_turns(registry_root or res_root, state)
+        peer_roots = [root for roots, _ in peers for root in roots]
+        peer_family = lineage(rows, [seed for _, seeds in peers for seed in seeds], sessions=True)
+        cwd_family = {pid: row for pid, row in rows.items() if row['born'] >= started
+                      and inside(cwds.get(pid), paths) and not inside(cwds.get(pid), peer_roots)}
+        family.update(lineage(rows, list(cwd_family.values())))
         seen.update(row['gen'] for row in family.values())
         if not family:
             continue
@@ -223,12 +261,12 @@ def reap(state, res_root, started, roots, grace):
             if live and live[0] == watch.get('generation') and same(live[1], watch.get('holder')):
                 keep.append(watch['row'])
         protected = lineage(rows, keep)
+        protected.update(peer_family)
         # Never signal the reaper, its parents, or an observed different task.
         pid = os.getpid()
         while pid in rows and pid not in protected:
             protected[pid] = rows[pid]
             pid = rows[pid]['ppid']
-        cwds = cwd_paths(list(family))
         foreign = [row for pid, row in family.items() if (cwd := cwds.get(pid)) and task_boundaries
                    and (boundary := task_boundary(cwd)) and boundary not in task_boundaries]
         protected.update(lineage(rows, foreign))
@@ -240,8 +278,15 @@ def reap(state, res_root, started, roots, grace):
                 send(row, signal.SIGTERM, cwds.get(pid))
             if send(row, sig, cwds.get(pid)) and sig == signal.SIGTERM:
                 term.add(row['gen'])
+            signalled[pid] = row
         if sig == signal.SIGTERM and term:
             time.sleep(grace)
+    # Do not durably mark a turn reaped while a signalled identity is alive.
+    deadline = time.monotonic() + 1
+    while any(same(row, identity(pid)) for pid, row in signalled.items()):
+        if time.monotonic() >= deadline:
+            raise ValueError('process cleanup readback failed')
+        time.sleep(0.05)
 
 
 def send(row, sig, cwd):
@@ -313,8 +358,8 @@ if __name__ == '__main__':
         if mode == 'launch':
             sys.exit(launch(state, args))
         if mode == 'reap':
-            res_root, started, grace, *roots = args
-            reap(state, res_root, float(started), roots, float(grace))
+            res_root, started, grace, registry_root, *roots = args
+            reap(state, res_root, float(started), roots, float(grace), registry_root)
         elif mode == 'detach':
             detach(state, args[0])
         else:

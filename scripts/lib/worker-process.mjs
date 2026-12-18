@@ -76,7 +76,7 @@ export async function reapProcessScope(scope, { note = console.error } = {}) {
   try { info = fs.lstatSync(state); } catch (error) { return error.code === 'ENOENT'; }
   if (!info.isDirectory() || info.uid !== process.getuid() || info.mode & 0o077) return false;
   try {
-    const { stdout } = await run('python3', ['-B', helper, 'reap', state, process.env.RES_DIR ?? shared, String(started), '1', ...roots],
+    const { stdout } = await run('python3', ['-B', helper, 'reap', state, process.env.RES_DIR ?? shared, String(started), '1', shared, ...roots],
       { encoding: 'utf8', timeout: 12000, maxBuffer: 1024 * 1024 });
     for (const line of stdout.trim().split('\n').filter(Boolean)) note(line);
     return true;

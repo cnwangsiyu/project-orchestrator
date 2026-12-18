@@ -70,6 +70,14 @@ try {
     await sleep(60);
     const scope = processScope({ cwd, taskDir: path.dirname(cwd), shared, env, temp });
     const outside = own(spawn('/bin/sleep', ['90'], { cwd, stdio: 'ignore', detached: true }));
+    const foreignOutside = own(spawn('/bin/sleep', ['90'], { cwd: foreignCwd, stdio: 'ignore', detached: true }));
+    const peerScope = processScope({ cwd: foreignCwd, shared, env, temp });
+    recordProcessTurn(peerScope, 'trae', 'peer-thread', path.basename(shell));
+    const peerFile = path.join(cwd, 'peer-' + path.basename(shell));
+    const peer = own(spawn(shell, ['-c', 'printf "%s" "$$" > "$1"; exec /bin/sleep 90', 'peer-shell', peerFile],
+      { cwd, env: peerScope.env, stdio: 'ignore' }));
+    const peerPid = await waitFor(() => { try { return Number(fs.readFileSync(peerFile, 'utf8')); } catch {} });
+    processes.add(peerPid);
     const start = (dir, name, command) => {
       const file = path.join(dir, `${path.basename(shell)}-${name}`);
       const child = own(spawn(shell, ['-c', command, 'tool-shell', file], { cwd: dir, env: scope.env, stdio: 'ignore' }));
@@ -84,12 +92,14 @@ try {
     const orphan = Number(fs.readFileSync(orphanFile, 'utf8'));
     processes.add(orphan);
     assert.ok(alive(orphan));
-    const claimed = start(cwd, 'claimed', 'printf "%s" "$$" > "$1"; exec /bin/sleep 90');
+    const claimed = start(cwd, 'claimed', 'printf "%s" "$$" > "$1"; while [ ! -f "$1-ready" ]; do /bin/sleep 0.03; done; worker-detach heavy-build-3 || exit; exec /bin/sleep 90');
     const claimedPid = await waitFor(() => { try { return claimed.row(); } catch {} });
     processes.add(claimedPid);
     const claim = path.join(shared, 'locks/heavy-build-3.d');
     fs.mkdirSync(claim, { recursive: true });
     fs.writeFileSync(path.join(claim, 'lease.json'), JSON.stringify({ host: os.hostname(), pid: claimedPid, generation: 'fixture', start: Date.now() / 1000 }));
+    fs.writeFileSync(path.join(cwd, `${path.basename(shell)}-claimed-ready`), '');
+    await waitFor(() => fs.existsSync(path.join(scope.state, `watch-${claimedPid}.json`)));
     const foreign = start(cwd, 'foreign', `cd ${JSON.stringify(foreignCwd)}; printf "%s" "$$" > "$1"; exec /bin/sleep 90`);
     const foreignPid = await waitFor(() => { try { return foreign.row(); } catch {} });
     processes.add(foreignPid);
@@ -98,13 +108,35 @@ try {
     await waitFor(() => !alive(orphan));
     assert.ok(records.some(record => record.pid === orphan && record.signal === 'SIGTERM' && record.cwd === fs.realpathSync(cwd)));
     assert.ok(records.some(record => record.pid === orphan && record.signal === 'SIGKILL'));
-    for (const pid of [preexisting.pid, outside.pid, claimedPid, foreignPid]) {
+    await waitFor(() => !alive(outside.pid));
+    assert.ok(records.some(record => record.pid === outside.pid && record.cwd === fs.realpathSync(cwd)));
+    for (const pid of [preexisting.pid, foreignOutside.pid, peerPid, claimedPid, foreignPid]) {
       assert.ok(alive(pid), `unowned/protected pid ${pid} survived`);
       assert.ok(records.every(record => record.pid !== pid));
     }
     assert.equal(spawnSync(shell, ['-c', 'exit 0'], { cwd, env: scope.env, timeout: 5000 }).status, 143);
-    for (const pid of [preexisting.pid, outside.pid, claimedPid, foreignPid]) process.kill(pid, 'SIGKILL');
+    fs.rmSync(claim, { recursive: true });
+    assert.equal(await reapProcessScope(scope, { note: line => records.push(JSON.parse(line)) }), true);
+    await waitFor(() => !alive(claimedPid));
+    assert.ok(records.some(record => record.pid === claimedPid), 'expired claim and marker do not retain a process');
+    for (const pid of [preexisting.pid, foreignOutside.pid, peerPid, foreignPid]) process.kill(pid, 'SIGKILL');
+    fs.rmSync(peerScope.state, { recursive: true, force: true });
   }
+  // Cwd recovery works without any shell receipt; overlapping live workers
+  // conservatively protect cwd-only candidates until their ownership is known.
+  const scopeOnly = processScope({ cwd, shared, env, temp });
+  const escapeOnly = own(spawn('/bin/sleep', ['90'], { cwd, detached: true, stdio: 'ignore' }));
+  assert.equal(await reapProcessScope(scopeOnly, { note: () => {} }), true);
+  await waitFor(() => !alive(escapeOnly.pid));
+  const overlap = processScope({ cwd, shared, env, temp });
+  const peerOverlap = processScope({ cwd, shared, env, temp });
+  recordProcessTurn(peerOverlap, 'trae', 'overlap-peer', 'turn-1');
+  const ambiguous = own(spawn('/bin/sleep', ['90'], { cwd, detached: true, stdio: 'ignore' }));
+  assert.equal(await reapProcessScope(overlap, { note: () => {} }), true);
+  assert.ok(alive(ambiguous.pid));
+  fs.rmSync(peerOverlap.state, { recursive: true });
+  assert.equal(await reapProcessScope(overlap, { note: () => {} }), true);
+  await waitFor(() => !alive(ambiguous.pid));
   const scope = processScope({ cwd, shared, env, temp });
   recordProcessTurn(scope, 'trae', 'thread-test', 'turn-1');
   await reapProcessTurn('trae', 'thread-test', 'unrelated-turn', shared);
