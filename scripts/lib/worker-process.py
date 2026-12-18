@@ -248,25 +248,20 @@ def reap(state, res_root, started, roots, grace, registry_root=None):
     seen = set()
     term = set()
     signalled = {}
+    reported = set()
     for sig in (signal.SIGTERM, signal.SIGKILL):
         rows = snapshot()
         seeds = [load(file) for file in state.glob('root-*.json')]
         seeds = [s for s in seeds if isinstance(s, dict) and s.get('born', 0) >= started]
         family = lineage(rows, seeds, sessions=True, seen=seen)
-        # A detached process can lose its original session and parent. Include
-        # fresh task-cwd processes even when no shell receipt remains.
+        # Cwd is diagnostic context, never evidence of turn ownership. Orphans
+        # enter the signal family only through recorded sessions or lineage.
         cwds = cwd_paths([pid for pid, row in rows.items() if row['born'] >= started])
         peers = other_turns(registry_root or res_root, state)
-        peer_roots = [root for roots, _ in peers for root in roots]
         peer_seeds = [seed for _, seeds in peers for seed in seeds]
         peer_family = lineage(rows, peer_seeds, sessions=True)
         protect_bootstraps(rows, peer_seeds, peer_family)
-        cwd_family = {pid: row for pid, row in rows.items() if row['born'] >= started
-                      and inside(cwds.get(pid), paths) and not inside(cwds.get(pid), peer_roots)}
-        family.update(lineage(rows, list(cwd_family.values())))
         seen.update(row['gen'] for row in family.values())
-        if not family:
-            continue
         claims = live_claims(res_root, rows)
         keep = [holder for _, holder in claims.values()]
         for file in state.glob('watch-*.json'):
@@ -287,6 +282,13 @@ def reap(state, res_root, started, roots, grace, registry_root=None):
                    and (boundary := task_boundary(cwd)) and boundary not in task_boundaries]
         protected.update(lineage(rows, foreign))
         protect_bootstraps(rows, seeds, protected)
+        for pid, row in sorted(rows.items()):
+            if (pid not in family and pid not in protected and row['born'] >= started
+                    and inside(cwds.get(pid), paths) and row['gen'] not in reported and same(row, identity(pid))):
+                print(json.dumps(dict(event='worker-process-unowned', reason='cwd-only', pid=pid,
+                                      name=row['name'], cwd=cwds[pid],
+                                      ageSeconds=round(time.time()-row['born'], 3))), flush=True)
+                reported.add(row['gen'])
         for pid, row in sorted(family.items(), reverse=True):
             if pid in protected or row['born'] < started or not same(row, identity(pid)):
                 continue

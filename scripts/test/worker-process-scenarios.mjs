@@ -5,6 +5,7 @@ import path from 'node:path';
 import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { heavyCommandAllowed, gitSupportsNoLazyFetch, processScope, processWorkerEnv, reapProcessScope, recordProcessTurn, reapProcessTurn } from '../lib/worker-process.mjs';
 
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-turn-test-'));
@@ -113,8 +114,10 @@ try {
     await waitFor(() => !alive(orphan));
     assert.ok(records.some(record => record.pid === orphan && record.signal === 'SIGTERM' && record.cwd === fs.realpathSync(cwd)));
     assert.ok(records.some(record => record.pid === orphan && record.signal === 'SIGKILL'));
-    await waitFor(() => !alive(outside.pid));
-    assert.ok(records.some(record => record.pid === outside.pid && record.cwd === fs.realpathSync(cwd)));
+    assert.ok(alive(outside.pid), 'unrecorded sibling with the same cwd survives');
+    assert.equal(records.filter(record => record.pid === outside.pid && record.event === 'worker-process-unowned'
+      && record.reason === 'cwd-only' && record.cwd === fs.realpathSync(cwd)).length, 1);
+    assert.ok(records.every(record => record.pid !== outside.pid || !record.signal));
     for (const [label, pid] of [['preexisting', preexisting.pid], ['foreign cwd', foreignOutside.pid], ['peer turn', peerPid], ['claimed', claimedPid], ['foreign descendant', foreignPid]]) {
       assert.ok(alive(pid), `${label} pid ${pid} survived: ${JSON.stringify(records.filter(record => record.pid === pid))}`);
       assert.ok(records.every(record => record.pid !== pid));
@@ -124,15 +127,18 @@ try {
     assert.equal(await reapProcessScope(scope, { note: line => records.push(JSON.parse(line)) }), true);
     await waitFor(() => !alive(claimedPid));
     assert.ok(records.some(record => record.pid === claimedPid), 'expired claim and marker do not retain a process');
-    for (const pid of [preexisting.pid, foreignOutside.pid, peerPid, foreignPid]) process.kill(pid, 'SIGKILL');
+    for (const pid of [preexisting.pid, outside.pid, foreignOutside.pid, peerPid, foreignPid]) process.kill(pid, 'SIGKILL');
     fs.rmSync(peerScope.state, { recursive: true, force: true });
   }
-  // Cwd recovery works without any shell receipt; overlapping live workers
-  // conservatively protect cwd-only candidates until their ownership is known.
+  // Without a recorded seed/session, cwd is report-only even when no peer
+  // registry exists or its overlapping scope has already ended.
   const scopeOnly = processScope({ cwd, shared, env, temp });
   const escapeOnly = own(spawn('/bin/sleep', ['90'], { cwd, detached: true, stdio: 'ignore' }));
-  assert.equal(await reapProcessScope(scopeOnly, { note: () => {} }), true);
-  await waitFor(() => !alive(escapeOnly.pid));
+  const unowned = [];
+  assert.equal(await reapProcessScope(scopeOnly, { note: line => unowned.push(JSON.parse(line)) }), true);
+  assert.ok(alive(escapeOnly.pid));
+  assert.equal(unowned.filter(row => row.pid === escapeOnly.pid && row.event === 'worker-process-unowned').length, 1);
+  assert.ok(unowned.every(row => row.pid !== escapeOnly.pid || !row.signal));
   const overlap = processScope({ cwd, shared, env, temp });
   const peerOverlap = processScope({ cwd, shared, env, temp });
   recordProcessTurn(peerOverlap, 'trae', 'overlap-peer', 'turn-1');
@@ -141,7 +147,31 @@ try {
   assert.ok(alive(ambiguous.pid));
   fs.rmSync(peerOverlap.state, { recursive: true });
   assert.equal(await reapProcessScope(overlap, { note: () => {} }), true);
-  await waitFor(() => !alive(ambiguous.pid));
+  assert.ok(alive(ambiguous.pid));
+  process.kill(escapeOnly.pid, 'SIGKILL');
+  process.kill(ambiguous.pid, 'SIGKILL');
+  // Another suite's real nested run-all entrypoint shares the accepted source
+  // cwd but has no connection to this scope's recorded sessions or descendants.
+  const source = fileURLToPath(new URL('../../', import.meta.url));
+  const nestedScope = processScope({ cwd: source, shared, env, temp });
+  const otherSuite = own(spawn(process.execPath, [fileURLToPath(new URL('./fixtures/worker-process-nested-suite.mjs', import.meta.url))],
+    { cwd: source, env: { ...process.env, KIT_WORKER_PROCESS_SCOPE: '', KIT_WORKER_HYGIENE: '' },
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc'] }));
+  let nestedError = '';
+  otherSuite.stderr.setEncoding('utf8').on('data', data => { nestedError += data; });
+  const [ready] = await Promise.race([once(otherSuite, 'message'), once(otherSuite, 'exit').then(result => {
+    assert.fail(`nested fixture exited before readiness: ${JSON.stringify(result)} ${nestedError}`);
+  })]);
+  assert.equal(ready.event, 'nested-ready');
+  processes.add(ready.pid);
+  const nestedRecords = [];
+  assert.equal(await reapProcessScope(nestedScope, { note: line => nestedRecords.push(JSON.parse(line)) }), true);
+  assert.ok(alive(otherSuite.pid));
+  assert.ok(alive(ready.pid), 'nested run-all from another suite survives cleanup');
+  assert.ok(nestedRecords.some(row => row.pid === ready.pid && row.event === 'worker-process-unowned'));
+  assert.ok(nestedRecords.every(row => ![otherSuite.pid, ready.pid].includes(row.pid) || !row.signal));
+  otherSuite.send('release');
+  assert.deepEqual(await once(otherSuite, 'exit'), [0, null], nestedError);
   const scope = processScope({ cwd, shared, env, temp });
   recordProcessTurn(scope, 'trae', 'thread-test', 'turn-1');
   await reapProcessTurn('trae', 'thread-test', 'unrelated-turn', shared);
