@@ -52,7 +52,8 @@ export function processScope({ cwd, taskDir, shared = rulesShared(), env, temp =
     try { return [canonical(dir)].filter(Boolean); } catch { return []; }
   }))];
   const started = Date.now() / 1000;
-  return { state, started, roots, shared, env: { ...env, KIT_WORKER_PROCESS_SCOPE: state } };
+  return { state, started, roots, shared, resRoot: env?.RES_DIR ?? shared,
+    env: { ...env, KIT_WORKER_PROCESS_SCOPE: state } };
 }
 
 function turnFile(account, thread, turn, shared) {
@@ -63,9 +64,9 @@ function turnFile(account, thread, turn, shared) {
 export function recordProcessTurn(scope, account, thread, turn) {
   const file = scope && turnFile(account, thread, turn, scope.shared);
   if (!file) return;
-  const { state, started, roots } = scope;
+  const { state, started, roots, resRoot } = scope;
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  writeJson(file, { state, started, roots });
+  writeJson(file, { state, started, roots, resRoot });
 }
 
 export async function reapProcessScope(scope, { note = console.error } = {}) {
@@ -76,7 +77,7 @@ export async function reapProcessScope(scope, { note = console.error } = {}) {
   try { info = fs.lstatSync(state); } catch (error) { return error.code === 'ENOENT'; }
   if (!info.isDirectory() || info.uid !== process.getuid() || info.mode & 0o077) return false;
   try {
-    const { stdout } = await run('python3', ['-B', helper, 'reap', state, process.env.RES_DIR ?? shared, String(started), '1', shared, ...roots],
+    const { stdout } = await run('python3', ['-B', helper, 'reap', state, scope.resRoot ?? shared, String(started), '1', shared, ...roots],
       { encoding: 'utf8', timeout: 12000, maxBuffer: 1024 * 1024 });
     for (const line of stdout.trim().split('\n').filter(Boolean)) note(line);
     return true;

@@ -115,8 +115,8 @@ try {
     assert.ok(records.some(record => record.pid === orphan && record.signal === 'SIGKILL'));
     await waitFor(() => !alive(outside.pid));
     assert.ok(records.some(record => record.pid === outside.pid && record.cwd === fs.realpathSync(cwd)));
-    for (const pid of [preexisting.pid, foreignOutside.pid, peerPid, claimedPid, foreignPid]) {
-      assert.ok(alive(pid), `unowned/protected pid ${pid} survived`);
+    for (const [label, pid] of [['preexisting', preexisting.pid], ['foreign cwd', foreignOutside.pid], ['peer turn', peerPid], ['claimed', claimedPid], ['foreign descendant', foreignPid]]) {
+      assert.ok(alive(pid), `${label} pid ${pid} survived: ${JSON.stringify(records.filter(record => record.pid === pid))}`);
       assert.ok(records.every(record => record.pid !== pid));
     }
     assert.equal(spawnSync(shell, ['-c', 'exit 0'], { cwd, env: scope.env, timeout: 5000 }).status, 143);
