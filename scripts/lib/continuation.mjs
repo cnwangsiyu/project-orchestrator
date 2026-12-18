@@ -94,24 +94,28 @@ export function continuationIssues(board, { archive = [], cards = [], queueRows 
       issues.push({ task: task.id, items: [], reconcileRunning: true, unverified: true });
       continue;
     }
-    const { active, blocker, waiting, missingDeps, released, ready } = readiness.get(task.id);
+    const { active, blocker, waiting, missingDeps, released, ready: canDispatch } = readiness.get(task.id);
     const deps = task.deps ?? [], next = task.next?.trim();
     const reviewOrBlocked = task.state === 'review' || task.state === 'blocked';
-    if (reviewOrBlocked && !waiting && pendingCards.has(task.id)) continue;
+    const pendingCard = reviewOrBlocked && !waiting && pendingCards.has(task.id);
+    const ready = canDispatch && !pendingCard;
     const readySince = ready ? task.readySince ?? null : null;
     const readyIdleMs = readySince ? Math.max(0, now - timeOf(readySince)) : null;
     const capacityFree = ready && readyCapacity(capacity, task.readyPool, now);
     const readyIdleWithCapacity = capacityFree && readyIdleMs > 10 * 60_000;
     const workers = task.auto?.workers ?? [];
     const reconcileRunning = !waiting && !active && task.state === 'running' && !blocker;
-    const ownerWait = reviewOrBlocked && !waiting && !active && !missingDeps.length &&
-      (ownerBoardBlocker(blocker) || task.state === 'review' && !task.blocker?.trim());
+    const implicitReview = task.state === 'review' && !task.blocker?.trim();
+    const ownerWait = reviewOrBlocked && !waiting && !pendingCard && !active && !missingDeps.length &&
+      (ownerBoardBlocker(blocker) || implicitReview);
     const changedAt = Math.max(timeOf(task.updatedAt), timeOf(task.stateUpdatedAt), timeOf(task.orchestratorUpdatedAt));
     const ownerActionSince = ownerWait && changedAt > 0 && now - changedAt > 2 * HOUR ? changedAt : null;
     const taskCards = waiting ? sent.filter(row => row.task === task.id) : [];
     const items = waiting && !night ? dueCards(task, queue.filter(row => row.task === task.id), taskCards, now) : [];
     const incomplete = !next && !blocker && !waiting && !active && !ownerWait;
-    const invalidBlocker = !ownerWait && (invalidBoardBlocker(task) || !blocker && !waiting && Boolean(task.blocker?.trim()));
+    const invalidBlocker = invalidBoardBlocker(task) || !blocker && !waiting && Boolean(task.blocker?.trim());
+    // Keep board diagnostics visible even when they should not wake the owner.
+    const diagnosticOnly = pendingCard || implicitReview && !ownerActionSince;
     if (ready || reconcileRunning || ownerActionSince || items.length || incomplete || invalidBlocker) {
       const revision = signature([
         task.state, task.next, task.blocker, deps, task.userWaitSince,
@@ -120,7 +124,7 @@ export function continuationIssues(board, { archive = [], cards = [], queueRows 
         ...(ownerActionSince ? [ownerActionSince] : []),
       ]);
       issues.push({ task: task.id, ready, next, reconcileRunning, ownerActionSince, items, incomplete, revision, released,
-        invalidBlocker, readySince, readyIdleMs, readyPool: task.readyPool, capacityFree, readyIdleWithCapacity });
+        invalidBlocker, diagnosticOnly, readySince, readyIdleMs, readyPool: task.readyPool, capacityFree, readyIdleWithCapacity });
     }
   }
   return issues;
@@ -154,8 +158,8 @@ export async function readContinuation(project, { board, now = Date.now(), share
 export const continuationActions = issues => issues.map(issue => ({ task: issue.task, action: taskAction(issue) }));
 
 export function continuationCounts({ issues, nudges, workerItems = [] }) {
-  const nudged = issues.flatMap(({ task, revision, unverified }) => {
-    if (unverified) return [];
+  const nudged = issues.flatMap(({ task, revision, unverified, diagnosticOnly }) => {
+    if (unverified || diagnosticOnly) return [];
     const entry = nudges[task];
     return entry?.revision === revision && entry.count > 0 ? [{ task, count: entry.count }] : [];
   });
@@ -236,7 +240,8 @@ async function nudgeBoard(project, now, signal) {
   // A hook that stopped waiting must not spend a nudge on an unseen reminder.
   signal?.throwIfAborted();
   const { morning } = snapshot;
-  const due = [...snapshot.issues, ...(morning ? [{ task: '@night-morning', revision: morning.id }] : [])];
+  const due = snapshot.issues.filter(issue => !issue.diagnosticOnly);
+  if (morning) due.push({ task: '@night-morning', revision: morning.id });
   const canNudgeIssue = (issue, entry) => canNudge(entry, now) || issue.readyIdleWithCapacity
     && entry?.capacityReadySince !== issue.readySince && recentNudges(entry, now).length < 2;
   if (!due.some(issue => canNudgeIssue(issue, snapshot.nudges[issue.task]))) return '';

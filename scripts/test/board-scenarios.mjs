@@ -451,6 +451,8 @@ try {
   assert.deepEqual(followUpItems.filter(row => row.result).map(({ task, kind, at }) => [task, kind, at]), [
     ['oldest', 'finished', aged], ['decision', 'needs-user', now - 60_000], ['newer', 'finished', now - 1000],
   ]);
+  assert.equal(followUpItems.find(row => row.task === 'review')?.kind, 'unclear-blocker',
+    'the board shows the missing blocker even when the review is not due for a reminder');
   assert.ok(!first.continuation.some(row => ['project-orchestrator', 'routing', 'secretary', 'vak'].includes(row.project)));
   const rulesFollowUp = first.continuation.find(row => row.project === 'orchestrator');
   assert.deepEqual(rulesFollowUp.readyTasks.map(row => row.task), ['rule-work', 'nightly-review-2026-12-08']);
