@@ -150,7 +150,9 @@ function transmit(socket, message) { socket.end(JSON.stringify(message) + '\n');
 // A single owner process holds the host lock and private ADB for the entire
 // generation. The socket exposes only typed, app-scoped verbs, never ADB.
 export async function serveProjectLease({ socketFile, context, ops, execute, authorizeRenew, assertRunning, publish, finalized, autoRenew }) {
-  let close, busy = false, closing = false, interrupted, server;
+  let close, busy = false, closing = false, interrupted, server, launchFailure, drainDeadline;
+  const failureReply = error => ({ status: 'FAILED', failure: safeMessage(error),
+    ...(error instanceof DoraError && error.doraEvidence && { failureDetails: error.doraEvidence }) });
   const complete = new Promise((resolve, reject) => { close = error => error ? reject(error) : resolve(); });
   const halt = error => {
     if (closing) return;
@@ -166,12 +168,20 @@ export async function serveProjectLease({ socketFile, context, ops, execute, aut
       || !Object.hasOwn(allowedOptions, verb) || ['dora-lease', 'dora-reconcile', 'dora-cleanup'].includes(verb)) {
       return transmit(socket, { status: 'FAILED', failure: 'Dora lease is busy, unavailable or did not match its exact owner' });
     }
+    if (launchFailure && !['logs-stream-stop', 'dora-release'].includes(verb)) {
+      return transmit(socket, { status: 'FAILED', failure: 'Dora launch failed; only stream stop and lease release are available' });
+    }
     busy = true;
     try {
       if (verb === 'dora-release') {
-        need(!Object.keys(opts).length, 'invalid Dora release options');
-        halt();
-        return transmit(socket, await finalized);
+        if (Object.keys(opts).length) return transmit(socket, { status: 'FAILED', failure: 'invalid Dora release options' });
+        halt(interrupted ?? launchFailure);
+        const receipt = await finalized;
+        if (receipt.status !== 'UNVERIFIED' && receipt.cleanup?.release === 'generation absent' && launchFailure) {
+          const { status: runStatus, failure: runFailure, ...cleanup } = receipt;
+          return transmit(socket, { ...cleanup, status: 'PASS', runStatus, runFailure });
+        }
+        return transmit(socket, receipt);
       }
       assertRunning();
       let result;
@@ -195,7 +205,15 @@ export async function serveProjectLease({ socketFile, context, ops, execute, aut
       if (interrupted) throw interrupted;
       transmit(socket, { status: 'PASS', ...result });
     } catch (error) {
-      halt(error);
+      if (!interrupted && verb === 'launch') {
+        // Fail the launch immediately but give the exact owner a bounded
+        // cleanup-only window so queued test actions cannot run.
+        launchFailure = error;
+        drainDeadline = Date.now() + 90_000;
+        return transmit(socket, failureReply(error));
+      }
+      if (!interrupted && launchFailure && verb === 'logs-stream-stop') return transmit(socket, failureReply(error));
+      halt(interrupted ?? launchFailure ?? error);
       transmit(socket, await finalized);
     } finally { busy = false; }
   };
@@ -223,7 +241,8 @@ export async function serveProjectLease({ socketFile, context, ops, execute, aut
     try { assertRunning(); }
     catch (error) { interrupted = error; if (!busy) halt(error); }
     if (closing || busy) return;
-    if (ops.remaining() <= ops.reserve()) { halt(interrupted); return; }
+    if (ops.remaining() <= ops.reserve() || launchFailure && Date.now() >= drainDeadline) { halt(interrupted ?? launchFailure); return; }
+    if (launchFailure) return; // Never renew a cleanup-only generation.
     const seconds = autoRenew && doraAutoRenew(autoRenew.deadline, autoRenew.seconds, ops.deadline(), ops.reserve());
     if (!seconds) return;
     busy = true;

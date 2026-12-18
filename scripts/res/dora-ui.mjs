@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { need, DoraError } from './dora-common.mjs';
-import { iosPromptStop, noIosPrompt } from './dora-ios-ocr.mjs';
+import { iosPromptStop, noIosPrompt, readDoraOcr } from './dora-ios-ocr.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
 import { androidCommandRejected, shellQuote } from './device-platform.mjs';
 
@@ -43,34 +43,125 @@ export async function readHierarchy(read, retry = { available: true }) {
   return data;
 }
 
-export async function androidAlerts(ops, bundle, name, retry = { available: true }) {
-  const handled = [];
-  let mode = 'alert';
+const androidOcrLabels = ['Allow', 'OK', 'Continue', 'Agree', 'Confirm', 'Got it', 'Open', 'Not Now', 'Later', 'Close',
+  'Dismiss', 'Cancel', 'Skip', 'No Thanks', '允许', '好', '确定', '继续', '同意', '确认', '知道了', '打开', '稍后', '关闭', '取消', '跳过'];
+const androidOcrLabel = `(?:${androidOcrLabels.join('|')})`;
+const androidOcrButtonRow = new RegExp(`^${androidOcrLabel}(?:[\\s|·]+${androidOcrLabel})*$`, 'iu');
+const samePrompt = (first, second) => JSON.stringify(first) === JSON.stringify(second);
+
+async function androidPromptOcr(ops, modal, bundle, name, budget, recognize) {
+  if (!modal.bounds) return;
+  await ops.checkpoint();
+  let data, width, height;
+  try {
+    const png = await ops.device(['exec-out', 'screencap', '-p'], budget(15_000));
+    if (png.length < 24 || png.length > 4 * 1024 * 1024 || png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') return;
+    width = png.readUInt32BE(16); height = png.readUInt32BE(20);
+    if (!width || !height || width > 8192 || height > 8192) return;
+    data = await recognize(png, androidOcrLabels, budget(15_000));
+  } catch { /* An unavailable screenshot or OCR never authorizes input. */ }
+  await ops.checkpoint();
+  if (!Array.isArray(data?.rows) || !Array.isArray(data.controls) || data.rows.length > 160 || data.controls.length > 160) return;
+  const [left, top, right, bottom] = modal.bounds;
+  const inPanel = row => typeof row?.text === 'string' && row.text.trim() && row.text.length <= 256
+    && [row.x, row.y, row.width, row.height].every(Number.isFinite) && row.width > 0 && row.height > 0
+    && (row.x - row.width / 2) * width >= left && (row.x + row.width / 2) * width <= right
+    && (row.y - row.height / 2) * height >= top && (row.y + row.height / 2) * height <= bottom;
+  const rows = data.rows.filter(inPanel);
+  const controls = data.controls.filter(row => inPanel(row) && androidOcrLabels.some(label => label.toLowerCase() === row.text.toLowerCase())
+    && rows.some(line => androidOcrButtonRow.test(line.text.trim()) && Math.abs(line.y - row.y) <= line.height / 2
+      && Math.abs(line.x - row.x) <= line.width / 2));
+  const lines = rows.map(row => row.text.trim());
+  const labels = controls.map(row => row.text);
+  const choice = parseDoraUi('android-prompt-ocr', bundle, name, JSON.stringify({ lines, labels }));
+  need(!choice.blocked, 'Dora prompt needs explicit handling: ' + choice.blocked);
+  // Recognizing only a button label does not establish that an otherwise
+  // unreadable prompt is safe. Require readable body text in the modal too.
+  if (!lines.some(line => !androidOcrButtonRow.test(line))) return;
+  const target = controls.find(row => row.text === choice.button);
+  return { lines, labels, promo: choice.promo, ...(target && { button: choice.button,
+    point: [Math.round(width * target.x), Math.round(height * target.y)] }) };
+}
+
+export async function androidAlerts(ops, bundle, name, retry = { available: true },
+  { acceptPrompts = false, recognize = readDoraOcr, pause = delay } = {}) {
+  const handled = [], defaultMode = acceptPrompts ? 'test-alert' : 'alert';
+  const deadline = performance.now() + (acceptPrompts ? 180_000 : 120_000);
+  const budget = ms => Math.max(1, Math.min(ms, Math.floor(deadline - performance.now())));
+  const pending = reason => {
+    Object.defineProperty(handled, 'alertReadback', { value: reason }); return handled;
+  };
+  let mode = defaultMode;
   const read = async () => {
     const xml = await readHierarchy(async () => {
       await ops.checkpoint();
-      return ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], 18_000);
+      return ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], budget(18_000));
     }, retry);
     return parseDoraUi(mode, bundle, name, xml);
   };
-  for (let count = 0; count < 10; count++) {
-    const first = await read();
-    if (first.none) return handled;
-    need(!first.blocked && first.point && first.button, 'Dora prompt needs explicit handling: ' + (first.blocked ?? 'unverified'));
-    const window = first.appModal ? await ops.foreground(bundle, true) : undefined;
-    const second = await read();
-    need(JSON.stringify(first) === JSON.stringify(second), 'Dora alert changed before input');
-    if (first.appModal) await ops.foreground(bundle, true, window);
+  const tap = async point => {
     await ops.checkpoint();
-    const result = await ops.device(['shell', ['input', 'tap', ...first.point].map(shellQuote).join(' ')], 8000,
+    const result = await ops.device(['shell', ['input', 'tap', ...point].map(shellQuote).join(' ')], budget(8000),
       { operation: true, packageReply: true });
     need(!androidCommandRejected({ code: result.code, stdout: result.output, stderr: result.stderr }), 'Dora alert input failed');
+  };
+  let first = await read();
+  for (let count = 0; count < 10; count++) {
+    if (first.none) return handled;
+    if (acceptPrompts && first.modal) {
+      const window = await ops.foreground(bundle, true);
+      const points = new Set();
+      const ocr = async () => {
+        await ops.foreground(bundle, true, window);
+        const observed = await androidPromptOcr(ops, first.modal, bundle, name, budget, recognize);
+        await ops.foreground(bundle, true, window);
+        return observed;
+      };
+      let after, record;
+      for (const strategy of ['text', 'button-id', 'ocr']) {
+        if (performance.now() >= deadline) break;
+        const native = strategy === 'text' ? first : strategy === 'button-id' ? first.byId : undefined;
+        if (strategy !== 'ocr' && !native?.point) continue;
+        const screen = strategy === 'ocr' || !first.text ? await ocr() : undefined;
+        if (!first.text && (!screen || strategy !== 'ocr' && screen.promo && screen.button !== native.button)) continue;
+        const target = strategy === 'ocr' ? screen : native;
+        if (!target?.point || points.has(target.point.join(','))) continue;
+        if (screen && !samePrompt(screen, await ocr())) return pending('OWN_APP_PROMPT_PENDING');
+        if (!samePrompt(first, await read())) return pending('OWN_APP_PROMPT_PENDING');
+        await ops.foreground(bundle, true, window);
+        if (performance.now() >= deadline) break;
+        points.add(target.point.join(','));
+        await tap(target.point);
+        record = { kind: 'test-prompt', button: target.button.trim(), strategy, clearance: 'UNVERIFIED' };
+        handled.push(record);
+        after = await read();
+        if (samePrompt(first, after) && performance.now() < deadline) {
+          await pause(budget(500));
+          after = await read();
+        }
+        if (!samePrompt(first, after)) break;
+      }
+      if (!after || samePrompt(first, after)) return pending('OWN_APP_PROMPT_PENDING');
+      if (after.none || after.modal) {
+        await ops.foreground(bundle, true);
+        record.clearance = 'VERIFIED';
+      }
+      first = after;
+      continue;
+    }
+    if (acceptPrompts && first.blocked === 'unverified-prompt-text') return pending('PROMPT_TEXT_UNVERIFIED');
+    need(!first.blocked && first.point && first.button, 'Dora prompt needs explicit handling: ' + (first.blocked ?? 'unverified'));
+    const window = first.appModal ? await ops.foreground(bundle, true) : undefined;
+    need(samePrompt(first, await read()), 'Dora alert changed before input');
+    if (first.appModal) await ops.foreground(bundle, true, window);
+    await tap(first.point);
     handled.push({ kind: first.kind ?? 'host-debug', button: first.button, alertText: maskLogText(first.text ?? first.button).text });
-    mode = first.button === 'IGNORE FOREVER' ? 'confirm-debug' : 'alert';
+    mode = first.button === 'IGNORE FOREVER' ? (acceptPrompts ? 'test-confirm-debug' : 'confirm-debug') : defaultMode;
     const after = await read();
-    need(JSON.stringify(first) !== JSON.stringify(after), 'Dora alert did not change after input; no repeated tap');
+    need(!samePrompt(first, after), 'Dora alert did not change after input; no repeated tap');
     if (first.appModal && after.none) await ops.foreground(bundle, true);
-    if (after.none) return handled;
+    if (after.modal && acceptPrompts) mode = defaultMode;
+    first = after;
   }
   need(false, 'Dora automatic alert limit reached');
 }
