@@ -479,7 +479,7 @@ withDeviceFixture(({ dir, task, bundle, project, registryPath, lease, register, 
   checkContacts();
   assert.equal(pass('ui-dump', ...base, '--task-dir', taskDir, '--out', output).foreground, true);
 
-  // Installation rewrites the registry to the actual name. That form also works.
+  // Older installs could store the observed label. That registry spelling still works.
   registry.devices[id][bundle].name = 'TikTok';
   save();
   update({ wdaSystemAlerts: [scene] });
@@ -582,6 +582,22 @@ withDeviceFixture(({ dir, task, bundle, project, registryPath, lease, register, 
     assert.equal(input().length, count + 1);
     assert.ok(!calls().slice(start).some(({ tool, args }) => tool === 'pymobiledevice3' && args.includes('screenshot')));
   }
+
+  // Reverse: retain the older TikTok registration, but the Inhouse build now
+  // reports M-Staff. System prompts still need the actual installed title.
+  const reverseScene = { ...scene, title: scene.title.replace('TikTok', 'TikTok M-Staff') };
+  update({ coreName: 'TikTok M-Staff', wdaActiveAppInfo: springboard, wdaForeground: undefined,
+    wdaForegroundPid: undefined, wdaLocked: false, wdaAfterNamedAlert: undefined, wdaPostNamedAlert: undefined,
+    wdaNamedAlertClicked: false, wdaSystemAlerts: [scene] });
+  pass('launch', ...base, '--no-auto-alerts');
+  const reverseDump = blocked('FOREGROUND_MISMATCH', 'ui-dump', ...base, '--task-dir', taskDir,
+    '--out', path.join(taskDir, 'reverse-contacts.json'));
+  assert.equal(JSON.parse(reverseDump.stdout).details.foregroundReadback.alert.kind, 'unverified-owner');
+  noClick('ALERT_PRESENT', ...continueArgs);
+  update({ wdaSystemAlerts: [reverseScene] });
+  checkContacts();
+  update({ wdaSystemAlerts: [{ ...terms, sourceApp: 'TikTok' }] });
+  assert.equal(pass(...tap).resolution, 'owned-dialog');
 
   registry.devices[id][bundle].project = 'another-project';
   save();

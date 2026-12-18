@@ -24,24 +24,25 @@ const digest = (version, extra = '') => `# Global Rules\nversion: ${version}\n\n
 const event = (id, extra = {}) => ({ session_id: id, hook_event_name: 'Stop', stop_hook_active: false,
   session_title: `${id} 主对话`, project: 'fixture', cwd: tmp, ...extra });
 const start = (id, extra = {}) => event(id, { hook_event_name: 'SessionStart', source: 'startup', ...extra });
-// Keep functional inbox assertions independent of the fail-open time budgets.
+// Keep functional assertions independent of the fail-open clocks in both hooks.
 // Fault injections below still invoke the hook directly with production timing.
-const functionalClock = path.join(scripts, 'test/fixtures/worker-inbox-functional-clock.mjs');
-const hookArgs = script => [...(script === 'worker-inbox-hook.mjs' ? ['--import', functionalClock] : []), path.join(scripts, script)];
+const functionalClock = path.join(scripts, 'test/fixtures/rules-auto-functional-clock.mjs');
+const hookArgs = script => ['--disable-warning=ExperimentalWarning', '--import', functionalClock, path.join(scripts, script)];
+const hookTimeout = 5000;
 const run = (script, input, extra = {}) => {
   const r = spawnSync(process.execPath, hookArgs(script), { env: { ...env, ...extra }, input: JSON.stringify(input),
-    encoding: 'utf8', timeout: 5000 });
+    encoding: 'utf8', timeout: hookTimeout });
   assert.equal(r.status, 0, r.stderr + String(r.error ?? '')); assert.equal(r.stderr, '');
   return r.stdout.trim() ? JSON.parse(r.stdout) : null;
 };
 const stop = (id, extra = {}) => run('worker-inbox-hook.mjs', event(id, extra));
 const seen = () => JSON.parse(fs.readFileSync(stateFile, 'utf8'));
 const invokeAsync = (input) => new Promise((resolve, reject) => {
-  const child = spawn(process.execPath, hookArgs('worker-inbox-hook.mjs'), { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, hookArgs('worker-inbox-hook.mjs'), { env, stdio: ['pipe', 'pipe', 'pipe'], timeout: hookTimeout });
   let out = '', err = '';
   child.stdout.on('data', (b) => { out += b; }); child.stderr.on('data', (b) => { err += b; });
   child.on('error', reject);
-  child.on('close', (code) => { try { assert.equal(code, 0, err); assert.equal(err, ''); resolve(out ? JSON.parse(out) : null); } catch (e) { reject(e); } });
+  child.on('close', (code, signal) => { try { assert.equal(code, 0, err || signal); assert.equal(err, ''); resolve(out ? JSON.parse(out) : null); } catch (e) { reject(e); } });
   child.stdin.end(JSON.stringify(input));
 });
 try {
@@ -89,6 +90,7 @@ try {
   // Resume through the inbox hook and compact through the digest hook race on the same saved version.
   fs.writeFileSync(digestFile, digest(v3, '- Latest version rule.'));
   const resumed = run('worker-inbox-hook.mjs', start('mid', { source: 'resume' }));
+  assert.ok(resumed?.hookSpecificOutput, 'resume must deliver the pending rules delta');
   assert.match(resumed.hookSpecificOutput.additionalContext, /Latest version rule/);
   assert.doesNotMatch(resumed.hookSpecificOutput.additionalContext, /Unchanged|# Global Rules/);
   assert.match(resumed.hookSpecificOutput.additionalContext, /Removed\/replaced:\n- New version test rule/);

@@ -3,6 +3,7 @@
 // check live in res; keeping JSON I/O here makes updates atomic and testable.
 import path from 'node:path';
 import { readProjectAliases } from '../lib/project-aliases.mjs';
+import { registeredAppNameMatches } from './device-app-names.mjs';
 import { normalizeUrlScheme } from './device-url.mjs';
 import { logDeviceAppVersion, logDeviceAppLoanSettlement, logDeviceAppLoanRefresh } from './device-app-history.mjs';
 import { appProjectView, deviceAppState, loanWindowInstant, defaultLoanDurationMs, outstandingLoanMessage, returnedInstallProof } from './device-app-state.mjs';
@@ -33,9 +34,9 @@ function record(state, device, id) {
   }
   return view(value);
 }
-function outputCheck(value, caller, expected) {
+function outputCheck(device, id, value, caller, expected) {
   if (!value) { console.log('UNREGISTERED'); process.exitCode = 5; return; }
-  if (value.project === caller && (!expected || value.name === expected)) { console.log('OWNED-BY-YOU'); return; }
+  if (value.project === caller && (!expected || registeredAppNameMatches(device, id, caller, value, expected))) { console.log('OWNED-BY-YOU'); return; }
   console.log(`OWNED-BY-OTHER ${value.project} (${value.name} ${value.version})`);
   process.exitCode = 4;
 }
@@ -68,9 +69,10 @@ if (action === 'loan-settle') {
   });
   console.log(`SETTLED ${device} ${id} (metadata only; no app actions)`);
 } else if (action === 'check') {
-  const [device, id, caller, expected = ''] = args;
+  const [deviceValue, idValue, caller, expected = ''] = args;
   if (args.length < 3 || args.length > 4) fail('device-app check internal arguments invalid');
-  outputCheck(record(readState(), deviceId(device), bundle(id)), project(caller), expected && text(expected, 'expected app name'));
+  const device = deviceId(deviceValue), id = bundle(idValue);
+  outputCheck(device, id, record(readState(), device, id), project(caller), expected && text(expected, 'expected app name'));
 } else if (action === 'list') {
   const [device] = args;
   if (args.length !== 1) fail('device-app list internal arguments invalid');

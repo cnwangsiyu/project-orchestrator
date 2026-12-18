@@ -35,6 +35,7 @@ import { observabilityActions, observabilityOptions } from './lib/device-observe
 import { systemCrashWindow } from './lib/device-observe-crashes.mjs';
 import { installedProofIdentity, matchesInstallProof, verifiableInstallIdentity, versionAtLeast } from './res/device-install-proof.mjs';
 import { lastDeviceAppVersion, logDeviceAppVersion } from './res/device-app-history.mjs';
+import { registeredAppNameAliases } from './res/device-app-names.mjs';
 import { appProjectView, deviceAppState, loanWindowInstant, outstandingLoanMessage } from './res/device-app-state.mjs';
 import { dvtInstallProgress, dvtInstallReconcileMs, dvtInstallTotalMs, dvtTimeoutIdentity } from './res/device-dvt-install.mjs';
 import { readUnattendedProof } from './lib/tiktok-unattended-proof.mjs';
@@ -789,15 +790,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   const registryRows = () => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]));
   const registryRow = bundle => registryRows().find(row => row.bundle === bundle);
-  function registeredIosAlias(bundle, row) {
-    if (!ios || row?.project !== context.project || row.replacement || row.reclaim) return;
-    const aliases = profile.appRegistryNameAliases?.[bundle];
-    if (!aliases) return;
-    // Install readback stores the actual name, so both registry forms can
-    // identify the alias. Only the installed name should match a prompt title.
-    return Object.hasOwn(aliases, row.name) ? aliases[row.name]
-      : Object.values(aliases).includes(row.name) ? row.name : undefined;
-  }
+  const ownedNameAliases = (bundle, row) => registeredAppNameAliases(id, bundle, context.project, row);
 
   async function updateDeviceApp(bundle, expected, update) {
     const { readState, withLock, writeState } = deviceAppState(root,
@@ -1245,7 +1238,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const aliases = profile.appRegistryNameAliases?.[bundle];
     const allowMissingVersion = device.ios && ['terminate', 'launch'].includes(action)
       && !protectedApp && !profile.accountBundleNames?.includes(bundle);
-    const row = alertClaim || (legacyWake || lifecycle || leaseUi || cardId || unattended || aliases || allowMissingVersion || ownedOpenUrl || ownUi ? registryRow(bundle) : null);
+    const row = alertClaim || (legacyWake || lifecycle || leaseUi || cardId || unattended || aliases
+      || profile.appRegistryNameEquivalences?.[bundle] || allowMissingVersion || ownedOpenUrl || ownUi ? registryRow(bundle) : null);
+    const nameAliases = ownedNameAliases(bundle, row);
     // A legacy wake helper is an ordinary same-project registration, not a loan or a proven build.
     const wakeHelperClaim = legacyWake && !opts['approved-card'] && !protectedIdentity(bundle, name)
       && !profile.accountBundleNames?.includes(bundle) && !profile.inPlaceOnlyApps?.includes(bundle)
@@ -1259,10 +1254,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       fail('PROTECTED_APP', 'pending test APK termination requires its recorded --approved-card');
     }
     const alertName = alertClaim && device.ios && iosAlertDisplayName(alertClaim.name, alertClaim.version);
-    const usesRegisteredName = stopTest || aliases?.[row?.name] === name
+    const usesRegisteredName = stopTest || nameAliases.includes(name) || aliases?.[row?.name] === name
       || alertName && iosAlertDisplayName(name, alertClaim.version) === alertName;
     const prior = opts['fresh-container'] && action === 'install' ? registryRow(bundle) : null;
-    const guardName = replacement?.row.name ?? stale?.name ?? prior?.name ?? (usesRegisteredName ? row.name : name);
+    // A stale or fresh install may normally take a new label, but not in a name-equivalent slot.
+    const guardName = nameAliases.length && !nameAliases.includes(name) ? name
+      : replacement?.row.name ?? stale?.name ?? prior?.name ?? (usesRegisteredName ? row.name : name);
     checkLease();
     const registry = spawnSync(res, ['device-app', 'check', '--device', id, '--bundle', bundle,
       '--project', guardProject, '--expect-name', guardName], { encoding: 'utf8', timeout: 10_000 });
@@ -1335,8 +1332,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       actualVersion = actualVersion.split('/')[0];
     }
     if (wakeHelperClaim && app) verifyLegacyWakeMetadata(app, wakeHelperClaim, verifyWakeHelper);
+    const matchesScopedName = guardName === row?.name && nameAliases.includes(app?.name);
     if (app?.incomplete) {
-      if (row?.project !== context.project || row.name !== name || app.name !== name
+      if (row?.project !== context.project || !matchesScopedName && (row.name !== name || app.name !== name)
         || !(row.version === actualVersion || row.version === 'unknown' && actualVersion === '-/-')) {
         fail('APP_GUARD_REFUSED', 'missing iOS versions must exactly match the owned app registry');
       }
@@ -1359,7 +1357,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     } catch (error) { fail('APP_GUARD_REFUSED', error.message); }
     if (!app && (action !== 'install' || protectedApp && !cardId && !unattended || replacement && !replacement.reclaim?.removedBorrower)) fail('APP_MISSING', 'requires the identified app to be installed',
       !device.ios && action === 'launch' ? { expectedUser: 0, foreground: UNKNOWN } : undefined);
-    if (ownUi && actualName !== guardName) fail('APP_GUARD_REFUSED', 'operation requires the exact registered display name');
+    if (ownUi && actualName !== guardName && !matchesScopedName) fail('APP_GUARD_REFUSED', 'operation requires the exact registered display name');
     let ownLaunchProof;
     if (ownLaunch) {
       const proof = launchOnly?.installedProof ?? row?.installProof;
@@ -1808,7 +1806,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   const mStaffBundle = 'com.zhiliaoapp.musically.ep';
   const springboardLagLaunch = (app, claim) => id === 'iphone11' && app.bundle === mStaffBundle
-    && registeredIosAlias(app.bundle, claim) === app.name && recentIosLaunch(app);
+    && ownedNameAliases(app.bundle, claim).includes(app.name) && recentIosLaunch(app);
 
   async function readFastIosAlert(wda, request) {
     if (!wda) return { status: 'WDA_UNAVAILABLE' };
@@ -1832,7 +1830,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const testClaim = !app.alertTransfer && !dismiss && ownPermissionClaim(app);
     const lastLaunch = testClaim && recentIosLaunch(app);
     const testPrompt = !!lastLaunch && (pid === undefined || lastLaunch.pid === pid);
-    const aliasContacts = testPrompt && opts.button === 'Continue' && registeredIosAlias(app.bundle, testClaim) === app.name;
+    const aliasContacts = testPrompt && opts.button === 'Continue' && ownedNameAliases(app.bundle, testClaim).includes(app.name);
     const name = app.alertName ?? (scoped || testPrompt ? iosAlertDisplayName(app.name, app.version) : app.name);
     const base = { bundle: app.bundle, name, pid: testPrompt ? lastLaunch.pid : pid, button: opts.button, dismiss,
       verifyForeground: !!launchReadback,
@@ -2065,9 +2063,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const wda = preparedIdleFree ? (mode, request) => preparedTap(app, request)
       : await iosWda(opts, app.bundle, undefined, false, { deferCalibration: nativeGeometry || allowSpringboardLag });
     const alerts = (pinnedDvt ? opts['auto-alerts'] : !opts['no-auto-alerts']) && iosAlerts(opts, app, pids[0], wda);
-    const ownedDialogAliases = registeredIosAlias(app.bundle, aliasClaim) === app.name
-      ? Object.keys(profile.appRegistryNameAliases[app.bundle]).filter(name => profile.appRegistryNameAliases[app.bundle][name] === app.name)
-      : undefined;
+    const aliases = ownedNameAliases(app.bundle, aliasClaim);
+    const ownedDialogAliases = aliases.includes(app.name) ? aliases.filter(name => name !== app.name) : undefined;
     const cardId = opts['approved-card'];
     const detail = kind === 'type' ? ' text-input' : ` target=${JSON.stringify(masked(uiSelector))}`;
     logAccountAction('tap', app.bundle, cardId, detail + ' result=PENDING');
@@ -3322,7 +3319,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   function ownPermissionClaim({ bundle, name, version }) {
     const claim = registryRow(bundle);
     if (claim?.project === context.project && claim.version === version
-      && (claim.name === name || registeredIosAlias(bundle, claim) === name)
+      && (claim.name === name || ownedNameAliases(bundle, claim).includes(name))
       && !claim.replacement && !claim.reclaim && !claim.iosInstallPending && !protectedIdentity(bundle, name)) return claim;
   }
 
@@ -4010,7 +4007,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     });
     try {
       verifyClaim();
-      if (app.name !== proof.row.name) fail('ARTIFACT_MISMATCH', 'installed label does not match the cleanup registration');
+      if (app.name !== proof.row.name && !ownedNameAliases(bundle, proof.row).includes(app.name)) {
+        fail('ARTIFACT_MISMATCH', 'installed label does not match the cleanup registration');
+      }
       runLocal('bash', [path.join(here, 'device-app-guard.sh'), '--device', id, '--bundle', bundle,
         '--project', context.project, '--expect-name', proof.row.name, '--actual-name', app.name,
         '--actual-version', app.version], { env: { ...process.env, DEVICE_APP_RES: res } });
@@ -4376,7 +4375,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (s21Fresh && (row.task !== context.task || row.s21FreshInstall.cardId !== card)) {
         fail('UNINSTALL_FORBIDDEN', 'S21 removal requires the current task’s card-pinned test install');
       }
-      if (!row || !textLine(name) || row.name !== name) fail('OWNER_UNVERIFIED', 'uninstall requires the exact registered app');
+      if (!row || !textLine(name) || row.name !== name && !ownedNameAliases(bundle, row).includes(name)) {
+        fail('OWNER_UNVERIFIED', 'uninstall requires the exact registered app');
+      }
       if (row.replacement || row.reclaim) fail('TRANSFER_REQUIRED', 'settle the registered replacement or use the owner reclaim path before uninstall');
       const alias = profile.appRegistryNameAliases?.[bundle]?.[row.name];
       if (s21Mode === 'existing') {
@@ -4789,7 +4790,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         const backend = warm ? await boundWda(opts, app.bundle)
           : await iosWda(opts, app.bundle, undefined, false, { screenshotOnly: true });
         const claim = ownPermissionClaim(app);
-        const name = registeredIosAlias(app.bundle, claim) === app.name ? iosAlertDisplayName(app.name, app.version) : undefined;
+        const name = ownedNameAliases(app.bundle, claim).includes(app.name) ? iosAlertDisplayName(app.name, app.version) : undefined;
         // Explicit warm observation retains its shared read-only contract.
         const launched = !warm && springboardLagLaunch(app, claim);
         const live = launched && await wdaPids(app, true);
@@ -5374,6 +5375,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
       };
       const registration = registryRow(opts.bundle);
+      const registeredNames = !replacement ? ownedNameAliases(opts.bundle, registration) : [];
       let freshApk = false;
       if (s21FreshSlot(opts.bundle)) {
         const card = await readS21Card(opts.bundle, opts['approved-card']);
@@ -5405,7 +5407,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (opts['fresh-container'] && !stale && !(replacement?.reclaim?.removedBorrower && !app) && (!app || !previous
         || (replacement ? !freshCard && (!replacement.reclaimFor || replacement.reclaimFor !== context.project) : previous.project !== context.project)
         || !freshCard && (protectedIdentity(opts.bundle, opts.name) || protectedIdentity(opts.bundle, app.name, previous.project) || opts['approved-card'])
-        || previous.name !== app.name)) {
+        || previous.name !== app.name && !registeredNames.includes(app.name))) {
         fail('FRESH_CONTAINER_FORBIDDEN', 'fresh-container requires verified non-account installed and incoming builds; never on S21');
       }
       let original = replacement?.loan.original;
@@ -5437,8 +5439,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       if (sha256 !== opts.sha256) fail('ARTIFACT_MISMATCH', `artifact SHA-256 mismatch (computed ${sha256})`);
       const candidate = inferred && !replacement && !previous ? inferred : await device.artifact(installPath, !!replacement || !!previous);
-      const registeredAlias = !replacement && registration?.name === opts.name && candidate.name
-        && registeredIosAlias(opts.bundle, registration) === candidate.name;
+      const registeredAlias = registeredNames.includes(opts.name) && registeredNames.includes(candidate.name);
       if (candidate.bundle !== opts.bundle || candidate.name !== opts.name && !registeredAlias) {
         fail('ARTIFACT_MISMATCH', 'artifact ID or display name mismatch');
       }
@@ -5499,6 +5500,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const cleanupMs = dvt ? dvtInstallReconcileMs : 30_000;
       if (checkLease().deadline - Date.now() < 240_000 + cleanupMs) {
         fail('LEASE_TOO_SHORT', 'install needs a remaining four-minute command budget plus readback and cleanup time');
+      }
+      if (registeredNames.length && JSON.stringify(registryRow(opts.bundle)) !== JSON.stringify(registration)) {
+        fail('APP_GUARD_REFUSED', 'app registration changed before install');
       }
       if (replacement) {
         if (app && (await device.pids(opts.bundle, app, true)).length) fail('APP_RUNNING', 'replacement requires the identified app to be stopped');
@@ -5580,7 +5584,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         return androidCommandRejected(result) ? null : result.stdout.toString();
       });
       const ipaArtifact = device.ios && path.extname(opts.artifact) === '.ipa' ? opts.artifact : undefined;
+      const registeredName = registeredAlias ? registration.name : actual.name;
       const receipt = { device: id, host: profile.host, bundle: actual.bundle, name: actual.name, ...timestamp(),
+        ...(registeredAlias && { registeredName }),
         ...(ipaArtifact && { artifact: ipaArtifact }),
         ...(device.ios && { installSpace }),
         ...(artifactEquivalence && { artifactEquivalence }),
@@ -5634,6 +5640,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
               s21FreshInstall: { cardId: opts['approved-card'], sha256 } };
           });
           logDeviceAppVersion(root, id, bundle, context.project, version);
+        } else if (registeredAlias) {
+          const { bundle, ...expected } = registration;
+          await updateDeviceApp(bundle, previous ? undefined : expected, (row, rows) => {
+            rows[bundle] = { ...(stale && row.urlSchemes && { urlSchemes: row.urlSchemes }),
+              project: recipient, task: recipientTask, name: registeredName, observedName: actual.name,
+              version: actual.version, at: Math.floor(Date.now() / 1000) };
+          });
+          logDeviceAppVersion(root, id, bundle, context.project, actual.version);
         } else if (stale) {
           const { bundle, ...expected } = stale;
           await updateDeviceApp(bundle, expected, row => {
@@ -5645,7 +5659,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           logDeviceAppVersion(root, id, bundle, context.project, actual.version);
         } else runLocal(res, claim);
         const registered = registryRow(actual.bundle);
-        if (registered?.project !== recipient || registered.name !== actual.name || registered.version !== actual.version
+        if (registered?.project !== recipient || registered.name !== registeredName || registered.version !== actual.version
+          || registeredAlias && (registered.task !== recipientTask || registered.observedName !== actual.name)
           || freshApk && (registered.task !== recipientTask || registered.s21FreshInstall?.cardId !== opts['approved-card']
             || registered.s21FreshInstall?.sha256 !== sha256)) {
           fail('INSTALL_UNVERIFIED', 'installed app registration readback failed', receipt);
@@ -5660,7 +5675,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           identity: installedProofIdentity(actual, await device.signingIdentity(actual)), observedAt: receipt.observedAt };
         if (!matchesInstallProof(proof, proof.identity)) fail('INSTALL_UNVERIFIED', 'installed signing/container identity could not be bound', receipt);
         const { bundle, ...expected } = registryRow(actual.bundle) ?? {};
-        if (expected.project !== recipient || expected.task !== recipientTask || expected.name !== actual.name || expected.version !== actual.version) {
+        if (expected.project !== recipient || expected.task !== recipientTask || expected.name !== registeredName
+          || expected.version !== actual.version || registeredAlias && expected.observedName !== actual.name) {
           fail('INSTALL_UNVERIFIED', 'registry changed before install proof binding', receipt);
         }
         const proofField = opts['unattended-proof'] ? 'unattendedInstallProof' : 'installProof';
