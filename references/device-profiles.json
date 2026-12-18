@@ -91,6 +91,9 @@
       "thermal": { "stateBelow": 2 },
       "safeState": "bound-wda",
       "wda": { "viewport": [414, 896], "nativeDisplayScale": 2 },
+      "appRegistryNameAliases": {
+        "com.zhiliaoapp.musically.ep": { "TikTok M-Staff": "TikTok" }
+      },
       "accountBundleNames": ["com.ss.iphone.ugc.TrillInhouse1", "com.zhiliaoapp.musically"],
       "inPlaceOnlyApps": ["com.ss.iphone.ugc.TrillInhouse1", "com.zhiliaoapp.musically"],
       "freshContainerCardApps": ["com.zhiliaoapp.musically.ep"],

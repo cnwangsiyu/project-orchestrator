@@ -5315,7 +5315,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       if (sha256 !== opts.sha256) fail('ARTIFACT_MISMATCH', `artifact SHA-256 mismatch (computed ${sha256})`);
       const candidate = inferred && !replacement && !previous ? inferred : await device.artifact(installPath, !!replacement || !!previous);
-      if (candidate.bundle !== opts.bundle || candidate.name !== opts.name) fail('ARTIFACT_MISMATCH', 'artifact ID or display name mismatch');
+      const registeredAlias = device.ios && !replacement && registration?.project === context.project
+        && registration.name === opts.name && !registration.replacement && !registration.reclaim
+        && profile.appRegistryNameAliases?.[opts.bundle]?.[registration.name] === candidate.name;
+      if (candidate.bundle !== opts.bundle || candidate.name !== opts.name && !registeredAlias) {
+        fail('ARTIFACT_MISMATCH', 'artifact ID or display name mismatch');
+      }
       if (replacement?.reclaimFor && candidate.version !== replacement.reclaim.version) {
         fail('ARTIFACT_MISMATCH', 'owner artifact version differs from reclaim preparation');
       }
