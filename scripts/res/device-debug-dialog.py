@@ -215,8 +215,20 @@ def test_modal(root, package, selection, *, controller=False):
         return {'blocked': 'unverified-prompt-owner'}
     nodes = list(root[0].iter('node'))
     panels = {'parentPanel', 'alertDialog', 'dialog', 'dialog_container'}
-    candidates = [n for n in nodes if n.get('visible-to-user') != 'false'
-                  and (n.get('resource-id', '').rsplit('/', 1)[-1] in panels or n.get('class', '').endswith('Dialog'))]
+    def modal_candidate(node):
+        if node.get('visible-to-user') == 'false':
+            return False
+        if node.get('class', '').endswith('Dialog'):
+            return True
+        if node.get('resource-id', '').rsplit('/', 1)[-1] not in panels:
+            return False
+        # Apps keep empty overlay containers in their ordinary screen tree.
+        # A panel name alone does not prove a visible prompt. Explicit Dialog
+        # classes still qualify when their content needs screenshot readback.
+        return any(child is not node and child.get('visible-to-user') != 'false'
+                   for child in node.iter('node')) or any(node.get(attr, '').strip()
+                   for attr in ('text', 'content-desc', 'hint'))
+    candidates = [n for n in nodes if modal_candidate(n)]
     nested = {child for candidate in candidates for child in candidate.iter('node') if child is not candidate}
     outer = [n for n in candidates if n not in nested]
     if len(outer) > 1:

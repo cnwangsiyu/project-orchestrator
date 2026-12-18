@@ -661,6 +661,12 @@ try {
   await assert.rejects(run('launch', { bundle, 'accept-prompts': 'false' }), /unverified-prompt-control/);
   const accepted = await run('launch', { bundle });
   assert.deepEqual(accepted.alerts, [{ kind: 'test-prompt', button: 'button1', strategy: 'button-id', clearance: 'VERIFIED' }]);
+  assert.equal(accepted.alertReadback, 'CLEAR');
+  const feedFixture = JSON.parse(fs.readFileSync(new URL('./fixtures/android-alert-t512-14b-feed.json', import.meta.url)));
+  launchPrompt = feedFixture.hierarchy.replaceAll(feedFixture.launch.bundle, bundle);
+  const feed = await run('launch', { bundle });
+  assert.deepEqual(feed.alerts, []);
+  assert.equal(feed.alertReadback, 'CLEAR');
   await assert.rejects(run('launch', { bundle, 'accept-prompts': 'maybe' }), /requires true or false/);
 
   await run('dumpsys', { ...scope, service: 'package', out: path.join(root, 'dump.txt') });

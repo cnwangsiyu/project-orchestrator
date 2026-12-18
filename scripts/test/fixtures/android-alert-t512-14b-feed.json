@@ -1,0 +1,20 @@
+{
+  "source": "T512/report-b14b-e.md; dora-build-14b-e-retry/sdk-35/launch.json, pending-prompt.json and pending-ui.log",
+  "description": "Structural excerpt of the 182-node Feed hierarchy. The sole modal-name candidate is an empty full-screen ViewGroup; screenshot shows Feed with no visible popup.",
+  "launch": {
+    "status": "PASS",
+    "action": "launch",
+    "device": "dora-android",
+    "project": "vesdk-mainline",
+    "task": "T512",
+    "bundle": "com.zhiliaoapp.musically",
+    "window": "76daac0",
+    "foreground": true,
+    "since": "1797582012.523307334",
+    "alerts": [],
+    "alertReadback": "OWN_APP_PROMPT_PENDING",
+    "evidence": { "stage": "launch-evidence", "pid": "3504" }
+  },
+  "resumed": ["com.ss.android.ugc.aweme.splash.SplashActivity"],
+  "hierarchy": "<hierarchy rotation=\"0\"><node package=\"com.zhiliaoapp.musically\" class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2424]\"><node package=\"com.zhiliaoapp.musically\" class=\"android.widget.FrameLayout\" resource-id=\"android:id/content\" bounds=\"[0,0][1080,2424]\"><node package=\"com.zhiliaoapp.musically\" class=\"android.widget.FrameLayout\" resource-id=\"com.zhiliaoapp.musically:id/tab_content\" bounds=\"[0,0][1080,2298]\"><node package=\"com.zhiliaoapp.musically\" class=\"android.widget.TextView\" text=\"For You\"/><node package=\"com.zhiliaoapp.musically\" class=\"android.view.ViewGroup\" resource-id=\"com.zhiliaoapp.musically:id/dialog_container\" bounds=\"[0,0][1080,2298]\" clickable=\"false\" text=\"\" content-desc=\"\"/></node></node></node></hierarchy>"
+}

@@ -88,7 +88,7 @@ export async function androidAlerts(ops, bundle, name, retry = { available: true
   const handled = [], defaultMode = acceptPrompts ? 'test-alert' : 'alert';
   const deadline = performance.now() + (acceptPrompts ? 180_000 : 120_000);
   const budget = ms => Math.max(1, Math.min(ms, Math.floor(deadline - performance.now())));
-  const pending = reason => {
+  const readback = reason => {
     Object.defineProperty(handled, 'alertReadback', { value: reason }); return handled;
   };
   let mode = defaultMode;
@@ -107,7 +107,7 @@ export async function androidAlerts(ops, bundle, name, retry = { available: true
   };
   let first = await read();
   for (let count = 0; count < 10; count++) {
-    if (first.none) return handled;
+    if (first.none) return readback('CLEAR');
     if (acceptPrompts && first.modal) {
       const window = await ops.foreground(bundle, true);
       const points = new Set();
@@ -126,8 +126,8 @@ export async function androidAlerts(ops, bundle, name, retry = { available: true
         if (!first.text && (!screen || strategy !== 'ocr' && screen.promo && screen.button !== native.button)) continue;
         const target = strategy === 'ocr' ? screen : native;
         if (!target?.point || points.has(target.point.join(','))) continue;
-        if (screen && !samePrompt(screen, await ocr())) return pending('OWN_APP_PROMPT_PENDING');
-        if (!samePrompt(first, await read())) return pending('OWN_APP_PROMPT_PENDING');
+        if (screen && !samePrompt(screen, await ocr())) return readback('OWN_APP_PROMPT_PENDING');
+        if (!samePrompt(first, await read())) return readback('OWN_APP_PROMPT_PENDING');
         await ops.foreground(bundle, true, window);
         if (performance.now() >= deadline) break;
         points.add(target.point.join(','));
@@ -141,7 +141,7 @@ export async function androidAlerts(ops, bundle, name, retry = { available: true
         }
         if (!samePrompt(first, after)) break;
       }
-      if (!after || samePrompt(first, after)) return pending('OWN_APP_PROMPT_PENDING');
+      if (!after || samePrompt(first, after)) return readback('OWN_APP_PROMPT_PENDING');
       if (after.none || after.modal) {
         await ops.foreground(bundle, true);
         record.clearance = 'VERIFIED';
@@ -149,7 +149,7 @@ export async function androidAlerts(ops, bundle, name, retry = { available: true
       first = after;
       continue;
     }
-    if (acceptPrompts && first.blocked === 'unverified-prompt-text') return pending('PROMPT_TEXT_UNVERIFIED');
+    if (acceptPrompts && first.blocked === 'unverified-prompt-text') return readback('PROMPT_TEXT_UNVERIFIED');
     need(!first.blocked && first.point && first.button, 'Dora prompt needs explicit handling: ' + (first.blocked ?? 'unverified'));
     const window = first.appModal ? await ops.foreground(bundle, true) : undefined;
     need(samePrompt(first, await read()), 'Dora alert changed before input');
