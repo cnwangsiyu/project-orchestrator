@@ -150,12 +150,15 @@ or its prior state. Lock contention leaves delivery pending; no extra daemon is 
 
 At Stop, the hook reads the routed owner's undisposed worker results and the recognized
 orchestrator's board. It lists results oldest first (marking those over two hours old), then
-prompts for independent ready tasks, missing board fields and due user cards. Completion writes
+prompts for independent ready tasks, stale orchestrator follow-ups, missing board fields and due user cards. Completion writes
 these results before attempting delivery; an inbox acknowledgement or ordinary board edit does
 not clear them. Use `codex-worker mine --owner <session-id>` to find each item id, then record
 its outcome with `codex-worker dispose <item-id> --owner <session-id> --as landed --sha <sha>`
-or `--as sent-back|cancelled|parked|handed-off` (include `--reason` for parked). Abbreviated commit IDs
-resolve in the current checkout; pass a full SHA outside the commit's repository. To apply
+or `--as sent-back|cancelled|handed-off`. For `--as parked`, pass `--reason "why"` and
+`--next "concrete follow-up"`. The command writes the linked board task's `next` before recording
+the disposition, without changing its state or blocker. Omit `--next` only when the linked task is
+already done or parked with a reason in its board note. The command does not create missing tasks.
+Abbreviated commit IDs resolve in the current checkout; pass a full SHA outside the commit's repository. To apply
 one decision to all of one owner's pending items for a task, replace the item ID with
 `--task NAME --project SLUG`. Successful kit landings close pending items for that project and
 task at the published commit. Answered asks and proven replacements close automatically;
@@ -182,7 +185,13 @@ Registering a queue item by itself doesn't count as sending a card. The default 
 is 12 hours. Set `board.mjs set <task> --reask-hours <hours>` for a different interval.
 At most four sends in a rolling 24 hours are requested per decision.
 
-The existing async re-wake hook checks the board every 25 minutes, even with no active workers,
+After more than two hours since the task's last board change, `review` and `blocked` items
+waiting on the orchestrator itself get a follow-up reminder. Use `external:owner …` for an
+owner-side blocker. A review with no blocker also qualifies if no linked worker is live and
+no card is pending. Dependency, resource, third-party and user waits do not count as owner
+follow-ups. Owner-only reminders can run at night; they never ask for a user card.
+
+The existing async re-wake hook checks the board even with no active workers,
 and returns a single wake with all the selected items. Stop re-arms it after every wake or
 session restart. The synchronous Stop hook and async hook share a project-level nudge budget
 of two per item in a rolling hour, at least 25 minutes apart. After three reminders for an

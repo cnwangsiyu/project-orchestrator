@@ -8,7 +8,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { appendEvent, appendTalkback, answerQuestion, compactWorkerEvents, deliver, lifecycle, readEvents, readAck, inbox, auditWorkerEvents, readEventHistory } from '../lib/worker-events.mjs';
 import { recordWorkerItem, readWorkerItems } from '../lib/worker-disposition.mjs';
 import { nudgeContinuation, readContinuation, continuationCounts } from '../lib/continuation.mjs';
-import { boardFile, readBoard, setTask } from '../lib/task-board.mjs';
+import { archiveTasks, boardFile, linkTask, readBoard, setTask } from '../lib/task-board.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'owner-disposition-'));
 process.env.RULES_SHARED = path.join(tmp, '_shared');
@@ -33,7 +33,7 @@ try {
   compactWorkerEvents();
   assert.equal(answerQuestion({ ...meta, questionId: question.questionId, text: 'Proceed' })?.text, 'Proceed',
     'delivered active asks remain answerable after normal event rotation');
-  setTask(project, task, { state: 'done' });
+  setTask(project, task, { state: 'done', note: 'Output verified and follow-up complete' });
 
   const pending = await readWorkerItems({ owner });
   assert.deepEqual(pending.map(row => row.event), ['finished', 'needs-user']);
@@ -101,10 +101,49 @@ try {
   assert.equal(rows.get(q1).disposition.by, q2);
   assert.equal(rows.get(peer).disposition, undefined, 'parallel results are independent');
   const otherOwner = recordWorkerItem({ ...base, owner: 'different', event: 'finished', runId: 'other-owner' });
-  const bulk = run('codex-worker', 'dispose', '--owner', owner, '--project', project, '--task', 'retry', '--as', 'parked', '--reason', 'later');
+  const bulkArgs = ['--owner', owner, '--project', project, '--task', 'retry', '--as', 'parked', '--reason', 'later'];
+  assert.match(run('codex-worker', 'dispose', ...bulkArgs, '--next', 'Run the retry build').stderr, /linked board task/);
+  assert.equal(readBoard(project).tasks.some(row => row.id === 'retry'), false, 'no task is created for an unlinked result');
+  setTask(project, 'retry', { state: 'parked', blocker: 'external:deferred' });
+  assert.match(run('codex-worker', 'dispose', ...bulkArgs).stderr, /reason in its board note/);
+  assert.ok((await readWorkerItems({ owner })).some(row => row.id === peer), 'bulk refusal leaves all items pending');
+  setTask(project, 'retry', { note: 'Deferred until the next test cycle' });
+  const bulk = run('codex-worker', 'dispose', ...bulkArgs);
   assert.equal(bulk.status, 0, bulk.stderr);
   assert.deepEqual(JSON.parse(bulk.stdout).map(row => row.id), [peer, retry, q2]);
   assert.equal((await readWorkerItems({ owner: 'different' }))[0].id, otherOwner);
+
+  // T451: the worker finished publishing, but the owner still has to dispatch a test build.
+  const blocker = 'external:owner review and disposition', next = 'Dispatch a host build to verify the WebView render path';
+  setTask(project, 'T451', { state: 'review', blocker, note: 'Effect published' });
+  linkTask(project, 'T451', 't451-worker', meta.account);
+  const t451Owner = '1e016094-27f3-48e2-b45d-3d96f8493b4a';
+  const t451 = appendEvent({ ...meta, owner: t451Owner, task: 'old-launch-name', thread: 't451-worker', turn: 't451-turn',
+    runId: 't451-run', event: 'finished' });
+  const park = (...args) => run('codex-worker', 'dispose', t451.dispositionId, '--owner', t451Owner, '--as', 'parked', '--reason', 'Build still needed', ...args);
+  const boardRow = () => readBoard(project).tasks.find(row => row.id === 'T451');
+  assert.match(park().stderr, /requires --next .* or .* already done\/parked/);
+  assert.match(park('--next', '  ').stderr, /non-empty next step/);
+  assert.match(park('--next').stderr, /non-empty next step/);
+  assert.ok((await readWorkerItems({ owner: t451Owner })).some(row => row.id === t451.dispositionId));
+  assert.ok(inbox(readEvents(), t451Owner, readAck(t451Owner)).pending.some(row => row.id === t451.id));
+  assert.equal(boardRow().next, '');
+  const saved = park('--next', next);
+  assert.equal(saved.status, 0, saved.stderr);
+  assert.equal(JSON.parse(saved.stdout).disposition.next, next);
+  assert.deepEqual([boardRow().state, boardRow().blocker, boardRow().next, boardRow().note], ['review', blocker, next, 'Effect published']);
+  assert.equal((await readWorkerItems({ owner: t451Owner })).length, 0);
+  assert.ok(!inbox(readEvents(), t451Owner, readAck(t451Owner)).pending.some(row => row.id === t451.id));
+  setTask(project, 'T451', { next: 'Collect render output from the dispatched host build' });
+  assert.equal(park('--next', next).status, 0, 'replaying the receipt does not overwrite new board actions');
+  assert.match(boardRow().next, /Collect render output/);
+
+  const archiveProject = 'archive-fixture';
+  setTask(archiveProject, task, { state: 'done', note: 'Result accepted' }, clock() - 1_000);
+  assert.equal(archiveTasks(archiveProject, 0).length, 1);
+  const archivedResult = recordWorkerItem({ ...meta, project: archiveProject, event: 'finished', turn: 'archived-turn', t: clock() });
+  const parkedArchived = run('codex-worker', 'dispose', archivedResult, '--owner', owner, '--as', 'parked', '--reason', 'Already complete');
+  assert.equal(parkedArchived.status, 0, parkedArchived.stderr);
 
   for (const state of ['blocked', 'review', 'parked']) {
     const rejection = run('board', 'set', task, '--project', project, '--state', state, '--blocker', 'free text');

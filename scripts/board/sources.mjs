@@ -467,10 +467,10 @@ function followUpItems(project, issues, tasks, results, nudges, aliases, now) {
     const row = byTask.get(task);
     const kind = issue.items.length ? 'needs-card'
       : issue.invalidBlocker || issue.parkedReasonMissing ? 'unclear-blocker'
-        : issue.reconcileRunning ? 'running-without-worker' : issue.review ? 'review'
+        : issue.reconcileRunning ? 'running-without-worker' : issue.ownerActionSince ? 'review'
           : issue.ready ? 'ready-not-started' : 'unclear-next';
     const nudge = nudges[task];
-    const at = since(issue.readySince, kind === 'needs-card' ? row?.queueWait?.since ?? row?.userWaitSince : null,
+    const at = since(issue.readySince, issue.ownerActionSince, kind === 'needs-card' ? row?.queueWait?.since ?? row?.userWaitSince : null,
       row?.stateUpdatedAt, nudge?.revision === issue.revision ? nudge?.firstAt : null, row?.orchestratorUpdatedAt, row?.updatedAt);
     return { task, title: row?.title, kind, at, ...(issue.unverified && { unverified: true }) };
   });

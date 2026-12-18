@@ -741,7 +741,7 @@ if (cmd === 'rules-push') {
     const question = open.get(row.id);
     console.log(`${workerItemLine(row)}${question ? `\n  ${eventLine(question)}` : ''}`);
   }
-  if (items.length) console.log(`Disposition: codex-worker dispose <item-id> --owner ${owner} --as landed --sha <sha> | --as sent-back|cancelled|parked|handed-off [--reason TEXT]`);
+  if (items.length) console.log(`Disposition: codex-worker dispose <item-id> --owner ${owner} --as landed --sha <sha> | --as sent-back|cancelled|handed-off [--reason TEXT]\n  Park: --as parked --reason TEXT --next "Concrete follow-up" (omit --next only if the linked board task is done/parked with a note)`);
   for (const row of current.unresolved) console.log(`unresolved owner ${row.ownerOriginal}: ${row.ownerResolution} (${row.ownerMatches?.join(', ')||'no full owner in events'}) event=${row.id}`);
   for (const row of current.pending.filter(row => visible(row) && !row.dispositionId)) console.log(eventLine(row));
   const pendingIds = new Set(current.pending.map((row) => row.id));

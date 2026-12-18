@@ -137,7 +137,8 @@ export const readBoard = (project, file) => readBoardSnapshot(project, { file })
 
 // Caller owns the destination lock. Keep the old files intact, and publish the
 // import marker with the merged board so retries cannot resurrect removed rows.
-export function persistBoardImports(project, file, snapshot = readBoardSnapshot(project, { file })) {
+export function persistBoardImports(project, file, options = {}) {
+  const snapshot = readBoardSnapshot(project, { ...options, file });
   if (!snapshot.needsWrite) return true;
   const releases = [];
   try {
@@ -146,7 +147,7 @@ export function persistBoardImports(project, file, snapshot = readBoardSnapshot(
       if (!release) return false;
       releases.push(release);
     }
-    const { board, spelling, append } = readBoardSnapshot(project, { file });
+    const { board, spelling, append } = readBoardSnapshot(project, { ...options, file });
     if (append.length) appendLogLocked(archiveFile(project, file), append);
     atomicJson(file, { ...board, project: spelling ?? board.project });
     return true;

@@ -1,6 +1,6 @@
 import { boardReadiness, readyCapacity, staleWorkerOnlyTask } from './task-readiness.mjs';
 import { projectRenameInProgress } from './project-aliases.mjs';
-import { readBoardAliases } from './board-projects.mjs';
+import { boardTaskId, readBoardAliases } from './board-projects.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -10,7 +10,7 @@ import { acquireLock } from './shared-file.mjs';
 import { readBoardSnapshotAsync } from './board-state.mjs';
 import { appendLogLocked, atomicJson, iso, jsonLines, oneLine, readJson, readText, sharedDir, timeOf } from './task-storage.mjs';
 import { foldQueue, queueOpen } from './user-queue.mjs';
-import { invalidBoardBlocker, typedBlocker } from './board-blocker.mjs';
+import { invalidBoardBlocker, ownerBoardBlocker } from './board-blocker.mjs';
 import { isNightMode, nightEndsAt } from './night-mode.mjs';
 import { morningBatch, nightQueueFile } from './night-queue.mjs';
 import { AGED_RESULT_MS, readWorkerItems, workerItemLine } from './worker-disposition.mjs';
@@ -76,6 +76,11 @@ export function continuationIssues(board, { archive = [], cards = [], queueRows 
   const { same } = aliases;
   const queue = foldQueue(queueRows).filter(row => same(row.project, board.project));
   const sent = cardEvidence(cardStates, queueRows, now, board, same).filter(row => same(row.project, board.project));
+  const taskId = id => boardTaskId(board.project, id, aliases);
+  const pendingCards = new Set([
+    ...queue.filter(queueOpen).map(row => taskId(row.task)),
+    ...sent.filter(row => row.source === 'native' && !row.resolution).map(row => taskId(row.task)),
+  ]);
   const issues = [], night = isNightMode(now);
   for (const task of board.tasks) {
     if (task.aliasOf || terminal.has(task.state) || staleWorkerOnlyTask(task, now)) continue;
@@ -91,24 +96,30 @@ export function continuationIssues(board, { archive = [], cards = [], queueRows 
     }
     const { active, blocker, waiting, missingDeps, released, ready } = readiness.get(task.id);
     const deps = task.deps ?? [], next = task.next?.trim();
+    const reviewOrBlocked = task.state === 'review' || task.state === 'blocked';
+    if (reviewOrBlocked && !waiting && pendingCards.has(task.id)) continue;
     const readySince = ready ? task.readySince ?? null : null;
     const readyIdleMs = readySince ? Math.max(0, now - timeOf(readySince)) : null;
     const capacityFree = ready && readyCapacity(capacity, task.readyPool, now);
     const readyIdleWithCapacity = capacityFree && readyIdleMs > 10 * 60_000;
     const workers = task.auto?.workers ?? [];
     const reconcileRunning = !waiting && !active && task.state === 'running' && !blocker;
-    const review = !waiting && !active && task.state === 'review' && Boolean(next);
+    const ownerWait = reviewOrBlocked && !waiting && !active && !missingDeps.length &&
+      (ownerBoardBlocker(blocker) || task.state === 'review' && !task.blocker?.trim());
+    const changedAt = Math.max(timeOf(task.updatedAt), timeOf(task.stateUpdatedAt), timeOf(task.orchestratorUpdatedAt));
+    const ownerActionSince = ownerWait && changedAt > 0 && now - changedAt > 2 * HOUR ? changedAt : null;
     const taskCards = waiting ? sent.filter(row => row.task === task.id) : [];
     const items = waiting && !night ? dueCards(task, queue.filter(row => row.task === task.id), taskCards, now) : [];
-    const incomplete = !next && !blocker && !waiting && !active;
-    const invalidBlocker = invalidBoardBlocker(task) || !blocker && !waiting && Boolean(task.blocker?.trim());
-    if (ready || reconcileRunning || review || items.length || incomplete || invalidBlocker) {
+    const incomplete = !next && !blocker && !waiting && !active && !ownerWait;
+    const invalidBlocker = !ownerWait && (invalidBoardBlocker(task) || !blocker && !waiting && Boolean(task.blocker?.trim()));
+    if (ready || reconcileRunning || ownerActionSince || items.length || incomplete || invalidBlocker) {
       const revision = signature([
         task.state, task.next, task.blocker, deps, task.userWaitSince,
         missingDeps, active, released, items, Math.max(0, ...taskCards.map(row => row.at)),
         workers.map(({ eventAt, state, lastProgressAt }) => [eventAt, state, lastProgressAt]),
+        ...(ownerActionSince ? [ownerActionSince] : []),
       ]);
-      issues.push({ task: task.id, ready, next, reconcileRunning, review, items, incomplete, revision, released,
+      issues.push({ task: task.id, ready, next, reconcileRunning, ownerActionSince, items, incomplete, revision, released,
         invalidBlocker, readySince, readyIdleMs, readyPool: task.readyPool, capacityFree, readyIdleWithCapacity });
     }
   }
@@ -171,7 +182,7 @@ function taskAction(issue) {
   const next = issue.next ? `: ${oneLine(issue.next, 240)}` : ' (record the exact next step on the board)';
   if (issue.ready) actions.push(`${issue.released ? 'unblocked: ' : ''}start it now${next}; dispatch if a worker is needed, or record a typed blocker`);
   if (issue.reconcileRunning) actions.push(`marked running with no active linked worker: verify/attach the current run or update its state${issue.next ? next : ''}`);
-  if (issue.review) actions.push(`review${next}`);
+  if (issue.ownerActionSince) actions.push(`waiting on orchestrator action for over 2 hours; review/dispose or advance the follow-up${next}`);
   if (issue.items.length) actions.push(`send a Chinese AskUserQuestion card now (default action and start time) for ${issue.items.map(id => id ?? 'this task').join(', ')} and log it with project/task and the queue id when applicable`);
   if (issue.parkedReasonMissing) actions.push('record why it is parked in the board note');
   if (issue.invalidBlocker) actions.push('replace the free-text or missing blocker with a typed blocker if still blocked');
