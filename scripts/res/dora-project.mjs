@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
-import { dora, command, DoraError, need, safeMessage, detail, findOccupied, matchGeneration } from './dora-common.mjs';
+import { dora, command, DoraError, need, safeMessage, detail, findOccupied, matchGeneration, readInventory } from './dora-common.mjs';
 import { doraDeviceLock, leaseIdentity, matchesLeaseIdentity, withLeaseOwner, writeNew, taskDirectory } from './dora-lease-common.mjs';
 import { checkCandidateVendor, doraModelPattern, runDoraLease } from './dora-device.mjs';
 import { actionOptions, bundlePattern, evidencePath, grant, idPattern, inspectProjectApk, isFixture, projectActions, requireMarkerCard, shaPattern } from './dora-project-actions.mjs';
@@ -86,31 +86,26 @@ export async function discover(profile, opts, checkCandidate, call = dora, healt
   need((opts.model === undefined || boundedModel(opts.model)) && (sdk === undefined
     || /^\d{2}$/.test(opts.sdk) && sdk >= minSdk && sdk <= 99), 'invalid exact Dora model or SDK filter');
   const candidates = [];
-  for (let page = 1; page <= 10; page++) {
-    const listing = await call('list', '--scope', 'public', '--os', 'android', '--device-type', 'physical',
-      '--country', profile.country, ...(opts.os ? ['--version', opts.os] : []), '--usage', 'idle', '--connect-state', 'online', '--page', String(page), '--page-size', '24',
-      ...(opts.model ? ['--keyword', opts.model] : []));
-    const { devices, total, page_size: size } = listing;
-    need(Array.isArray(devices) && Number.isInteger(total) && total >= 0 && listing.page === page
-      && Number.isInteger(size) && size > 0 && devices.length === Math.min(size, Math.max(0, total - (page - 1) * size)),
-    'Dora idle public inventory is incomplete');
-    for (const row of devices) {
-      if (row?.type !== 1 || row.os !== 1 || row.sessionUsage !== 1 || row.country !== profile.country
-        || !Number.isInteger(row.sdk) || row.sdk < minSdk || row.sdk > 99
-        || opts.model && row.model !== opts.model || opts.os && row.version !== opts.os || sdk !== undefined && row.sdk !== sdk) continue;
-      try { checkCandidate(row); checkCandidateVendor(row.manufacturer); } catch (error) {
-        if (!(error instanceof DoraError)) throw error;
-        continue;
-      }
-      const idc = deviceIdc(row.idc), selection = idcSelection(idc, health, opts);
-      if (opts.idc ? idc !== opts.idc : selection.poor) continue;
-      candidates.push({ ...row, idc, idcSelection: selection });
+  const { devices, inventoryDrift } = await readInventory(call, { scope: 'public', label: 'Dora idle public inventory',
+    args: ['--os', 'android', '--device-type', 'physical',
+      '--country', profile.country, ...(opts.os ? ['--version', opts.os] : []), '--usage', 'idle', '--connect-state', 'online',
+      ...(opts.model ? ['--keyword', opts.model] : [])] });
+  for (const row of devices) {
+    if (row?.type !== 1 || row.os !== 1 || row.sessionUsage !== 1 || row.country !== profile.country
+      || !Number.isInteger(row.sdk) || row.sdk < minSdk || row.sdk > 99
+      || opts.model && row.model !== opts.model || opts.os && row.version !== opts.os || sdk !== undefined && row.sdk !== sdk) continue;
+    try { checkCandidate(row); checkCandidateVendor(row.manufacturer); } catch (error) {
+      if (!(error instanceof DoraError)) throw error;
+      continue;
     }
-    if (page * size >= total) break;
+    const idc = deviceIdc(row.idc), selection = idcSelection(idc, health, opts);
+    if (opts.idc ? idc !== opts.idc : selection.poor) continue;
+    candidates.push({ ...row, idc, idcSelection: selection });
   }
   need(candidates.length, 'no eligible idle public Dora Android matches the requested filters');
   const preferred = row => /^(samsung|google|motorola|sony)$/i.test(row.manufacturer) ? 0 : 1;
-  return candidates.sort((a, b) => compareIdcSelection(a.idcSelection, b.idcSelection, opts['prefer-idc']) || preferred(a) - preferred(b) || a.serial.localeCompare(b.serial))[0];
+  const selected = candidates.sort((a, b) => compareIdcSelection(a.idcSelection, b.idcSelection, opts['prefer-idc']) || preferred(a) - preferred(b) || a.serial.localeCompare(b.serial))[0];
+  return { ...selected, ...(inventoryDrift && { inventoryDrift }) };
 }
 
 export async function stageApk(artifact, sha256, inspect = inspectProjectApk) {
@@ -266,6 +261,7 @@ export async function serveProjectLease({ socketFile, context, ops, execute, aut
 function leaseEvidence(context, ops) {
   return { device: label, by: context.by, task: context.task, project: context.project,
     generation: context.generation, serial: ops.serial, model: ops.model, sdk: ops.sdk, idc: ops.idc, idcSelection: ops.idcSelection,
+    ...(ops.inventoryDrift && { inventoryDrift: ops.inventoryDrift }),
     expiresAt: new Date(ops.deadline()).toISOString(), leaseVerified: true };
 }
 
@@ -491,7 +487,7 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
     const checkCandidate = row => candidateGuard(root, row);
     checkIosIdcOptions(opts, 'android');
     const health = idcInstallHistory(root, 'android');
-    const { serial, model, sdk, idc } = await select(profile, opts,
+    const { serial, model, sdk, idc, inventoryDrift } = await select(profile, opts,
       row => { checkCandidate(row); requireNoQuarantine(root, row.serial); }, dora, health);
     const selection = idcSelection(idc, health, opts);
     const deviceLock = doraDeviceLock('android', serial);
@@ -504,7 +500,7 @@ export async function doraProjectCli(verb, args, { root, lock, emit, profile, pr
       const pending = beginAndroidQuarantine(root, receiptPath, owner, { serial, model, sdk }, { scoped: true });
       let finish;
       const finalized = new Promise(resolve => { finish = resolve; });
-      const session = { checkCandidate, guard, idc, idcSelection: selection, recordInstallHealth: event => health.record(idc, event), osVersion: opts.os, recordInstall: pending.record, recordStage: pending.recordStage,
+      const session = { checkCandidate, guard, idc, idcSelection: selection, inventoryDrift, recordInstallHealth: event => health.record(idc, event), osVersion: opts.os, recordInstall: pending.record, recordStage: pending.recordStage,
         recordLease: pending.recordLease, serve: async ops => {
         await ops.checkedUsers();
         await ops.checkpoint();
