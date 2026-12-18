@@ -277,7 +277,6 @@ def reap(state, res_root, started, roots, grace, registry_root=None):
             if live and live[0] == watch.get('generation') and same(live[1], watch.get('holder')):
                 keep.append(watch['row'])
         protected = lineage(rows, keep)
-        protect_bootstraps(rows, seeds, protected)
         protected.update(peer_family)
         # Never signal the reaper, its parents, or an observed different task.
         pid = os.getpid()
@@ -287,6 +286,7 @@ def reap(state, res_root, started, roots, grace, registry_root=None):
         foreign = [row for pid, row in family.items() if (cwd := cwds.get(pid)) and task_boundaries
                    and (boundary := task_boundary(cwd)) and boundary not in task_boundaries]
         protected.update(lineage(rows, foreign))
+        protect_bootstraps(rows, seeds, protected)
         for pid, row in sorted(family.items(), reverse=True):
             if pid in protected or row['born'] < started or not same(row, identity(pid)):
                 continue
