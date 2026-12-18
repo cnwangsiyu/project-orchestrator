@@ -118,11 +118,15 @@ withDeviceFixture(({ app, packageDir, label, project, register, lease, update, r
     assert.equal(JSON.parse(fs.readFileSync(registryPath)).devices[id][staff].project, project);
   }
 }, { project: 'lynx', bundle: staff, label: 'TikTok M-Staff', removals: [['xcrun', 'FAKEIOS11', staff], ['pymobiledevice3', 'FAKEIOS8', staff]] });
-// The iPhone 11 M-Staff slot accepts only its registered candidate display-name alias.
-withDeviceFixture(({ bundle, label, project, task, packageDir, appPin, register, lease, update, pass, blocked, calls, registryPath }) => {
+// The Lynx iPhone 11 slot accepts either exact label without adopting the artifact label.
+withDeviceFixture(({ bundle, label, project, task, packageDir, appPin, register, lease, update, pass, blocked, calls, registryPath, dir, res, env }) => {
   const id = 'iphone11', slot = 'TikTok M-Staff';
   const input = ['--bundle', bundle, '--name', slot, '--artifact', packageDir];
   const row = () => JSON.parse(fs.readFileSync(registryPath)).devices[id][bundle];
+  const check = (device, caller, name) => spawnSync(res, ['device-app', 'check', '--device', device, '--bundle', bundle,
+    '--project', caller, '--expect-name', name], { env, encoding: 'utf8', timeout: 10_000 });
+  const logs = (name, stem) => ['logs', id, '--bundle', bundle, ...(name ? ['--name', name] : []),
+    '--seconds', '1', '--out', path.join(dir, `${stem}.log`)];
   const dispatched = start => calls().slice(start).filter(({ args }) => args.includes('install') || args.includes('terminate'));
   lease(id); register(id, project, '1.0/1', 'previous-task', { name: slot });
   update({ coreName: slot });
@@ -139,10 +143,39 @@ withDeviceFixture(({ bundle, label, project, task, packageDir, appPin, register,
   assert.deepEqual(dispatched(foreign), [], 'the display-name alias cannot change ownership');
   register(id, project, '1.0/1', 'previous-task', { name: slot });
   const installed = pass('install', id, ...input, '--sha256', appPin);
-  assert.deepEqual([installed.bundle, installed.name, installed.sha256], [bundle, label, appPin]);
-  assert.deepEqual([row().project, row().task, row().name, row().version], [project, task, label, '2.0/2']);
-  register(id, project, '2.0/2', 'previous-task', { name: slot });
-  assert.equal(pass('install', id, '--bundle', bundle, '--name', label, '--artifact', packageDir, '--sha256', appPin).name, label);
+  assert.deepEqual([installed.bundle, installed.name, installed.registeredName, installed.sha256], [bundle, label, slot, appPin]);
+  assert.deepEqual([row().project, row().task, row().name, row().observedName, row().version], [project, task, slot, label, '2.0/2']);
+  for (const [registered, observed, direction] of [[slot, label, 'forward'], [label, slot, 'reverse']]) {
+    register(id, project, '2.0/2', task, { name: registered });
+    update({ coreName: observed, iosPID: 202 });
+    for (const [name, stem] of [[registered, 'registered'], [observed, 'observed'], [null, 'default']]) {
+      const receipt = pass(...logs(name, `${direction}-${stem}`));
+      assert.match(fs.readFileSync(receipt.out, 'utf8'), /fixture app syslog/);
+    }
+    assert.equal(check(id, project, observed).stdout.trim(), 'OWNED-BY-YOU');
+  }
+  const logStart = calls().length;
+  blocked('WRONG_OWNER', ...logs('Unregistered TikTok', 'wrong-argument'));
+  update({ coreName: 'Unregistered TikTok' });
+  blocked('APP_GUARD_REFUSED', ...logs(slot, 'wrong-observed'));
+  update({ coreName: slot, coreVersion: '2.0/3' });
+  blocked('APP_GUARD_REFUSED', ...logs(slot, 'wrong-build'));
+  update({ coreVersion: '2.0/2' });
+  register(id, 'another-project', '2.0/2', task, { name: label });
+  blocked('WRONG_OWNER', ...logs(slot, 'foreign-owner'));
+  assert.equal(check(id, 'another-project', slot).status, 4, 'do not alias even for the foreign owner');
+  assert.ok(!calls().slice(logStart).some(({ args }) => args.includes('syslog')));
+  register('iphone8', project, '2.0/2', task, { name: label });
+  assert.equal(check('iphone8', project, slot).status, 4, 'do not alias the same bundle on a different device');
+
+  register(id, project, '2.0/2', task, { name: label });
+  fs.writeFileSync(info, original.replace('<string>TikTok</string>', `<string>${slot}</string>`));
+  const reverse = pass('install', id, '--bundle', bundle, '--name', label, '--artifact', packageDir);
+  assert.deepEqual([reverse.name, reverse.registeredName, row().name, row().observedName], [slot, label, label, slot]);
+  const beforeFailedReadback = row();
+  update({ coreNameAfterInstall: label });
+  blocked('INSTALL_UNVERIFIED', 'install', id, ...input);
+  assert.deepEqual(row(), beforeFailedReadback, 'readback must match the artifact, not just an equivalent registry name');
 }, { project: 'lynx-view', bundle: staff, label: 'TikTok' });
 withDeviceFixture(({ bundle, project, packageDir, register, lease, update, blocked, calls }) => {
   lease('iphone11'); register('iphone11', project, '1.0/1', 'previous-task', { name: 'TikTok M-Staff' });
