@@ -118,6 +118,38 @@ withDeviceFixture(({ app, packageDir, label, project, register, lease, update, r
     assert.equal(JSON.parse(fs.readFileSync(registryPath)).devices[id][staff].project, project);
   }
 }, { project: 'lynx', bundle: staff, label: 'TikTok M-Staff', removals: [['xcrun', 'FAKEIOS11', staff], ['pymobiledevice3', 'FAKEIOS8', staff]] });
+// The iPhone 11 M-Staff slot accepts only its registered candidate display-name alias.
+withDeviceFixture(({ bundle, label, project, task, packageDir, appPin, register, lease, update, pass, blocked, calls, registryPath }) => {
+  const id = 'iphone11', slot = 'TikTok M-Staff';
+  const input = ['--bundle', bundle, '--name', slot, '--artifact', packageDir];
+  const row = () => JSON.parse(fs.readFileSync(registryPath)).devices[id][bundle];
+  const dispatched = start => calls().slice(start).filter(({ args }) => args.includes('install') || args.includes('terminate'));
+  lease(id); register(id, project, '1.0/1', 'previous-task', { name: slot });
+  update({ coreName: slot });
+  const info = path.join(packageDir, 'Info.plist'), original = fs.readFileSync(info, 'utf8');
+  fs.writeFileSync(info, original.replace('<string>TikTok</string>', '<string>Unregistered TikTok</string>'));
+  const rejected = calls().length;
+  blocked('ARTIFACT_MISMATCH', 'install', id, ...input);
+  assert.deepEqual(dispatched(rejected), [], 'an unregistered display name must stop before dispatch');
+  assert.equal(row().name, slot);
+  fs.writeFileSync(info, original);
+  register(id, 'another-project', '1.0/1', 'previous-task', { name: slot });
+  const foreign = calls().length;
+  blocked('WRONG_OWNER', 'install', id, ...input, '--sha256', appPin);
+  assert.deepEqual(dispatched(foreign), [], 'the display-name alias cannot change ownership');
+  register(id, project, '1.0/1', 'previous-task', { name: slot });
+  const installed = pass('install', id, ...input, '--sha256', appPin);
+  assert.deepEqual([installed.bundle, installed.name, installed.sha256], [bundle, label, appPin]);
+  assert.deepEqual([row().project, row().task, row().name, row().version], [project, task, label, '2.0/2']);
+  register(id, project, '2.0/2', 'previous-task', { name: slot });
+  assert.equal(pass('install', id, '--bundle', bundle, '--name', label, '--artifact', packageDir, '--sha256', appPin).name, label);
+}, { project: 'lynx-view', bundle: staff, label: 'TikTok' });
+withDeviceFixture(({ bundle, project, packageDir, register, lease, update, blocked, calls }) => {
+  lease('iphone11'); register('iphone11', project, '1.0/1', 'previous-task', { name: 'TikTok M-Staff' });
+  update({ coreName: 'TikTok M-Staff' });
+  blocked('ARTIFACT_MISMATCH', 'install', 'iphone11', '--bundle', bundle, '--name', 'TikTok M-Staff', '--artifact', packageDir);
+  assert.ok(!calls().some(({ args }) => args.includes('install') || args.includes('terminate')));
+}, { project: 'lynx-view', bundle: 'org.example.otherstaff', label: 'TikTok' });
 // There is no currently qualified non-S21 local Android handset. Exercise its
 // serial/user-scoped backend without adding a device or changing any profile.
 const future = platform({ platform: 'android' }, 'FAKEOTHER', async (exe, args, options) => {
