@@ -201,6 +201,20 @@ def inside(cwd, roots):
     return bool(cwd and any(Path(cwd) == root or root in Path(cwd).parents for root in roots))
 
 
+def protect_bootstraps(rows, seeds, protected):
+    """Keep a protected session's supervisor from forwarding signals into it."""
+    for seed in seeds:
+        family = lineage(rows, [seed], sessions=True)
+        if not protected.keys() & family.keys():
+            continue
+        parent = rows.get(seed['ppid'])
+        current = rows.get(seed['pid'])
+        if parent and (seed['parent'] == parent['gen'] or not DARWIN and same(seed, current)
+                       and current['ppid'] == parent['pid'] and parent['born'] <= seed['born']):
+            family.update(lineage(rows, [parent]))
+        protected.update(family)
+
+
 def other_turns(res_root, state):
     """Read only the public turn registry, never other processes' argv/env."""
     records = []
@@ -245,16 +259,8 @@ def reap(state, res_root, started, roots, grace, registry_root=None):
         peers = other_turns(registry_root or res_root, state)
         peer_roots = [root for roots, _ in peers for root in roots]
         peer_seeds = [seed for _, seeds in peers for seed in seeds]
-        # A bootstrap supervisor sits outside its child's new session. Killing
-        # it forwards TERM into the protected peer, so protect its exact identity.
-        supervisors = []
-        for seed in peer_seeds:
-            parent = rows.get(seed['ppid'])
-            current = rows.get(seed['pid'])
-            if parent and (seed['parent'] == parent['gen'] or not DARWIN and same(seed, current)
-                           and current['ppid'] == parent['pid'] and parent['born'] <= seed['born']):
-                supervisors.append(parent)
-        peer_family = lineage(rows, peer_seeds + supervisors, sessions=True)
+        peer_family = lineage(rows, peer_seeds, sessions=True)
+        protect_bootstraps(rows, peer_seeds, peer_family)
         cwd_family = {pid: row for pid, row in rows.items() if row['born'] >= started
                       and inside(cwds.get(pid), paths) and not inside(cwds.get(pid), peer_roots)}
         family.update(lineage(rows, list(cwd_family.values())))
@@ -271,6 +277,7 @@ def reap(state, res_root, started, roots, grace, registry_root=None):
             if live and live[0] == watch.get('generation') and same(live[1], watch.get('holder')):
                 keep.append(watch['row'])
         protected = lineage(rows, keep)
+        protect_bootstraps(rows, seeds, protected)
         protected.update(peer_family)
         # Never signal the reaper, its parents, or an observed different task.
         pid = os.getpid()
