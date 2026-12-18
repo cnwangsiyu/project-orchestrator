@@ -343,6 +343,8 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     need(logStream, 'Dora lease has no active logcat stream');
     const result = await logStream.finish(reason);
     logStream = undefined;
+    receipt.logStream = result;
+    cleanup.logStream = 'stopped and masked';
     return result;
   };
   let lastUserInventory;
@@ -819,10 +821,8 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     cleaningUp = true;
     if (logStream) {
       cleanup.logStream = UNKNOWN;
-      try {
-        receipt.logStream = await stopLogStream('lease-close');
-        cleanup.logStream = 'stopped and masked';
-      } catch { /* Never publish unmasked output. Continue with device cleanup. */ }
+      try { await stopLogStream('lease-close'); }
+      catch { /* Never publish unmasked output. Continue with device cleanup. */ }
     }
     try { await restoreMainLog(); } catch { /* Keep unverified cleanup in quarantine. */ }
     if (installIssued && !removed && !removeAttempted) {

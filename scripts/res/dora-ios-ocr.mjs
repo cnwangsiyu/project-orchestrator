@@ -47,11 +47,15 @@ export function classifyIosOcr(value, name) {
   return { text, buttons, source: 'screenshot-ocr', ocrButton: label,
     ocrControls: { [label]: [selected[0].x, selected[0].y].map(value => value.toFixed(6)) } };
 }
-export async function recognizeIosPrompt(png, name, timeout, run = command) {
-  const result = await run('/usr/bin/xcrun', ['swift', helper], 'local Dora iOS OCR', {
-    input: JSON.stringify({ image: png.toString('base64'), mode: 'dora-alert-lines', labels: JSON.stringify([...iosOcrGrants, ...otherControls]) }),
+export async function readDoraOcr(png, labels, timeout, run = command) {
+  const result = await run('/usr/bin/xcrun', ['swift', helper], 'local Dora screenshot OCR', {
+    input: JSON.stringify({ image: png.toString('base64'), mode: 'dora-alert-lines', labels: JSON.stringify(labels) }),
     timeout: Math.min(timeout, 15_000), captureStderr: true,
   });
-  if (result.code !== 0) return noIosPrompt('OCR_UNAVAILABLE');
-  try { return classifyIosOcr(JSON.parse(result.output), name); } catch { return noIosPrompt('OCR_UNAVAILABLE'); }
+  if (result.code === 0) return JSON.parse(result.output);
+}
+
+export async function recognizeIosPrompt(png, name, timeout, run = command) {
+  try { return classifyIosOcr(await readDoraOcr(png, [...iosOcrGrants, ...otherControls], timeout, run), name); }
+  catch { return noIosPrompt('OCR_UNAVAILABLE'); }
 }

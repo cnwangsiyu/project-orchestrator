@@ -234,22 +234,63 @@ def test_modal(root, package, selection, *, controller=False):
     labels = [n.get('text') or n.get('content-desc', '') for n in controls]
     lines = list(dict.fromkeys(n.get('text') for n in nodes if n not in controls and n.get('text')
                                and n.get('visible-to-user') != 'false'))
-    if not lines or sum(map(len, lines)) > 4000:
-        return {'blocked': 'unverified-prompt-text'}
-    title, *body = lines
     policy = (globals() if 'test_prompt_block' in globals()
               else run_path(str(Path(__file__).with_name('device-wda-alerts.py'))))
+    fallback = selection.get('fallback') and not controller
+    if fallback:
+        # Screen-reader descriptions can contain the warning omitted from text.
+        extra = [n.get(attr) for n in nodes if n.get('visible-to-user') != 'false'
+                 for attr in ('content-desc', 'hint') if n.get(attr)]
+        if blocked := android_prompt_block(policy, [*lines, *extra], labels):
+            return {'blocked': blocked}
+    if sum(map(len, lines + labels)) > 4000 or not lines and not fallback:
+        return {'blocked': 'unverified-prompt-text'}
+    title, *body = lines or ['']
     blocked = policy['test_prompt_block'](title, body, labels)
     if blocked:
         return {'blocked': blocked}
     if controller and policy['foreign_permission_title'](title, selection['name']):
         return {'blocked': 'unverified-prompt-owner'}
     result = dict(kind='test-prompt', text='\n'.join(lines), buttons=labels)
-    button = policy['test_prompt_button'](title, body, labels, selection.get('button'))
+    if fallback:
+        panel = outer[0]
+        box = bounds(panel)
+        result['modal'] = {'id': panel.get('resource-id', ''), 'class': panel.get('class', ''), 'bounds': box}
+        roles = ('button2',) if policy['promo_prompt'](title, body) else ('button1', 'button2')
+        for role in roles:
+            matches = [n for n in controls if n.get('resource-id') in (f'android:id/{role}', f'{package}:id/{role}')]
+            if len(matches) == 1 and box:
+                x1, y1, x2, y2 = bounds(matches[0])
+                if box[0] <= x1 < x2 <= box[2] and box[1] <= y1 < y2 <= box[3]:
+                    result['byId'] = {'button': role, 'point': [(x1+x2)//2, (y1+y2)//2]}
+                    break
+    button = (android_prompt_button(policy, title, body, labels) if fallback
+              else policy['test_prompt_button'](title, body, labels, selection.get('button')))
     if not button:
         return dict(result, blocked='unverified-prompt-control')
     x1, y1, x2, y2 = bounds(controls[labels.index(button)])
     return dict(result, button=button, point=[(x1+x2)//2, (y1+y2)//2])
+
+
+def android_prompt_block(policy, lines, labels):
+    if denied := policy['test_prompt_block']('', lines, labels):
+        return denied
+    if re.search(r'password|passcode|verification code|sign[ -]?in|log[ -]?in|密码|口令|验证码|登录',
+                 '\n'.join((*lines, *labels)), re.I):
+        return 'credential-entry'
+    return None
+
+
+def android_prompt_button(policy, title, body, labels):
+    if choice := policy['test_prompt_button'](title, body, labels):
+        return choice
+    defer = ('Later', 'Dismiss', 'Cancel', 'Skip', 'No Thanks', '取消', '跳过')
+    proceed = ('Confirm', 'Got it', 'Open', '确认', '打开')
+    for choice in (() if policy['promo_prompt'](title, body) else proceed) + defer:
+        matches = [label for label in labels if label.strip().casefold() == choice.casefold()]
+        if matches:
+            return matches[0] if len(matches) == 1 else None
+    return None
 
 
 def permission_controls(root, package, selection):

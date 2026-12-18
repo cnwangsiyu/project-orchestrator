@@ -27,6 +27,7 @@ import { readEvents, readInboxAsync, validOwner } from '../lib/worker-events.mjs
 import { readHookHeartbeat, lastHookAttempt, lastSuccessfulHeartbeat } from '../lib/hook-heartbeat.mjs';
 import { reconcileBoard, workerStatus } from '../lib/board-reconcile.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
+import { freshLoadWatch, publicOffender, readLoadWatch } from '../lib/unclaimed-load.mjs';
 
 export { defaultBoardData, iso };
 
@@ -602,6 +603,12 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
     workers: (signal) => workerCensus(signal).then(data => parseWorkers(data, aliases)),
     quota: (signal) => quotaSource(signal, now),
     companyLogins: () => companyLoginBanner(shared, now),
+    unclaimedLoad: () => {
+      const sample = readLoadWatch(shared);
+      if (!sample) return { host: labels.local, state: 'unconfigured', offenders: [] };
+      if (!freshLoadWatch(sample, now)) throw boardError('重负载进程采样已过期');
+      return { host: labels.local, at: iso(sample.at), state: 'ok', offenders: sample.offenders.map(publicOffender).map(projectRow) };
+    },
     devices: async (signal) => (await getStatus(signal)).filter((row) => row.kind === 'device' && Object.hasOwn(deviceNames, row.id))
       .map((row) => row.policy === 'open' ? { ...row, label: deviceNames[row.id] } : { label: '不可用', state: 'unavailable' }),
     audit: async (signal) => {

@@ -29,6 +29,7 @@ const trackerMetadata = { owner: opts.owner, name: opts.name ?? 'exec', account:
   effort: opts.effort ?? null, followerCommand: 'exec',
   project: opts.project ?? (process.env.ORCHESTRATOR_PROJECT || projectForOwner(resolveOwner(opts.owner))),
   task: opts.task ?? opts.name ?? 'exec', taskDir: opts['task-dir'] ? path.resolve(opts['task-dir']) : null,
+  cwd: path.resolve(opts.cwd ?? process.cwd()),
   outFile: opts.out ? path.resolve(opts.out) : null, logFile: opts.log ? path.resolve(opts.log) : null };
 const ensureTracker = (extra = {}) => tracker ??= lifecycle({ ...trackerMetadata, ...extra });
 if (sep < 0 || !args[sep + 1]) { console.error('run-tracked: expected options -- command [args...]'); process.exit(2); }

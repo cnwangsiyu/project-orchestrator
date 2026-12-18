@@ -465,14 +465,12 @@ for (const stream of ['explicit', 'release', 'expiry']) {
   const run = await scenario({ projectLease: true, stream });
   assert.equal(run.result.status, 'PASS');
   assert.equal(run.result.cleanup.release, 'generation absent');
-  if (stream === 'explicit') assert.equal(run.result.logStream, undefined);
-  else {
-    assert.equal(run.result.cleanup.logStream, 'stopped and masked');
-    assert.equal(run.result.logStream.captureStatus, 'COMPLETE');
-    assert.equal(run.result.logStream.endEpoch, '1796389000.000050');
-    assert.deepEqual(run.result.logStream.pidsSeen, [1234, 1240]);
-    assert.equal(run.result.logStream.lineCount, 7);
-  }
+  assert.equal(run.result.cleanup.logStream, 'stopped and masked');
+  assert.equal(run.result.logStream.reason, stream === 'explicit' ? 'requested' : 'lease-close');
+  assert.equal(run.result.logStream.captureStatus, 'COMPLETE');
+  assert.equal(run.result.logStream.endEpoch, '1796389000.000050');
+  assert.deepEqual(run.result.logStream.pidsSeen, [1234, 1240]);
+  assert.equal(run.result.logStream.lineCount, 7);
   assert.match(run.streamLog, /beginning of system[\s\S]*app marker[\s\S]*beginning of crash[\s\S]*renderer marker/);
   assert.deepEqual(run.calls.filter(step => /stream|launch|screenshot|uninstall|release/.test(step)), [
     'stream-spawn', 'stream-start-marker', 'launch', 'screenshot', 'stream-stop-marker', 'stream-abort', 'uninstall', 'release',

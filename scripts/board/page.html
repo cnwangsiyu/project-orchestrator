@@ -338,10 +338,17 @@ function renderMachines(machines) {
       'sample-failed': `sample failed at ${time(m.sampleFailedAt)}`,
       'metrics-old-with-lease': '有租约，机器样本已超过 6 小时', 'link-down': '链路未就绪', 'res-failed': '资源状态读取失败',
       'sampler-auth': '需要登录（Kerberos 票据过期）' };
+    const watch = m.unclaimedLoad;
+    const heavy = watch ? el('div', '', el('b', '', '未登记的重负载进程'),
+      watch.state === 'stale' ? el('small', '', '采样不可用（下列记录可能已过期）') :
+        watch.state === 'unconfigured' ? el('small', '', '采样尚未启用') :
+          !watch.offenders.length ? el('small', '', '未发现') : null,
+      ...watch.offenders.map(row => el('small', '', `PID ${row.pid} · ${row.name} · ${holderText(row)} · CPU ${row.cpu}% · ${duration(row.elapsedMinutes * 60_000)}${row.reason === 'orphan' ? ' · 工作轮次已结束' : ''}`))) : null;
     return el('div', 'host', el('div', 'h', `${m.name}${m.cores ? ` · ${m.cores} 核` : ''}${m.memGiB ? ` / ${m.memGiB} GiB` : ''}`, el('span', '', status)),
       meter(load ? 100 * m.load5 / m.cores : null, `${m.name} 负载`, m.fault ? 'warn' : ''),
-      el('small', '', m.held ? `${m.held} 个租约${list.length ? '：' : ' · 持有者未知'}` : '空闲', ...list),
-      el('small', '', metrics.filter(Boolean).join(' · ')), m.fault ? el('p', 'notice', m.faults.map((f) => faultLabels[f] ?? f).join(' · ')) : null);
+      el('small', '', m.held ? `${m.held} 个租约${list.length ? '：' : ' · 持有者未知'}` : watch ? '无登记租约' : '空闲', ...list),
+      el('small', '', metrics.filter(Boolean).join(' · ')), heavy,
+      m.fault ? el('p', 'notice', m.faults.map((f) => faultLabels[f] ?? f).join(' · ')) : null);
   });
 }
 function renderDevices(devices) {
@@ -547,7 +554,7 @@ function render() {
   update($('events'), [events, selected], ([rows]) => renderEvents(rows));
   notices('cardsNotice', ['cards'], cardMalformed ? `待确认事项：忽略了 ${cardMalformed} 行格式错误的记录` : '');
   notices('tasksNotice', ['workers', 'notes', 'routes', ...Object.keys(projects).filter((p) => selected === 'all' || selected === p).map((p) => `tasks:${p}`)]);
-  notices('machinesNotice', ['audit', 'hostMetrics', 'hostSamples', 'devboxLeases', 'localLeases', ...Object.keys(poolLabels).map((p) => `pool:${p}`)]);
+  notices('machinesNotice', ['audit', 'hostMetrics', 'hostSamples', 'devboxLeases', 'localLeases', 'unclaimedLoad', ...Object.keys(poolLabels).map((p) => `pool:${p}`)]);
   notices('devicesNotice', ['devices']);
   update($('quotaNotice'), quotaSample(quota, blocks.quota), (row) => row ? [el('p', row.warn ? 'notice' : 'quota-sample', row.text)] : []);
   notices('eventsNotice', ['activity', 'quotaHistory', 'releases'], releases.productionMalformed ? `生产发布记录：忽略了 ${releases.productionMalformed} 行格式错误的记录` : '');

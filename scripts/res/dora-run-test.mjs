@@ -61,7 +61,7 @@ export async function doraRunTest(id, args, deps) {
   const { root, inspect = artifactMetadata } = deps;
   const names = ['by', 'project', 'task', 'artifact', 'bundle', 'sha256', 'name', 'model', 'os', 'sdk', 'idc', 'prefer-idc',
     'minutes', 'task-dir', 'tap', 'screenshot', 'record', 'record-out', 'approved-card', 'coverage-reference', 'coverage-reference-sha',
-    'log-out', 'anr-out', 'observe-seconds', 'cold-starts', 'url', 'region-check', 'expect-region', 'pre-grant', ...iosInstallOptions];
+    'log-out', 'anr-out', 'observe-seconds', 'accept-prompts', 'cold-starts', 'url', 'region-check', 'expect-region', 'pre-grant', ...iosInstallOptions];
   const opts = {}, urls = [];
   for (let i = 0; i < args.length;) {
     const flag = args[i++], name = flag?.slice(2);
@@ -92,6 +92,9 @@ export async function doraRunTest(id, args, deps) {
   const context = doraIdentity(opts);
   const dir = deps.dir ?? taskDirectory(root, context, { supplied: opts['task-dir'] ?? process.env.CODEX_WORKER_TASK_DIR });
   const cold = opts['cold-starts'];
+  const acceptPrompts = opts['accept-prompts'];
+  need(acceptPrompts === undefined || platform === 'android' && cold === undefined && ['true', 'false'].includes(acceptPrompts),
+    '--accept-prompts true|false applies only to ordinary Dora Android launch');
   need(cold !== undefined || !urls.length, '--url requires --cold-starts');
   if (cold !== undefined) {
     need(platform === 'android' && /^(?:[1-9]|10)$/.test(cold) && androidObservationSeconds(opts['observe-seconds']),
@@ -162,7 +165,7 @@ export async function doraRunTest(id, args, deps) {
     need(!exception || (!tap && !opts.screenshot && !capture), 'Dora marker exception run-test allows only install and launch');
     const iosRegion = platform === 'ios' && opts['region-check'];
     const launch = { bundle: metadata.bundle, ...(exception && { 'approved-card': card }), ...evidence,
-      ...(opts['pre-grant'] && { 'pre-grant': opts['pre-grant'] }),
+      ...(acceptPrompts !== undefined && { 'accept-prompts': acceptPrompts }), ...(opts['pre-grant'] && { 'pre-grant': opts['pre-grant'] }),
       ...(iosRegion && { 'region-check': true }), ...(iosObserve && { 'observe-seconds': iosObserve }) };
     const first = await run('launch', launch);
     if (iosRegion && install?.install?.unattendedMarker === 'TTK_UNATTENDED_TEST'

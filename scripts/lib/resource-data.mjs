@@ -35,7 +35,7 @@ export function classifyPurpose(text) {
   const s = text.slice(0, 2000);
   return DEPLOY_PURPOSE.test(s) ? 'deploy' : LOCAL_BUILD_PURPOSE.test(s) ? 'build' : null;
 }
-export function readLeases(shared = SHARED) {
+export function readLeases(shared = SHARED, { include = () => true } = {}) {
   const held = [], errors = []; let registered = [], dynamic = false;
   try {
     const resources = new Map(smallText(path.join(shared, 'resources.tsv')).split('\n').filter((s) => s.trim() && !s.startsWith('#')).map((s) => { const a = s.split('\t'); if (a.length < 4) throw Error('invalid resource registry'); return [a[0], a.slice(1)]; }));
@@ -43,6 +43,7 @@ export function readLeases(shared = SHARED) {
     registered = [...resources.keys()].map(safeId).filter(Boolean);
     for (const name of fs.readdirSync(path.join(shared, 'locks')).filter((s) => s.endsWith('.d'))) {
       const id = safeId(name.slice(0, -2)); if (!id) throw Error('invalid resource lock id');
+      if (!include(id)) continue;
       const data = Object.fromEntries(smallText(path.join(shared, 'locks', name, 'info'), 16384).split('\n').filter((s) => s.includes('\t')).map((s) => { const i = s.indexOf('\t'); return [s.slice(0, i), s.slice(i + 1)]; }));
       held.push({ id, kind: resources.get(id)?.[0] ?? 'unknown', pairedLane: /^heavy-build(?:-\d+)?$/.test(data.ownerId ?? '') && data.ownerId !== id, profile: /^(?:heavy|medium|light)$/.test(data.profile ?? '') ? data.profile : null, holder: safeHolder(data.by), project: safeId(data.project), task: safeId(data.task),
         // Advisory only: classify the transient purpose here and keep the enum, so raw --for text never reaches reports.
