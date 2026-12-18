@@ -16,7 +16,7 @@ withDeviceFixture(({ dir, task, bundle, project, registryPath, lease, register, 
   const tracking = { activeApps: [springboard], buttons: ['Ask App Not to Track', 'Allow'],
     title: 'Allow “TikTok” to track your activity across other companies’ apps and websites?',
     message: 'This allows TikTok to provide you with a better ads experience.' };
-  const terms = { appOwned: true, sourceOnly: true, sourceApp: 'TikTok', title: 'Updates to our Terms', buttons: ['OK'] };
+  const terms = { appOwned: true, sourceOnly: true, scopedAlert: true, sourceApp: 'TikTok', title: 'Updates to our Terms', buttons: ['OK'] };
   const lag = { wdaForeground: springboard.bundleId, wdaForegroundPid: springboard.pid, wdaAppState: 4 };
   const row = (text, y) => ({ text, x: 0.5, y, height: 0.025 });
   const frame = [row(terms.title, 0.42), row('Terms of Service and Privacy Policy', 0.49), row('OK', 0.58)];

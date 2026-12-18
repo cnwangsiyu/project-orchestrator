@@ -1272,16 +1272,16 @@ def observe_bound(target, session, request, width, height):
                 return dict(status='PASS', session=session)
 
             evidence = {}
+            selected_alert = no_alert
 
             def focus(expected, capture_stage):
-                nonlocal evidence
+                nonlocal evidence, selected_alert
                 apps = client.call('/wda/apps/list')
                 front = apps[0] if isinstance(apps, list) and len(apps) == 1 else None
                 locked = client.call('/wda/locked')
                 if recovered:
                     evidence = client.recovered_foreground(bundle, expected, apps, locked)
-                    if client.call('/alert/text', no_alert_ok=True) is not no_alert:
-                        raise TapRefused('ALERT_PRESENT', **evidence)
+                    selected_alert = client.call('/alert/text', no_alert_ok=True)
                     return expected
                 if (not isinstance(front, dict) or front.get('bundleId') != bundle
                         or type(front.get('pid')) is not int or front['pid'] <= 0
@@ -1297,14 +1297,22 @@ def observe_bound(target, session, request, width, height):
             stage = 'bound-' + op
             with client.prefer_owned_foreground(bundle, op == 'tree' and request.get('allowSpringboardLag')) as recovered:
                 pid = focus(request.get('pid'), 'before')
+                first_alert = selected_alert
                 if op == 'tree':
                     root = ET.fromstring(client.call('/source'))
                     result = owned_tree(root, bundle, ios=True)
                     if recovered:
-                        apps, _ = source_alerts(root, sheets=True)
+                        apps, dialogs = source_alerts(root, sheets=True)
                         if (len(apps) != 1 or apps[0].get('name') not in (bundle, *request['ownedNames'])
                                 or apps[0].get('bundleId', bundle) != bundle):
                             raise TapRefused('FOREGROUND_MISMATCH', **evidence)
+                        # The scoped selector can expose the app's own alert,
+                        # which the automatic SpringBoard selector could not see.
+                        if first_alert is not no_alert:
+                            lines = dialogs[0][3] if len(dialogs) == 1 else []
+                            if (not lines or lines[0] != 'Updates to our Terms' or not isinstance(first_alert, str)
+                                    or ' '.join(first_alert.split()) != ' '.join(' '.join(lines).split())):
+                                raise TapRefused('ALERT_PRESENT', **evidence)
                     if not result['ownedRoot']:
                         raise TapRefused('FOREGROUND_MISMATCH', **client.mismatch_evidence(
                             bundle, client.call('/wda/apps/list'), client.call('/wda/locked'), request.get('name', '')))
@@ -1316,6 +1324,8 @@ def observe_bound(target, session, request, width, height):
                         raise ReadbackError('WDA did not return a PNG')
                     result = dict(png=png)
                 focus(pid, 'after')
+                if selected_alert != first_alert:
+                    raise TapRefused('ALERT_PRESENT', **evidence)
                 return dict(status='PASS', pid=pid, **result, **evidence)
     except TapRefused as exc:
         return exc.result

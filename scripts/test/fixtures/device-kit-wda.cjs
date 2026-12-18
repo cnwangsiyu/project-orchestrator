@@ -148,7 +148,7 @@ module.exports = ({ port, bundle, s }) => {
       }
       if (state.wdaNamedAlertClicked && state.wdaPostNamedAlert === 'timeout') return;
       if (state.wdaNamedAlertClicked && state.wdaPostNamedAlert === 'error') return response.destroy();
-      if (scene && !scene.sourceOnly) value = [scene.title, message].filter(Boolean).join('\n');
+      if (scene && (!scene.sourceOnly || selectedOwned && scene.scopedAlert)) value = [scene.title, message].filter(Boolean).join('\n');
       else if (s.wdaAlert && guard >= (s.wdaAlertAt ?? 1)) value = s.wdaAlert;
       else {
         response.statusCode = 404;
