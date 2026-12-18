@@ -171,6 +171,15 @@ def clear_launch(apps, active, *, default='auto', locked=False, scoped=False):
         return values[route]
 
     client.call = Mock(side_effect=call)
+
+    def source_request(route, *, bound, timeout):
+        # Bounded source reads use the transport directly. Keep this fixture
+        # offline while exercising read_source's session and timeout contract.
+        assert route == '/session/fixture/source' and bound is True
+        assert 0 < timeout <= 4
+        return client.call('/source')
+
+    client.request = Mock(side_effect=source_request)
     try:
         result = client.sample_alert(dict(request, borrowedPermission=scoped, mixedPermissionTree=scoped))
     except wda.TapRefused as error:
