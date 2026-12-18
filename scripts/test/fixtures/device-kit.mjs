@@ -135,7 +135,10 @@ const logOutput = fallback => {
     for (let at = 0; at < bytes.length; at += step) fs.writeSync(1, bytes.subarray(at, at + step));
   } else out(fallback);
   if (s.logStderr) console.error(s.logStderr);
-  const finish = () => { if (s.logEndFile) fs.writeFileSync(s.logEndFile, String(Date.now())); };
+  const finish = () => {
+    if (s.logTail) out(s.logTail);
+    if (s.logEndFile) fs.writeFileSync(s.logEndFile, String(Date.now()));
+  };
   if (s.logReleaseFile) waitForRelease(s.logReleaseFile, finish);
   else if (s.logHoldMs) setTimeout(finish, s.logHoldMs);
   else finish();
