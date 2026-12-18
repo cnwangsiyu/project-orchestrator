@@ -882,8 +882,16 @@ install it through the existing launchd process. Template delivery does not inst
 
 ### Main-mini unclaimed load
 
-Render `templates/launchd/dev.project-orchestrator.unclaimed-load-watch.plist.in` with the same substitutions
-and bootstrap it as the main-mini user only. It runs every five minutes and is a no-op on other hosts.
+After landing, install and enable the watchdog as the main-mini user (no `sudo`), with the same Node 22
+binary used for the hub LaunchAgents:
+
+```sh
+node "$HOME/.agents/skills/project-orchestrator/scripts/unclaimed-load-watch.mjs" --install
+```
+
+This required install step renders and lints the plist, enables and bootstraps the five-minute LaunchAgent, and
+checks its registration. Rerunning it reuses an identical plist and never overwrites a differing one. Verify the
+next sample on the board's main-mini card. On other hosts the sampler is a no-op and installation is refused.
 `node scripts/unclaimed-load-watch.mjs --read-only` previews flags without publishing or notifying; sustained CPU
 estimates use prior samples from the scheduled job, not time spent by the preview itself.
 

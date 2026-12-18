@@ -7,7 +7,7 @@ import path from 'node:path';
 import { mainMiniHostname } from '../lib/browser-host.mjs';
 import { inbox, readEvents } from '../lib/worker-events.mjs';
 import { classifyUnclaimed, indexWorkspaces, loadWatchFile, publicOffender, workerLoadNudge } from '../lib/unclaimed-load.mjs';
-import { parseCwds, parseProcessTable, runLoadWatch, sampleProcesses } from '../unclaimed-load-watch.mjs';
+import { installLoadWatch, parseCwds, parseProcessTable, runLoadWatch, sampleProcesses } from '../unclaimed-load-watch.mjs';
 
 const MIN = 60_000, base = Date.parse('2026-12-17T09:00:00Z');
 const host = mainMiniHostname, cwd = '/synthetic/repo/task/worktree/src';
@@ -78,6 +78,37 @@ const shared = fs.mkdtempSync(path.join(os.tmpdir(), 'unclaimed-load-'));
 const previousShared = process.env.RULES_SHARED;
 process.env.RULES_SHARED = shared;
 try {
+  const home = path.join(shared, 'home with &'), commands = [];
+  fs.mkdirSync(home);
+  let loaded = false, bootstrapAllowed = false;
+  const install = { home, host, platform: 'darwin', uid: 501, run: (bin, args) => {
+    commands.push([bin, ...args]);
+    if (args[0] === 'print') return loaded;
+    if (args[0] === 'bootstrap') return (loaded = bootstrapAllowed);
+    return true;
+  } };
+  assert.throws(() => installLoadWatch({ ...install, host: 'mini2' }), /main-mini user/);
+  assert.throws(() => installLoadWatch({ ...install, uid: 0 }), /without sudo/);
+  assert.deepEqual(commands, []);
+  assert.throws(() => installLoadWatch(install), /launchctl bootstrap failed/);
+  assert.deepEqual(commands.map(([, action]) => action), ['-lint', 'enable', 'print', 'bootstrap']);
+  const plist = commands[0][2];
+  assert.match(fs.readFileSync(plist, 'utf8'), /home with &amp;/);
+  assert.match(fs.readFileSync(plist, 'utf8'), /StartInterval<\/key><integer>300/);
+  assert.equal(fs.statSync(plist).mode & 0o777, 0o600);
+  bootstrapAllowed = true;
+  commands.length = 0;
+  assert.equal(installLoadWatch(install), 'gui/501/dev.project-orchestrator.unclaimed-load-watch');
+  assert.deepEqual(commands.map(([, action]) => action), ['-lint', 'enable', 'print', 'bootstrap', 'print']);
+  commands.length = 0;
+  installLoadWatch(install);
+  assert.deepEqual(commands.map(([, action]) => action), ['-lint', 'enable', 'print', 'print'], 'rerunning does not bootstrap a second job');
+  commands.length = 0;
+  fs.writeFileSync(plist, 'owner custom plist');
+  assert.throws(() => installLoadWatch(install), /plist differs/);
+  assert.equal(fs.readFileSync(plist, 'utf8'), 'owner custom plist');
+  assert.deepEqual(commands, []);
+
   if (process.platform === 'darwin') {
     fs.mkdirSync(path.join(shared, 'locks'));
     fs.writeFileSync(path.join(shared, 'resources.tsv'), 'heavy-build\tslot\topen\t-\tlocal\n');

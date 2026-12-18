@@ -52,5 +52,6 @@
   "scripts/test/run-all.mjs": ["--help"],
   "scripts/tiktok-unattended.mjs": ["--help"],
   "scripts/ttadk-search-proxy.mjs": ["--help"],
+  "scripts/unclaimed-load-watch.mjs": ["--help"],
   "scripts/user-queue.mjs": ["--help"]
 }

@@ -1,12 +1,13 @@
 #!/usr/bin/env node
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
-import { isMain } from './lib/is-main.mjs';
+import path from 'node:path';
+import { isMain, publicKitPath } from './lib/is-main.mjs';
 import { isBrowserHostMachine } from './lib/browser-host.mjs';
-import { rulesShared } from './lib/global-rules.mjs';
+import { rulesShared, SKILL_ROOT } from './lib/global-rules.mjs';
 import { readLeases, safePath, seconds } from './lib/resource-data.mjs';
-import { replaceRegularFile, withLock } from './lib/shared-file.mjs';
+import { readRegularFile, replaceRegularFile, withLock } from './lib/shared-file.mjs';
 import { appendOwnerAlert, readEventHistory, workerContext } from './lib/worker-events.mjs';
 import { classifyUnclaimed, indexWorkspaces, loadWatchFile, ownerLoadAlert, publicOffender, readLoadWatch } from './lib/unclaimed-load.mjs';
 
@@ -98,17 +99,52 @@ export function runLoadWatch({ write = false, now = Date.now(), shared = rulesSh
   return write ? withLock(loadWatchFile(shared), run, { ownerPid: true, timeoutMs: 0 }) : run();
 }
 
+const agentLabel = 'dev.project-orchestrator.unclaimed-load-watch';
+const xmlEscape = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+  .replaceAll('"', '&quot;').replaceAll("'", '&apos;');
+const runQuiet = (bin, args) => spawnSync(bin, args, { stdio: 'ignore', timeout: 10_000 }).status === 0;
+
+export function installLoadWatch({ home = os.homedir(), host = os.hostname(), platform = process.platform,
+  uid = process.getuid(), node = process.execPath, run = runQuiet } = {}) {
+  if (platform !== 'darwin' || !isBrowserHostMachine('mini', host) || uid === 0)
+    throw Error('run installation as the main-mini user, without sudo');
+  const userHome = fs.realpathSync.native(home), out = path.join(userHome, 'Library/LaunchAgents');
+  const file = path.join(out, `${agentLabel}.plist`);
+  const values = { HOME: userHome, SKILL: publicKitPath(SKILL_ROOT), NODE: node };
+  const template = fs.readFileSync(path.join(SKILL_ROOT, 'templates/launchd', `${agentLabel}.plist.in`), 'utf8');
+  const plist = template.replace(/__(HOME|SKILL|NODE)__/g, (_, key) => xmlEscape(values[key]));
+  fs.mkdirSync(out, { recursive: true });
+  if (fs.realpathSync.native(out) !== out) throw Error('LaunchAgents directory is not canonical');
+  let existing;
+  try { existing = readRegularFile(file); }
+  catch (error) { if (error.code !== 'ENOENT') throw Error('installed watchdog plist is unreadable or not a regular file'); }
+  if (existing && existing.toString('utf8') !== plist) throw Error('installed watchdog plist differs; review it before retrying');
+  if (!existing) replaceRegularFile(file, plist, { exclusive: true });
+  if (!run('/usr/bin/plutil', ['-lint', file])) throw Error('watchdog plist lint failed');
+  const domain = `gui/${uid}`, service = `${domain}/${agentLabel}`;
+  const launchctl = (...args) => run('/bin/launchctl', args);
+  if (!launchctl('enable', service)) throw Error('launchctl enable failed');
+  if (!launchctl('print', service) && !launchctl('bootstrap', domain, file)) throw Error('launchctl bootstrap failed');
+  if (!launchctl('print', service)) throw Error('watchdog registration was not confirmed');
+  return service;
+}
+
 if (isMain(import.meta.url)) {
-  const args = process.argv.slice(2);
-  if (args.includes('--help')) console.log('usage: unclaimed-load-watch.mjs [--read-only]');
-  else if (args.some(arg => arg !== '--read-only')) { console.error('unclaimed-load-watch: unknown option'); process.exitCode = 1; }
-  else {
+  const args = process.argv.slice(2), [mode] = args;
+  if (args.length === 1 && ['--help', '-h'].includes(mode)) console.log('usage: unclaimed-load-watch.mjs [--read-only | --install]');
+  else if (args.length > 1 || mode && !['--read-only', '--install'].includes(mode)) {
+    console.error('unclaimed-load-watch: unknown option'); process.exitCode = 1;
+  } else {
     try {
-      const write = !args.includes('--read-only');
-      const result = runLoadWatch({ write });
-      if (!write) console.log(JSON.stringify(result));
-    } catch {
-      console.error('unclaimed-load-watch: sample unavailable; last published sample unchanged');
+      if (mode === '--install') console.log(`Enabled ${installLoadWatch()}`);
+      else {
+        const write = mode !== '--read-only';
+        const result = runLoadWatch({ write });
+        if (!write) console.log(JSON.stringify(result));
+      }
+    } catch (error) {
+      console.error(mode === '--install' ? `unclaimed-load-watch: ${error.message}`
+        : 'unclaimed-load-watch: sample unavailable; last published sample unchanged');
       process.exitCode = 2;
     }
   }
