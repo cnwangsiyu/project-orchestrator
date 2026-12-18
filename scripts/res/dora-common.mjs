@@ -138,19 +138,53 @@ export function detail(data, serial) {
   return { device: info.device, online: info.device_state?.state === 2, session: info.device_usage_session };
 }
 
-export async function findOccupied(call, serial) {
-  for (let page = 1; page <= 10; page++) {
-    const data = await call('list', '--scope', 'occupied', '--page', String(page), '--page-size', '24');
-    const { devices, total, page_size: size } = data;
-    need(Array.isArray(devices) && Number.isInteger(total) && total >= 0 && data.page === page
-      && Number.isInteger(size) && size > 0 && devices.length === Math.min(size, Math.max(0, total - (page - 1) * size))
-      && devices.every(row => typeof row?.serial === 'string'), 'Dora occupied list is incomplete');
-    const rows = devices.filter(row => row.serial === serial);
-    need(rows.length <= 1, 'Dora occupied list is ambiguous');
-    if (rows.length) return rows[0];
-    if (page * size >= total) return null;
+// Provider pagination is a moving inventory, not a snapshot. Re-read a drifting
+// page once, then restart from page one (at most three enumerations). Idle
+// selection can use the final collected rows: admission rechecks the device.
+// Occupied readback must finish a coherent enumeration before proving absence
+// or spare quota, so persistent drift remains unverified there.
+export async function readInventory(call, { scope, args = [], pageSize = 24, maxPages = 10,
+  conservative = scope === 'occupied', wait = delay, label = `Dora ${scope} inventory` }) {
+  let pageRetries = 0, restarts = 0, drift = false;
+  const pause = () => wait(50 + Math.floor(Math.random() * 51));
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const collected = new Map(), accepted = new Map(), seen = new Set();
+    let previous, inconsistent = false, complete = false;
+    for (let page = 1; page <= maxPages; page++) {
+      let data, changed;
+      for (let retry = 0; retry <= 1; retry++) {
+        data = await call('list', '--scope', scope, ...args, '--page', String(page), '--page-size', String(pageSize));
+        need(Array.isArray(data?.devices) && Number.isSafeInteger(data.total) && data.total >= 0
+          && data.page === page && Number.isSafeInteger(data.page_size) && data.page_size > 0
+          && data.devices.every(row => typeof row?.serial === 'string' && row.serial.length > 0), `${label} is incomplete`);
+        const serials = data.devices.map(row => row.serial);
+        const duplicate = new Set(serials).size !== serials.length;
+        need(!conservative || !duplicate, `${label} is ambiguous`);
+        changed = duplicate || data.devices.length !== Math.min(data.page_size, Math.max(0, data.total - (page - 1) * data.page_size))
+          || previous && (data.total !== previous.total || data.page_size !== previous.page_size)
+          || serials.some(serial => seen.has(serial));
+        for (const row of data.devices) collected.set(row.serial, row);
+        if (!changed) break;
+        drift = true;
+        if (retry === 0) { pageRetries++; await pause(); }
+      }
+      inconsistent ||= !!changed;
+      if (changed && attempt < 3) break;
+      for (const row of data.devices) { seen.add(row.serial); accepted.set(row.serial, row); }
+      previous = data;
+      if (page * data.page_size >= data.total) { complete = true; break; }
+    }
+    if (!complete) { inconsistent = true; drift = true; }
+    if (inconsistent && attempt < 3) { restarts++; await pause(); continue; }
+    need(!conservative || !inconsistent, `${label} drift exceeded the readback limit`);
+    return { devices: [...(inconsistent ? collected : accepted).values()],
+      ...(drift && { inventoryDrift: { scope, attempts: attempt, pageRetries, restarts, incomplete: inconsistent } }) };
   }
-  throw new DoraError('Dora occupied list exceeded the readback limit');
+}
+
+export async function findOccupied(call, serial) {
+  const { devices } = await readInventory(call, { scope: 'occupied', label: 'Dora occupied list' });
+  return devices.find(row => row.serial === serial) ?? null;
 }
 
 export const matchGeneration = (device, row, sessionId) => device.session.session_id === sessionId
@@ -174,16 +208,8 @@ export async function settleOccupy(call, serial, startedAt, seconds, now = Date.
 }
 
 export async function occupiedCount(call = dora) {
-  const seen = new Set();
-  for (let page = 1; page <= 20; page++) {
-    const result = await call('list', '--scope', 'occupied', '--page', String(page), '--page-size', '100');
-    need(result.page === page && Number.isInteger(result.total) && result.total >= 0 && Number.isInteger(result.page_size) && result.page_size > 0
-      && Array.isArray(result.devices) && result.devices.length === Math.min(result.page_size, Math.max(0, result.total - (page - 1) * result.page_size)),
-    'Dora occupied inventory is incomplete');
-    for (const row of result.devices) { need(typeof row.serial === 'string' && !seen.has(row.serial), 'Dora occupied inventory is ambiguous'); seen.add(row.serial); }
-    if (page * result.page_size >= result.total) return seen.size;
-  }
-  need(false, 'Dora occupied inventory exceeded its bound');
+  const { devices } = await readInventory(call, { scope: 'occupied', pageSize: 100, maxPages: 20 });
+  return devices.length;
 }
 
 export function quotaError(current = 10, limit = 10) {

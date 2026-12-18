@@ -28,6 +28,8 @@ const min = 60000, h = 60 * min, now = Date.parse('2026-11-13T21:00:00Z');
 const bucket = (share, t = now, reset = t + 8 * h) => ({ used: 100 * (1 - share), limit: 100,
   remaining: 100 * share, depleted: share === 0, resetsAt: reset });
 const load = (percent, t = now) => ({ percent, t });
+let routeCalls = 0;
+const routeTimings = [];
 const run = (args, { t = now, daily = { [SOL]: bucket(0), [ASTRA]: bucket(.6), [SOL56]: bucket(.94) },
   models = ids, loads = { [SOL]: load(35, t) }, queue = {}, sampledAt = t, projected = true,
   ttShare = .33, burn = null, traeHealthy = true, traeHome = home, company = true, logged = false } = {}) => {
@@ -50,11 +52,20 @@ const run = (args, { t = now, daily = { [SOL]: bucket(0), [ASTRA]: bucket(.6), [
   const cache = path.join(tmp, 'cache.json');
   fs.writeFileSync(cache, JSON.stringify({ checkedAt: t, claude: null, codexAccounts: [...(company ? [tt] : []), trae], errors: {}, history: {} }));
   const routeLog = path.join(tmp, 'routes.jsonl');
-  const result = JSON.parse(execFileSync(process.execPath, ['--import', clock, path.join(root, 'route.mjs'), ...fixtureExclusions(a,path.join(tmp,'rules'),t), '--json', '--mode', 'default'], {
-    encoding: 'utf8', timeout: 5000, env: { ...process.env, BALANCE_FIXTURE_TIME: String(t), ROUTE_NOW:String(t), CODEX_ACCOUNTS: profiles,
-      QUOTA_CACHE: cache, QUOTA_LOG: '0', QUOTA_LOG_FILE: history, ROUTE_LOG: logged ? '1' : '0', ROUTE_LOG_FILE: routeLog,
-      HOME: tmp, ROUTE_SNAPSHOT_FILE: '', TRAE_PROBE: '0', RULES_SHARED: path.join(tmp, 'rules') },
-  }));
+  const call = ++routeCalls, started = performance.now();
+  let output;
+  try {
+    output = execFileSync(process.execPath, ['--import', clock, path.join(root, 'route.mjs'), ...fixtureExclusions(a,path.join(tmp,'rules'),t), '--json', '--mode', 'default'], {
+      encoding: 'utf8', timeout: 5000, env: { ...process.env, BALANCE_FIXTURE_TIME: String(t), ROUTE_NOW:String(t), CODEX_ACCOUNTS: profiles,
+        QUOTA_CACHE: cache, QUOTA_LOG: '0', QUOTA_LOG_FILE: history, ROUTE_LOG: logged ? '1' : '0', ROUTE_LOG_FILE: routeLog,
+        HOME: tmp, ROUTE_SNAPSHOT_FILE: '', TRAE_PROBE: '0', RULES_SHARED: path.join(tmp, 'rules') },
+    });
+  } catch (error) {
+    console.error(`\nBALANCE_REPLAY_ROUTE_FAILURE call=${call}; args=${a.join(' ')}; elapsedMs=${Math.round(performance.now() - started)}; code=${error.code ?? 'none'}; signal=${error.signal ?? 'none'}\n`);
+    throw error;
+  }
+  routeTimings.push(performance.now() - started);
+  const result = JSON.parse(output);
   if (logged) result.logged = JSON.parse(fs.readFileSync(routeLog, 'utf8').trim().split('\n').at(-1));
   return result;
 };
@@ -186,4 +197,8 @@ try {
   assert.deepEqual(after, { ttadk: 35, trae: 25, main: 2 }); assert.equal(changed, 14);
   console.log(`PASS reconstructed evidence: 39 replayed rows -> ${replay.ttadk} TTADK / ${replay.trae} TRAE; 23 rows without snapshots retained; total ${after.ttadk} TTADK / ${after.trae} TRAE / ${after.main} personal; ${changed} transfers`);
   console.log('PASS queue and load thresholds, tier walking, quota freshness, tool scope, rejection logs and burn boundaries');
+  if (process.env.BALANCE_REPLAY_TIMINGS === '1') console.log(`BALANCE_REPLAY_TIMINGS ${JSON.stringify({ calls: routeCalls, maxMs: Math.max(...routeTimings), totalMs: routeTimings.reduce((sum, ms) => sum + ms, 0) })}`);
+} catch (error) {
+  console.error(`\nBALANCE_REPLAY_FAILURE lastRouteCall=${routeCalls}; name=${error.name}; code=${error.code ?? 'none'}\n`);
+  throw error;
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }

@@ -349,6 +349,7 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
     }
     const session = options.projectLease || options.recovery ? {
       resume: options.resume ? 'our-generation' : undefined, idc: 'fixture',
+      inventoryDrift: options.inventoryDrift,
       checkCandidate: row => assert.equal(row.serial, serial), guard: async () => {},
       recordInstallHealth: event => { assert(['success', 'timeout'].includes(event.outcome)); healthEvents.push(event); },
       recordStage: dir => { stageDir = dir; add('journalStage'); },
@@ -360,6 +361,7 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
       },
       serve: async ops => {
         assert.equal(ops.idc, 'fixture');
+        assert.deepEqual(ops.inventoryDrift, options.inventoryDrift);
         if (options.recovery) { await ops.recover([{ bundle, sha256: fingerprint }]); return; }
         await ops.install({ bundle, sha256: fingerprint, artifact: options.large ? largeApk : '/task/fixture.apk',
           ...(options.coverage && { coverage, coverageEvidence }), ...(options.markerException && { markerException: 'C-marker-fixture' }) },
@@ -441,8 +443,10 @@ assert.equal(revoked.result.outcomes.install, 'NOT_DISPATCHED');
 assert.equal(revoked.result.cleanup.release, 'generation absent');
 assert(!revoked.calls.some(step => ['install', 'uninstall', 'launch'].includes(step)));
 
-const project = await scenario({ projectLease: true, renewLostReply: true });
+const inventoryDrift = { scope: 'public', attempts: 3, pageRetries: 4, restarts: 2, incomplete: true };
+const project = await scenario({ projectLease: true, renewLostReply: true, inventoryDrift });
 assert.equal(project.result.status, 'PASS');
+assert.deepEqual(project.result.inventoryDrift, inventoryDrift);
 assert.deepEqual(project.calls, ['occupy', 'endpoint', 'connect', 'install', 'installSecond', 'renew', 'renewVerified',
   'uninstallSecond', 'uninstall', 'disconnect', 'close', 'release']);
 assert.deepEqual(project.result.packages.map(row => row.cleanup), ['ABSENCE_VERIFIED', 'ABSENCE_VERIFIED']);
