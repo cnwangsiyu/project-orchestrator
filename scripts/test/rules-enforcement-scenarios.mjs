@@ -180,7 +180,11 @@ if(m.method==='turn/start')setImmediate(()=>this.onmessage({data:JSON.stringify(
     JSON.stringify({ name: 'untrusted' }), process.execPath, claudeEnv, 'fixture'], { cwd: tmp, env, encoding: 'utf8', timeout: 5000 });
   assert.equal(untrusted.status, 1, untrusted.error?.message);
   assert.equal(untrusted.stdout, '');
-  assert.equal(untrusted.stderr.trim(), `BLOCKED: Claude task directory is not trusted: ${JSON.stringify(fs.realpathSync(tmp))}. The user must approve workspace trust.`);
+  const gitNotice = 'worker-process: installed Git does not support the checked no-lazy-fetch option; skipping GIT_NO_LAZY_FETCH';
+  const untrustedLines = untrusted.stderr.trim().split('\n');
+  assert.ok(untrustedLines.filter(line => line === gitNotice).length <= 1);
+  assert.deepEqual(untrustedLines.filter(line => line !== gitNotice),
+    [`BLOCKED: Claude task directory is not trusted: ${JSON.stringify(fs.realpathSync(tmp))}. The user must approve workspace trust.`]);
   const probeBin = path.join(tmp, 'probe-bin'), spawned = path.join(tmp, 'unexpected-hub-spawn');
   fs.mkdirSync(probeBin);
   fs.writeFileSync(path.join(probeBin, 'codex'), `#!/bin/sh\ntouch '${spawned}'\nexit 1\n`, { mode: 0o755 });
