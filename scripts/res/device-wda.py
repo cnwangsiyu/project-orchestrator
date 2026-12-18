@@ -580,18 +580,72 @@ class TestTap(BoundWda):
             refuse()
         return (root_name, node.tag, lines, labels, handle)
 
-    def guard(self, bundle, pid, name, managed_dvt=False, *, aliases=None, dialog_button=None):
+    @staticmethod
+    def is_target(row, bundle, pid):
+        return (isinstance(row, dict) and row.get('bundleId') == bundle
+                and type(row.get('pid')) is int and row['pid'] > 0 and row['pid'] == pid)
+
+    @staticmethod
+    def springboard_only(apps):
+        return (isinstance(apps, list) and len(apps) == 1 and isinstance(apps[0], dict)
+                and apps[0].get('bundleId') == 'com.apple.springboard'
+                and type(apps[0].get('pid')) is int and apps[0]['pid'] > 0)
+
+    def running_foreground(self, bundle):
+        # Query XCTest process state, independent of the accessibility app list.
+        state = self.call('/wda/apps/state', {'bundleId': bundle})
+        return type(state) is int and state == 4  # XCUIApplicationStateRunningForeground
+
+    @contextmanager
+    def prefer_owned_foreground(self, bundle, enabled, *, alert_clear=False):
+        if not enabled or not self.springboard_only(self.call('/wda/apps/list')) or self.call('/wda/locked') is not False:
+            yield False
+            return
+        if (self.binding(bundle) != 'auto'
+                or not alert_clear and self.call('/alert/text', no_alert_ok=True) is not no_alert
+                or not self.running_foreground(bundle)):
+            yield False
+            return
+
+        def select(value):
+            self.call('/appium/settings', {'settings': {'defaultActiveApplication': value}})
+            if self.binding(bundle) != value:
+                raise ReadbackError('WDA active application selection not verified', 'WDA_ACTIVE_APPLICATION_MISMATCH')
+
+        # WDA selects this bundle only while XCTest reports it in foreground.
+        # This changes routing in the existing session, not device app focus.
+        try:
+            select(bundle)
+            yield True
+        finally:
+            select('auto')
+
+    def recovered_foreground(self, bundle, pid, apps, locked):
+        evidence = self.foreground_evidence(bundle, apps, locked, dict(present='UNVERIFIED'), None)
+        if (locked is not False or not isinstance(apps, list) or len(apps) != 1
+                or not (self.springboard_only(apps) or self.is_target(apps[0], bundle, pid))
+                or self.binding(bundle) != bundle or not self.running_foreground(bundle)
+                or not self.is_target(self.call('/wda/activeAppInfo'), bundle, pid)):
+            raise TapRefused('FOREGROUND_MISMATCH', **evidence)
+        evidence['foregroundReadback'].update(frontmost=dict(bundle=bundle, pid=pid, kind='target'),
+                                              source='wda-owned-app-state')
+        return evidence
+
+    def guard(self, bundle, pid, name, managed_dvt=False, *, aliases=None, dialog_button=None, recovered=False):
         self.binding(bundle, managed_dvt)
         on_screen = self.call('/wda/apps/list')
         locked = self.call('/wda/locked')
         alert = self.call('/alert/text', no_alert_ok=True)
         front = on_screen[0] if isinstance(on_screen, list) and len(on_screen) == 1 else None
 
-        def is_target(row):
-            return (isinstance(row, dict) and row.get('bundleId') == bundle
-                    and type(row.get('pid')) is int and row['pid'] == pid)
+        if recovered:
+            self.recovered_foreground(bundle, pid, on_screen, locked)
 
-        if aliases and locked is False and is_target(front) and (not managed_dvt or is_target(self.call('/wda/activeAppInfo'))):
+        def verified_target():
+            return recovered or (locked is False and self.is_target(front, bundle, pid)
+                                 and (not managed_dvt or self.is_target(self.call('/wda/activeAppInfo'), bundle, pid)))
+
+        if aliases and verified_target():
             dialog = self.owned_dialog(bundle, name, aliases, alert, dialog_button)
             if dialog is not None:
                 return dialog
@@ -600,7 +654,7 @@ class TestTap(BoundWda):
             labels = self.buttons()
             raise TapRefused('ALERT_PRESENT', buttons=labels, **summary, **self.foreground_evidence(
                 bundle, on_screen, locked, dict(present=True, kind=summary['alertKind'], buttons=labels), None))
-        if not is_target(front) or locked is not False or managed_dvt and not is_target(self.call('/wda/activeAppInfo')):
+        if not verified_target():
             raise TapRefused('FOREGROUND_MISMATCH', **self.mismatch_evidence(bundle, on_screen, locked))
 
     def alert_control(self, app_name, tag, title, button, control='XCUIElementTypeButton'):
@@ -728,22 +782,26 @@ def run_tap(target, session, request, width, height):
     native_display = request.get('nativeDisplay')
     aliases = request.get('ownedDialogAliases')
     dialog = None
+    allow_springboard_lag = request.get('allowSpringboardLag') is True
     try:
-        with usb_wda(TestTap, target, session, width, height, calibrate=native_display is None,
-                     runner=request['runnerBundle'], runner_marker=marker, tool_lookup=request.get('toolLookup')) as client:
+        with (usb_wda(TestTap, target, session, width, height, calibrate=native_display is None and not allow_springboard_lag,
+                      runner=request['runnerBundle'], runner_marker=marker, tool_lookup=request.get('toolLookup')) as client,
+              client.prefer_owned_foreground(bundle, allow_springboard_lag) as recovered):
             value = request.get('value')
             button = value if kind in ('text', 'desc') and not request.get('readOnly') else None
 
             def guard(button=None):
-                return client.guard(bundle, pid, name, bool(marker), aliases=aliases, dialog_button=button)
+                return client.guard(bundle, pid, name, bool(marker), aliases=aliases, dialog_button=button, recovered=recovered)
 
             dialog = guard(button)
+            if recovered and dialog is None:
+                raise TapRefused('UI_TARGET_UNRESOLVED', ownedDialog=True)
 
             def stable_guard():
                 if guard(button) != dialog:
                     raise TapRefused('UI_TARGET_CHANGED')
 
-            if native_display is not None:
+            if native_display is not None or allow_springboard_lag and not recovered:
                 calibrate_display(client, native_display)
             if request.get('readOnly') is True:
                 if native_display is not None:
@@ -1143,8 +1201,18 @@ def run_alert(target, session, request, width, height):
                     return dict(status='ALERT_PRESENT')
                 # The fallback needs identity and unlock, not an unobstructed
                 # app tree or a UI-idle check. Require it even for standalone alert.
-                evidence = client.check_foreground(request, allow_overlay=False, active_application='auto',
-                                                   alert_clear=True) if fallback or request.get('verifyForeground') else {}
+                evidence = {}
+                if fallback or request.get('verifyForeground'):
+                    try:
+                        evidence = client.check_foreground(request, allow_overlay=False, active_application='auto', alert_clear=True)
+                    except TapRefused:
+                        with client.prefer_owned_foreground(request['bundle'], request.get('allowSpringboardLag'),
+                                                            alert_clear=True) as recovered:
+                            if not recovered:
+                                raise
+                            evidence = client.recovered_foreground(request['bundle'], request['pid'], client.call('/wda/apps/list'),
+                                                                   client.call('/wda/locked'))
+                            evidence['foregroundReadback']['alert'] = dict(present=False, source='wda-alert-text')
                 return dict(status='CLEAR', **evidence)
             first = client.sample_alert(request)
             if first.get('status') == 'CLEAR':
@@ -1181,8 +1249,8 @@ def observe_bound(target, session, request, width, height):
     op, bundle = request['op'], request['bundle']
     issue, stage = 'WDA_UNAVAILABLE', 'usb-forward'
     try:
-        # Only read from an existing USB-bound session. No XCTest setup, session
-        # creation or settings write is permitted on this path.
+        # Use the existing USB-bound session. Only a managed tree can scope
+        # its selector to a separately verified foreground app.
         with usb_wda(TestTap, target, session, width, height, bootstrap=True, tool_lookup=request.get('toolLookup')) as client:
             stage = 'runner-status'
             status = client.verify_runner(request['runnerBundle'], request.get('runnerMarker'))
@@ -1203,37 +1271,52 @@ def observe_bound(target, session, request, width, height):
                     return dict(status='PASS', session=session, readiness=client.readiness)
                 return dict(status='PASS', session=session)
 
+            evidence = {}
+
             def focus(expected, capture_stage):
+                nonlocal evidence
                 apps = client.call('/wda/apps/list')
                 front = apps[0] if isinstance(apps, list) and len(apps) == 1 else None
                 locked = client.call('/wda/locked')
+                if recovered:
+                    evidence = client.recovered_foreground(bundle, expected, apps, locked)
+                    if client.call('/alert/text', no_alert_ok=True) is not no_alert:
+                        raise TapRefused('ALERT_PRESENT', **evidence)
+                    return expected
                 if (not isinstance(front, dict) or front.get('bundleId') != bundle
                         or type(front.get('pid')) is not int or front['pid'] <= 0
                         or (expected is not None and front['pid'] != expected)
                         or locked is not False):
-                    evidence = client.mismatch_evidence(bundle, apps, locked, request.get('name', ''))
+                    mismatch = client.mismatch_evidence(bundle, apps, locked, request.get('name', ''))
                     if op == 'screenshot':
-                        evidence['captureStage'] = capture_stage
-                    raise TapRefused('FOREGROUND_MISMATCH', **evidence)
+                        mismatch['captureStage'] = capture_stage
+                    raise TapRefused('FOREGROUND_MISMATCH', **mismatch)
                 return front['pid']
 
             issue = 'UI_DUMP_UNAVAILABLE' if op == 'tree' else 'UNVERIFIED_CAPTURE'
             stage = 'bound-' + op
-            pid = focus(request.get('pid'), 'before')
-            if op == 'tree':
-                result = owned_tree(ET.fromstring(client.call('/source')), bundle, ios=True)
-                if not result['ownedRoot']:
-                    raise TapRefused('FOREGROUND_MISMATCH', **client.mismatch_evidence(
-                        bundle, client.call('/wda/apps/list'), client.call('/wda/locked'), request.get('name', '')))
-                windows = [n for n in result['hierarchy'] if n['type'] == 'XCUIElementTypeWindow' and n['visible']]
-                result['window'] = (windows[0]['id'] or 'window@' + windows[0]['path']) if len(windows) == 1 else None
-            else:
-                png = client.request(client.session + '/screenshot', bound=True, max_bytes=20 * 1024 * 1024)
-                if not isinstance(png, str) or not base64.b64decode(png, validate=True).startswith(b'\x89PNG\r\n\x1a\n'):
-                    raise ReadbackError('WDA did not return a PNG')
-                result = dict(png=png)
-            focus(pid, 'after')
-            return dict(status='PASS', pid=pid, **result)
+            with client.prefer_owned_foreground(bundle, op == 'tree' and request.get('allowSpringboardLag')) as recovered:
+                pid = focus(request.get('pid'), 'before')
+                if op == 'tree':
+                    root = ET.fromstring(client.call('/source'))
+                    result = owned_tree(root, bundle, ios=True)
+                    if recovered:
+                        apps, _ = source_alerts(root, sheets=True)
+                        if (len(apps) != 1 or apps[0].get('name') not in (bundle, *request['ownedNames'])
+                                or apps[0].get('bundleId', bundle) != bundle):
+                            raise TapRefused('FOREGROUND_MISMATCH', **evidence)
+                    if not result['ownedRoot']:
+                        raise TapRefused('FOREGROUND_MISMATCH', **client.mismatch_evidence(
+                            bundle, client.call('/wda/apps/list'), client.call('/wda/locked'), request.get('name', '')))
+                    windows = [n for n in result['hierarchy'] if n['type'] == 'XCUIElementTypeWindow' and n['visible']]
+                    result['window'] = (windows[0]['id'] or 'window@' + windows[0]['path']) if len(windows) == 1 else None
+                else:
+                    png = client.request(client.session + '/screenshot', bound=True, max_bytes=20 * 1024 * 1024)
+                    if not isinstance(png, str) or not base64.b64decode(png, validate=True).startswith(b'\x89PNG\r\n\x1a\n'):
+                        raise ReadbackError('WDA did not return a PNG')
+                    result = dict(png=png)
+                focus(pid, 'after')
+                return dict(status='PASS', pid=pid, **result, **evidence)
     except TapRefused as exc:
         return exc.result
     except RunnerMismatch:

@@ -1777,8 +1777,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return wdaHelper(await selectIosRunner(opts, bundle), session);
   }
 
-  async function observeWda(backend, op, bundle, pid, name) {
-    const view = await backend('observe', { op, bundle, pid, name });
+  async function observeWda(backend, op, bundle, pid, name, extra) {
+    const view = await backend('observe', { op, bundle, pid, name, ...extra });
     if (view.status !== 'PASS') fail(view.status, `iOS WDA ${op}: ${view.status}`, {
       ...iosForegroundEvidence(view), ...(view.captureStage && { captureStage: view.captureStage }),
     });
@@ -1804,6 +1804,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   const mStaffBundle = 'com.zhiliaoapp.musically.ep';
+  const springboardLagLaunch = (app, claim) => id === 'iphone11' && app.bundle === mStaffBundle
+    && registeredIosAlias(app.bundle, claim) === app.name && recentIosLaunch(app);
 
   async function readFastIosAlert(wda, request) {
     if (!wda) return { status: 'WDA_UNAVAILABLE' };
@@ -1994,7 +1996,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
                 const nativeReason = nativeClearance?.reasonCode ?? 'NATIVE_OBSERVER_UNAVAILABLE';
                 // A read-only retry on the same bound session must explicitly say
                 // no alert; neither a timeout nor an OCR result alone is clearance.
-                const retry = await readFastIosAlert(wda, { ...base, postSystemAlert: true, clearanceFallback: true });
+                const retry = await readFastIosAlert(wda, { ...base, postSystemAlert: true, clearanceFallback: true,
+                  allowSpringboardLag: testPrompt && springboardLagLaunch(app, testClaim)?.pid === base.pid });
                 if (retry.status === 'FOREGROUND_MISMATCH') refuseForeground(retry);
                 if (retry.status === 'ALERT_PRESENT') fail('ALERT_PRESENT', 'an iOS alert is still visible after the click', { handled });
                 const visual = retry.status === 'CLEAR' ? await readIosAlertFrameClearance(probe) : undefined;
@@ -2051,10 +2054,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const pids = preparedIdleFree ? [preparedIdleFree.pid] : await wdaPids(app);
     if (pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
     const nativePoint = kind === 'point' && !!nativeDisplayScale;
-    const wda = preparedIdleFree ? (mode, request) => preparedTap(app, request)
-      : await iosWda(opts, app.bundle, undefined, false, { deferCalibration: nativePoint });
-    const alerts = (pinnedDvt ? opts['auto-alerts'] : !opts['no-auto-alerts']) && iosAlerts(opts, app, pids[0], wda);
     const aliasClaim = id === 'iphone11' && ownPermissionClaim(app);
+    const allowSpringboardLag = !opts['wda-session'] && kind === 'text' && value === 'OK'
+      && springboardLagLaunch(app, aliasClaim)?.pid === pids[0];
+    const wda = preparedIdleFree ? (mode, request) => preparedTap(app, request)
+      : await iosWda(opts, app.bundle, undefined, false, { deferCalibration: nativePoint || allowSpringboardLag });
+    const alerts = (pinnedDvt ? opts['auto-alerts'] : !opts['no-auto-alerts']) && iosAlerts(opts, app, pids[0], wda);
     const ownedDialogAliases = registeredIosAlias(app.bundle, aliasClaim) === app.name
       ? Object.keys(profile.appRegistryNameAliases[app.bundle]).filter(name => profile.appRegistryNameAliases[app.bundle][name] === app.name)
       : undefined;
@@ -2070,7 +2075,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           fail('OWNER_UNVERIFIED', 'dialog app registration changed before input');
         }
         const view = await wda('tap', { bundle: app.bundle, name: app.name, pid: pids[0], kind, value,
-          nativeDisplay, readOnly: tapped, ownedDialogAliases });
+          nativeDisplay, readOnly: tapped, ownedDialogAliases, allowSpringboardLag });
         tapped ||= view.tapped === true;
         resolution ??= view.resolution; point ??= view.point; readiness ??= view.readiness;
         if (view.status === 'PASS') break;
@@ -4778,10 +4783,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         const backend = await (warm ? boundWda : iosWda)(opts, app.bundle);
         const claim = ownPermissionClaim(app);
         const name = registeredIosAlias(app.bundle, claim) === app.name ? iosAlertDisplayName(app.name, app.version) : undefined;
-        const { hierarchy } = await observeWda(backend, 'tree', app.bundle, undefined, name);
+        // Explicit warm observation retains its shared read-only contract.
+        const launched = !warm && springboardLagLaunch(app, claim);
+        const live = launched && await wdaPids(app, true);
+        const pid = live?.length === 1 && live[0] === launched.pid ? launched.pid : undefined;
+        const { hierarchy, ...view } = await observeWda(backend, 'tree', app.bundle, pid, name,
+          { allowSpringboardLag: pid !== undefined, ownedNames: [app.name, claim?.name, name].filter(Boolean) });
         if (!Array.isArray(hierarchy) || !hierarchy.length) fail('UI_DUMP_UNAVAILABLE', 'missing owned WDA tree');
         writeNew(out, json({ bundle: app.bundle, hierarchy }));
-        return { bundle: app.bundle, out, foreground: true, source: warm ? 'bound-wda' : 'wda' };
+        return { bundle: app.bundle, out, foreground: true, source: warm ? 'bound-wda' : 'wda', ...iosForegroundEvidence(view) };
       }
       const { labels, approved } = await approvedUiGrant(opts, 'ui-dump');
       const view = await approvedUiRead(opts.bundle, approved ? 'ui-dump' : 'ui-owned-dump', { labels }, undefined, !approved);
