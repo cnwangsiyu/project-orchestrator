@@ -778,10 +778,10 @@ const apkHashOutput = (output, file) => {
   return match?.[2] === file ? match[1].toLowerCase() : undefined;
 };
 
-async function inspectPulledApk(observed, adb, invoke, findBySha, inspection) {
+async function inspectPulledApk(observed, adb, invoke, findBySha, inspection, retain) {
   // Android's registered transport runs adb locally. Own the scratch directory
   // in the controller so a killed pull or SDK tool cannot skip its cleanup trap.
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'res-installed-apk-'));
+  const scratch = fs.mkdtempSync(path.join(retain?.directory ?? os.tmpdir(), 'res-installed-apk-'));
   try {
     const file = path.join(scratch, 'base.apk');
     const started = performance.now();
@@ -836,7 +836,9 @@ async function inspectPulledApk(observed, adb, invoke, findBySha, inspection) {
     const signer = await run('signer', timeout => sdk('signer', timeout));
     let metadata;
     try { metadata = androidPackage(badging); } catch { /* Try the package manager's metadata. */ }
-    return { metadata, sha256, signers: apkProvenance(signer).signers };
+    const signers = apkProvenance(signer).signers;
+    if (retain) await retain.publish(file, { metadata, sha256, signers });
+    return { metadata, sha256, signers };
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
@@ -1005,6 +1007,34 @@ export function platform(profile, target, invoke, cache) {
     const sha256 = deviceSha256 ?? (cached ? cached.sha256 : undefined);
     return { present: true, split: observed.split, deviceSha256, sha256,
       source: deviceSha256 ? 'device-sha256' : cached ? 'fingerprint' : 'unverified', inspection };
+  }
+
+  async function androidBackupApk(bundle, out, verify) {
+    const observed = await androidProbe(bundle);
+    if (!observed || observed.split || !observed.base.startsWith('/data/app/')
+      || path.posix.normalize(observed.base) !== observed.base || !observed.fingerprint) {
+      throw Error('APK backup requires a verified single user-0 base.apk under /data/app');
+    }
+    const inspection = { stages: [] };
+    observed.deviceSha256 = await androidHash(observed, inspection);
+    if (!observed.deviceSha256) throw Error('APK backup requires device-side SHA-256');
+    let receipt;
+    await inspectPulledApk(observed, adb, invoke, () => undefined, inspection, {
+      directory: path.dirname(out),
+      async publish(file, { metadata, sha256, signers }) {
+        if (metadata?.bundle !== bundle || metadata.code !== observed.code || !signers.length) {
+          throw Error('pulled APK package, versionCode or signer could not be verified');
+        }
+        await androidUnchanged(bundle, observed);
+        if (sha256 !== await androidHash(observed, inspection)) throw Error('installed APK changed during backup');
+        receipt = { ...metadata, sha256, signers };
+        verify(receipt);
+        fs.chmodSync(file, 0o600);
+        fs.linkSync(file, out);
+      },
+    });
+    if (!receipt) throw Error('could not pull the installed base.apk');
+    return receipt;
   }
 
   async function installed(bundle, { fresh = false, allowMissingVersion = false, reconcile = false, includeSystemApp = false, bounded = false,
@@ -1251,7 +1281,7 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5" "$6"
     uninstall: bundle => !ios ? adb(['uninstall', '--user', '0', bundle], { operation: true })
       : legacy ? invoke('pymobiledevice3', ['apps', 'uninstall', '--udid', target, bundle], { operation: true })
         : devicectl(['uninstall', 'app', '--device', target, bundle], { operation: true }),
-    ios, legacy, shell, shellResult, adb, devicectl, dvt, installed, androidInstalledIdentity, pids, hasUniqueIOSDisplayName, iosUrlSchemes, screen, volume, thermal,
+    ios, legacy, shell, shellResult, adb, devicectl, dvt, installed, androidInstalledIdentity, androidBackupApk, pids, hasUniqueIOSDisplayName, iosUrlSchemes, screen, volume, thermal,
     launchForeground: async (bundle, { wait = true, openUrl = false } = {}) => {
       const deadline = performance.now() + (wait ? (openUrl ? 20_000 : 8000) : 5000);
       let attempts = 0, observed, previousActivity, lastCompleteFocus;
