@@ -515,12 +515,27 @@ outcomes.autoCoverage = {
   unknownTerminalIdentity: terminalEvents.filter(row => !row.project || !row.name).length,
   basis: 'named finished/failed worker-event tasks in the window; missing terminal identity is UNKNOWN'
 };
-const companyHealth = data.codexAccounts.filter(a => ['ttadk', 'trae'].includes(a.kind)).map(a => ({ name: a.name, kind: a.kind,
-  sampledAt: data.checkedAt,
-  observationStatus: untilOption != null && (!Number.isFinite(data.checkedAt) || data.checkedAt > reportNow) ? 'UNKNOWN: cache observation is not inside the pinned window' : 'OBSERVED',
-  healthy: untilOption != null && !(data.checkedAt <= reportNow) ? null : a.healthy ?? null,
-  ssoExpiresAt: untilOption != null && !(data.checkedAt <= reportNow) ? null : a.ssoExpiresAt ?? null,
-  quotaExpiresAt: untilOption != null && !(data.checkedAt <= reportNow) ? null : a.quotaExpiresAt ?? null }));
+const observedAt = t => Number.isFinite(t) && t >= since && (untilOption == null || t <= reportNow);
+const positiveTimestamp = t => Number.isFinite(t) && t > 0 ? t : null;
+const companyHealth = data.codexAccounts.filter(a => ['ttadk', 'trae'].includes(a.kind)).map(a => {
+  const observed = observedAt(data.checkedAt);
+  const ssoExpiresAt = observed ? positiveTimestamp(a.ssoExpiresAt) : null;
+  const quotaExpiresAt = observed ? positiveTimestamp(a.quotaExpiresAt) : null;
+  // Bucket resets replenish quota; they are not expiry of the account's entitlement.
+  const quotaResets = !observed ? null : a.kind === 'ttadk' ? {
+    source: 'llmbox', sampledAt: data.checkedAt, dailyAt: positiveTimestamp(a.usage?.resetsAt),
+  } : observedAt(a.quota?.sampledAt) ? {
+    source: 'model/internalUsage/read', sampledAt: a.quota.sampledAt,
+    weeklyAt: positiveTimestamp(a.quota.weekly?.resetsAt),
+    dailyByModel: Object.fromEntries(Object.entries(a.quota.daily ?? {}).map(([model, bucket]) => [model, positiveTimestamp(bucket?.resetsAt)])),
+  } : null;
+  return { name: a.name, kind: a.kind, sampledAt: data.checkedAt,
+    observationStatus: observed ? 'OBSERVED' : 'UNKNOWN: cache observation is not inside the report window',
+    healthy: observed ? a.healthy ?? null : null,
+    ssoExpiresAt, ssoExpirySource: a.kind === 'ttadk' ? 'TTADK status SSO expiry' : 'unsupported by TRAE status',
+    quotaExpiresAt, quotaExpirySource: quotaExpiresAt != null ? 'recorded account expiry' : 'unsupported by current entitlement sources',
+    quotaResets };
+});
 const digestChangedAt = (() => { try { return fs.statSync(process.env.RULES_DIGEST || new URL('../references/global-rules.md', import.meta.url)).mtimeMs; } catch { return null; } })();
 const result = { collectedAt: reportNow, window: { since, until: reportNow }, sectionErrors, digestChangedAt, companyHealth, overdueQuestions, residents, hours: H, routing, reviews: reviewStats, outcomes, background, quota, utilisation, now, catalog, globalRules, workerInbox };
 // Exit only after the pipe has drained; process.exit right after console.log truncates piped output at ~64 KB.

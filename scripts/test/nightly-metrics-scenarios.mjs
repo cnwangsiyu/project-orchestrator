@@ -106,6 +106,8 @@ const itemExpiry = computeNightly({ ...base, review: { ...review, companyHealth:
 assert.deepEqual(itemExpiry.metrics.find(m => m.id === 'sso-expiry-hours/trae').evidence, ['/fixtures/review.json#companyHealth.0.ssoExpiresAt']);
 assert.equal(itemExpiry.metrics.find(m => m.id === 'quota-expiry-hours/trae').status, 'UNKNOWN');
 assert.equal(itemExpiry.findings.find(m => m.id === 'quota-expiry-hours/ttadk').item.name, 'ttadk');
+const costUnknown = computeNightly({ ...base, review: { ...review, quota: { traeReconciliation: { status: 'UNKNOWN' } } } });
+assert.ok(costUnknown.findings.find(m => m.id === 'new-unknown-classes').evidence.includes('/fixtures/review.json#quota.traeReconciliation'));
 console.log('PASS multiline log details, computed occupancy pointers, empty waits, migrated host capacity and per-item expiry');
 
 const duplicateTake = '2026-11-16T12:00:00Z\ttake\tdevbox-cn-1\tx (routing/task)\tfixture\n' +

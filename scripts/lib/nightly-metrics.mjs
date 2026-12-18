@@ -226,7 +226,8 @@ export function computeNightly({ day, review, resources, usage, agents, roster, 
     const finding = findings.at(-1);
     finding.classes = newUnknownClasses;
     finding.evidence = [...new Set(metrics.filter(m => m.status === 'UNKNOWN').flatMap(m => m.evidence)
-      .concat([pointer('review', 'reviews'), pointer('review', 'workerInbox'), pointer('review', 'globalRules.coverage')]))];
+      .concat(newUnknownClasses.includes('trae-cost-reconciliation') ? [pointer('review', 'quota.traeReconciliation')] : [],
+        [pointer('review', 'workerInbox'), pointer('review', 'globalRules.coverage')]))];
   }
   const weekly = new Date(`${day}T12:00:00`).getDay() === config.weeklyDay;
   if (weekly) findings.push(...weeklyReviewFindings(day, Object.values(evidence), nightlyRecipients(review, agents, roster)));

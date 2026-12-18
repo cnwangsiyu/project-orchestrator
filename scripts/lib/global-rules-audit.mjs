@@ -46,10 +46,15 @@ export const auditGlobalRules = ({ records, version, since, profiles = {}, ledge
   for (const row of launchMismatches) add(row,`launch mismatch: ${row.differences.map(d=>d.field).join(', ')}${row.blocked?' (blocked; missing recorded personal approval)':''}`);
   for (const row of acknowledgements.filter((ack) => ack.current === false)) add(row, `rules-ack ${row.version ?? 'missing'} != ${version}`);
   for (const row of acknowledgements.filter(ack => ack.status === 'UNKNOWN')) add(row, 'rules-ack UNKNOWN: acknowledgement unavailable');
+  const launchEvidenceGaps = recent.filter(row => isRouteDecision(row) && !launches.some(launch => {
+    if (launch.routeId && row.routeId) return launch.routeId === row.routeId;
+    return launch.routeAt === row.t && (!launch.project || aliases.same(launch.project, row.project))
+      && nameMatches(launch.name, row, launch.project, aliases);
+  })).map(({ t, routeId, project, name, kindResult }) => ({ t, routeId: routeId ?? null, project: project ?? null,
+    name: name ?? null, kindResult: kindResult ?? null, status: 'UNKNOWN' }));
   return { version, unrouted, personalQuotaWithoutOK, traeGPTOnSecurity, launchMismatches, acknowledgements, byOrchestrator,
-    coverage: { launches: launches.length, decisionsWithoutLaunchEvidence: recent.filter((row) => isRouteDecision(row)
-      && !launches.some((launch) => launch.routeAt === row.t)).length,
-    note: 'Legacy decisions without launch records are unknown, not proven violations; approval references record user decisions, not automatic authorization.' },
+    coverage: { launches: launches.length, decisionsWithoutLaunchEvidence: launchEvidenceGaps.length, launchEvidenceGaps,
+    note: 'Decisions without an exact launch link may never have been used; missing evidence is not a violation. Approval references record user decisions, not automatic authorization.' },
     orchUsage: { script: 'scripts/orch-usage.mjs', hours: (Date.now() - since) / 3600000,
       flags: ['edits source files itself', 'runs tests/builds itself', 'blocking', 'sleep polls'],
       instruction: 'Read the nightly launcher orch-usage data flags/blockedMinutes alongside these per-orchestrator violations.' } };

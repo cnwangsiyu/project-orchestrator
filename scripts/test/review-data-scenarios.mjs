@@ -136,6 +136,31 @@ try {
   assert.equal(emptyResult.companyHealth[0].ssoExpiresAt, null);
   assert.equal(emptyResult.companyHealth[0].healthy, null);
   assert.match(emptyResult.companyHealth[0].observationStatus, /UNKNOWN/);
+  assert.equal(emptyResult.companyHealth[0].quotaResets, null);
+  fs.writeFileSync(cache, JSON.stringify({ checkedAt: now, claude: null, codexAccounts: [
+    { name: 'ttadk', kind: 'ttadk', healthy: true, ssoExpiresAt: now + 10 * h, usage: { resetsAt: reset } },
+    { name: 'trae', kind: 'trae', healthy: true, quota: { sampledAt: now - 1000, daily: daily(0), weekly: { resetsAt: reset + 2 * h } } },
+  ], errors: {}, history: {} }));
+  const candidateRoute = row(2, 'p', 'candidate', 'implement', { routeId: 'route:candidate', kindResult: 'launch' });
+  const otherRoute = { ...candidateRoute, routeId: 'route:other' };
+  fs.appendFileSync(routeLog, [candidateRoute, otherRoute, { kind: 'launch', t: now - 60000, project: 'p', name: 'candidate',
+    routeAt: otherRoute.t, routeId: otherRoute.routeId, ...pick }].map(JSON.stringify).join('\n') + '\n');
+  const evidenceResult = JSON.parse(execFileSync(process.execPath, [review, '--cached', '--until', String(now), '--json'], { env, encoding: 'utf8' }));
+  const [ttadk, trae] = evidenceResult.companyHealth;
+  assert.equal(ttadk.ssoExpiresAt, now + 10 * h);
+  assert.deepEqual(ttadk.quotaResets, { source: 'llmbox', sampledAt: now, dailyAt: reset });
+  assert.match(trae.ssoExpirySource, /unsupported/);
+  assert.equal(trae.quotaResets.dailyByModel['gpt-5.6-sol'], reset);
+  assert.equal(trae.quotaResets.weeklyAt, reset + 2 * h);
+  for (const account of [ttadk, trae]) {
+    assert.equal(account.quotaExpiresAt, null);
+    assert.match(account.quotaExpirySource, /unsupported/);
+  }
+  const coverage = evidenceResult.globalRules.coverage;
+  assert.equal(coverage.decisionsWithoutLaunchEvidence, coverage.launchEvidenceGaps.length);
+  assert.deepEqual(coverage.launchEvidenceGaps.filter(gap => gap.name === 'candidate'), [
+    { t: candidateRoute.t, routeId: candidateRoute.routeId, project: 'p', name: 'candidate', kindResult: 'launch', status: 'UNKNOWN' },
+  ]);
   fs.writeFileSync(cache, JSON.stringify({ checkedAt: now, claude: null, codexAccounts: [], errors: {}, history: {} }));
   fs.writeFileSync(quotaLog, quotaRows.map(JSON.stringify).join('\n') + '\n');
   console.log('PASS 150k quota readings, empty input, pinned window, and isolated collector failure');
