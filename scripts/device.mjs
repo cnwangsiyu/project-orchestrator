@@ -4801,7 +4801,6 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     ...interactions,
     'wda-prepare': opts => prepareStoppedRunner(opts, true),
     'wda-cleanup': opts => prepareStoppedRunner(opts, false),
-    validatePreparedCapture: opts => dvtOutput(opts),
     'wda-status': async opts => {
       if (opts['require-prepared-runner'] && (!opts.bundle || !opts.calibrate || opts['reuse-only']
         || !bundlePattern.test(opts['wda-bundle'] ?? '') || opts['wda-bundle'] === opts.bundle || preparedIdleFree)) {
@@ -6521,7 +6520,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     return result;
   }]));
-  return { ...guarded, finishIdleFreePlan };
+  return { ...guarded, finishIdleFreePlan, validatePreparedCapture: dvtOutput };
 }
 
 function stateValue(field, value) {
