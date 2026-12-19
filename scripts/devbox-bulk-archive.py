@@ -1,0 +1,628 @@
+#!/usr/bin/env python3
+"""Publish oldest closed devbox run evidence to the private Codebase LFS archive."""
+import argparse
+import itertools
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+from io import BytesIO
+
+HERE = Path(__file__).resolve().parent
+REMOTE = (HERE/'lib/devbox-archive-remote.py').read_text()
+REF = 'refs/heads/runs'
+ORIGIN = 'git@code.byted.org:wangsiyu.chris/devbox-archive.git'
+URL = 'https://code.byted.org/wangsiyu.chris/devbox-archive'
+LFS = re.compile(r'version https://git-lfs.github.com/spec/v1\noid sha256:([a-f0-9]{64})\nsize (\d+)\n')
+UID = re.compile(r'/runs/([a-f0-9-]{36})(?:/|$)')
+GIB = 2 ** 30
+
+
+def command(args, *, out=None, payload=None, env=None, timeout=600, check=True):
+    input_args = {'stdin': subprocess.DEVNULL} if payload is None else {'input': payload}
+    result = subprocess.run(args, **input_args, stdout=out or subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=env, timeout=timeout)
+    if check and result.returncode:
+        raise RuntimeError(f'{Path(args[0]).name} operation failed (exit {result.returncode})')
+    return result
+
+
+def active_refs(shared):
+    refs = set()
+    for directory in ('devbox-run-holds', 'devbox-cleanup-pending', 'devbox-reservations', 'devbox-readbacks', 'devbox-leases'):
+        p = shared/directory
+        if not p.is_dir():
+            continue
+        for item in p.glob('*.json'):
+            if item.is_symlink():
+                raise RuntimeError('unsafe hold input')
+            try:
+                if directory == 'devbox-run-holds' and not (shared/'locks'/f'{item.stem}.d').is_dir():
+                    continue
+                if item.stat().st_size > 1024 * 1024:
+                    raise RuntimeError('oversized hold input')
+                data = json.loads(item.read_text())
+            except FileNotFoundError:
+                continue
+            for match in UID.finditer(json.dumps(data).replace('"', '/')):
+                refs.add(match.group(1))
+    return sorted(refs)
+
+
+def append(shared, rows):
+    if not rows:
+        return
+    fd = os.open(shared/'archive/index.ndjson', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022:
+            raise RuntimeError('unsafe archive index')
+        for row in rows:
+            raw = (json.dumps(row, separators=(',', ':')) + '\n').encode()
+            if os.write(fd, raw) != len(raw):
+                raise RuntimeError('short archive index append')
+        os.fsync(fd)
+        d = os.open(shared/'archive', os.O_RDONLY)
+        try:
+            os.fsync(d)
+        finally:
+            os.close(d)
+    finally:
+        os.close(fd)
+
+
+def safe_archive_members(archive, expected, *, screen=False, scratch=None, node='node'):
+    with subprocess.Popen(['zstd', '-q', '-d', '-c', str(archive)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            seen, held = set(), set()
+            with tarfile.open(fileobj=proc.stdout, mode='r|') as tar:
+                for item in tar:
+                    if not item.isfile() or item.name not in expected or item.name in seen or item.size != expected[item.name]['size']:
+                        raise RuntimeError('unexpected archive member')
+                    seen.add(item.name)
+                    with tar.extractfile(item) as stream:
+                        screening = screen and item.name.endswith(('.json', '.log', '.zlist'))
+                        if screening and item.size > 32 * 1024 ** 2:
+                            held.add(item.name)
+                        if screening and item.name not in held:
+                            payload = stream.read()
+                            digest = hashlib.sha256(payload).hexdigest()
+                            path = scratch/(f'check-{digest}' + ('.log' if item.name.endswith('.log') else '.txt'))
+                            path.write_bytes(payload)
+                            try:
+                                js = "import fs from 'node:fs'; import { checkedLogStat, inspectLogMask } from '" + (HERE/'lib/log-redaction.mjs').as_uri() + "'; import { transferFindings } from '" + (HERE/'lib/devbox-transfer-check.mjs').as_uri() + "'; const f=process.argv[1]; if(f.endsWith('.log') && inspectLogMask(f,checkedLogStat(f)).masked || transferFindings(fs.readFileSync(f,'utf8'),{lineKeys:true}).length) process.exit(1);"
+                                if command([node, '--input-type=module', '-e', js, str(path)], timeout=40, check=False).returncode:
+                                    held.add(item.name)
+                            finally:
+                                path.unlink()
+                        else:
+                            sha = hashlib.sha256()
+                            for block in iter(lambda: stream.read(1024 * 1024), b''):
+                                sha.update(block)
+                            digest = sha.hexdigest()
+                    if digest != expected[item.name]['sha256']:
+                        raise RuntimeError('source/member digest mismatch')
+            if seen != expected.keys() or proc.wait(timeout=5):
+                raise RuntimeError('incomplete zstd archive')
+            return held
+        except BaseException:
+            if proc.poll() is None:
+                proc.terminate()
+            raise
+
+
+def stamp():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def atomic_json(path, record):
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as f:
+        try:
+            json.dump(record, f)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(f.name, path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+class Archive:
+    def __init__(self, args, slot, scratch, connection):
+        self.args, self.scratch = args, scratch
+        self.connection = ['ssh', '-oBatchMode=yes', '-oConnectTimeout=10', '-oStrictHostKeyChecking=yes',
+                           '-oUpdateHostKeys=no', '-oForwardAgent=no', '-oGSSAPIDelegateCredentials=no',
+                           '-oControlMaster=auto', '-oControlPersist=15',
+                           '-oControlPath=' + str(connection)]
+        self.host = slot['host']; self.target = slot['target']
+        self.root = args.root or slot['root']
+        if args.root and args.root != '/data00/home/wangsiyu.chris/devbox-run.old-20261118':
+            raise RuntimeError('unregistered archive root')
+        self.repo = scratch/'repo'; self.proofs = scratch/'readback'
+        self.env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_NO_LAZY_FETCH='1', GIT_LFS_SKIP_SMUDGE='1', COPYFILE_DISABLE='1')
+        for name in ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES'):
+            self.env.pop(name, None)
+        self.base = {'root': self.root, 'cutoff': time.time()-86400, 'retired': bool(args.root)}
+        self.git('clone', '--quiet', '--depth=1', '--branch=runs', ORIGIN, str(self.repo), outside=True)
+        for option in ((), ('--push',)):
+            if self.git('remote', 'get-url', *option, 'origin').stdout.decode().strip() != ORIGIN:
+                raise RuntimeError('archive origin was rewritten')
+        lfsenv = self.git('lfs', 'env').stdout.decode()
+        if not any(line.startswith(f'Endpoint={URL}.git/info/lfs (') for line in lfsenv.splitlines()):
+            raise RuntimeError('unexpected LFS endpoint')
+        self.git('config', '--local', 'core.hooksPath', '.git/hooks')
+        self.git('lfs', 'install', '--local', '--skip-smudge')
+        if self.git('check-attr', 'filter', '--', 'blobs/check.tar.zst').stdout.decode().strip() != 'blobs/check.tar.zst: filter: lfs':
+            raise RuntimeError('archive path lacks configured LFS attributes')
+
+    def git(self, *args, outside=False, timeout=600, check=True):
+        return command(['git', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0', *([] if outside else ['-C', str(self.repo)]), *args],
+                       env=self.env, timeout=timeout, check=check)
+
+    def ssh(self, operation, details, *, destination=None):
+        data = json.dumps({**self.base, 'blocked': active_refs(self.args.shared), **details}).encode()
+        script = 'timeout 330 python3 -c ' + shlex.quote(REMOTE) + ' ' + shlex.quote(operation)
+        if destination:
+            script = 'set -o pipefail; nice -n 10 ' + script + ' | nice -n 10 zstd -q -T1 -1 -c'
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with destination.open('xb') as stream:
+                command([*self.connection, self.target, 'bash -c ' + shlex.quote(script)], out=stream, payload=data, timeout=420)
+            return
+        result = command([*self.connection, self.target, script], payload=data, timeout=360)
+        return json.loads(result.stdout)
+
+    def pointer(self, path):
+        result = self.git('show', f'HEAD:{path}', check=False)
+        match = LFS.fullmatch(result.stdout.decode()) if not result.returncode else None
+        return (match[1], int(match[2])) if match else None
+
+    def plan(self, after=None):
+        names = self.git('ls-tree', '-r', '-z', '--name-only', 'HEAD', '--', self.host).stdout.decode().split('\0')
+        published = {Path(item).name.removesuffix('.tar.zst') for item in names if item.endswith('.tar.zst')}
+        return self.ssh('list', {'maxRuns': self.args.max_runs, 'skipRuns': sorted(published),
+                                 'payloadFirst': self.args.payload_first, 'after': after})
+
+    def cursor_file(self):
+        suffix = ('-retired' if self.args.root else '') + ('-payload' if self.args.payload_first else '')
+        return self.args.shared/'archive'/f'.cursor-{self.host}{suffix}.json'
+
+    def read_cursor(self):
+        if not self.args.cursor or self.args.inventory:
+            return None
+        try:
+            with os.fdopen(os.open(self.cursor_file(), os.O_RDONLY | os.O_NOFOLLOW)) as f:
+                mark = json.load(f)
+        except FileNotFoundError:
+            return None
+        if (type(mark) is not list or len(mark) != 2 or type(mark[0]) is not int
+                or not isinstance(mark[1], str) or not re.fullmatch(r'[0-9a-f-]{36}', mark[1])):
+            raise RuntimeError('invalid archive cursor')
+        return mark
+
+    def save_cursor(self, mark):
+        if self.args.cursor and mark:
+            atomic_json(self.cursor_file(), mark)
+
+    def replay_code(self, run, plan):
+        if not plan['replayCandidate'] or self.args.root:
+            return []
+        script = f"""
+            import {{ archiveCompletedRun }} from {json.dumps((HERE/'devbox-run.mjs').as_uri())};
+            import {{ prepareRunOutput }} from {json.dumps((HERE/'lib/masking-scope.mjs').as_uri())};
+            const [host, target, root, control, shared, out] = process.argv.slice(1);
+            const maskScope = prepareRunOutput(out);
+            const result = await archiveCompletedRun({{ host, target }}, {{ root, control }}, {{
+              config: {{ git: true, evidence: false }}, shared, out, maskScope, sweep: false, includeRows: true
+            }});
+            process.stdout.write(JSON.stringify(result.archiveRows || []));
+        """
+        with tempfile.TemporaryDirectory(prefix='replay-', dir=self.scratch) as scratch:
+            result = command([self.args.node, '--input-type=module', '-e', script, self.host, self.target, self.root,
+                              f'{self.root}/runs/{run}', str(self.args.shared), scratch], timeout=190, check=False)
+        if result.returncode:
+            return []
+        rows = json.loads(result.stdout)
+        by_name = {(f['name'], f.get('sha256'), f.get('size')): f for f in plan['files']}
+        return [by_name[row['name'], row['sha256'], row['size']] for row in rows
+                if row['storage'] in ('git', 'repo-lfs') and (row['name'], row['sha256'], row['size']) in by_name]
+
+    def reuse_run(self, run, valid, bundle_path):
+        raw = self.git('show', f'HEAD:{bundle_path}.ndjson').stdout
+        existing = [json.loads(line) for line in raw.splitlines()]
+        embedded = raw
+        if existing and all('objectPath' not in row for row in existing):
+            # The run-end sidecar includes publication metadata not stored in the tar.
+            embedded = ''.join(json.dumps({'name': row['path'], 'sha256': row['sha256'], 'size': row['size']},
+                                         separators=(',', ':')) + '\n' for row in existing).encode()
+            existing = [{'name': row['path'], 'size': row['size'], 'sha256': row['sha256'],
+                         'reason': row.get('reason', 'runner-control-evidence')} for row in existing]
+        objects = {bundle_path: {'sha256.ndjson': {'sha256': hashlib.sha256(embedded).hexdigest(), 'size': len(embedded)}}}
+        for row in existing:
+            destination = row.get('objectPath', bundle_path)
+            if destination != bundle_path and not re.fullmatch(r'blobs/[a-f0-9]{2}/[a-f0-9]{64}\.tar\.zst', destination):
+                raise RuntimeError('unexpected prior archive object')
+            name = row.get('member', row['name'])
+            objects.setdefault(destination, {})[name] = row
+            row.update(objectPath=destination, member=name)
+        matches = {(row['name'], row['size'], row['sha256']): row for row in existing}
+        matched = [(f, matches[f['name'], f['size'], f['sha256']]) for f in valid if (f['name'], f['size'], f['sha256']) in matches]
+        if not any(f['name'] == 'output.log' or f['name'].startswith('slot-edits/') for f, _ in matched):
+            return None
+        return (run, [f for f, _ in matched], [r for _, r in matched], bundle_path, objects)
+
+    def source_path(self, run, name):
+        return f'{self.root}/runs/{run}/{name}'
+
+    def stage_run(self, plan, month, run, seen_blobs):
+        valid = [f for f in plan['files'] if not f.get('hold')]
+        if not valid:
+            return None
+        base = f'{self.host}/{month}/{run}'
+        bundle_path = base + '.tar.zst'
+        # A run-end bundle or an interrupted sweep may already own the base
+        # path. Reuse any matching bulk proof; append rather than overwrite when
+        # it did not cover all sources (or was published by the older runner).
+        if self.pointer(bundle_path):
+            tree = self.git('ls-tree', '-r', '-z', '--name-only', 'HEAD', '--', base + '.parts').stdout.decode().split('\0')
+            for prior in [bundle_path, *(name for name in tree if name.endswith('.tar.zst'))]:
+                staged = self.reuse_run(run, valid, prior)
+                if staged:
+                    return staged
+            key = hashlib.sha256(json.dumps([self.root, [(f['name'], f['size'], f['sha256']) for f in valid]]).encode()).hexdigest()
+            bundle_path = f'{base}.parts/{key}.tar.zst'
+            if self.pointer(bundle_path):
+                return None  # This exact source set is already published.
+        bundle_files, members, objects = [], {}, {}
+        manifest = []
+        for f in valid:
+            name = f['name']
+            if name.endswith('.patch'):
+                blob = f'blobs/{f["sha256"][:2]}/{f["sha256"]}.tar.zst'
+                if blob not in seen_blobs:
+                    if not self.pointer(blob):
+                        self.ssh('bundle', {'run': run, 'files': [f], 'blob': True}, destination=self.repo/blob)
+                    seen_blobs.add(blob)
+                objects[blob] = {'payload.patch': f}
+            else:
+                blob = bundle_path
+                bundle_files.append(f)
+                members[name] = f
+            manifest.append({'name': name, 'size': f['size'], 'sha256': f['sha256'], 'objectPath': blob,
+                             'member': 'payload.patch' if name.endswith('.patch') else name,
+                             'reason': ('completed-kit-suite-evidence' if self.host == 'mini' else
+                                        'opaque-patch-without-verified-git-replay' if name.endswith('.patch') else
+                                        'independent-run-log' if name == 'output.log' else 'runner-control-evidence')})
+        def pack():
+            lines = ''.join(json.dumps(row, separators=(',', ':')) + '\n' for row in manifest)
+            self.ssh('bundle', {'run': run, 'files': bundle_files, 'manifest': lines}, destination=self.repo/bundle_path)
+            members['sha256.ndjson'] = {'sha256': hashlib.sha256(lines.encode()).hexdigest(), 'size': len(lines.encode())}
+            return lines
+
+        lines = pack()
+        held = safe_archive_members(self.repo/bundle_path, members, screen=True, scratch=self.scratch, node=self.args.node)
+        if held:
+            (self.repo/bundle_path).unlink()
+            bundle_files = [f for f in bundle_files if f['name'] not in held]
+            manifest = [f for f in manifest if f['name'] not in held]
+            valid = [f for f in valid if f['name'] not in held]
+            members = {name: proof for name, proof in members.items() if name not in held}
+            print(json.dumps({'heldEvidence': run, 'count': len(held)}), flush=True)
+            if not manifest:
+                return None
+            lines = pack()
+            if safe_archive_members(self.repo/bundle_path, members, screen=True, scratch=self.scratch, node=self.args.node):
+                raise RuntimeError('evidence screening changed during repack')
+        (self.repo/(bundle_path + '.ndjson')).write_text(lines)
+        objects[bundle_path] = members
+        return (run, valid, manifest, bundle_path, objects)
+
+    def verify_batch(self, required, commit):
+        # Object IDs and size come from the committed pointers, checked against a fresh cache.
+        pointer = {name: self.pointer(name) for name in required}
+        if not all(pointer.values()):
+            raise RuntimeError('missing committed LFS pointer')
+        self.proofs.mkdir(exist_ok=False)
+        iterator = iter(pointer)
+        while part := list(itertools.islice(iterator, 24)):
+            self.git('-c', f'lfs.storage={self.proofs}', 'lfs', 'fetch', '--refetch', '--include=' + ','.join(part), '--exclude=', 'origin', commit)
+        for name, (sha, size) in pointer.items():
+            local = self.proofs/'objects'/sha[:2]/sha[2:4]/sha
+            with local.open('rb') as f:
+                if local.stat().st_size != size or hashlib.file_digest(f, 'sha256').hexdigest() != sha:
+                    raise RuntimeError('fresh LFS digest/size mismatch')
+            safe_archive_members(local, required[name])
+        return pointer
+
+    def metric(self, point):
+        dir = self.args.shared/'archive'/'metrics'
+        dir.mkdir(mode=0o700, exist_ok=True)
+        record = {'host': self.host, 'root': self.root, 'coldBytes': point['coldBytes'], 'freeBytes': point['free'], 'sampledAt': stamp()}
+        suffix = '-retired' if self.args.root else ''
+        atomic_json(dir/f'{self.host}{suffix}.json', record)
+
+    def execute(self):
+        staged, blobs = [], set()
+        code_sources = {}
+        after = self.read_cursor()
+        metric = self.plan(after)
+        if after and not metric['runs']:
+            metric = self.plan()
+        self.metric(metric)
+        print(json.dumps({k: metric[k] for k in ('free', 'coldBytes')}), flush=True)
+        if self.args.inventory:
+            return
+        limit = self.args.batch_gib * GIB
+        total, last, held = 0, None, 0
+        for when, run, size in metric['runs']:
+            if total and total + size > limit:
+                break
+            last = [when, run]
+            if size == 0 and len(staged) >= 16:
+                continue
+            own_paths = {p for folder in (self.host, 'blobs') for p in (self.repo/folder).rglob('*') if p.is_file()}
+            old_blobs = blobs.copy()
+            try:
+                plan = self.ssh('describe', {'run': run})
+                if not plan:
+                    continue
+                code = self.replay_code(run, plan)
+                plan['files'] = [f for f in plan['files'] if f not in code]
+                staged_run = self.stage_run(plan, plan['month'], run, blobs)
+                if staged_run:
+                    code_sources[run] = code
+                    staged.append(staged_run); total += size
+                    print(json.dumps({'staged': run, 'allocatedBytes': size, 'batchBytes': total}), flush=True)
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+                held += 1
+                print(json.dumps({'held': run, 'reason': 'screening, transfer, or terminal proof failed'}), flush=True)
+                # Discard only objects introduced by this failed run, not blobs
+                # already staged for other runs. All paths are in our fresh clone.
+                for folder in (self.host, 'blobs'):
+                    for file in (self.repo/folder).rglob('*'):
+                        if file.is_file() and file not in own_paths:
+                            file.unlink()
+                blobs = old_blobs
+                continue
+            if total >= limit:
+                break
+        if not staged:
+            self.save_cursor(last)
+            print(json.dumps({'runs': 0, 'heldRuns': held, 'removedBytes': 0, 'free': metric['free'], 'coldBytes': metric['coldBytes'],
+                              'endOfPageCycle': len(metric['runs']) < self.args.max_runs}), flush=True)
+            return
+        required = {}
+        for _run, _valid, _manifest, bundle_path, objects in staged:
+            for obj, proof in objects.items():
+                required[obj] = proof
+                if (self.repo/obj).is_file() and not self.pointer(obj):
+                    self.git('add', '--', obj)
+            if (self.repo/bundle_path).is_file() and not self.pointer(bundle_path):
+                self.git('add', '--', bundle_path + '.ndjson')
+        changed = self.git('diff', '--cached', '--quiet', check=False).returncode
+        if changed not in (0, 1):
+            raise RuntimeError('archive index inspection failed')
+        if changed:
+            self.git('commit', '--quiet', '-m', f'Archive {len(staged)} cold devbox runs from {self.host}')
+        commit = self.git('rev-parse', 'HEAD').stdout.decode().strip()
+        if changed:
+            self.git('push', 'origin', f'{commit}:{REF}')
+        if self.git('ls-remote', '--refs', 'origin', REF).stdout.decode().strip() != f'{commit}\t{REF}':
+            raise RuntimeError('archive branch verification failed')
+        pointer = self.verify_batch(required, commit)
+        results = []
+        verified_at = stamp()
+        for run, valid, manifest, bundle_path, _objects in staged:
+            rows = []
+            for entry in manifest:
+                sha, size = pointer[entry['objectPath']]
+                rows.append({**entry, 'path': self.source_path(run, entry['name']), 'host': self.host, 'run': run, 'root': str(self.root),
+                             'destination': URL, 'ref': REF, 'commit': commit, 'runBundle': bundle_path,
+                             'archiveSha256': sha, 'archiveSize': size, 'storage': 'git-lfs', 'verified_at': verified_at})
+            append(self.args.shared, rows)
+            valid = valid + code_sources[run]
+            found = {e['name']: e for e in valid}
+            for batch in (valid[i:i+128] for i in range(0, len(valid), 128)):
+                result = self.ssh('retire', {'run': run, 'files': batch, 'commit': commit, 'ref': REF, 'object': bundle_path})
+                retire = [{'event': 'retired', 'host': self.host, 'path': self.source_path(run, f['name']), 'sha256': found[f['name']]['sha256'],
+                           'removedBytes': f['bytes'], 'readback_at': stamp()} for f in result]
+                append(self.args.shared, retire)
+                results.extend(retire)
+        point = self.plan(last)
+        self.metric(point)
+        self.save_cursor(last)
+        print(json.dumps({'verifiedCommit': commit, 'runs': len(staged), 'heldRuns': held, 'retiredFiles': len(results),
+                          'removedBytes': sum(r['removedBytes'] for r in results), 'free': point['free'], 'coldBytes': point['coldBytes'],
+                          'endOfPageCycle': not point['runs']}), flush=True)
+
+
+class KitArchive(Archive):
+    """Retire gate reports only after their own successful preflight receipt."""
+    def __init__(self, args, scratch):
+        super().__init__(args, {'host': 'mini', 'target': '', 'root': str(args.shared/'kit-landings')}, scratch, scratch/'unused')
+        self.landings = Path(self.root)
+        if self.landings.resolve(strict=True) != self.landings or not self.landings.is_dir():
+            raise RuntimeError('unsafe kit evidence root')
+        self.paths = {}
+
+    @staticmethod
+    def source(path, bound):
+        if path.resolve() != path:
+            raise ValueError('non-canonical kit evidence path')
+        f = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb')
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_size > bound:
+            f.close()
+            raise ValueError('unsafe kit evidence source')
+        return f, st
+
+    def pending(self):
+        refs = set()
+        for group in ('ready', 'chains', 'flakes'):
+            for file in (self.landings/group).glob('*.json'):
+                try:
+                    f, _ = self.source(file, 1024 ** 2)
+                    with f:
+                        row = json.load(f)
+                    if group != 'flakes' and row.get('status') in ('done', 'failed'):
+                        continue
+                    values = re.findall(r'[^" ]+/preflight-[\w.-]+/suites-1\.json', json.dumps(row))
+                    refs.update(values)
+                except FileNotFoundError:
+                    continue
+        return refs
+
+    def eligible(self, directory, blocked):
+        report = directory/'suites-1.json'
+        try:
+            f, st = self.source(directory/'preflight.json', 1024 ** 2)
+            with f:
+                receipt = json.load(f)
+            if (st.st_mtime > self.base['cutoff'] or receipt.get('version') != 1 or receipt.get('smoke') != 'pass'
+                    or receipt.get('suiteReport') != str(report) or str(report) in blocked):
+                return None
+            f, info = self.source(report, 32 * 1024 ** 2)
+            with f:
+                return info if info.st_mtime <= self.base['cutoff'] else None
+        except (OSError, ValueError, AttributeError):
+            return None
+
+    def source_path(self, run, name):
+        return str(self.paths[run]/name)
+
+    def ssh(self, operation, details, *, destination=None):
+        blocked = self.pending()
+        if operation == 'list':
+            total = 0
+            rows = []
+            for directory in self.landings.glob('preflight-*'):
+                if not re.fullmatch(r'preflight-[\w.-]+', directory.name):
+                    continue
+                info = self.eligible(directory, blocked)
+                if not info:
+                    continue
+                run = str(uuid.uuid5(uuid.NAMESPACE_URL, str(directory)))
+                self.paths[run] = directory
+                size = info.st_blocks * 512
+                total += size
+                key = [int(info.st_mtime), run]
+                if key > (details.get('after') or [0, '']):
+                    rows.append([*key, size])
+            usage = os.statvfs(self.landings)
+            return {'free': usage.f_bavail * usage.f_frsize, 'coldBytes': total, 'runs': sorted(rows)[:details['maxRuns']]}
+        directory = self.paths[details['run']]
+        if not self.eligible(directory, blocked):
+            return [] if operation == 'retire' else None
+        name = 'suites-1.json'
+        p = directory/name
+        f, st = self.source(p, 32 * 1024 ** 2)
+        with f:
+            digest = hashlib.file_digest(f, 'sha256').hexdigest()
+            item = dict(name=name, size=st.st_size, bytes=st.st_blocks * 512, sha256=digest,
+                        inode=str(st.st_ino), ctime=str(st.st_ctime_ns))
+            if st.st_ctime_ns != os.fstat(f.fileno()).st_ctime_ns:
+                raise ValueError('kit evidence changed')
+            if operation == 'describe':
+                month = time.strftime('%Y-%m', time.gmtime(st.st_mtime))
+                return dict(month=month, files=[item], replayCandidate=False)
+            if details['files'] != [item]:
+                raise ValueError('kit evidence changed since plan')
+            if operation == 'bundle':
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryFile(dir=self.scratch) as raw:
+                    with tarfile.open(fileobj=raw, mode='w') as pack:
+                        for member, size, stream in (('sha256.ndjson', len(details['manifest'].encode()), BytesIO(details['manifest'].encode())),
+                                                     (name, st.st_size, f)):
+                            info = tarfile.TarInfo(member)
+                            info.mode = 0o600
+                            info.size = size
+                            stream.seek(0)
+                            pack.addfile(info, stream)
+                    raw.seek(0)
+                    with destination.open('xb') as out:
+                        if subprocess.run(['zstd', '-q', '-1', '-T1', '-c'], stdin=raw, stdout=out, stderr=subprocess.DEVNULL, timeout=30).returncode:
+                            raise RuntimeError('kit evidence compression failed')
+                return
+            if operation != 'retire':
+                raise RuntimeError('invalid kit evidence operation')
+            atomic_json(directory/'cold-archive.json', {'run': details['run'], 'ref': details['ref'], 'commit': details['commit'], 'object': details['object']})
+            if not os.path.samestat(st, p.lstat()) or st.st_ctime_ns != os.fstat(f.fileno()).st_ctime_ns or str(p) in self.pending():
+                return []
+            p.unlink()
+            if p.exists() or p.is_symlink():
+                raise RuntimeError('kit evidence unlink not confirmed')
+            return [{'name': name, 'bytes': item['bytes']}]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument('--slot', help='already-owned host-bound res slot')
+    target.add_argument('--kit-mini', action='store_true', help='only closed preflight evidence under the controller kit-landings root')
+    parser.add_argument('--by')
+    parser.add_argument('--root', help='explicit retired root on .219 only')
+    parser.add_argument('--shared', type=Path, default=Path(os.environ.get('RULES_SHARED', Path.home()/'.claude/orchestrator/_shared')))
+    parser.add_argument('--scratch', required=True, type=Path, help='fresh task output parent on the controller')
+    parser.add_argument('--node', default='node')
+    parser.add_argument('--batch-gib', type=float, default=10)
+    parser.add_argument('--max-runs', type=int, default=256)
+    parser.add_argument('--inventory', action='store_true')
+    parser.add_argument('--cursor', action='store_true', help='resume after the previous page; revisit holdbacks on the next cycle')
+    parser.add_argument('--payload-first', action='store_true', help='process oldest positive-size logs and edits first')
+    args = parser.parse_args()
+    if not 0 < args.batch_gib <= 20 or not 1 <= args.max_runs <= 256 or not args.scratch.is_dir():
+        parser.error('invalid batch size, run cap or scratch')
+    if args.kit_mini:
+        if args.root or args.by or args.payload_first or args.batch_gib > 0.25 or args.max_runs > 32:
+            parser.error('use --kit-mini with --batch-gib <=0.25 and --max-runs <=32')
+        slot = None
+    else:
+        if not re.fullmatch(r'devbox-cn-[a-z0-9.-]+', args.slot) or not args.by:
+            parser.error('expected a devbox lease ID and holder')
+        hold = args.shared/'locks'/f'{args.slot}.d'/'info'
+        with os.fdopen(os.open(hold, os.O_RDONLY | os.O_NOFOLLOW)) as file:
+            holder = dict(line.split('\t', 1) for line in file.read(32768).splitlines() if '\t' in line)
+        if holder.get('by') != args.by or holder.get('pid') != str(os.getppid()):
+            raise RuntimeError('archive requires a live host-bound parent hold')
+        slot = json.loads(command([str(HERE/'res/res'), 'slot-host', args.slot], timeout=15,
+                                  env=dict(os.environ, RES_DIR=str(args.shared), RULES_SHARED=str(args.shared))).stdout)
+        if (slot.get('slot') != args.slot or slot.get('kind') != 'remote'
+                or slot['host'] not in ('10.37.251.219', '10.199.23.51', '10.37.121.175')
+                or (args.root and slot['host'] != '10.37.251.219')):
+            raise RuntimeError('host not in archive scope')
+    args.shared = args.shared.resolve(strict=True)
+    archive_dir = args.shared/'archive'
+    archive_dir.mkdir(mode=0o700, exist_ok=True)
+    if archive_dir.is_symlink():
+        raise RuntimeError('unsafe archive directory')
+    with os.fdopen(os.open(archive_dir/'bulk.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'w') as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with tempfile.TemporaryDirectory(prefix='cold-batch-', dir=args.scratch) as scratch:
+            if args.kit_mini:
+                KitArchive(args, Path(scratch)).execute()
+                return
+            with tempfile.TemporaryDirectory(prefix='cold-ssh-', dir='/tmp') as sock:
+                archive = Archive(args, slot, Path(scratch), Path(sock)/'mux')
+                try:
+                    archive.execute()
+                finally:
+                    command([*archive.connection, '-O', 'exit', archive.target], check=False, timeout=15)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+        # Do not emit subprocess stderr or source values.
+        print(f'bulk archive stopped: {type(error).__name__}: {error if isinstance(error, RuntimeError) else "operation refused"}', file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,97 @@
+import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'devbox-opaque-archive-')));
+const tools = fileURLToPath(new URL('../', import.meta.url));
+const run = '99999999-1111-2222-3333-444444444444';
+const pending = '99999999-1111-2222-3333-555555555555';
+const name = 'slot-edits/cdb4ee2aea69cc6a-12345678901234567890123456789012.patch';
+const ctl = path.join(dir, 'runs', run);
+const old = new Date(Date.now() - 72 * 3600000);
+const remote = (op, data = {}) => spawnSync('python3', [path.join(tools, 'lib/devbox-archive-remote.py'), op], {
+  input: JSON.stringify({ root: dir, run, cutoff: Date.now()/1000 - 86400, blocked: [], maxRuns: 8, ...data }), maxBuffer: 2 ** 20
+});
+const request = (op, data) => {
+  const result = remote(op, data);
+  assert.equal(result.status, 0, result.stderr.toString());
+  return JSON.parse(result.stdout.toString());
+};
+const receipt = { run, pid: 2147483647, start: '12', gone: true };
+const write = (base, file, value) => {
+  const p = path.join(base, file);
+  fs.writeFileSync(p, value, { mode: 0o600 }); fs.utimesSync(p, old, old);
+};
+const patch = 'diff --git a/assets/fixture.bin b/assets/fixture.bin\nGIT binary patch\nliteral 3\nKcmZQzU{&%A\n';
+try {
+  fs.mkdirSync(path.join(ctl, 'slot-edits'), { recursive: true });
+  for (const n of ['done.json', 'group.json', 'owner.json']) write(ctl, n, JSON.stringify(receipt));
+  write(ctl, name, patch);
+  const point = request('list', { payloadFirst: true }).runs;
+  assert.deepEqual(point.map(row => row[1]), [run]);
+  const later = request('list', { payloadFirst: true, after: point[0].slice(0, 2) });
+  assert.deepEqual(later.runs, []);
+  assert.equal(later.coldBytes, point[0][2], 'cursor does not hide cold bytes from the metric');
+  assert.deepEqual(request('list', { blocked: [run] }).runs, []);
+  const pendingRoot = path.join(dir, 'runs', pending);
+  fs.mkdirSync(pendingRoot);
+  write(pendingRoot, 'inputs.json', JSON.stringify({ input: path.join(ctl, 'output.log') }));
+  assert.deepEqual(request('list', { payloadFirst: true }).runs, []);
+  fs.unlinkSync(path.join(pendingRoot, 'inputs.json'));
+  const planned = request('describe').files.find(f => f.name === name);
+  assert.equal(planned.size, Buffer.byteLength(patch));
+  const packed = remote('bundle', { files: [planned], blob: true });
+  assert.equal(packed.status, 0, packed.stderr.toString());
+  assert.ok(packed.stdout.includes('payload.patch'));
+  write(ctl, name, patch + 'changed after plan\n');
+  assert.deepEqual(request('retire', { files: [planned], ref: 'refs/heads/runs', object: 'fixture', commit: 'fixture' }), []);
+  assert.ok(fs.existsSync(path.join(ctl, name)));
+  const updated = request('describe').files.find(f => f.name === name);
+  const proof = { files: [updated], ref: 'refs/heads/runs', object: 'fixture', commit: 'fixture' };
+  write(pendingRoot, 'inputs.json', JSON.stringify({ input: path.join(ctl, name) }));
+  assert.deepEqual(request('retire', proof), [], 'a reference created after planning blocks retirement');
+  fs.unlinkSync(path.join(pendingRoot, 'inputs.json'));
+  const retired = request('retire', proof);
+  assert.equal(retired[0].name, name);
+  assert.ok(!fs.existsSync(path.join(ctl, name)) && fs.existsSync(path.join(ctl, 'bulk-archive.json')));
+  assert.ok(fs.existsSync(path.join(ctl, 'done.json')));
+  write(ctl, name, 'diff --git a/.netrc b/.netrc\n');
+  assert.equal(request('describe').files.find(f => f.name === name).hold, true);
+  const mini = spawnSync('python3', ['-c', `
+import json, os, runpy, sys, time
+from pathlib import Path
+kit = runpy.run_path(sys.argv[1])['KitArchive']
+archive = object.__new__(kit)
+archive.landings = Path(sys.argv[2]) / 'kit-landings'
+archive.paths = {}
+archive.base = {'cutoff': time.time() - 86400}
+run = archive.landings / 'preflight-fixture-123'
+run.mkdir(parents=True)
+report = run/'suites-1.json'
+receipt = run/'preflight.json'
+report.write_text('{"results":[]}')
+receipt.write_text(json.dumps({'suiteReport':str(report), 'version':1, 'smoke':'pass'}))
+old = time.time() - 172800
+for p in (report, receipt): os.utime(p, (old, old))
+rows = archive.ssh('list', {'maxRuns': 8})['runs']
+assert len(rows) == 1
+key = {'run': rows[0][1]}
+plan = archive.ssh('describe', key)
+ready = archive.landings/'ready'
+ready.mkdir()
+ref = ready/'fixture.json'
+ref.write_text(json.dumps({'status':'queued', 'suiteReport':str(report)}))
+proof = {**key, 'files': plan['files'], 'commit': 'fixture', 'ref': 'refs/heads/runs', 'object':'fixture'}
+assert not archive.ssh('retire', proof) and report.exists()
+ref.unlink()
+assert archive.ssh('retire', proof) and not report.exists()
+assert receipt.exists() and (run/'cold-archive.json').exists()
+`, path.join(tools, 'devbox-bulk-archive.py'), dir], { encoding: 'utf8' });
+  assert.equal(mini.status, 0, mini.stderr);
+  console.log('opaque cold-archive, mini evidence, pending references and changed-byte guards passed');
+} finally { fs.rmSync(dir, { recursive: true, force: true }); }

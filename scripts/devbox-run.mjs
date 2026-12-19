@@ -1731,7 +1731,7 @@ async function sshCall(row, operation, data, opts = {}) {
   }
 }
 
-export async function archiveCompletedRun(row, data, { config, state, out, maskScope, shared = sharedDir(), sweep = true, justVerified = false }) {
+export async function archiveCompletedRun(row, data, { config, state, out, maskScope, shared = sharedDir(), sweep = true, justVerified = false, includeRows = false }) {
   const deadline = Date.now() + 180000;
   const transport = (op, payload, opts) => ssh(row, op, { root: data.root, control: data.control, ...payload }, {
     state, deadline, timeout: 30000, noRetry: true, ...opts
@@ -1744,7 +1744,7 @@ export async function archiveCompletedRun(row, data, { config, state, out, maskS
     if (!extraEnv?.GIT_INDEX_FILE) delete env.GIT_INDEX_FILE;
     return execute(bin, args, { state, ...opts, env, timeout: Math.min(remaining, opts.timeout || 30000), killGrace: 1000 });
   };
-  const args = { host: row.host, shared, control: data.control, config, scope: maskScope, scratch: out, ssh: transport, runCommand };
+  const args = { host: row.host, shared, control: data.control, config, scope: maskScope, scratch: out, ssh: transport, runCommand, includeRows };
   const result = await archiveRun(args);
   if (!state?.cancel && (sweep || justVerified && result.indexed)) Object.assign(result, await retireColdArchive({ ...args, justVerified }));
   return result;
@@ -3983,9 +3983,9 @@ async function shard(opts) {
         if (clean && launched && !state.cancel) {
           try {
             const config = coldArchiveConfig(sharedDir());
-            if (config?.projects.includes(opts.project) && (config.git || config.evidence)) {
+            if ((config?.allProjects || config?.projects.includes(opts.project)) && (config.git || config.evidence)) {
               attempt.coldArchive = await phases.measure('coldArchive', () => archiveCompletedRun(row, data, {
-                config, state, out: opts.out, maskScope: opts.maskScope
+                config, state, out: opts.out, maskScope: opts.maskScope, sweep: false
               }));
               emit(`[shard ${opts.shard}] cold archive indexed=${attempt.coldArchive.indexed} remaining=${attempt.coldArchive.remaining || 0} retiredBytes=${attempt.coldArchive.removedBytes || 0}\n`);
             }

@@ -1,0 +1,279 @@
+"""Bounded runner-side operations for opaque cold-archive intake."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+UUID = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
+EDIT = re.compile(r'slot-edits/[a-f0-9]{16}-[a-f0-9]{32}\.(?:patch|untracked\.zlist|json)')
+INDEX = re.compile(r'slot-edits/[a-f0-9]{16}-[a-f0-9]{32}\.index\.patch')
+RECEIPT = re.compile(r'(?:owner|group|done|usage|units|data-cleanup|scope|tmpdir)\.json')
+PRIVATE_PATH = re.compile(rb'(?i)(?:^|[/ ])(?:\.env(?:[. /]|$)|\.git(?:[ /]|$)|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.ssh|\.aws|\.kube|local\.properties|[^/ ]+\.(?:pem|key|pfx|p12|keystore))(?:[ /\r\n]|$)')
+PRIVATE_TEXT = re.compile(rb'(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:authorization\s*:\s*bearer|(?:password|passwd|api[_-]?key|access[_-]?token|client[_-]?secret)\s*[:=])\s*["\']?[A-Za-z0-9_+/=-]{12,}')
+
+
+def read_control(path):
+    with source(path, 1024 ** 2)[0] as stream:
+        return json.load(stream)
+
+
+def source(path, limit=2 * 1024 ** 3):
+    if path.resolve() != path or path.is_symlink():
+        raise ValueError('non-canonical archive path')
+    f = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb')
+    info = os.fstat(f.fileno())
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+            or info.st_size > limit):
+        f.close()
+        raise ValueError('unsafe archive source')
+    return f, info
+
+
+def live(row):
+    pid, start = row.get('pid'), str(row.get('start', ''))
+    if type(pid) is not int or pid < 1 or not start.isdecimal():
+        raise ValueError('unknown process identity')
+    try:
+        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+        return fields[0] != 'Z' and fields[19] == start
+    except FileNotFoundError:
+        return False
+
+
+def terminal(ctl, request):
+    if ctl.is_symlink() or not UUID.fullmatch(ctl.name) or ctl.resolve() != ctl or ctl.name in request['blocked']:
+        return False
+    # Retained artifact receipts are a pending consumer, even past their date.
+    if any((ctl/name).exists() or (ctl/name).is_symlink() for name in ('artifact-retention.json', 'artifact-manifest.json', 'artifact-archive.tar', 'artifacts')):
+        return False
+    records = [read_control(ctl/name) for name in ('done.json', 'owner.json', 'group.json')]
+    if records[0].get('gone') is not True or (ctl/'done.json').stat().st_mtime > request['cutoff']:
+        return False
+    if any(row.get('run', ctl.name if request.get('retired') else None) != ctl.name for row in records):
+        return False
+    return not any(live(row) for row in records[1:])
+
+
+def protected_refs(runs):
+    out = set()
+    pattern = re.compile(rb'/runs/([a-f0-9-]{36})(?:/|["\\])')
+    for ctl in runs.iterdir():
+        if not UUID.fullmatch(ctl.name) or ctl.is_symlink():
+            continue
+        p = ctl/'inputs.json'
+        if not p.exists() and not p.is_symlink():
+            continue
+        try:
+            done = read_control(ctl/'done.json')
+            if done.get('gone') is True and done.get('run') == ctl.name:
+                continue
+        except FileNotFoundError:
+            pass
+        with source(p, 1024 ** 2)[0] as f:
+            out.update(m.group(1).decode() for m in pattern.finditer(f.read()))
+    return out
+
+
+def allowed(name):
+    return name == 'output.log' or EDIT.fullmatch(name) or INDEX.fullmatch(name) or RECEIPT.fullmatch(name)
+
+
+def names(ctl):
+    folder = ctl/'slot-edits'
+    if folder.is_symlink():
+        raise ValueError('slot-edits symlink')
+    top = [p.name for p in ctl.iterdir() if allowed(p.name)]
+    return sorted(top + (['slot-edits/'+p.name for p in folder.iterdir() if allowed('slot-edits/'+p.name)] if folder.is_dir() else []))
+
+
+def digest_file(f, name):
+    sha = hashlib.sha256()
+    if name.endswith('.patch'):
+        for line in iter(lambda: f.readline(1024 ** 2), b''):
+            if (len(line) == 1024 ** 2 and not line.endswith(b'\n')) or PRIVATE_TEXT.search(line):
+                raise ValueError('patch content requires individual review')
+            if line.startswith((b'diff --git ', b'+++ ', b'--- ', b'rename from ', b'rename to ')) and (PRIVATE_PATH.search(line) or b'\\' in line or b'"' in line):
+                raise ValueError('patch path requires individual review')
+            sha.update(line)
+    else:
+        for block in iter(lambda: f.read(1024 * 1024), b''):
+            sha.update(block)
+    return sha.hexdigest()
+
+
+def describe(ctl, request):
+    if not terminal(ctl, request):
+        return None
+    data = []
+    provenance = False
+    for name in names(ctl):
+        if name in request.get('skip', []):
+            continue
+        try:
+            f, st = source(ctl/name)
+            with f:
+                digest = digest_file(f, name)
+                if name.startswith('slot-edits/') and name.endswith('.json') and st.st_size <= 16384:
+                    f.seek(0)
+                    try:
+                        meta = json.load(f)
+                        provenance |= (isinstance(meta, dict) and meta.get('version') == 1 and meta.get('tree') == '.'
+                                       and re.fullmatch(r'[0-9a-f]{40}', str(meta.get('base'))) is not None
+                                       and isinstance(meta.get('origin'), str))
+                    except (ValueError, TypeError):
+                        pass
+                if os.fstat(f.fileno()).st_ctime_ns != st.st_ctime_ns:
+                    raise ValueError('source changed')
+            data.append(dict(name=name, size=st.st_size, bytes=st.st_blocks*512, sha256=digest, inode=str(st.st_ino), ctime=str(st.st_ctime_ns)))
+        except (OSError, ValueError):
+            data.append(dict(name=name, hold=True))
+    return dict(run=ctl.name, month=time.strftime('%Y-%m', time.gmtime((ctl/'done.json').stat().st_mtime)), files=data,
+                replayCandidate=provenance and 0 < sum(f['name'].endswith('.patch') for f in data) <= 2
+                and not any(f.get('hold') and f['name'].endswith('.patch') for f in data)
+                and sum(f.get('size', 0) for f in data if f['name'].startswith('slot-edits/')) <= 32 * 1024 ** 2)
+
+
+def add_bytes(tar, name, payload):
+    from io import BytesIO
+    info = tarfile.TarInfo(name); info.size = len(payload); info.mode = 0o600
+    tar.addfile(info, BytesIO(payload))
+
+
+def bundle(ctl, request):
+    if not terminal(ctl, request):
+        raise ValueError('run not cold')
+    with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as pack:
+        if 'manifest' in request:
+            add_bytes(pack, 'sha256.ndjson', request['manifest'].encode())
+        for item in request['files']:
+            name = item['name']
+            if not allowed(name):
+                raise ValueError('invalid bundle entry')
+            f, st = source(ctl/name)
+            with f:
+                if str(st.st_ino) != item['inode'] or str(st.st_ctime_ns) != item['ctime'] or st.st_size != item['size']:
+                    raise ValueError('source changed since screened plan')
+                info = tarfile.TarInfo('payload.patch' if request.get('blob') else name)
+                info.mode = 0o600; info.size = item['size']
+                pack.addfile(info, f)
+                if os.fstat(f.fileno()).st_ctime_ns != st.st_ctime_ns:
+                    raise ValueError('source changed during archive')
+
+
+def save_pointer(ctl, request):
+    # Commit the recovery pointer before the first unlink. A crashed or partial
+    # retirement can be retried against the same immutable verified objects.
+    pointer = ctl/'bulk-archive.json'
+    record = {'run': ctl.name, 'ref': request['ref'], 'commit': request['commit'], 'object': request['object']}
+    with tempfile.NamedTemporaryFile(mode='w', dir=ctl, prefix='.bulk-archive-', delete=False) as f:
+        try:
+            json.dump(record, f)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(f.name, pointer)
+            sync_directory(ctl)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def retire(ctl, request):
+    lock_path = ctl/'.cold-archive.lock'
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, 'rb') as lock:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid():
+            return []
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not terminal(ctl, request):
+            return []
+        removed = []
+        dirty = set()
+        pointed = False
+        for row in request['files']:
+            name = row['name']
+            # Preserve small evidence/ownership metadata and run directory as a pointer.
+            if not (name == 'output.log' or EDIT.fullmatch(name) or INDEX.fullmatch(name)):
+                continue
+            try:
+                f, st = source(ctl/name)
+                with f:
+                    if (str(st.st_ino) != row['inode'] or str(st.st_ctime_ns) != row['ctime'] or st.st_size != row['size']
+                            or digest_file(f, name) != row['sha256'] or not os.path.samestat(st, (ctl/name).lstat())
+                            or os.fstat(f.fileno()).st_ctime_ns != st.st_ctime_ns):
+                        continue
+                    if not pointed:
+                        save_pointer(ctl, request)
+                        pointed = True
+                    (ctl/name).unlink()
+                    dirty.add((ctl/name).parent)
+                if not (ctl/name).exists() and not (ctl/name).is_symlink():
+                    removed.append({'name': name, 'bytes': st.st_blocks*512})
+            except FileNotFoundError:
+                continue
+        for directory in dirty:
+            sync_directory(directory)
+        return removed
+
+
+def main(mode, request):
+    root = Path(request['root']).resolve(strict=True); runs = root/'runs'
+    if runs.is_symlink() or not runs.is_dir() or root == Path('/'):
+        raise ValueError('invalid runner root')
+    request['blocked'] = set(request['blocked'])
+    if mode in ('list', 'retire'):
+        request['blocked'].update(protected_refs(runs))
+    if mode == 'list':
+        rows = []
+        total = 0
+        after = request.get('after') or [0, '']
+        skip = set(request.get('skipRuns', []))
+        for ctl in runs.iterdir():
+            try:
+                if not terminal(ctl, request):
+                    continue
+                count = sum((ctl/name).lstat().st_blocks*512 for name in names(ctl) if name == 'output.log' or name.endswith('.patch'))
+                total += count
+                key = [int((ctl/'done.json').stat().st_mtime), ctl.name]
+                if key > after and (ctl.name not in skip or count) and (count or not request.get('payloadFirst')):
+                    rows.append([*key, count])
+            except (OSError, ValueError):
+                continue
+        usage = os.statvfs(root)
+        print(json.dumps({'free': usage.f_bavail*usage.f_frsize, 'coldBytes': total, 'runs': sorted(rows)[:request['maxRuns']]}))
+        return
+    run = request['run']
+    if not UUID.fullmatch(run):
+        raise ValueError('invalid UUID')
+    ctl = runs/run
+    if mode == 'describe':
+        print(json.dumps(describe(ctl, request)))
+    elif mode == 'bundle':
+        bundle(ctl, request)
+    elif mode == 'retire':
+        print(json.dumps(retire(ctl, request)))
+    else:
+        raise ValueError('invalid archive operation')
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1], json.load(sys.stdin))
+    except (OSError, ValueError, RuntimeError):
+        print('cold archive source operation refused', file=sys.stderr)
+        sys.exit(1)

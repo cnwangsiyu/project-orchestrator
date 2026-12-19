@@ -39,10 +39,10 @@ export function coldArchiveConfig(shared) {
       value = JSON.parse(fs.readFileSync(fd, 'utf8'));
     } finally { fs.closeSync(fd); }
   } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
-  if (value?.version !== 1 || !Array.isArray(value.projects) || !value.projects.every(p => /^[\w.-]+$/.test(p)) || typeof value.git !== 'boolean')
-    throw Error('invalid cold archive config');
+  if (value?.version !== 1 || !Array.isArray(value.projects) || !value.projects.every(p => /^[\w.-]+$/.test(p)) || typeof value.git !== 'boolean'
+      || value.allProjects !== undefined && typeof value.allProjects !== 'boolean') throw Error('invalid cold archive config');
   if (typeof value.evidence !== 'boolean' || Object.hasOwn(value, 'tos')) throw Error('invalid cold archive destination config');
-  return { projects: value.projects, git: value.git, evidence: value.evidence };
+  return { projects: value.projects, ...(value.allProjects ? { allProjects: true } : {}), git: value.git, evidence: value.evidence };
 }
 
 function checked(result, phase) {
@@ -277,7 +277,7 @@ with tarfile.open(sys.argv[2],'w') as tar:
     storage: 'git-lfs' };
 }
 
-export async function archiveRun({ shared, host, control, config, scope, scratch, ssh, runCommand }) {
+export async function archiveRun({ shared, host, control, config, scope, scratch, ssh, runCommand, includeRows = false }) {
   const run = path.posix.basename(control);
   if (!uuid.test(run) || !/^[0-9.]+$/.test(host)) throw Error('invalid cold archive identity');
   const rawPlan = JSON.parse(checked(await ssh('cold-plan', { evidence: config.evidence }), 'cold archive plan').stdout);
@@ -344,7 +344,8 @@ export async function archiveRun({ shared, host, control, config, scope, scratch
     }
     appendVerified(shared, verified);
     if (verified.length) checked(await ssh('cold-record', { entries: verified }), 'remote archive pointer');
-    return { indexed: verified.length, remaining: plan.length - verified.length + (rawPlan.omitted || 0), warnings };
+    return { indexed: verified.length, remaining: plan.length - verified.length + (rawPlan.omitted || 0), warnings,
+      ...(includeRows ? { archiveRows: verified } : {}) };
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 

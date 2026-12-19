@@ -192,13 +192,29 @@ export function readFleet({ directory = process.env.RES_DIR || process.env.RULES
   const report = computeFleet({ ...options, log: fs.readFileSync(path.join(directory, 'log.tsv'), 'utf8'),
     registry: fs.readFileSync(path.join(directory, 'resources.tsv'), 'utf8'), holders,
     probes: readOptional('devbox-hosts.json'), health: readOptional('box-health.json') });
+  const archiveSamples = [];
+  try {
+    for (const file of fs.readdirSync(path.join(directory, 'archive/metrics')).sort()) {
+      if (!/^(?:mini|\d+(?:\.\d+){3}(?:-retired)?)\.json$/.test(file)) continue;
+      const sample = readOptional(`archive/metrics/${file}`);
+      if (sample && /^(?:mini|\d+(?:\.\d+){3})$/.test(sample.host) && typeof sample.root === 'string' && /^\/[a-zA-Z0-9._/-]+$/.test(sample.root)
+          && [sample.coldBytes, sample.freeBytes].every(v => Number.isSafeInteger(v) && v >= 0) && Number.isFinite(Date.parse(sample.sampledAt))) {
+        const { host, root, coldBytes, freeBytes, sampledAt } = sample;
+        archiveSamples.push({ host, root, coldBytes, freeBytes, sampledAt, stale: (options.now ?? Date.now()) - Date.parse(sampledAt) > 3 * HOUR });
+      }
+    }
+  } catch (error) { if (error.code !== 'ENOENT') warnings.push('Cold archive metrics unavailable.'); }
+  if (archiveSamples.length) report.coldArchives = archiveSamples;
   report.warnings.push(...warnings); return report;
 }
 
 const number = value => value == null ? '?' : String(value);
+const coldArchiveLines = report => (report.coldArchives || []).map(a =>
+  `Cold archive ${a.host} ${a.root}: ${round(a.coldBytes / 2 ** 30)} GiB awaiting archive; ${round(a.freeBytes / 2 ** 30)} GiB free (${a.sampledAt}${a.stale ? ', STALE' : ''})`);
 export function fleetBoxLines(report) {
-  return [report.totals.mini, ...report.boxes].map(box => box.dynamic ? 'mini: weighted local compute; see res status local for claims and headroom' : `${box.id}: ${box.slots} slots, busy ${number(box.busyPct)}%, idle ${number(box.idlePct)}%, wait p90 ${number(box.waits.p90Minutes)} min, ${box.currentHolders.length} held` +
+  const boxes = [report.totals.mini, ...report.boxes].map(box => box.dynamic ? 'mini: weighted local compute; see res status local for claims and headroom' : `${box.id}: ${box.slots} slots, busy ${number(box.busyPct)}%, idle ${number(box.idlePct)}%, wait p90 ${number(box.waits.p90Minutes)} min, ${box.currentHolders.length} held` +
     (box.id === 'mini' ? '' : `, disk free ${number(box.diskFreeGiB)} GiB${box.diskProbedAt ? ` (probe ${box.diskProbedAt}${box.diskProbeStale ? ', STALE' : ''})` : ' (probe unavailable)'}${box.quarantined ? ', QUARANTINED' : ''}`));
+  return [...boxes, ...coldArchiveLines(report)];
 }
 
 export function formatFleet(report) {
@@ -214,6 +230,7 @@ export function formatFleet(report) {
   for (const queue of report.queues) lines.push(`${queue.id} queue: ${queue.count} acquisitions, wait p50/p90/max ${[queue.p50Minutes, queue.p90Minutes, queue.maxMinutes].map(number).join('/')} min`);
   const duration = mode => `${mode} n=${report.buildDurations?.[mode]?.count ?? 0} p50/p90/max ${['p50Minutes', 'p90Minutes', 'maxMinutes'].map(key => number(report.buildDurations?.[mode]?.[key])).join('/')} min`;
   lines.push(`Build durations: ${duration('solo')}; ${duration('concurrent')}`);
+  lines.push(...coldArchiveLines(report));
   lines.push(...report.recommendations.map(r => `Recommendation: ${r}`));
   return lines.join('\n');
 }

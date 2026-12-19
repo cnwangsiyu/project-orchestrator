@@ -1342,47 +1342,63 @@ another task's artifacts. Fetching itself does not consume/delete a receipt.
 
 ### Cold run evidence archive
 
-The rules owner can opt in individual projects through
-`$RULES_SHARED/devbox-cold-archive.json`, for example
-`{"version":1,"projects":["example-project"],"git":true,"evidence":true}`.
-Absent config means no publishing or cold retirement. The runner works after
-checking that the remote group is gone and before returning its lease; archive
-failure does not change the command result. The controller needs Python 3,
-`zstd`, Git, and Git LFS, with its normal access to the existing company remotes.
-No storage or Git policy is enabled by the runner itself.
+The rules owner can opt into run-end publication through
+`$RULES_SHARED/devbox-cold-archive.json`. For all projects, use
+`{"version":1,"projects":[],"allProjects":true,"git":true,"evidence":true}`;
+otherwise list the project slugs in `projects` and omit `allProjects`. The
+runner publishes after the remote group is gone and before returning its lease.
+A failed publication leaves the source in place and does not change the command
+result. The controller needs Python 3.11+, Node, `zstd`, Git, Git LFS, and its
+normal access to the company remotes. The runner does not enable storage or
+Git policy on any repo.
 
-- The slot capture retains the pre-reset HEAD and previous checkout's origin.
-  One replayable source group goes to `archive/devbox/<host>/<run-id>` in the
-  matching Codebase repo. Git diff parity is checked against the captured bytes.
-  If there is a staged patch, the tip's parent is the staged commit and the tip
-  represents the final worktree. Already-configured LFS pointer changes stay on
-  that branch only after the backing objects download and hash correctly.
-- Logs, runner receipts and screened non-replayable text patches go to the
-  restricted `wangsiyu.chris/devbox-archive` repo, branch `runs`, as
-  `<host>/<yyyy-mm>/<run-id>.tar.zst` with an adjacent SHA-256 NDJSON file.
-  Verification downloads the LFS object through an empty cache and checks size
-  and SHA-256. The run-end transfer is bounded at 32 MiB; opaque binary patches,
-  changed or unsafe files, and items exceeding that bound stay on the host for
-  separately reviewed intake. Retained build artifacts and source worktrees are
-  not part of this sweep.
-- Every verified source is appended and synced to `archive/index.ndjson`
-  before the runner writes its host-side pointer. A bounded sweep removes only
-  indexed logs or slot-edit files at least 24 hours old with a matching pointer,
-  terminal owner records, and unchanged bytes. It reads back absence and appends
-  a retirement event. Small control receipts remain for runner consumers.
+| Source | Destination and reason |
+| --- | --- |
+| Ordinary code with a recorded company origin and base, clean replay, and byte-exact diff parity | `archive/devbox/<host>/<run-id>` in the matching repo. The tip represents the working tree; its parent represents the index when a staged patch was captured. |
+| Code-bound LFS pointers | The same branch, only on already configured LFS paths and after fresh verification of the backing objects. |
+| Logs, receipts, and patches that do not qualify for source replay | Private `wangsiyu.chris/devbox-archive`, branch `runs`. `<host>/<yyyy-mm>/<run-id>.tar.zst` has an adjacent SHA-256 NDJSON manifest. The sweeper stores screened opaque patches at one content-addressed LFS object per source SHA-256, linked by each run's manifest. |
+| Active or referenced data; caches, inputs, worktrees, unscreened objects | Stay local; none of these are inferred safe from age or directory name. |
 
-To restore a source change in a fresh checkout, fetch the indexed `ref` from
-`destination`, check `git rev-parse FETCH_HEAD` equals `commit`, then run
-`git diff --binary <base> FETCH_HEAD`. Diff `<base> <stagedCommit>` separately
-for the staged state. For a code-bound LFS change also run
-`git lfs fetch origin <commit>` and verify indexed object hashes.
+The run-end fast path writes a verified pointer and leaves the short hot window
+intact. Its staged transfer is limited to 32 MiB. `devbox-bulk-archive.py`
+handles slipped runs oldest first after 24 hours, including screened opaque
+patches. A published path is immutable; supplementary bundles for the same run
+use `<run-id>.parts/`. The sweep holds a host-bound `res` lease, skips live
+owners, held or referenced runs and retained artifacts, reads Git LFS objects
+back into an empty cache, then appends and syncs the verified rows to
+`$RULES_SHARED/archive/index.ndjson`. It writes a host-side pointer before
+removing only the still-matching log/edit payloads and journals readback of
+absence. Small runner control receipts remain for existing consumers.
 
-To restore an evidence bundle, clone the archive into a fresh directory with
-`GIT_LFS_SKIP_SMUDGE=1`, fetch the indexed `commit` from `refs/heads/runs`, then
-run `git lfs pull --include='<objectPath>' --exclude=''` with that commit checked
-out. Verify size and SHA-256 against `archiveSize` and `archiveSha256` before
-`tar --zstd -xf <objectPath> -C <fresh-extraction-directory>`. Verify member
-hashes against `sha256.ndjson`; never extract over a checkout or live run.
+After landing, stage the hourly LaunchAgent **from the installed kit release**:
+
+```sh
+python3 scripts/stage-devbox-archive-launchd.py --shared "$RULES_SHARED" \
+  --bin "$(dirname "$(command -v node)")" --out /absolute/fresh/staged-archive.plist
+plutil -lint /absolute/fresh/staged-archive.plist
+```
+
+The owner installs and bootstraps the plist in the mini's user LaunchAgents
+and sets `archive/sweep.enabled` to activate it. Removing the sentinel stops
+future sweeps; `launchctl bootout` unloads the job. Each pass gives `.219`
+priority, then scans tiger, `.175`, the registered retired `.219` run root, and
+completed preflight gate reports on the mini. It does not remove live landing
+receipts, integration worktrees, retired checkout/Git stores, or VAK package
+inputs. `res fleet-report`/the duty status reports per-root cold allocated bytes,
+free bytes and sample age. A stale or missing sample is not zero backlog.
+
+Restore to a fresh directory from verified journal rows:
+
+```sh
+python3 scripts/devbox-archive-restore.py --index "$RULES_SHARED/archive/index.ndjson" \
+  --host 10.37.251.219 --run "$RUN_ID" --out /absolute/fresh/restore
+```
+
+Use `--root` to distinguish live and retired copies, `--name` for one member,
+or `--host mini` for an indexed preflight report. Restore verifies the pinned
+commit and every requested object's and member's SHA-256 and size. Git restores
+emit the original staged/working patch files; any code-bound LFS bytes are in
+`lfs-objects/<sha256>`. Restore never extracts over a checkout or a live run.
 
 Each `stop` invocation emits a separate `stopId` in human and JSON output,
 and stores its result in `stop-STOP_ID.json` alongside the compatible
