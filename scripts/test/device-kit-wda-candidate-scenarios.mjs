@@ -1,6 +1,7 @@
 import '../lib/suite-direct-hint.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
 const id = 'iphone11', project = 'lynx-view', task = 'R-iphone11-wda-app-foreground';
@@ -9,7 +10,12 @@ const candidateRow = { project, task, name: 'SpringBoard Readback Candidate', ve
 const stockRow = { project: 'vesdk-mainline', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
 const explicit = ['--wda-bundle', candidate];
 
-withDeviceFixture(({ lease, register, bundle, registryPath, update, pass, blocked, calls }) => {
+withDeviceFixture(({ env, lease, register, bundle, registryPath, update, pass, blocked, calls }) => {
+  if (process.platform === 'linux') {
+    // Verify the fixture listener through /proc instead of Darwin lsof.
+    env.PYTHONPATH = fileURLToPath(new URL('./fixtures/linux-wda/', import.meta.url));
+    env.PYTHONDONTWRITEBYTECODE = '1';
+  }
   lease(id); register(id);
   const registry = JSON.parse(fs.readFileSync(registryPath));
   const rows = registry.devices[id];
