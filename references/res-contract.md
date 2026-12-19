@@ -176,6 +176,9 @@ The Linux sampler and runner metrics publish filesystem size as `diskTotalGiB`
 probe for the exact registered root. When filesystem size is unavailable, the
 prior admission policy remains in force, and `devbox-run` checks the actual
 workspace again before launch. Refresh both the sampler and runner at rollout.
+Versioned activation and rollback use complete kit worktrees. When staging or
+backing up controller files by hand, keep `devbox_disk.py` beside `res` with the
+other Python helpers.
 
 ### Devbox I/O pressure admission (2026-11-19)
 
