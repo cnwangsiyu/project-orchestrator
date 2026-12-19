@@ -6,6 +6,10 @@ const titles = {
   bluetooth: 'would like to use bluetooth',
 };
 const tidy = text => text.replace(/[“”]/g, '"').replace(/’/g, "'").replace(/\s+/g, ' ').trim();
+const modalControl = /local networks?|allow .?tiktok m-staff|(?:^|\s)(?:don't allow|allow|cancel|ok|not now)(?:$|\s)|^(?:continue|agree|confirm|close|delete|pay|subscribe|sign out|允许|不允许|取消|继续|同意|关闭|确认)$/;
+const unit = value => Number.isFinite(value) && value >= 0 && value <= 1;
+const validClearanceRow = row => typeof row?.text === 'string' && row.text.length <= 256
+  && [row.x, row.y, row.height].every(unit) && row.height > 0;
 
 // Require the qualified M-Staff surface, not just the absence of recognized alert text.
 export function iosMStaffClearSurface(rows) {
@@ -13,7 +17,7 @@ export function iosMStaffClearSurface(rows) {
     && [row.x, row.y, row.height].every(value => Number.isFinite(value) && value >= 0 && value <= 1))) return false;
   const rowsWithText = rows.map(row => ({ ...row, text: tidy(row.text).toLowerCase() }));
   const panel = rowsWithText.filter(row => row.x >= 0.15 && row.x <= 0.85 && row.y >= 0.18 && row.y <= 0.83);
-  if (panel.some(({ text }) => /local networks?|allow .?tiktok m-staff|(?:^|\s)(?:don't allow|allow|cancel|ok|not now)(?:$|\s)|^(?:continue|agree|confirm|close|delete|pay|subscribe|sign out|允许|不允许|取消|继续|同意|关闭|确认)$/.test(text))) return false;
+  if (panel.some(({ text }) => modalControl.test(text))) return false;
   const top = rowsWithText.filter(row => row.y >= 0.045 && row.y <= 0.16).map(row => row.text).join(' ');
   const tabs = rowsWithText.filter(row => row.y >= 0.89 && row.y <= 0.98).map(row => row.text).join(' ');
   return /\bfor you\b/.test(top) && /\bhome\b/.test(tabs) && /\b(?:inbox|profile)\b/.test(tabs);
@@ -25,9 +29,7 @@ export function iosAlertFrameClearance(rows, { alertTitle, alertText, button }) 
     .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
   const title = normalize(alertTitle ?? ''), control = normalize(button ?? '');
   if (!title || !control || !Array.isArray(rows) || !rows.length || rows.length > 96
-    || !rows.every(row => typeof row?.text === 'string' && row.text.length <= 256
-      && [row.x, row.y, row.height].every(value => Number.isFinite(value) && value >= 0 && value <= 1)
-      && row.height > 0)) return { status: 'DVT_FRAME_OCR_UNVERIFIED' };
+    || !rows.every(validClearanceRow)) return { status: 'DVT_FRAME_OCR_UNVERIFIED' };
   const ordered = [...rows].sort((a, b) => a.y - b.y || a.x - b.x).map(row => ({ ...row, text: normalize(row.text) }));
   const recognized = ordered.map(row => row.text).filter(Boolean).join(' ');
   if (!recognized) return { status: 'DVT_FRAME_OCR_UNVERIFIED' };
@@ -47,6 +49,44 @@ export function iosAlertFrameClearance(rows, { alertTitle, alertText, button }) 
   const terms = panel.find(row => row.text === 'updates to our terms');
   const modal = terms && panel.some(row => row.text === 'ok' && row.y > terms.y);
   return { status: 'CLEAR', ...(modal && { nextSurface: 'in-app-modal' }) };
+}
+
+// This proof is calibrated only for the M-Staff dark tab rail. It does not
+// identify the app or system alerts; the controller proves those separately.
+export function iosProfileFrameClearance(frame, point) {
+  const { rows, anchors } = frame ?? {};
+  if (!Array.isArray(rows) || !rows.length || rows.length > 96 || !rows.every(validClearanceRow)
+    || !Array.isArray(anchors) || anchors.length > 96) return { status: 'DVT_FRAME_OCR_UNVERIFIED' };
+  const namedAnchor = label => {
+    const byLabel = anchors.filter(row => row?.label === label);
+    if (byLabel.length !== 1) return;
+    const row = byLabel[0];
+    if ([row.x, row.y, row.width, row.height].every(unit) && row.y > 0.91 && row.y < 0.98
+      && row.width > 0 && row.height > 0) return row;
+  };
+  const home = namedAnchor('home'), profile = namedAnchor('profile');
+  const sample = (label, luma, minimumContrast) => {
+    const maxBackground = 16;
+    const gray = value => Number.isInteger(value) && value >= 0 && value <= 255;
+    const limits = { label, minimumContrast, maxBackground };
+    if (!gray(luma?.ink) || !gray(luma?.background)) return { ...limits, status: 'UNVERIFIED' };
+    const { ink, background } = luma, contrast = ink - background;
+    return { ...limits, ink, background, contrast, status: contrast >= minimumContrast && background <= maxBackground ? 'PASS' : 'FAIL' };
+  };
+  // Ten retained normal rails read Home 246 and Profile 231–234. A 6%
+  // dimmed control read 231/219. Preserve the dark-rail bound as well.
+  const tabBar = [sample('home', home?.luma, 238), sample('profile', profile?.luma, 226)];
+  const result = status => ({ status, tabBar });
+  const panel = rows.filter(row => row.x >= 0.15 && row.x <= 0.98 && row.y >= 0.18 && row.y <= 0.98);
+  if (panel.some(({ text }) => {
+    const normalized = tidy(text).normalize('NFKC').toLowerCase();
+    return modalControl.test(normalized) || normalized === 'updates to our terms';
+  })) return result('DVT_IN_APP_MODAL_VISIBLE');
+  if (!home || !profile || home.x >= 180 / 828 || profile.x <= 680 / 828 || profile.x >= 805 / 828
+    || Math.abs(home.y - profile.y) >= 20 / 1792) return result('DVT_PROFILE_TARGET_UNVERIFIED');
+  if (point && (!unit(point.x) || !unit(point.y) || Math.abs(point.x - profile.x) > profile.width / 2
+    || Math.abs(point.y - profile.y) > profile.height / 2)) return result('DVT_PROFILE_TARGET_UNVERIFIED');
+  return result(tabBar.every(row => row.status === 'PASS') ? 'CLEAR' : 'DVT_PROFILE_SCRIM_UNVERIFIED');
 }
 
 // Advisory only: pixels don't identify SpringBoard or prove native lock state.

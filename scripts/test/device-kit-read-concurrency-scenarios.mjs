@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
+// The iPhone 11 subcase uses the TikTok M-Staff/TikTok alias scoped to lynx-view.
 await withDeviceFixture(async ({ res, env, context, dir, task, app, bundle, label, update, calls, lease, register, registryPath,
   setupAndroid, setupAndroidAccount, short, readOnlyUrl, androidDumps }) => {
   const { androidApproved } = setupAndroidAccount();
@@ -257,5 +258,5 @@ await withDeviceFixture(async ({ res, env, context, dir, task, app, bundle, labe
     for (const child of live) child.kill('SIGTERM');
     await Promise.allSettled([...live].map(child => child.finished));
   }
-}, { nativeFocus: true });
+}, { project: 'lynx-view', nativeFocus: true });
 console.log('device-kit read-concurrency scenarios passed');

@@ -1,0 +1,147 @@
+--- a/WebDriverAgentLib/Commands/FBTouchActionCommands.m
++++ b/WebDriverAgentLib/Commands/FBTouchActionCommands.m
+@@ -8,17 +8,22 @@
+
+ #import "FBTouchActionCommands.h"
+
++#import <ImageIO/ImageIO.h>
+ #import <math.h>
++#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+
+ #import "FBConfiguration.h"
+ #import "FBLogger.h"
++#import "FBRawTapViewport.h"
+ #import "FBRoute.h"
+ #import "FBRouteRequest.h"
+ #import "FBRunLoopSpinner.h"
++#import "FBScreenshot.h"
+ #import "FBSession.h"
+ #import "XCUIApplication+FBTouchAction.h"
+ #import "XCUIDevice.h"
+ #import "XCPointerEventPath.h"
++#import "XCUIScreen.h"
+ #import "XCSynthesizedEventRecord.h"
+
+ // Same eventSynthesizer selector and completion ABI as FBXCTestDaemonsProxy.
+@@ -28,6 +33,7 @@
+
+ static const NSTimeInterval FBRawTapHold = 0.05;
+ static const NSTimeInterval FBRawTapAckTimeout = 2.0;
++static const NSTimeInterval FBRawTapScreenTimeout = 0.8;
+
+ static BOOL FBReadRawTapInteger(id value, CGFloat *result)
+ {
+@@ -45,6 +51,39 @@
+ static NSUInteger FBRawTapElapsedMs(NSTimeInterval started)
+ {
+   return (NSUInteger)round((NSProcessInfo.processInfo.systemUptime - started) * 1000);
++}
++
++static BOOL FBReadRawTapViewport(CGSize *size)
++{
++  // XCTest's device display is independent of the runner's UIKit compatibility
++  // bounds. Read dimensions only; do not decode, return, or save the frame.
++  XCUIScreen *screen = XCUIScreen.mainScreen;
++  if (nil == screen) {
++    return NO;
++  }
++  NSData *data = [FBScreenshot takeInOriginalResolutionWithScreenID:screen.displayID
++                                               compressionQuality:0.3
++                                                              uti:UTTypeJPEG
++                                                          timeout:FBRawTapScreenTimeout
++                                                            error:nil];
++  if (nil == data) {
++    return NO;
++  }
++  CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
++  if (NULL == source) {
++    return NO;
++  }
++  NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
++  CFRelease(source);
++  NSNumber *pixelWidth = properties[(__bridge NSString *)kCGImagePropertyPixelWidth];
++  NSNumber *pixelHeight = properties[(__bridge NSString *)kCGImagePropertyPixelHeight];
++  FBRawTapViewport viewport;
++  if (![pixelWidth isKindOfClass:NSNumber.class] || ![pixelHeight isKindOfClass:NSNumber.class]
++      || !FBRawTapViewportFromPixels(pixelWidth.doubleValue, pixelHeight.doubleValue, screen.scale, &viewport)) {
++    return NO;
++  }
++  *size = CGSizeMake(viewport.width, viewport.height);
++  return YES;
+ }
+
+ @implementation FBTouchActionCommands
+@@ -76,7 +115,10 @@
+
+ + (id<FBResponsePayload>)handleRawTapViewport:(FBRouteRequest *)request
+ {
+-  CGSize size = UIScreen.mainScreen.fixedCoordinateSpace.bounds.size;
++  CGSize size = CGSizeZero;
++  if (!FBReadRawTapViewport(&size)) {
++    return FBResponseWithObject(@{@"protocol": @1});
++  }
+   return FBResponseWithObject(@{@"protocol": @1, @"width": @(size.width), @"height": @(size.height)});
+ }
+
+@@ -84,20 +126,24 @@
+ {
+   // Only the companion prepared-input controller may use this portrait-only
+   // route. It owns the fresh orientation, target, PID, and alert proofs.
+-  CGSize size = UIScreen.mainScreen.fixedCoordinateSpace.bounds.size;
+-  CGFloat x, y, width, height;
++  CGFloat x = 0, y = 0, width = 0, height = 0;
+   if (FBConfiguration.waitForIdleTimeout != 0 || FBConfiguration.animationCoolOffTimeout != 0
+       || request.arguments.count != 4
+       || !FBReadRawTapInteger(request.arguments[@"x"], &x) || !FBReadRawTapInteger(request.arguments[@"y"], &y)
+       || !FBReadRawTapInteger(request.arguments[@"width"], &width) || !FBReadRawTapInteger(request.arguments[@"height"], &height)
+-      || width != size.width || height != size.height || width >= height || x >= width || y >= height) {
++      || width >= height || x >= width || y >= height) {
+     return FBResponseWithObject(@{@"outcome": @"REFUSED"});
+   }
+
+-  // No XCUIApplication, XCUICoordinate, element snapshot, or post-event idle
+-  // wait. A synthesized event acknowledgement does not prove UI navigation.
++  // No XCUIApplication, XCUICoordinate, accessibility snapshot, or post-event
++  // idle wait. The ACK does not prove UI navigation.
+   [FBLogger log:@"RES raw tap: setup begin"];
+   NSTimeInterval setupStarted = NSProcessInfo.processInfo.systemUptime;
++  CGSize size = CGSizeZero;
++  if (!FBReadRawTapViewport(&size) || width != size.width || height != size.height) {
++    [FBLogger log:@"RES raw tap: device viewport unavailable or mismatched; no event"];
++    return FBResponseWithObject(@{@"outcome": @"REFUSED"});
++  }
+   XCSynthesizedEventRecord *record = [[XCSynthesizedEventRecord alloc] initWithName:@"RES portrait tap"
+                                                             interfaceOrientation:UIInterfaceOrientationPortrait];
+   XCPointerEventPath *path = [[XCPointerEventPath alloc] initForTouchAtPoint:CGPointMake(x, y) offset:0];
+--- /dev/null
++++ b/WebDriverAgentLib/Commands/FBRawTapViewport.h
+@@ -0,0 +1,29 @@
++#ifndef FBRawTapViewport_h
++#define FBRawTapViewport_h
++
++#include <math.h>
++#include <stdbool.h>
++
++typedef struct {
++  double width;
++  double height;
++} FBRawTapViewport;
++
++static inline bool FBRawTapViewportFromPixels(double pixelWidth, double pixelHeight, double scale,
++                                              FBRawTapViewport *viewport)
++{
++  if (!isfinite(pixelWidth) || !isfinite(pixelHeight) || !isfinite(scale)
++      || pixelWidth <= 0 || pixelWidth >= pixelHeight || scale < 1
++      || trunc(pixelWidth) != pixelWidth || trunc(pixelHeight) != pixelHeight) {
++    return false;
++  }
++  FBRawTapViewport result = {pixelWidth / scale, pixelHeight / scale};
++  if (result.width < 1 || result.height <= result.width
++      || trunc(result.width) != result.width || trunc(result.height) != result.height) {
++    return false;
++  }
++  *viewport = result;
++  return true;
++}
++
++#endif

@@ -41,6 +41,8 @@ module.exports = ({ port, bundle, s }) => {
       return response.destroy();
     }
     if (route === '/source' && state.wdaSourceHang) return;
+    if (state.iosPID > 0 && state.wdaForegroundHangRoutes?.includes(route)
+      && (route !== '/appium/settings' || request.method === 'GET')) return;
     if (state.wdaNamedAlertClicked && state.wdaPostNamedAlert === null && state.wdaClearanceRetryDelay?.[route]) {
       await new Promise(resolve => setTimeout(resolve, state.wdaClearanceRetryDelay[route]));
     }
@@ -61,13 +63,14 @@ module.exports = ({ port, bundle, s }) => {
     const latency = ms => response.setHeader('X-Fixture-WDA-Latency-Ms', ms);
     const hang = () => { latency('hang'); response.end(); };
     if (state.wdaUnhealthy) {
+      if (route === '/status' && state.wdaLookupHangAfterStatus) update({ iosLookupHang: state.wdaBundle });
       if (route === '/status' && state.wdaRecoveryFails) latency(2250);
       return response.writeHead(503).end('{}');
     }
     if (route === '/status') {
       // In the never-idle fixture the proxy can listen before XCTest finishes
       // initializing. Don't let a session write race the runner's startup state.
-      if (state.wdaNeverIdle && !state.wdaRunnerPid) return response.writeHead(503).end('{}');
+      if ((state.wdaNeverIdle || state.wdaRequireLiveRunner) && !state.wdaRunnerPid) return response.writeHead(503).end('{}');
       if (state.wdaResetStatus) return response.destroy();
       if (state.wdaStatusHang) return hang();
       if (state.wdaStatusHangs > 0) {
@@ -92,11 +95,36 @@ module.exports = ({ port, bundle, s }) => {
       update({ wdaCreated: true, wdaStaleSession: false, wdaIdleFreeCapabilities,
         wdaIdleSettings: { ...defaultIdleSettings, ...(wdaIdleFreeCapabilities && { waitForIdleTimeout: 0 }) } });
       value = { sessionId: s.wdaBadStartSession ? 'invalid/session' : sessionId };
+    } else if (route === '/wda/tapRaw') {
+      if (!state.wdaRawTapV1 || request.url !== '/session/FWDA/wda/tapRaw') {
+        response.statusCode = 404;
+        value = { error: 'unknown command' };
+      } else if (request.method === 'GET') {
+        if (state.wdaRawTapPreflightHang) return hang();
+        if (state.wdaRawTapPreflightJson !== undefined) {
+          return response.end(`{"value":${state.wdaRawTapPreflightJson},"sessionId":${JSON.stringify(sessionId)}}`);
+        }
+        value = { protocol: 1, width: 414, height: 896 };
+      } else {
+        if (state.wdaCoordinateRequiresNoIdle && (!state.wdaIdleFreeCapabilities
+          || Object.keys(defaultIdleSettings).some(key => idleSettings[key] !== 0))) return hang();
+        if (state.wdaPreparedTapCapturePid !== undefined) update({ dvtPidAfterCapture: state.wdaPreparedTapCapturePid });
+        if (state.wdaPreparedTapTimeout) return hang();
+        value = state.wdaRawTapReceipt ?? { outcome: 'ACKNOWLEDGED', setupMs: 2, synthesizeMs: 3, ackMs: 61 };
+      }
     } else if (route === '/wda/tap/0') {
       response.statusCode = 404;
       value = { error: 'unknown command' };
     } else if (route === '/wda/tap' || route === '/element/field/value') {
-      if (route === '/wda/tap' && state.wdaPointReset) return response.destroy();
+      if (route === '/wda/tap') {
+        if (state.wdaPointReset) return response.destroy();
+        if (state.iosPID > 0 && state.wdaCoordinateRequiresNoIdle && (!state.wdaIdleFreeCapabilities
+          || Object.keys(defaultIdleSettings).some(key => idleSettings[key] !== 0))) return hang();
+        if (state.wdaPreparedTapTimeout) {
+          if (state.wdaPreparedTapCapturePid !== undefined) update({ dvtPidAfterCapture: state.wdaPreparedTapCapturePid });
+          return hang();
+        }
+      }
       value = null;
     } else if (route === '/element/active') value = element(state.interactionField ? 'approved-control' : 'field');
     else if (route === '/element/field/attribute/type') value = s.wdaFieldType ?? 'XCUIElementTypeTextField';
@@ -118,7 +146,9 @@ module.exports = ({ port, bundle, s }) => {
     } else if (route === '/appium/settings') {
       if (request.method === 'POST') {
         const desired = body.settings;
-        update({ wdaConfigured: true, ...(state.wdaAppState !== undefined && desired.defaultActiveApplication && {
+        update({ wdaConfigured: true,
+          ...(Object.hasOwn(desired, 'respectSystemAlerts') && !state.wdaIgnoreRespectSystemAlerts && { wdaRespectSystemAlerts: desired.respectSystemAlerts }),
+          ...(state.wdaAppState !== undefined && desired.defaultActiveApplication && {
           wdaScopedDefault: desired.defaultActiveApplication,
         }), ...(!state.wdaIgnoreIdleSettings && Object.hasOwn(desired, 'waitForIdleTimeout') && {
           wdaIdleSettings: { ...idleSettings, waitForIdleTimeout: desired.waitForIdleTimeout, animationCoolOffTimeout: desired.animationCoolOffTimeout },
@@ -129,6 +159,7 @@ module.exports = ({ port, bundle, s }) => {
         defaultActiveApplication: defaultApp,
         autoClickAlertSelector: s.wdaAutoSelector ?? '',
         defaultAlertAction: s.wdaDefaultAlert ?? '',
+        ...(state.wdaRespectSystemAlerts !== undefined && { respectSystemAlerts: state.wdaRespectSystemAlerts }),
       };
     } else if (route === '/wda/apps/list') {
       guard++;
@@ -199,6 +230,20 @@ module.exports = ({ port, bundle, s }) => {
         if (preciseSwitch) update({ wdaSystemAlerts: [{ ...scene, precise: true }, ...state.wdaSystemAlerts.slice(1)] });
         else if (!scene.sticky) update({ wdaSystemAlerts: state.wdaSystemAlerts.slice(1), wdaSystemAlertIndex: (state.wdaSystemAlertIndex ?? 0) + 1 });
       } else response.statusCode = 404;
+    } else if (route === '/wda/res/springboard-alert-v1' && request.method === 'GET') {
+      if (!state.wdaSpringboardAlertV1) {
+        return response.writeHead(404).end(JSON.stringify({ value: { error: 'unknown command' }, sessionId: null }));
+      }
+      if (state.wdaSpringboardPredicateHang) return hang();
+      if (state.wdaPidChangeAtAlertPredicate || state.wdaIdleDriftAtAlertPredicate) {
+        const count = (state.wdaAlertPredicateCount ?? 0) + 1;
+        update({ wdaAlertPredicateCount: count, ...(count === state.wdaPidChangeAtAlertPredicate && { iosPID: appPid + 10 }),
+          ...(count === state.wdaIdleDriftAtAlertPredicate && { wdaIdleSettings: { ...idleSettings, animationCoolOffTimeout: '0' } }) });
+      }
+      value = { ...springboard, present: !!scene && !scene.appOwned, ...state.wdaSpringboardProofOverride };
+    } else if (route === '/elements' && request.method === 'POST' && body.using === 'predicate string'
+      && body.value === "type == 'XCUIElementTypeAlert' OR type == 'XCUIElementTypeSheet'") {
+      value = scene && (scene.appOwned || state.wdaRespectSystemAlerts) ? [element('fixture-alert')] : [];
     } else if (route === '/elements' && request.method === 'POST' && body.using === 'class name'
       && body.value === 'XCUIElementTypeApplication') value = s.wdaMissingRoot ? [] : [element('approved-root')];
     else if (route === '/element/approved-root/elements' && request.method === 'POST' && body.using === 'predicate string') {

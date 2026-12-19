@@ -495,7 +495,7 @@ for (const name of ['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenar
 const nativeRegistry = suiteRegistry(root);
 assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-scenarios.mjs').timeout, 420_000);
 assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-android-replacement-scenarios.mjs').timeout, 600_000);
-assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-alert-scenarios.mjs').timeout, 540_000,
+assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-alert-scenarios.mjs').timeout, 660_000,
   'the expanded iOS alert and stop replays need headroom over 420s on Mini2');
 const queueSuite = 'queue-decision-scenarios.mjs';
 const queueSplits = ['contracts-notices', 'contracts-recovery', 'part-1', 'part-2', 'part-3', 'part-4'];

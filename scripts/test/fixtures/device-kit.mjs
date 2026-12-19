@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 // Each suite gets private state, native-tool stubs, registries, leases and evidence.
 // Keep measured delays real; the foreground clock remains opt-in per command.
-export function withDeviceFixture(run, { removals = [], bundle = 'com.example.device.fixture', label = 'Device Fixture', project = 'fixture', foregroundClock = false, toolTimeoutMs = 2500, nativeFocus = false } = {}) {
+export function withDeviceFixture(run, { removals = [], bundle = 'com.example.device.fixture', label = 'Device Fixture', project = 'fixture', task = 'test-kit', foregroundClock = false, toolTimeoutMs = 2500, nativeFocus = false } = {}) {
   const res = fileURLToPath(new URL('../../res/res', import.meta.url));
   const rulesOwner = '9850afbb-edd7-492b-b885-913ccbf40020';
   const androidDumps = JSON.parse(fs.readFileSync(new URL('./android-launch-dumps.json', import.meta.url)));
@@ -16,7 +16,7 @@ export function withDeviceFixture(run, { removals = [], bundle = 'com.example.de
   const bin = path.join(dir, 'bin'), runtime = path.join(dir, 'runtime'), state = path.join(dir, 'state.json');
   const trace = path.join(dir, 'calls.jsonl');
   const ids = { iphone8: 'FAKEIOS8', iphone11: 'FAKEIOS11', s21: 'FAKEANDROID', 'ipad-air': 'FAKEIPAD', 'iphone15pm': 'PERSONAL' };
-  const by = 'device-kit-fixture', task = 'test-kit';
+  const by = 'device-kit-fixture';
   const env = { HOME: dir, PATH: [bin, runtime, '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(path.delimiter),
     RES_DIR: dir, FIXTURE_STATE: state, FIXTURE_TRACE: trace, FIXTURE_BUNDLE: bundle, FIXTURE_NAME: label,
     FIXTURE_LOCKS: path.join(dir, 'locks'),
@@ -278,6 +278,14 @@ else if (tool === 'xcrun') {
       out(s.legacyFrameClass ?? 'STATUS_BAR_CLOCK');
       process.exit(0);
     }
+    if (request.mode === 'profile-clearance') {
+      const image = Buffer.from(request.image, 'base64');
+      if (image.readUInt32BE(16) !== 828 || image.readUInt32BE(20) !== 1792) error('wrong Profile frame geometry');
+      const frame = s.profileClearanceFrames?.length ? s.profileClearanceFrames.shift() : s.profileClearanceFrame;
+      save();
+      json(frame ?? {});
+      process.exit(0);
+    }
     if (request.mode === 'permission-lines' || request.mode === 'alert-clearance-lines') {
       if (s.permissionOcrUnavailable) error('fixture permission OCR unavailable');
       json((request.mode === 'permission-lines' ? s.permissionLines : s.alertClearanceLines) ?? []);
@@ -301,6 +309,7 @@ else if (tool === 'xcrun') {
       if (legacy) error('CoreDevice lock state is unsupported on iOS 16');
       json({ result: s.nativeLockUnknown ? {} : { passcodeRequired: !!s.rebootLocked, unlockedSinceBoot: !s.rebootLocked } });
     } else if (args[3] === 'apps') {
+      if (s.coreAppsHangWithApp && s.iosPID) { setInterval(() => {}, 1000); return; }
       if (s.coreAppsError) error('CoreDevice app inventory timed out');
       if (s.dropRead) { s.dropRead = false; save(); error('CoreDeviceError 7000 connection closed'); }
       const full = args.includes('--include-all-apps');
@@ -333,7 +342,7 @@ else if (tool === 'xcrun') {
         ...(s.iosSiblingPid ? [{ processIdentifier: s.iosSiblingPid,
           executable: (s.coreAppURL ?? appURL).replace(/\/$/, '-other/') + 'PlugIns/Fixture.appex/Fixture' }] : []),
         ...(s.wdaBundle && s.wdaRunnerPid ? [{ processIdentifier: s.wdaRunnerPid,
-          executable: '/private/var/containers/Bundle/Application/wda/Runner.app/Runner' }] : []),
+          executable: '/private/var/containers/Bundle/Application/wda/Runner.app/' + (s.wdaProcessExecutable ?? 'WebDriverAgentRunner-Runner') }] : []),
       ] } });
     } else if (args[3] === 'terminate') {
       if (after('--pid') === String(s.wdaRunnerPid)) {
@@ -410,6 +419,8 @@ else if (tool === 'xcrun') {
     s.rebootDetach = 'FAKEIOS8'; save();
   } else if (args[2] === 'xcuitest') {
     if (args.at(-1) !== s.wdaBundle || !(args.includes('FAKEIOS11') || args.includes('FAKEIOS8'))) error('wrong runner or device');
+    // The stock XCTest CLI fetches runner metadata internally before launching.
+    if (s.wdaLookupHangWithApp && s.iosPID && !args.includes('--prepared-fixture')) { setInterval(() => {}, 1000); return; }
     if (s.wdaDvt) {
       const marker = args.find(arg => arg.startsWith('WDA_PRODUCT_BUNDLE_IDENTIFIER='));
       if (!args.includes('FAKEIOS8') || !args.includes('--no-mobdev2') || args.includes('--userspace')
@@ -452,7 +463,21 @@ else if (tool === 'xcrun') {
   else if (args[1] === 'query') {
     const legacy = after('--udid') === 'FAKEIOS8';
     const [version, build] = (legacy ? s.legacyVersion : s.coreVersion ?? '1.0/1').split('/');
-    if (args[2] !== bundle) error('unexpected app lookup bundle');
+    const requested = args[2];
+    if (s.iosLookupHang === requested || requested === s.wdaBundle
+      && (s.wdaLiveLookupHang && s.wdaRunnerPid || s.wdaLookupHangWithApp && s.iosPID)) {
+      setInterval(() => {}, 1000); return;
+    }
+    if (requested === s.wdaBundle) {
+      if (s.wdaMissing || s.wdaDvt && !s.wdaRunnerInstalled) return json({});
+      return json({ [requested]: { CFBundleIdentifier: requested, CFBundleDisplayName: s.wdaRunnerName ?? 'Fixture WDA',
+        CFBundleShortVersionString: '1.0', CFBundleVersion: s.wdaBuild ?? '1',
+        CFBundleExecutable: s.wdaExecutable ?? 'WebDriverAgentRunner-Runner',
+        Container: '/var/mobile/Containers/Data/Application/fixture-wda',
+        Path: s.wdaRunnerPath ?? (legacy ? '/Runner.app' : '/var/containers/Bundle/Application/wda/Runner.app') } });
+    }
+    if (requested !== bundle) error('unexpected app lookup bundle');
+    if (legacy ? s.legacyMissing : s.coreMissing) return json({});
     json({ [bundle]: { CFBundleIdentifier: bundle, CFBundleDisplayName: legacy ? label : s.coreName ?? label,
       CFBundleShortVersionString: version, CFBundleVersion: build,
       Path: legacy ? '/Fixture.app' : decodeURI((s.coreAppURL ?? appURL).slice(7)).replace(/^\/private\/var\//, '/var/').replace(/\/$/, ''),

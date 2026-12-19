@@ -44,17 +44,17 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // This serial device-tool fixture takes 287–290s even in focused runs.
       // Leave headroom for shared Mini2 without extending its individual checks.
       ...(f === 'device-kit-ios-scenarios.mjs' ? { timeout: 420_000 } : {}),
-      // The serial Round 14/21 replays now also cover advisory OCR and the
-      // delayed cold-stop readback; the expanded matrix hit 420s on Mini2.
-      ...(f === 'device-kit-ios-alert-scenarios.mjs' ? { timeout: 540_000 } : {}),
+      // The serial permission/OCR and clearance matrix can exceed nine minutes
+      // on shared Mini2. The individual native and WDA read budgets stay bounded.
+      ...(f === 'device-kit-ios-alert-scenarios.mjs' ? { timeout: 660_000 } : {}),
       // The native-focus matrix cold-starts and cleans up a dedicated runner per case.
       ...(f === 'device-kit-ios-tap-scenarios.mjs' ? { timeout: 480_000 } : {}),
       // The additional recorder permission probes hit the 300s Mini2 watchdog.
       // Keep the serial proof and refusal checks and their individual deadlines.
       ...(f === 'device-kit-ios-borrower-replacement-scenarios.mjs' ? { timeout: 420_000 } : {}),
-      // Endpoint latency is simulated; keep headroom for serial device-tool
-      // invocations and real proxy/runner process startup on shared devboxes.
-      ...(f === 'device-kit-wda-start-scenarios.mjs' ? { timeout: 420_000 } : {}),
+      // The serial startup/foreground matrix cold-starts a runner per refusal.
+      // Leave headroom on shared devboxes without extending individual reads.
+      ...(f === 'device-kit-wda-start-scenarios.mjs' ? { timeout: 960_000 } : {}),
       // Replacement is a chain of dependent installs, reads and registry checks.
       // The loaded devbox gate hit the 300s watchdog; each device call remains bounded.
       ...(f === 'device-kit-android-replacement-scenarios.mjs' ? { timeout: 600_000 } : {}),
@@ -71,6 +71,9 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // case and assertion; give this CPU-heavy fixture the tier matrix budget.
       ...(f === 'pipeline-invariants.mjs' ? { timeout: 600_000 } : {}),
     }));
+  const wdaStart = suites.find(suite => suite.name === 'device-kit-wda-start-scenarios.mjs');
+  if (wdaStart) suites.push({ ...wdaStart, name: `${wdaStart.name}:prepared`, timeout: 300_000,
+    targeted: true, overrides: { WDA_START_TEST_CASE: 'prepared' } });
   const devbox = suites.find(suite => suite.name === 'devbox-run-scenarios.mjs');
   if (devbox) for (const group of ['concurrency', 'employee-disk-reserve']) {
     suites.push({ ...devbox, name: `${devbox.name}:${group}`, targeted: true, overrides: { DEVBOX_TEST_CASE: group } });

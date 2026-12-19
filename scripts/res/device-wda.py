@@ -63,7 +63,13 @@ class TapRefused(ReadbackError):
 
 no_alert = object()
 coordinate_tap_route = '/wda/tap'
+raw_tap_route = '/wda/tapRaw'
 no_idle_settings = {'waitForIdleTimeout': 0, 'animationCoolOffTimeout': 0}
+
+
+def idle_settings_verified(settings):
+    return all(type(settings.get(key)) in (int, float) and settings[key] == value
+               for key, value in no_idle_settings.items())
 
 
 class BoundWda:
@@ -107,7 +113,8 @@ class BoundWda:
                 raise ReadbackError('WDA source readback unavailable', failure['reasonCode'],
                                     last_readback=dict(failure, sourceAttempts=attempts)) from None
 
-    def request(self, route, data=None, *, bound=False, no_alert_ok=False, envelope=False, max_bytes=4 * 1024 * 1024, timeout=4):
+    def request(self, route, data=None, *, bound=False, no_alert_ok=False, detect_unsupported=False,
+                envelope=False, max_bytes=4 * 1024 * 1024, timeout=4):
         conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
         try:
             conn.connect()
@@ -127,6 +134,8 @@ class BoundWda:
             error = value.get('error') if isinstance(value, dict) else None
             if error == 'invalid session id':
                 raise InvalidSession('WDA session is no longer active')
+            if detect_unsupported and response.status == 404 and error == 'unknown command':
+                raise ReadbackError('WDA route is not implemented', 'WDA_UNKNOWN_COMMAND')
             if bound and payload.get('sessionId') != self.session_id:
                 raise InvalidSession('WDA session changed')
             if no_alert_ok and response.status == 404 and error == 'no such alert':
@@ -410,7 +419,11 @@ def usb_wda(client_type, target, session, width, height, *, calibrate=True, runn
         else:
             raise ReadbackError('WDA USB endpoint unavailable')
         if not bootstrap and runner is not None:
-            wait_runner_status(client, runner, runner_marker)
+            try:
+                wait_runner_status(client, runner, runner_marker)
+            except wda_errors as error:
+                error.stage = 'runner-status'
+                raise
         if not bootstrap and calibrate:
             calibrate_display(client)
         if proxy.poll() is not None:
@@ -774,9 +787,169 @@ def dispatch_prepared_point(target, session, request, width, height):
         return dict(status='TAP_UNVERIFIED', reasonCode=failure['reasonCode'], stage=stage, lastReadback=failure)
 
 
+def run_prepared_foreground(target, session, request, width, height):
+    reads = []
+    stage = 'foreground-readback'
+    tapped = False
+    dispatch = None
+    read_only = request['readOnly']
+
+    def probe(endpoint, prefix, read):
+        timeout = 2
+        started = time.monotonic()
+        receipt = dict(stage=stage, endpoint=endpoint, timeoutMs=timeout * 1000, startedAtMs=round(time.time() * 1000))
+        reads.append(receipt)
+        try:
+            read(timeout)
+            if time.monotonic() - started >= timeout:
+                raise TimeoutError()
+            receipt['status'] = 'PASS'
+        except TapRefused as exc:
+            receipt.update(status=exc.result['status'], reasonCode=exc.result['reasonCode'])
+            raise TapRefused(exc.result['status'], reasonCode=exc.result['reasonCode'], endpoint=endpoint) from None
+        except wda_errors as exc:
+            cause = readback_failure(exc, stage)['reasonCode']
+            code = prefix + ('_TIMEOUT' if cause == 'ENDPOINT_TIMEOUT' else '_UNVERIFIED')
+            receipt.update(status='FAIL', reasonCode=code, cause=cause)
+            raise TapRefused('WDA_UNAVAILABLE', reasonCode=code, endpoint=endpoint) from None
+        finally:
+            receipt['durationMs'] = round((time.monotonic() - started) * 1000)
+
+    def bound(route, timeout, payload=None):
+        return client.request(client.session + route, payload, bound=True, timeout=timeout, max_bytes=16384)
+
+    def settings(timeout):
+        conf = bound('/appium/settings', timeout)
+        if not isinstance(conf, dict) or conf.get('defaultActiveApplication') != 'auto':
+            raise TapRefused('IOS_TAP_UNAVAILABLE', reasonCode='WDA_ACTIVE_APPLICATION_MISMATCH')
+        if (conf.get('autoClickAlertSelector') != '' or conf.get('defaultAlertAction') != ''
+                or conf.get('respectSystemAlerts') is not True):
+            raise TapRefused('IOS_TAP_UNAVAILABLE', reasonCode='WDA_ALERT_ROUTING_UNVERIFIED')
+        if not idle_settings_verified(conf):
+            raise TapRefused('IOS_TAP_UNAVAILABLE', reasonCode='WDA_IDLE_SETTINGS_UNVERIFIED')
+        reads[-1]['idleSettings'] = {key: conf[key] for key in no_idle_settings}
+
+    def foreground(timeout):
+        state = bound('/wda/apps/state', timeout, {'bundleId': request['bundle']})
+        if type(state) is not int or state not in range(5):
+            raise ReadbackError('invalid XCTest application state', 'WDA_INVALID_APP_STATE')
+        if state != 4:  # XCUIApplicationStateRunningForeground, not merely a running PID.
+            raise TapRefused('FOREGROUND_MISMATCH', reasonCode='WDA_APP_NOT_FOREGROUND')
+
+    springboard_route = '/wda/res/springboard-alert-v1'
+
+    def alerts(timeout):
+        # Stock /elements can silently fall back to the foreground app. Only
+        # the dedicated, session-bound runner route can attest its query root.
+        try:
+            proof = client.request(client.session + springboard_route, bound=True, detect_unsupported=True,
+                                   timeout=timeout, max_bytes=16384)
+        except ReadbackError as exc:
+            if exc.reason_code == 'WDA_UNKNOWN_COMMAND':
+                raise TapRefused('WDA_UNAVAILABLE', reasonCode='WDA_SPRINGBOARD_PREDICATE_UNSUPPORTED') from None
+            raise
+        if (not isinstance(proof, dict) or proof.get('bundleId') != 'com.apple.springboard'
+                or type(proof.get('pid')) is not int or proof['pid'] <= 0 or type(proof.get('present')) is not bool):
+            raise ReadbackError('invalid SpringBoard alert proof', 'WDA_INVALID_SPRINGBOARD_PREDICATE')
+        if proof['present']:
+            raise TapRefused('ALERT_PRESENT', reasonCode='WDA_SPRINGBOARD_PREDICATE_MATCH')
+
+    def raw_tap_preflight(timeout):
+        # The v1 runner boxes UIKit fixed-coordinate-space dimensions in
+        # points, not native pixels. DVT independently proved this viewport.
+        expected = {'protocol': 1, 'width': width, 'height': height}
+        evidence = dict(received=False, fields=[], units='points', expected=expected)
+        reads[-1]['rawTapProof'] = evidence
+        try:
+            proof = client.request(client.session + raw_tap_route, bound=True, detect_unsupported=True,
+                                   timeout=timeout, max_bytes=16384)
+        except ReadbackError as exc:
+            if exc.reason_code == 'WDA_UNKNOWN_COMMAND':
+                raise TapRefused('IOS_TAP_UNAVAILABLE', reasonCode='WDA_RAW_TAP_UNSUPPORTED') from None
+            raise
+
+        def receipt_value(value):
+            # Python can decode non-finite numbers; keep their evidence JSON-safe.
+            if type(value) is float and not math.isfinite(value):
+                return str(value)
+            if isinstance(value, dict):
+                return {key: receipt_value(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [receipt_value(item) for item in value]
+            return value
+
+        evidence.update(received=True, type=type(proof).__name__)
+        if isinstance(proof, dict):
+            evidence['fields'] = [dict(name=key, type=type(value).__name__, value=receipt_value(value))
+                                  for key, value in sorted(proof.items())]
+        else:
+            evidence['value'] = receipt_value(proof)
+        if (not isinstance(proof, dict) or proof.keys() != expected.keys()
+                or any(type(proof[key]) not in (int, float) or proof[key] != value for key, value in expected.items())):
+            raise ReadbackError('raw tap route or portrait viewport mismatch', 'WDA_INVALID_RAW_TAP_PROOF')
+
+    def guard():
+        probe('GET /appium/settings', 'WDA_SETTINGS', settings)
+        probe('POST /wda/apps/state', 'WDA_APP_STATE', foreground)
+        probe('GET ' + springboard_route, 'WDA_SPRINGBOARD_PREDICATE', alerts)
+
+    try:
+        with usb_wda(TestTap, target, session, width, height, bootstrap=True, tool_lookup=request.get('toolLookup')) as client:
+            probe('GET /status', 'WDA_RUNNER_STATUS', lambda timeout: client.verify_runner(request['runnerBundle'], timeout=timeout))
+            guard()
+            if not read_only:
+                stage = 'tap-pre-dispatch'
+                x, y = map(int, request['value'].split(','))
+                if not (0 <= x < width and 0 <= y < height):
+                    raise TapRefused('UI_TARGET_UNRESOLVED', reasonCode='WDA_POINT_OUT_OF_BOUNDS')
+                probe('GET ' + raw_tap_route, 'WDA_RAW_TAP', raw_tap_preflight)
+                print('WDA_DISPATCH_READY', flush=True)
+                if sys.stdin.readline(4) != 'GO\n':
+                    raise TapRefused('FOREGROUND_MISMATCH', reasonCode='WDA_NATIVE_DISPATCH_UNVERIFIED')
+                # Re-check foreground and alert state after the controller has
+                # verified both exact PIDs, the screen lock and the lease.
+                guard()
+                stage = 'tap-dispatch'
+                dispatch = dict(endpoint='POST ' + raw_tap_route, timeoutMs=4000)
+                started = time.monotonic()
+                try:
+                    proof = bound(raw_tap_route, 4, dict(x=x, y=y, width=width, height=height))
+                    valid_outcomes = {'ACKNOWLEDGED': None, 'ACK_TIMEOUT': 'WDA_RAW_TAP_ACK_TIMEOUT',
+                                      'ACK_FAILED': 'WDA_RAW_TAP_ACK_FAILED'}
+                    outcome = proof.get('outcome') if isinstance(proof, dict) else None
+                    if proof == {'outcome': 'REFUSED'}:
+                        dispatch['runner'] = proof
+                        raise TapRefused('IOS_TAP_UNAVAILABLE', reasonCode='WDA_RAW_TAP_REFUSED', endpoint=dispatch['endpoint'])
+                    fields = ('setupMs', 'synthesizeMs') + (() if outcome == 'ACK_TIMEOUT' else ('ackMs',))
+                    if (not isinstance(outcome, str) or outcome not in valid_outcomes
+                            or any(type(proof.get(key)) is not int or proof[key] < 0 for key in fields)):
+                        raise ReadbackError('invalid raw tap acknowledgement', 'WDA_RAW_TAP_ACK_UNVERIFIED')
+                    dispatch['runner'] = dict(outcome=outcome, **{key: proof[key] for key in fields})
+                    if valid_outcomes[outcome]:
+                        raise ReadbackError('raw tap did not confirm XCTest acknowledgement', valid_outcomes[outcome])
+                finally:
+                    dispatch['durationMs'] = round((time.monotonic() - started) * 1000)
+                tapped = True
+                stage = 'post-tap-readback'
+                guard()
+    except TapRefused as exc:
+        return dict(exc.result, stage=stage, tapped=tapped, foregroundReadbacks=reads,
+                    **({'tapDispatch': dispatch} if dispatch else {}))
+    except (subprocess.TimeoutExpired,) + wda_errors as exc:
+        failure = readback_failure(exc, stage)
+        if stage == 'tap-dispatch':
+            return dict(failure, status='TAP_UNVERIFIED', stage=stage, endpoint='POST ' + raw_tap_route,
+                        tapped='UNVERIFIED', foregroundReadbacks=reads, tapDispatch=dispatch)
+        return dict(failure, tapped=tapped, foregroundReadbacks=reads, **({'tapDispatch': dispatch} if dispatch else {}))
+    return dict(status='PASS', tapped=tapped, foregroundReadbacks=reads,
+                **({'resolution': 'coordinates', 'point': dict(x=x, y=y), 'tapDispatch': dispatch} if tapped else {}))
+
+
 def run_tap(target, session, request, width, height):
     if request.get('preparedIdleFree') is True:
         return dispatch_prepared_point(target, session, request, width, height)
+    if request.get('preparedForeground') is True:
+        return run_prepared_foreground(target, session, request, width, height)
     marker = request.get('runnerMarker')
     if request.get('checkBinding') is True:
         verify_idle_free = request.get('verifyIdleFree') is True
@@ -791,8 +964,7 @@ def run_tap(target, session, request, width, height):
                 if verify_idle_free:
                     stage = 'prelaunch-settings'
                 settings = client.safe_settings(request['bundle'], bool(marker) or verify_idle_free)
-                if verify_idle_free and any(type(settings.get(key)) not in (int, float) or settings[key] != value
-                                            for key, value in no_idle_settings.items()):
+                if verify_idle_free and not idle_settings_verified(settings):
                     raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'prelaunch-settings', 'idle-free settings did not read back',
                                          reasonCode='WDA_IDLE_SETTINGS_UNVERIFIED')
                 return dict(status='PASS', readiness=dict(client.readiness,
@@ -1358,10 +1530,12 @@ def observe_bound(target, session, request, width, height):
                 return dict(status='PASS', pid=pid, readiness=client.readiness, **result, **evidence)
     except TapRefused as exc:
         return exc.result
-    except RunnerMismatch:
-        return dict(status='RUNNER_IDENTITY_MISMATCH')
-    except InvalidSession:
-        return dict(status='WDA_SESSION_UNAVAILABLE')
+    except RunnerMismatch as error:
+        receipt = readback_failure(error, stage) if op == 'status' else {}
+        return dict(receipt, status='RUNNER_IDENTITY_MISMATCH')
+    except InvalidSession as error:
+        receipt = readback_failure(error, stage) if op == 'status' else {}
+        return dict(receipt, status='WDA_SESSION_UNAVAILABLE')
     except wda_errors + (ET.ParseError, RecursionError) as error:
         if op == 'status':
             return dict(readback_failure(error, 'bound-readback' if stage == 'session-readback' else stage), status=issue)
@@ -1401,6 +1575,29 @@ def readback_failure(error, stage):
     return result
 
 
+def prepared_xctest_command(tool, target, config):
+    # The installed CLI's interpreter owns its isolated pymobiledevice3 package.
+    # Do not fall back to its xcuitest subcommand: it would query the app again.
+    import os
+    import shutil
+    try:
+        with open(tool, 'rb') as launcher:
+            line = launcher.readline(1024).decode('utf-8').strip()
+        match = re.fullmatch(r'#!(/[^\s]*/python[0-9.]*)', line)
+        if match:
+            interpreter = match[1]
+        elif line == '#!/usr/bin/env python3':
+            interpreter = shutil.which('python3')
+        else:
+            interpreter = None
+        if not interpreter or not os.access(interpreter, os.X_OK):
+            raise OSError('pymobiledevice3 interpreter unavailable')
+    except (OSError, ValueError):
+        raise SessionFailure('WDA_START_FAILED', 'xctest', 'prepared XCTest needs a supported pymobiledevice3 Python launcher',
+                             reasonCode='XCTEST_PYTHON_UNAVAILABLE') from None
+    return [interpreter, '-B', '-c', config['xctestSource'], target, json.dumps(config['runnerApp'])]
+
+
 def manage_session(tool, target, override, config, width, height):
     import os
     import signal
@@ -1424,10 +1621,27 @@ def manage_session(tool, target, override, config, width, height):
                 if not config['legacy']:
                     transport += ['--userspace']
                 env = {k: v for k, v in os.environ.items() if not k.startswith('PYMOBILEDEVICE3_') and k != 'USBMUXD_SOCKET_ADDRESS'}
-                process = subprocess.Popen([tool, 'developer', 'dvt', 'xcuitest', *transport, '--env', 'USE_PORT=8100',
-                                            '--env', 'USE_IP=127.0.0.1', '--env', 'WDA_PRODUCT_BUNDLE_IDENTIFIER=' + runner,
-                                            runner], stdout=subprocess.DEVNULL, stderr=errors, env=env)
+                try:
+                    command = (prepared_xctest_command(tool, target, config) if config.get('runnerApp') else
+                               [tool, 'developer', 'dvt', 'xcuitest', *transport, '--env', 'USE_PORT=8100',
+                                '--env', 'USE_IP=127.0.0.1', '--env', 'WDA_PRODUCT_BUNDLE_IDENTIFIER=' + runner, runner])
+                    pass_fds = ()
+                    if config.get('runnerApp'):
+                        # Only the scoped launch PID crosses this descriptor;
+                        # the XCTest child's ordinary stdout stays discarded.
+                        pid_fd = os.dup(sys.stdout.fileno())
+                        pass_fds = (pid_fd,)
+                        command.append(str(pid_fd))
+                    try:
+                        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=errors, env=env, pass_fds=pass_fds)
+                    finally:
+                        for fd in pass_fds:
+                            os.close(fd)
+                except OSError:
+                    raise SessionFailure('WDA_START_FAILED', 'xctest', 'could not start the XCTest launcher', reasonCode='XCTEST_SPAWN_FAILED') from None
             deadline = time.monotonic() + 25
+            prepared = bool(config.get('runnerApp'))
+            dispatched = not prepared
             while True:
                 if process and process.poll() is not None:
                     errors.seek(0)
@@ -1451,6 +1665,16 @@ def manage_session(tool, target, override, config, width, height):
                         r'password|passwd|secret|token|api_?key|access_?key|credential|auth|key|账号密码|密码|口令|密钥|令牌', line, re.I)
                         else line for line in diagnostic.splitlines())[-2048:]
                     raise SessionFailure('WDA_START_FAILED', 'xctest', reason, reasonCode=reason_code, exitCode=process.returncode, diagnostic=safe)
+                if not dispatched:
+                    # The marker is written after the PID was published on the
+                    # control descriptor; never bind to an endpoint before it.
+                    dispatched = b'WDA_XCTEST_LAUNCHED\n' in os.pread(errors.fileno(), 65536, 0)
+                    if not dispatched:
+                        if time.monotonic() >= deadline:
+                            raise SessionFailure('WDA_START_FAILED', 'xctest', 'prepared XCTest runner launch was not verified',
+                                                 reasonCode='XCTEST_LAUNCH_UNVERIFIED') from None
+                        time.sleep(0.2)
+                        continue
                 try:
                     if process:
                         remaining = deadline - time.monotonic()
@@ -1478,28 +1702,33 @@ def manage_session(tool, target, override, config, width, height):
                 return session
 
             idle_free = config.get('idleFree') is True
+            prepared = bool(config.get('runnerApp'))
+            no_idle = idle_free or prepared
+            session_stage = 'prelaunch-session' if idle_free else 'session'
 
             def create():
                 capabilities = {'shouldTerminateApp': False, 'forceAppLaunch': False}
-                if idle_free:
+                if no_idle:
                     capabilities.update(shouldWaitForQuiescence=False, **no_idle_settings)
                 response = client.request('/session', {'capabilities': {'alwaysMatch': capabilities}}, envelope=True)
                 return checked(response.get('sessionId') or response['value'].get('sessionId'))
 
             def configure(session):
                 settings = {'defaultActiveApplication': 'auto', 'autoClickAlertSelector': '', 'defaultAlertAction': ''}
+                if prepared:
+                    settings['respectSystemAlerts'] = True
                 # WDA 10.2.1 accepts waitForIdleTimeout during session create,
                 # but animationCoolOffTimeout is only applied via settings.
-                if idle_free:
+                if no_idle:
                     settings.update(no_idle_settings)
-                reply = client.request('/session/' + checked(session) + '/appium/settings', {'settings': settings}, envelope=idle_free)
-                if idle_free and reply.get('sessionId') != session:
-                    raise InvalidSession('prelaunch settings response did not match the new session')
+                reply = client.request('/session/' + checked(session) + '/appium/settings', {'settings': settings}, envelope=no_idle)
+                if no_idle and reply.get('sessionId') != session:
+                    raise InvalidSession('settings response did not match the new session')
 
             try:
                 session = override or status.get('sessionId')
-                if idle_free and (not config['cold'] or session):
-                    raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'prelaunch-session', 'idle-free mode requires a fresh owned runner and session',
+                if no_idle and (not config['cold'] or session):
+                    raise SessionFailure('WDA_SESSION_UNAVAILABLE', session_stage, 'idle-free mode requires a fresh owned runner and session',
                                          reasonCode='WDA_IDLE_FREE_REQUIRES_FRESH_RUNNER')
                 if override:
                     checked(session)
@@ -1515,10 +1744,11 @@ def manage_session(tool, target, override, config, width, height):
             except SessionFailure:
                 raise
             except (ReadbackError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as error:
-                if idle_free:
-                    raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'prelaunch-session', 'could not create and configure the idle-free session',
-                                         reasonCode='SESSION_BIND_FAILED', lastReadback=readback_failure(error, 'prelaunch-session')) from None
-                raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'session', 'Registered WDA runner could not bind a session', reasonCode='SESSION_BIND_FAILED') from None
+                if no_idle:
+                    raise SessionFailure('WDA_SESSION_UNAVAILABLE', session_stage, 'could not create and configure the idle-free session',
+                                         reasonCode='SESSION_BIND_FAILED', lastReadback=readback_failure(error, session_stage)) from None
+                raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'session', 'Registered WDA runner could not bind a session',
+                                     reasonCode='SESSION_BIND_FAILED', lastReadback=readback_failure(error, 'session')) from None
             print(session, flush=True)
             sys.stdin.read(1)
         finally:

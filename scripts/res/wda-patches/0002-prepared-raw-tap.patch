@@ -1,0 +1,125 @@
+--- a/WebDriverAgentLib/Commands/FBTouchActionCommands.m
++++ b/WebDriverAgentLib/Commands/FBTouchActionCommands.m
+@@ -8,11 +8,45 @@
+
+ #import "FBTouchActionCommands.h"
+
++#import <math.h>
++
++#import "FBConfiguration.h"
++#import "FBLogger.h"
+ #import "FBRoute.h"
+ #import "FBRouteRequest.h"
++#import "FBRunLoopSpinner.h"
+ #import "FBSession.h"
+ #import "XCUIApplication+FBTouchAction.h"
++#import "XCUIDevice.h"
++#import "XCPointerEventPath.h"
++#import "XCSynthesizedEventRecord.h"
+
++// Same eventSynthesizer selector and completion ABI as FBXCTestDaemonsProxy.
++@protocol FBRawTapEventSynthesizing <NSObject>
++- (void)synthesizeEvent:(XCSynthesizedEventRecord *)record completion:(void (^)(BOOL, NSError *))completion;
++@end
++
++static const NSTimeInterval FBRawTapHold = 0.05;
++static const NSTimeInterval FBRawTapAckTimeout = 2.0;
++
++static BOOL FBReadRawTapInteger(id value, CGFloat *result)
++{
++  if (![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) {
++    return NO;
++  }
++  double number = [value doubleValue];
++  if (!isfinite(number) || number < 0 || trunc(number) != number) {
++    return NO;
++  }
++  *result = number;
++  return YES;
++}
++
++static NSUInteger FBRawTapElapsedMs(NSTimeInterval started)
++{
++  return (NSUInteger)round((NSProcessInfo.processInfo.systemUptime - started) * 1000);
++}
++
+ @implementation FBTouchActionCommands
+
+ #pragma mark - <FBCommandHandler>
+@@ -22,6 +56,8 @@
+   return
+   @[
+     [[FBRoute POST:@"/actions"] respondWithTarget:self action:@selector(handlePerformW3CTouchActions:)],
++    [[FBRoute GET:@"/wda/tapRaw"] respondWithTarget:self action:@selector(handleRawTapViewport:)],
++    [[FBRoute POST:@"/wda/tapRaw"] respondWithTarget:self action:@selector(handleRawTap:)],
+   ];
+ }
+
+@@ -38,4 +74,67 @@
+   return FBResponseWithOK();
+ }
+
+++ (id<FBResponsePayload>)handleRawTapViewport:(FBRouteRequest *)request
++{
++  CGSize size = UIScreen.mainScreen.fixedCoordinateSpace.bounds.size;
++  return FBResponseWithObject(@{@"protocol": @1, @"width": @(size.width), @"height": @(size.height)});
++}
++
+++ (id<FBResponsePayload>)handleRawTap:(FBRouteRequest *)request
++{
++  // Only the companion prepared-input controller may use this portrait-only
++  // route. It owns the fresh orientation, target, PID, and alert proofs.
++  CGSize size = UIScreen.mainScreen.fixedCoordinateSpace.bounds.size;
++  CGFloat x, y, width, height;
++  if (FBConfiguration.waitForIdleTimeout != 0 || FBConfiguration.animationCoolOffTimeout != 0
++      || request.arguments.count != 4
++      || !FBReadRawTapInteger(request.arguments[@"x"], &x) || !FBReadRawTapInteger(request.arguments[@"y"], &y)
++      || !FBReadRawTapInteger(request.arguments[@"width"], &width) || !FBReadRawTapInteger(request.arguments[@"height"], &height)
++      || width != size.width || height != size.height || width >= height || x >= width || y >= height) {
++    return FBResponseWithObject(@{@"outcome": @"REFUSED"});
++  }
++
++  // No XCUIApplication, XCUICoordinate, element snapshot, or post-event idle
++  // wait. A synthesized event acknowledgement does not prove UI navigation.
++  [FBLogger log:@"RES raw tap: setup begin"];
++  NSTimeInterval setupStarted = NSProcessInfo.processInfo.systemUptime;
++  XCSynthesizedEventRecord *record = [[XCSynthesizedEventRecord alloc] initWithName:@"RES portrait tap"
++                                                            interfaceOrientation:UIInterfaceOrientationPortrait];
++  XCPointerEventPath *path = [[XCPointerEventPath alloc] initForTouchAtPoint:CGPointMake(x, y) offset:0];
++  [path liftUpAtOffset:FBRawTapHold];
++  [record addPointerEventPath:path];
++  NSUInteger setupMs = FBRawTapElapsedMs(setupStarted);
++  [FBLogger logFmt:@"RES raw tap: setup=%lu ms; synthesize begin", (unsigned long)setupMs];
++
++  NSLock *ackLock = [NSLock new];
++  __block NSDictionary *ack;
++  NSTimeInterval synthStarted = NSProcessInfo.processInfo.systemUptime;
++  id<FBRawTapEventSynthesizing> synthesizer = XCUIDevice.sharedDevice.eventSynthesizer;
++  [synthesizer synthesizeEvent:record completion:^(BOOL result, NSError *error) {
++    NSUInteger ackMs = FBRawTapElapsedMs(synthStarted);
++    NSString *outcome = result && nil == error ? @"ACKNOWLEDGED" : @"ACK_FAILED";
++    [ackLock lock];
++    ack = @{@"outcome": outcome, @"ackMs": @(ackMs)};
++    [ackLock unlock];
++    [FBLogger logFmt:@"RES raw tap: %@ at %lu ms from synthesize begin", outcome, (unsigned long)ackMs];
++  }];
++  NSUInteger synthesizeMs = FBRawTapElapsedMs(synthStarted);
++  [FBLogger logFmt:@"RES raw tap: synthesize returned in %lu ms", (unsigned long)synthesizeMs];
++
++  NSMutableDictionary *receipt = [@{@"setupMs": @(setupMs), @"synthesizeMs": @(synthesizeMs)} mutableCopy];
++  NSDictionary *result = [[[FBRunLoopSpinner new] timeout:FBRawTapAckTimeout] spinUntilNotNil:^id{
++    [ackLock lock];
++    NSDictionary *current = ack;
++    [ackLock unlock];
++    return current;
++  } error:nil];
++  if (nil == result) {
++    [FBLogger log:@"RES raw tap: ACK_TIMEOUT"];
++    receipt[@"outcome"] = @"ACK_TIMEOUT";
++  } else {
++    [receipt addEntriesFromDictionary:result];
++  }
++  return FBResponseWithObject(receipt);
++}
++
+ @end

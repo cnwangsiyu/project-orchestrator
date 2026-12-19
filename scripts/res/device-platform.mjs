@@ -939,6 +939,9 @@ export function platform(profile, target, invoke, cache) {
       result = bounded ? await devicectl([...args, '--timeout', '5'], { timeout: 7000 })
         : await devicectl(args, { retry: true });
     }
+    if (bounded && kind === 'apps' && result.code !== 0 && /\b(?:timed out|timeout)\b/i.test(result.stderr.toString())) {
+      result.timedOut = true;
+    }
     const output = requireResult(result, `CoreDevice ${kind}`);
     const parsed = JSON.parse(output).result;
     if (!parsed || typeof parsed !== 'object') throw Error(`missing CoreDevice ${kind} result`);
@@ -1038,7 +1041,7 @@ export function platform(profile, target, invoke, cache) {
   }
 
   async function installed(bundle, { fresh = false, allowMissingVersion = false, reconcile = false, includeSystemApp = false, bounded = false,
-    knownApks = [], requireSigners = true, includeInspection = false, targetedIOS = false } = {}) {
+    knownApks = [], requireSigners = true, includeInspection = false, targetedIOS = false, xctestMetadata = false } = {}) {
     if (fresh && ios) cache?.drop(bundle);
     if (!ios) {
       const observed = await androidProbe(bundle);
@@ -1091,7 +1094,10 @@ export function platform(profile, target, invoke, cache) {
       }
       const dir = item.Path.replace(/\/$/, '');
       const url = legacy ? dir : pathToFileURL(dir.replace(/^\/var\//, '/private/var/') + '/').href;
-      return appMetadata(bundle, item.CFBundleDisplayName || item.CFBundleName, item.CFBundleShortVersionString, item.CFBundleVersion, url);
+      const metadata = appMetadata(bundle, item.CFBundleDisplayName || item.CFBundleName, item.CFBundleShortVersionString, item.CFBundleVersion, url, allowMissingVersion);
+      if (xctestMetadata) metadata.xctest = { CFBundleIdentifier: bundle, Path: dir,
+        CFBundleExecutable: item.CFBundleExecutable, Container: item.Container };
+      return metadata;
     }
     // The iOS inventory already contains the full identity; always read it live.
     if (legacy) {
@@ -1129,7 +1135,7 @@ export function platform(profile, target, invoke, cache) {
       return output.split(/\s+/).map(Number);
     }
     if (legacy) {
-      const text = requireResult(await dvt(['process-id-for-bundle-id', bundle], { retry: true }), 'DVT PID readback');
+      const text = requireResult(await dvt(['process-id-for-bundle-id', bundle], bounded ? { timeout: timeout ?? 7000 } : { retry: true }), 'DVT PID readback');
       if (!/^\d+$/.test(text)) throw Error('unverified DVT PID output');
       return Number(text) ? [Number(text)] : [];
     }
@@ -1143,7 +1149,11 @@ export function platform(profile, target, invoke, cache) {
       if (typeof row.executable !== 'string') return false;
       const executable = normalize(row.executable);
       // Foreground checks need the main app; cleanup also needs nested services.
-      return includeServices ? executable.startsWith(prefix) : path.posix.dirname(executable) === directory;
+      const matches = includeServices ? executable.startsWith(prefix) : path.posix.dirname(executable) === directory;
+      if (matches && app.xctest && path.posix.basename(executable) !== app.xctest.CFBundleExecutable) {
+        throw Error('unverified XCTest runner executable for the installed path');
+      }
+      return matches;
     })
       .map(row => {
         if (!Number.isInteger(row.processIdentifier) || row.processIdentifier < 1) throw Error('unverified CoreDevice PID');
@@ -1155,7 +1165,7 @@ export function platform(profile, target, invoke, cache) {
     if (!ios) return false;
     let apps;
     if (legacy) {
-      const all = JSON.parse(requireResult(await pmd(['apps', 'list']), 'iOS app names'));
+      const all = JSON.parse(requireResult(await pmd(['apps', 'list'], { timeout: 7000 }), 'iOS app names'));
       if (!permissionVersion) {
         return Object.entries(all).filter(([, app]) => (app.CFBundleDisplayName || app.CFBundleName) === name)
           .map(([id]) => id).join() === bundle;
@@ -1163,7 +1173,7 @@ export function platform(profile, target, invoke, cache) {
       apps = Object.entries(all).map(([bundleIdentifier, app]) => ({ bundleIdentifier,
         name: app.CFBundleDisplayName || app.CFBundleName, version: app.CFBundleShortVersionString, bundleVersion: app.CFBundleVersion }));
     } else {
-      ({ apps } = await coreInfo('apps', ['--include-all-apps']));
+      ({ apps } = await coreInfo('apps', ['--include-all-apps'], false, true));
     }
     if (!Array.isArray(apps) || !apps.every(row => typeof row?.bundleIdentifier === 'string' && row.bundleIdentifier.trim()
         && typeof row.name === 'string' && row.name.trim())) return false;
