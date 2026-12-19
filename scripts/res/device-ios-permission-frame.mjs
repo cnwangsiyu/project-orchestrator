@@ -56,12 +56,7 @@ export function iosAlertFrameClearance(rows, { alertTitle, alertText, button }) 
 export function iosProfileFrameClearance(frame, point) {
   const { rows, anchors } = frame ?? {};
   if (!Array.isArray(rows) || !rows.length || rows.length > 96 || !rows.every(validClearanceRow)
-    || !Array.isArray(anchors) || anchors.length > 96) return 'DVT_FRAME_OCR_UNVERIFIED';
-  const panel = rows.filter(row => row.x >= 0.15 && row.x <= 0.98 && row.y >= 0.18 && row.y <= 0.98);
-  if (panel.some(({ text }) => {
-    const normalized = tidy(text).normalize('NFKC').toLowerCase();
-    return modalControl.test(normalized) || normalized === 'updates to our terms';
-  })) return 'DVT_IN_APP_MODAL_VISIBLE';
+    || !Array.isArray(anchors) || anchors.length > 96) return { status: 'DVT_FRAME_OCR_UNVERIFIED' };
   const namedAnchor = label => {
     const byLabel = anchors.filter(row => row?.label === label);
     if (byLabel.length !== 1) return;
@@ -70,14 +65,28 @@ export function iosProfileFrameClearance(frame, point) {
       && row.width > 0 && row.height > 0) return row;
   };
   const home = namedAnchor('home'), profile = namedAnchor('profile');
+  const sample = (label, luma, minimumContrast) => {
+    const maxBackground = 16;
+    const gray = value => Number.isInteger(value) && value >= 0 && value <= 255;
+    const limits = { label, minimumContrast, maxBackground };
+    if (!gray(luma?.ink) || !gray(luma?.background)) return { ...limits, status: 'UNVERIFIED' };
+    const { ink, background } = luma, contrast = ink - background;
+    return { ...limits, ink, background, contrast, status: contrast >= minimumContrast && background <= maxBackground ? 'PASS' : 'FAIL' };
+  };
+  // Ten retained normal rails read Home 246 and Profile 231–234. A 6%
+  // dimmed control read 231/219. Preserve the dark-rail bound as well.
+  const tabBar = [sample('home', home?.luma, 238), sample('profile', profile?.luma, 226)];
+  const result = status => ({ status, tabBar });
+  const panel = rows.filter(row => row.x >= 0.15 && row.x <= 0.98 && row.y >= 0.18 && row.y <= 0.98);
+  if (panel.some(({ text }) => {
+    const normalized = tidy(text).normalize('NFKC').toLowerCase();
+    return modalControl.test(normalized) || normalized === 'updates to our terms';
+  })) return result('DVT_IN_APP_MODAL_VISIBLE');
   if (!home || !profile || home.x >= 180 / 828 || profile.x <= 680 / 828 || profile.x >= 805 / 828
-    || Math.abs(home.y - profile.y) >= 20 / 1792) return 'DVT_PROFILE_TARGET_UNVERIFIED';
+    || Math.abs(home.y - profile.y) >= 20 / 1792) return result('DVT_PROFILE_TARGET_UNVERIFIED');
   if (point && (!unit(point.x) || !unit(point.y) || Math.abs(point.x - profile.x) > profile.width / 2
-    || Math.abs(point.y - profile.y) > profile.height / 2)) return 'DVT_PROFILE_TARGET_UNVERIFIED';
-  if (![[home, 238], [profile, 200]].every(([{ luma }, ink]) => Number.isInteger(luma?.ink)
-    && luma.ink >= ink && luma.ink <= 255 && Number.isInteger(luma.background)
-    && luma.background >= 0 && luma.background <= 16)) return 'DVT_PROFILE_SCRIM_UNVERIFIED';
-  return 'CLEAR';
+    || Math.abs(point.y - profile.y) > profile.height / 2)) return result('DVT_PROFILE_TARGET_UNVERIFIED');
+  return result(tabBar.every(row => row.status === 'PASS') ? 'CLEAR' : 'DVT_PROFILE_SCRIM_UNVERIFIED');
 }
 
 // Advisory only: pixels don't identify SpringBoard or prove native lock state.

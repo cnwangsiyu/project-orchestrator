@@ -2303,7 +2303,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const receipt = { stage, endpoint, timeoutMs, startedAtMs: Date.now() };
     reads.push(receipt);
     try {
-      const value = await read();
+      const value = await read(receipt);
       receipt.status = 'PASS';
       return value;
     } catch (error) {
@@ -3530,12 +3530,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         return frame.stdout;
       });
     await preparedForegroundRead(reads, stage, 'DVT frame in-app modal and Profile target', 6500,
-      'DVT_PROFILE_CLEARANCE', 'IOS_TAP_UNAVAILABLE', async () => {
+      'DVT_PROFILE_CLEARANCE', 'IOS_TAP_UNAVAILABLE', async receipt => {
         const visual = await readIosAlertClearanceRows(bytes, 'profile-clearance');
         checkLease();
         if (visual.timedOut) fail('TIMEOUT', 'passive frame OCR timed out');
         if (visual.code !== 0) fail('IOS_TAP_UNAVAILABLE', 'passive frame OCR unavailable');
-        const reasonCode = iosProfileFrameClearance(JSON.parse(visual.stdout), point);
+        const { status: reasonCode, tabBar } = iosProfileFrameClearance(JSON.parse(visual.stdout), point);
+        // Keep the two decisions, never the frame or surrounding OCR text.
+        receipt.tabBar = tabBar;
         if (reasonCode !== 'CLEAR') {
           fail(reasonCode === 'DVT_IN_APP_MODAL_VISIBLE' ? 'ALERT_PRESENT' : 'IOS_TAP_UNAVAILABLE',
             'passive DVT frame could not clear the Profile target', { reasonCode });

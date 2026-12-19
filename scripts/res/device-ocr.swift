@@ -69,30 +69,39 @@ do {
         }
         guard rows.count <= (clearance ? 96 : 32) else { exit(1) }
         if profile {
-            // Check the actual glyphs on the dark bottom rail, not the global
-            // brightness of the video. A dimmed but legible label is not clear.
+            // Compare the bright strokes to the rail immediately beside each
+            // label, within the same vertical band. No video-area pixels enter
+            // either sample, and OCR-box padding does not define the background.
             func luminance(_ box: CGRect) -> [String: Int]? {
                 let width = CGFloat(image.width), height = CGFloat(image.height)
-                let rect = CGRect(x: box.minX * width, y: (1 - box.maxY) * height,
-                                  width: box.width * width, height: box.height * height).integral
-                guard let crop = image.cropping(to: rect), crop.width > 0, crop.height > 0,
+                let glyph = CGRect(x: box.minX * width, y: (1 - box.maxY) * height,
+                                   width: box.width * width, height: box.height * height).integral
+                guard glyph.width >= 8, glyph.height >= 5,
+                      glyph.minY >= height * 0.91, glyph.maxY <= height * 0.98 else { return nil }
+                let flank = max(4, Int(glyph.width) / 6), gutter = 2
+                let inset = flank + gutter
+                let rect = glyph.insetBy(dx: -CGFloat(inset), dy: 0)
+                guard CGRect(x: 0, y: 0, width: width, height: height).contains(rect),
+                      let crop = image.cropping(to: rect), crop.width == Int(rect.width), crop.height == Int(rect.height),
                       let ctx = CGContext(data: nil, width: crop.width, height: crop.height, bitsPerComponent: 8,
                                           bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0),
                       let data = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
                 ctx.draw(crop, in: CGRect(x: 0, y: 0, width: crop.width, height: crop.height))
-                var histogram = [Int](repeating: 0, count: 256)
-                for y in 0..<crop.height {
-                    for x in 0..<crop.width { histogram[Int(data[y * ctx.bytesPerRow + x])] += 1 }
-                }
-                func quantile(_ percent: Int) -> Int {
-                    var remaining = crop.width * crop.height * percent / 100
+                func sample(_ columns: Range<Int>, _ percent: Int) -> Int {
+                    var histogram = [Int](repeating: 0, count: 256)
+                    for y in 0..<crop.height {
+                        for x in columns { histogram[Int(data[y * ctx.bytesPerRow + x])] += 1 }
+                    }
+                    var remaining = columns.count * crop.height * percent / 100
                     for (luma, count) in histogram.enumerated() {
                         remaining -= count
                         if remaining < 0 { return luma }
                     }
                     return 255
                 }
-                return ["ink": quantile(90), "background": quantile(25)]
+                let glyphColumns = inset..<(crop.width - inset)
+                return ["ink": sample(glyphColumns, 95),
+                        "background": max(sample(0..<flank, 75), sample((crop.width - flank)..<crop.width, 75))]
             }
             var anchors: [[String: Any]] = []
             for row in recognition.results ?? [] where (0.91...0.98).contains(1 - row.boundingBox.midY) {

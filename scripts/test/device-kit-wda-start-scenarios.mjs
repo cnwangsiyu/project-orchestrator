@@ -44,7 +44,7 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   const snapshotRoutes = ['/wda/apps/list', '/wda/activeAppInfo', '/alert/text', '/elements', '/source', '/window/size', '/rotation'];
   const frame = { anchors: [
     { label: 'home', x: 0.10, y: 0.93, width: 0.07, height: 0.01, luma: { ink: 246, background: 0 } },
-    { label: 'profile', x: 0.90, y: 0.93, width: 0.08, height: 0.01, luma: { ink: 210, background: 0 } },
+    { label: 'profile', x: 0.90, y: 0.93, width: 0.08, height: 0.01, luma: { ink: 231, background: 0 } },
   ] };
   frame.rows = frame.anchors.map(({ label, x, y, height }) => ({ text: label, x, y, height }));
   update({ coreVersion: version, coreAppsHangWithApp: true, wdaLookupHangWithApp: true, wdaBundle: runner,
@@ -124,6 +124,8 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
       assert.ok(reads.some(row => row.endpoint === endpoint && row.status === 'PASS'
         && row.durationMs >= 0 && row.timeoutMs > 0), endpoint);
     }
+    assert.deepEqual(reads.find(row => row.endpoint === inAppModal).tabBar.map(({ ink, background, contrast, status }) =>
+      [ink, background, contrast, status]), [[246, 0, 246, 'PASS'], [231, 0, 231, 'PASS']]);
   }
   assert.ok(tap.readiness.foregroundReadbacks.some(row => row.stage === 'tap-pre-dispatch' && row.endpoint === 'CoreDevice target process'));
   assert.deepEqual(tap.readiness.foregroundReadbacks.find(row => row.stage === 'tap-pre-dispatch'
@@ -194,8 +196,12 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   update({ wdaSystemAlerts: [], profileClearanceFrames: [frame, modalFrame] });
   const modal = requireGuardRefusal('ALERT_PRESENT', 'DVT_IN_APP_MODAL_VISIBLE', inAppModal);
   assert.equal(modal.action, 'tap', 'recheck the actual dispatch frame, not just calibration');
-  update({ profileClearanceFrame: { ...frame, anchors: frame.anchors.map(anchor => ({ ...anchor, luma: { ink: 120, background: 0 } })) } });
-  requireGuardRefusal('IOS_TAP_UNAVAILABLE', 'DVT_PROFILE_SCRIM_UNVERIFIED', inAppModal);
+  const dimmed = { ...frame, anchors: frame.anchors.map(anchor => ({ ...anchor, luma: { ink: 120, background: 0 } })) };
+  update({ profileClearanceFrames: [frame, dimmed] });
+  const scrim = requireGuardRefusal('IOS_TAP_UNAVAILABLE', 'DVT_PROFILE_SCRIM_UNVERIFIED', inAppModal);
+  assert.equal(scrim.action, 'tap');
+  assert.deepEqual(scrim.evidence.foregroundReadbacks.at(-1).tabBar.map(({ label, contrast, status }) =>
+    [label, contrast, status]), [['home', 120, 'FAIL'], ['profile', 120, 'FAIL']]);
   update({ profileClearanceFrame: frame, wdaIgnoreRespectSystemAlerts: true, wdaRespectSystemAlerts: undefined });
   requireGuardRefusal('IOS_TAP_UNAVAILABLE', 'WDA_ALERT_ROUTING_UNVERIFIED', 'GET /appium/settings');
   update({ wdaIgnoreRespectSystemAlerts: false, wdaAppState: 3 });
