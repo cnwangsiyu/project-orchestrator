@@ -16,8 +16,20 @@ UUID = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
 EDIT = re.compile(r'slot-edits/[a-f0-9]{16}-[a-f0-9]{32}\.(?:patch|untracked\.zlist|json)')
 INDEX = re.compile(r'slot-edits/[a-f0-9]{16}-[a-f0-9]{32}\.index\.patch')
 RECEIPT = re.compile(r'(?:owner|group|done|usage|units|data-cleanup|scope|tmpdir)\.json')
-PRIVATE_PATH = re.compile(rb'(?i)(?:^|[/ ])(?:\.env(?:[. /]|$)|\.git(?:[ /]|$)|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.ssh|\.aws|\.kube|local\.properties|[^/ ]+\.(?:pem|key|pfx|p12|keystore))(?:[ /\r\n]|$)')
+PRIVATE_PATH = re.compile(rb'(?i)(?:^|[/ \t])(?:\.env(?:\.[^/ \t]*)?|\.git|\.gitconfig|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.ssh|\.aws|\.kube|\.claude|\.remotex|local\.properties|gradle\.properties|[^/ \t]+\.(?:pem|key|pfx|p12|keystore))(?:[ /\t\r\n]|$)')
 PRIVATE_TEXT = re.compile(rb'(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:authorization\s*:\s*bearer|(?:password|passwd|api[_-]?key|access[_-]?token|client[_-]?secret)\s*[:=])\s*["\']?[A-Za-z0-9_+/=-]{12,}')
+GIT_PATH_HEADER = (b'diff --git ', b'+++ ', b'--- ', b'rename from ', b'rename to ', b'copy from ', b'copy to ')
+GIT_QUOTED = re.compile(rb'(?<!\S)"((?:[^"\\]|\\[0-3][0-7]{2})*)"(?!\S)')
+GIT_OCTAL = re.compile(rb'\\([0-3][0-7]{2})')
+
+
+def safe_header(line):
+    # Git quotes non-ASCII path bytes with C-style octal escapes. Screen the
+    # decoded path (including escaped sensitive filenames), not the spelling.
+    # Other escapes and control characters remain out of automatic intake.
+    decoded = GIT_QUOTED.sub(lambda m: GIT_OCTAL.sub(lambda octal: bytes([int(octal[1], 8)]), m[1]), line.rstrip(b'\r\n'))
+    return (b'\\' not in decoded and b'"' not in decoded and not re.search(rb'[\x00-\x08\x0a-\x1f\x7f]', decoded)
+            and not PRIVATE_PATH.search(decoded))
 
 
 def read_control(path):
@@ -100,9 +112,17 @@ def digest_file(f, name):
         for line in iter(lambda: f.readline(1024 ** 2), b''):
             if (len(line) == 1024 ** 2 and not line.endswith(b'\n')) or PRIVATE_TEXT.search(line):
                 raise ValueError('patch content requires individual review')
-            if line.startswith((b'diff --git ', b'+++ ', b'--- ', b'rename from ', b'rename to ')) and (PRIVATE_PATH.search(line) or b'\\' in line or b'"' in line):
+            if line.startswith(GIT_PATH_HEADER) and not safe_header(line):
                 raise ValueError('patch path requires individual review')
             sha.update(line)
+    elif name.endswith('.zlist'):
+        data = f.read(4 * 1024 ** 2 + 1)
+        if len(data) > 4 * 1024 ** 2 or data and not data.endswith(b'\0'):
+            raise ValueError('unbounded or malformed untracked path list')
+        if any(not p or p.startswith(b'/') or len(p) > 4096 or b'\\' in p or PRIVATE_PATH.search(p)
+               or any(part in (b'', b'.', b'..') for part in p.split(b'/')) for p in data.split(b'\0')[:-1]):
+            raise ValueError('untracked path requires individual review')
+        sha.update(data)
     else:
         for block in iter(lambda: f.read(1024 * 1024), b''):
             sha.update(block)

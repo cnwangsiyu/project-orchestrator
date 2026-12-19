@@ -381,8 +381,12 @@ class Archive:
                 staged_run = self.stage_run(plan, plan['month'], run, blobs)
                 if staged_run:
                     code_sources[run] = code
-                    staged.append(staged_run); total += size
-                    print(json.dumps({'staged': run, 'allocatedBytes': size, 'batchBytes': total}), flush=True)
+                    staged.append(staged_run)
+                    verified_candidates = staged_run[1] + code
+                    allocated = sum(f['bytes'] for f in verified_candidates
+                                    if f['name'] == 'output.log' or f['name'].startswith('slot-edits/'))
+                    total += allocated
+                    print(json.dumps({'staged': run, 'allocatedBytes': allocated, 'batchBytes': total}), flush=True)
             except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
                 held += 1
                 print(json.dumps({'held': run, 'reason': 'screening, transfer, or terminal proof failed'}), flush=True)

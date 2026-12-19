@@ -60,8 +60,13 @@ try {
   assert.equal(retired[0].name, name);
   assert.ok(!fs.existsSync(path.join(ctl, name)) && fs.existsSync(path.join(ctl, 'bulk-archive.json')));
   assert.ok(fs.existsSync(path.join(ctl, 'done.json')));
-  write(ctl, name, 'diff --git a/.netrc b/.netrc\n');
-  assert.equal(request('describe').files.find(f => f.name === name).hold, true);
+  const escapedOpaque = 'diff --git "a/assets/\\303\\251.bin" "b/assets/\\303\\251.bin"\nGIT binary patch\n';
+  write(ctl, name, escapedOpaque);
+  assert.equal(request('describe').files.find(f => f.name === name).size, Buffer.byteLength(escapedOpaque));
+  for (const pathname of ['a/.netrc b/.netrc', '"a/\\056netrc" "b/\\056netrc"', '"a/\\011.netrc" "b/\\011.netrc"']) {
+    write(ctl, name, `diff --git ${pathname}\n`);
+    assert.equal(request('describe').files.find(f => f.name === name).hold, true);
+  }
   const mini = spawnSync('python3', ['-c', `
 import json, os, runpy, sys, time
 from pathlib import Path
