@@ -262,13 +262,13 @@ function taskNode(task) {
 function releaseDetails(value) {
   const details = el('details', 'release');
   details.append(el('summary', '', '发布与回归详情'));
-  const nightly = value.nightly;
+  const nightly = value.nightly, triage = nightly?.triage;
   const pairs = [
     ['PPE', `${value.ppe?.version || '未知'}${value.ppe?.build ? ` / 构建 ${value.ppe.build}` : ' / 构建未知'} · ${time(value.ppe?.at, fullClock)}`],
     [value.production?.fallback ? '最近观测（可能过期）' : '生产', `${value.production?.version || '未知'}${value.production?.build ? ` / 构建 ${value.production.build}` : ' / 构建未知'}${value.production?.commit ? ` / ${value.production.commit}` : ''} · ${value.production?.atPt ? `约 ${value.production.atPt} PT` : time(value.production?.at, fullClock)}`],
     ['上次 PPE 周期', value.lastCycle ? `${value.lastCycle.result} · ${time(value.lastCycle.at, fullClock)}` : '未知'],
-    ['上次夜间回归', nightly ? `${nightly.passed}/${nightly.total} 通过 · ${time(nightly.at, fullClock)}` : '未知'],
-    ['失败单元', nightly?.failures?.length ? nightly.failures.join('、') : nightly ? '无' : '未知'],
+    ['上次夜间回归', nightly ? `${triage ? `已处理（${triage.verdict}, ${triage.ref}） · ` : ''}${nightly.passed}/${nightly.total} 通过 · ${time(nightly.at, fullClock)}` : '未知'],
+    ['待处理单元', nightly?.failures?.length ? nightly.failures.join('、') : nightly ? '无' : '未知'],
     ['今天生产发布', value.productionToday == null ? '未知' : `${value.productionToday} 次`],
   ];
   details.append(el('dl', '', ...pairs.flatMap(([k, v]) => [el('dt', '', k), el('dd', '', v)])));

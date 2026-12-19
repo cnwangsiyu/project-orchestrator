@@ -1701,6 +1701,29 @@ keeps manual and implementation-worker gates normal. Roll out the updated kit
 runner and controller before enabling the opt-in. No live templates are changed
 by the kit patch.
 
+<a id="vak-nightly-triage"></a>
+
+**Duty-board triage.** After reviewing a VAK nightly run, the project owner
+can write `triage.json` next to that run's `report.json` under
+`$RULES_SHARED/nightly/vak-web/runs/<run-id>/`. Leave `report.json` unchanged.
+For example:
+
+```json
+{"jobs":["services/agent/test/example.test.ts","missing:5"],"verdict":"fixed","ref":"1a2b3c4 / W1234","by":"video-agent","at":"2026-12-18T18:00:00Z"}
+```
+
+List the exact `rows[].job` IDs for the non-`PASS` rows you handled. For jobs
+with no row, use one `missing:<n>` entry, where `n` is the planned suite count
+minus the number of reported rows. The board takes the plan count from
+`summary.suites.expected` or the run's final `gate-output-N/result.json` when
+there is no usable summary. Use `fixed` for a fix or `accepted` for an explicitly
+accepted outcome; include a commit/task reference, the owning project, and an
+ISO timestamp with timezone. Once every failed or missing job is covered, the
+board shows `已处理（fixed/accepted, ref）` without a nightly health warning;
+partial coverage leaves the warning and lists the uncovered jobs. The board
+retains the original pass count, and the marker does not carry forward to a
+newer run.
+
 Owner migration (never performed automatically by the runner):
 
 ```sh

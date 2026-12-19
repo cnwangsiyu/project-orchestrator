@@ -470,6 +470,59 @@ try {
   assert.equal(first.releases.lastCycle.result, '已发布');
   assert.deepEqual(first.releases.nightly, { at: new Date(now - 60 * 60_000).toISOString(), passed: 1, total: 7,
     failed: true, failures: ['failed-1', 'failed-2', 'failed-3', 'failed-4', 'failed-5'] });
+  const triageRoot = path.join(root, 'nightly-triage');
+  const triageRun = path.join(triageRoot, 'vak-web/runs/20261218T010006-triage');
+  const gateDir = path.join(triageRun, 'gate-output-2');
+  const reportFile = path.join(triageRun, 'report.json'), markerFile = path.join(triageRun, 'triage.json');
+  const gateFile = path.join(gateDir, 'result.json');
+  await fs.mkdir(gateDir, { recursive: true });
+  const reportAt = new Date(now - 60_000).toISOString(), markerAt = new Date(now).toISOString();
+  const report = { end: reportAt, sha: 'abc1234', summary: null,
+    gateOutputs: ['/original-run/gate-output-1', '/original-run/gate-output-2'],
+    rows: [{ job: 'passed-job', status: 'PASS' }, { job: 'failed-job', status: 'RED' }] };
+  const receipt = { commit: report.sha, profile: 'nightly', suites: { expected: 7 } };
+  const reportText = JSON.stringify(report);
+  await fs.writeFile(reportFile, reportText);
+  await fs.writeFile(gateFile, JSON.stringify(receipt));
+  const readReleases = makeSources({ ...options, sourcePaths: { ...sourcePaths, nightlyRoot: triageRoot } }).releases;
+  const readNightly = async () => (await readReleases(new AbortController().signal)).nightly;
+  const rawNightly = { at: reportAt, passed: 1, total: 7, failed: true, failures: ['failed-job', 'missing:5'] };
+  const nightlyHealth = nightly => verdict(classifyBoardHealth({ releases: { nightly } }, now).health);
+  assert.deepEqual(await readNightly(), rawNightly);
+  const triage = { verdict: 'fixed', ref: 'abc2345 / W1234', by: project, at: markerAt };
+  const marker = { jobs: ['failed-job', 'missing:5'], ...triage };
+  const writeMarker = value => fs.writeFile(markerFile, JSON.stringify(value));
+  await fs.writeFile(markerFile, '{');
+  assert.deepEqual(await readNightly(), rawNightly);
+  for (const bad of [{ verdict: 'pending' }, { at: 42 }, { at: '2026-11-23' }, { by: '' }, { ref: ' ' }, { jobs: ['failed-job', 'missing:5', 1] }]) {
+    await writeMarker({ ...marker, ...bad });
+    assert.deepEqual(await readNightly(), rawNightly);
+  }
+  await writeMarker({ ...marker, jobs: ['failed-job', 'missing:4'] });
+  const partialNightly = await readNightly();
+  assert.deepEqual(partialNightly, { ...rawNightly, failures: ['missing:5'] });
+  assert.deepEqual(nightlyHealth(partialNightly), { level: 'warn', reasons: ['夜间回归有失败'] });
+  await writeMarker({ ...marker, jobs: ['missing:5'] });
+  assert.deepEqual(await readNightly(), { ...rawNightly, failures: ['failed-job'] });
+  await writeMarker(marker);
+  const fixedNightly = await readNightly();
+  assert.deepEqual(fixedNightly, { ...rawNightly, failed: false, failures: [], triage });
+  assert.deepEqual(nightlyHealth(fixedNightly), { level: 'ok', reasons: [] });
+  await writeMarker({ ...marker, verdict: 'accepted' });
+  const acceptedNightly = await readNightly();
+  assert.deepEqual(acceptedNightly, { ...fixedNightly, triage: { ...triage, verdict: 'accepted' } });
+  assert.equal(await fs.readFile(reportFile, 'utf8'), reportText, 'triage never rewrites the run report');
+  await fs.writeFile(gateFile, JSON.stringify({ ...receipt, commit: 'unrelated' }));
+  assert.deepEqual(await readNightly(), { ...rawNightly, total: 2, failures: ['无法核对缺失单元'] });
+  const newerRun = path.join(triageRoot, 'vak-web/runs/20261219T010006-triage');
+  await fs.mkdir(newerRun);
+  const newerReport = { end: markerAt, rows: report.rows, summary: { suites: { expected: 7 } } };
+  const newerFile = path.join(newerRun, 'report.json');
+  await fs.writeFile(newerFile, JSON.stringify(newerReport));
+  assert.deepEqual(await readNightly(), { ...rawNightly, at: markerAt }, 'triage does not carry to a newer run');
+  await fs.writeFile(newerFile, JSON.stringify({ ...newerReport, rows: [] }));
+  assert.deepEqual(await readNightly(), { ...rawNightly, at: markerAt, passed: 0, failures: ['missing:7'] });
+
   assert.equal(first.releases.productionToday, 1); assert.equal(first.releases.productionMalformed, 1);
   assert.ok(first.events.some((row) => row.text === 'W749 失败'));
   assert.ok(first.events.some((row) => row.text === 'W750-finished 已完成'));
@@ -865,6 +918,16 @@ try {
   };
   const context = vm.createContext({ checkedAt: fallback.quota.checkedAt, document, now, followUpRows: first.continuation });
   vm.runInContext(script.split("$('tabs').addEventListener")[0], context);
+  for (const [nightly, expected] of [
+    [fixedNightly, /已处理（fixed, abc2345 \/ W1234） · 1\/7 通过/],
+    [acceptedNightly, /已处理（accepted, abc2345 \/ W1234） · 1\/7 通过/],
+    [partialNightly, /待处理单元missing:5/],
+  ]) {
+    context.fixtureReleases = { nightly };
+    const text = vm.runInContext('releaseDetails(fixtureReleases).textContent', context);
+    assert.match(text, expected);
+    if (nightly.failed) assert.doesNotMatch(text, /已处理|failed-job/);
+  }
   context.fixtureMachine = { name: '主 mini', claims: {}, holders: [], faults: [], unclaimedLoad: { state: 'ok', offenders: [offender] } };
   const [hostCard] = vm.runInContext('renderMachines([fixtureMachine])', context);
   assert.match(hostCard.textContent, /未登记的重负载进程.*PID 8765 · llvm-nm.*CPU 52%.*工作轮次已结束/);

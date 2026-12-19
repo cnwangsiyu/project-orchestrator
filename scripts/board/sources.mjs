@@ -307,18 +307,61 @@ async function latestCycle(file, signal) {
   return { at: iso(latest.at), result, failed: result === '失败' };
 }
 
+async function nightlySidecar(file, signal) {
+  try { return await jsonFile(file, signal, { optional: true }); }
+  catch (error) {
+    if (error instanceof SyntaxError || ['EACCES', 'EPERM', 'EISDIR', 'ENOTDIR'].includes(error.code)) return null;
+    throw error;
+  }
+}
+
+async function expectedNightlyJobs(report, runDir, rowCount, signal) {
+  const validCount = value => Number.isSafeInteger(value) && value >= rowCount;
+  const expected = report.summary?.suites?.expected;
+  if (validCount(expected)) return expected;
+  const outputs = report.gateOutputs;
+  if (!Array.isArray(outputs) || !outputs.length) return expected == null ? rowCount : null;
+  // An INFRA run can have rows from the gate receipt but no report summary.
+  // Read only the receipt name inside this run, not the reported path.
+  const dir = path.basename(string(outputs.at(-1)));
+  if (!/^gate-output-[1-9]\d*$/.test(dir)) return null;
+  const result = await nightlySidecar(path.join(runDir, dir, 'result.json'), signal);
+  const planned = result?.suites?.expected;
+  return report.sha && result?.commit === report.sha && result.profile === 'nightly' && validCount(planned) ? planned : null;
+}
+
+async function nightlyTriage(runDir, signal) {
+  const marker = await nightlySidecar(path.join(runDir, 'triage.json'), signal);
+  const { jobs, verdict, ref, by, at } = marker ?? {};
+  if (!Array.isArray(jobs) || !jobs.length || !jobs.every(job => string(job).trim())
+    || !['fixed', 'accepted'].includes(verdict) || !string(ref).trim() || !string(by).trim()
+    || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(string(at)) || !iso(at)) return null;
+  return { jobs: new Set(jobs), verdict, ref, by, at: iso(at) };
+}
+
 async function latestNightly(root, signal) {
   let entries;
   try { entries = await fs.readdir(path.join(root, 'runs'), { withFileTypes: true }); }
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
   for (const entry of entries.filter((row) => row.isDirectory()).sort((a, b) => b.name.localeCompare(a.name))) {
-    const report = await jsonFile(path.join(root, 'runs', entry.name, 'report.json'), signal, { optional: true });
-    if (!report || !Array.isArray(report.rows) || !report.rows.length) continue;
+    const runDir = path.join(root, 'runs', entry.name);
+    const report = await jsonFile(path.join(runDir, 'report.json'), signal, { optional: true });
+    if (!Array.isArray(report?.rows)) continue;
     const rows = report.rows.filter((row) => object(row) && typeof row.status === 'string');
-    if (!rows.length) continue;
-    const failures = rows.filter((row) => row.status !== 'PASS').map((row) => string(row.job) || '未命名单元').slice(0, 5);
-    return { at: iso(report.end ?? report.start), passed: rows.length - rows.filter((row) => row.status !== 'PASS').length,
-      total: rows.length, failed: failures.length > 0, failures };
+    const expected = await expectedNightlyJobs(report, runDir, rows.length, signal);
+    if (!rows.length && !expected) continue;
+    const total = expected ?? rows.length;
+    const nonPass = rows.filter((row) => row.status !== 'PASS');
+    const missing = total > rows.length ? `missing:${total - rows.length}` : null;
+    const marker = nonPass.length || missing ? await nightlyTriage(runDir, signal) : null;
+    const failures = nonPass.map(row => string(row.job).trim() ? row.job : '')
+      .filter(job => !job || !marker?.jobs.has(job)).map(job => job || '未命名单元');
+    if (!marker) failures.splice(5);
+    if (missing && !marker?.jobs.has(missing)) failures.push(missing);
+    if (expected === null) failures.push('无法核对缺失单元');
+    const triage = marker && !failures.length ? { verdict: marker.verdict, ref: marker.ref, by: marker.by, at: marker.at } : null;
+    return { at: iso(report.end ?? report.start), passed: rows.length - nonPass.length, total,
+      failed: failures.length > 0, failures, ...(triage ? { triage } : {}) };
   }
   return null;
 }
