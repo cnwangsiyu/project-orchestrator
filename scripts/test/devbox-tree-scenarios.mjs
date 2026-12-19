@@ -365,11 +365,25 @@ with patch.object(pathlib.Path,'resolve',resolve):
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'wt-map.json'))).slots['devbox-cn-20']['fixture/id-fixture'].treeRoot, root);
 
   // Preserve unrelated land-7 scripts; pin intentional supervisor/cleanup,
-  // donor-completeness, archive cache/probe, unit runner, hardware probe and GC separately.
+  // donor-completeness, archive cache/probe, unit runner, metrics, hardware probe and GC separately.
   const legacyWire = value => value.replaceAll('|[A-Za-z0-9][A-Za-z0-9_.-]*-[1-9][0-9]*', '');
   const hash = value => createHash('sha256').update(legacyWire(value)).digest('hex');
-  const nonRun = Object.fromEntries(Object.entries(remoteScripts).filter(([operation]) => !['run', 'submodule', 'checkout', 'inspect', 'cleanup', 'reconnect', 'input-exists', 'probe', 'gc', 'units', 'inputs', 'inputs-ready', 'seed', 'upload-probe', 'toolchains'].includes(operation)));
-  assert.equal(hash(JSON.stringify(nonRun)), '2e52e69cb4405dd402d6053fc4db77738b3a2532d7002d3fe6abaa4e2e9dab98', 'unrelated remote scripts retain land-7 bytes except dynamic lease syntax');
+  const nonRun = Object.fromEntries(Object.entries(remoteScripts).filter(([operation]) => !['run', 'submodule', 'checkout', 'inspect', 'cleanup', 'reconnect', 'input-exists', 'probe', 'gc', 'units', 'inputs', 'inputs-ready', 'seed', 'upload-probe', 'toolchains', 'metrics'].includes(operation)));
+  assert.equal(hash(JSON.stringify(nonRun)), 'b96af4b10eb7aeb2d0d0d496a327bceb70a7f086dd576f4e8898461980db7d62', 'unrelated remote scripts retain land-7 bytes except dynamic lease syntax');
+  assert.equal(hash(remoteScripts.metrics), 'b7979a53528ad4dfadd735a994d7128074c4348588c6fa0137c0279cabe72b3f', 'host metrics report filesystem size as well as available space');
+  const metricsFixture = `import os,pathlib,types
+pathlib.Path.read_text=lambda p: {'/proc/loadavg':'0 1 2', '/proc/meminfo':'MemAvailable: 4194304 kB', '/proc/pressure/io':''}[str(p)]
+def fixture_statvfs(root):
+    assert root == '/fixture/workspace'
+    return types.SimpleNamespace(f_blocks=1024*2**18,f_bfree=128*2**18,f_bavail=96*2**18,f_frsize=4096)
+os.statvfs=fixture_statvfs
+`;
+  const metrics = spawnSync('python3', ['-c', metricsFixture + remoteScripts.metrics,
+    Buffer.from(JSON.stringify({ root: '/fixture/workspace' })).toString('base64')], { encoding: 'utf8' });
+  assert.equal(metrics.status, 0, metrics.stderr);
+  const { diskTotalGiB, freeGiB } = JSON.parse(metrics.stdout);
+  assert.equal(diskTotalGiB, 1024, 'employee reserve uses total blocks on the sampled workspace filesystem');
+  assert.equal(freeGiB, 96, 'free disk still uses blocks available to the runner');
   assert.equal(hash(remoteScripts.inputs), '2f7439d7f41be7d5edc228f60c77ef46a86790308d880d5f78b73fde583ff9d6', 'input verification can check the byte SHA without touching cached archives');
   assert.equal(hash(remoteScripts['inputs-ready']), '177b0879df75553c261f896d019574b2aa52289945e55402890b7bbca7a45272', 'input preparation shares archive verification and guarded path-map publication');
   assert.equal(hash(remoteScripts.seed), 'ede91105682880df3e735876db2dcb39b16fc369fb2fe894d39f219297f200cd', 'seed reports progress from receive start and verifies bytes before atomic publication');
