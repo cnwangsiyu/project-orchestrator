@@ -63,6 +63,7 @@ class TapRefused(ReadbackError):
 
 no_alert = object()
 coordinate_tap_route = '/wda/tap'
+raw_tap_route = '/wda/tapRaw'
 no_idle_settings = {'waitForIdleTimeout': 0, 'animationCoolOffTimeout': 0}
 
 
@@ -790,6 +791,7 @@ def run_prepared_foreground(target, session, request, width, height):
     reads = []
     stage = 'foreground-readback'
     tapped = False
+    dispatch = None
     read_only = request['readOnly']
 
     def probe(endpoint, prefix, read):
@@ -852,6 +854,19 @@ def run_prepared_foreground(target, session, request, width, height):
         if proof['present']:
             raise TapRefused('ALERT_PRESENT', reasonCode='WDA_SPRINGBOARD_PREDICATE_MATCH')
 
+    def raw_tap_preflight(timeout):
+        try:
+            proof = client.request(client.session + raw_tap_route, bound=True, detect_unsupported=True,
+                                   timeout=timeout, max_bytes=16384)
+        except ReadbackError as exc:
+            if exc.reason_code == 'WDA_UNKNOWN_COMMAND':
+                raise TapRefused('IOS_TAP_UNAVAILABLE', reasonCode='WDA_RAW_TAP_UNSUPPORTED') from None
+            raise
+        expected = {'protocol': 1, 'width': width, 'height': height}
+        if (not isinstance(proof, dict) or any(type(proof.get(key)) is not int or proof[key] != value
+                                              for key, value in expected.items())):
+            raise ReadbackError('raw tap route or portrait viewport mismatch', 'WDA_INVALID_RAW_TAP_PROOF')
+
     def guard():
         probe('GET /appium/settings', 'WDA_SETTINGS', settings)
         probe('POST /wda/apps/state', 'WDA_APP_STATE', foreground)
@@ -866,6 +881,7 @@ def run_prepared_foreground(target, session, request, width, height):
                 x, y = map(int, request['value'].split(','))
                 if not (0 <= x < width and 0 <= y < height):
                     raise TapRefused('UI_TARGET_UNRESOLVED', reasonCode='WDA_POINT_OUT_OF_BOUNDS')
+                probe('GET ' + raw_tap_route, 'WDA_RAW_TAP', raw_tap_preflight)
                 print('WDA_DISPATCH_READY', flush=True)
                 if sys.stdin.readline(4) != 'GO\n':
                     raise TapRefused('FOREGROUND_MISMATCH', reasonCode='WDA_NATIVE_DISPATCH_UNVERIFIED')
@@ -873,21 +889,39 @@ def run_prepared_foreground(target, session, request, width, height):
                 # verified both exact PIDs, the screen lock and the lease.
                 guard()
                 stage = 'tap-dispatch'
-                client.request(client.session + coordinate_tap_route, {'x': x, 'y': y},
-                               bound=True, max_bytes=16384, timeout=4)
+                dispatch = dict(endpoint='POST ' + raw_tap_route, timeoutMs=4000)
+                started = time.monotonic()
+                try:
+                    proof = bound(raw_tap_route, 4, dict(x=x, y=y, width=width, height=height))
+                    valid_outcomes = {'ACKNOWLEDGED': None, 'ACK_TIMEOUT': 'WDA_RAW_TAP_ACK_TIMEOUT',
+                                      'ACK_FAILED': 'WDA_RAW_TAP_ACK_FAILED'}
+                    outcome = proof.get('outcome') if isinstance(proof, dict) else None
+                    if proof == {'outcome': 'REFUSED'}:
+                        dispatch['runner'] = proof
+                        raise TapRefused('IOS_TAP_UNAVAILABLE', reasonCode='WDA_RAW_TAP_REFUSED', endpoint=dispatch['endpoint'])
+                    fields = ('setupMs', 'synthesizeMs') + (() if outcome == 'ACK_TIMEOUT' else ('ackMs',))
+                    if (not isinstance(outcome, str) or outcome not in valid_outcomes
+                            or any(type(proof.get(key)) is not int or proof[key] < 0 for key in fields)):
+                        raise ReadbackError('invalid raw tap acknowledgement', 'WDA_RAW_TAP_ACK_UNVERIFIED')
+                    dispatch['runner'] = dict(outcome=outcome, **{key: proof[key] for key in fields})
+                    if valid_outcomes[outcome]:
+                        raise ReadbackError('raw tap did not confirm XCTest acknowledgement', valid_outcomes[outcome])
+                finally:
+                    dispatch['durationMs'] = round((time.monotonic() - started) * 1000)
                 tapped = True
                 stage = 'post-tap-readback'
                 guard()
     except TapRefused as exc:
-        return dict(exc.result, stage=stage, tapped=tapped, foregroundReadbacks=reads)
+        return dict(exc.result, stage=stage, tapped=tapped, foregroundReadbacks=reads,
+                    **({'tapDispatch': dispatch} if dispatch else {}))
     except (subprocess.TimeoutExpired,) + wda_errors as exc:
         failure = readback_failure(exc, stage)
         if stage == 'tap-dispatch':
-            return dict(failure, status='TAP_UNVERIFIED', stage=stage, endpoint='POST ' + coordinate_tap_route,
-                        tapped='UNVERIFIED', foregroundReadbacks=reads)
-        return dict(failure, tapped=tapped, foregroundReadbacks=reads)
+            return dict(failure, status='TAP_UNVERIFIED', stage=stage, endpoint='POST ' + raw_tap_route,
+                        tapped='UNVERIFIED', foregroundReadbacks=reads, tapDispatch=dispatch)
+        return dict(failure, tapped=tapped, foregroundReadbacks=reads, **({'tapDispatch': dispatch} if dispatch else {}))
     return dict(status='PASS', tapped=tapped, foregroundReadbacks=reads,
-                **({'resolution': 'coordinates', 'point': dict(x=x, y=y)} if tapped else {}))
+                **({'resolution': 'coordinates', 'point': dict(x=x, y=y), 'tapDispatch': dispatch} if tapped else {}))
 
 
 def run_tap(target, session, request, width, height):

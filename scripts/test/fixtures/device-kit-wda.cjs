@@ -95,6 +95,20 @@ module.exports = ({ port, bundle, s }) => {
       update({ wdaCreated: true, wdaStaleSession: false, wdaIdleFreeCapabilities,
         wdaIdleSettings: { ...defaultIdleSettings, ...(wdaIdleFreeCapabilities && { waitForIdleTimeout: 0 }) } });
       value = { sessionId: s.wdaBadStartSession ? 'invalid/session' : sessionId };
+    } else if (route === '/wda/tapRaw') {
+      if (!state.wdaRawTapV1 || request.url !== '/session/FWDA/wda/tapRaw') {
+        response.statusCode = 404;
+        value = { error: 'unknown command' };
+      } else if (request.method === 'GET') {
+        if (state.wdaRawTapPreflightHang) return hang();
+        value = { protocol: 1, width: 414, height: 896, ...state.wdaRawTapPreflight };
+      } else {
+        if (state.wdaCoordinateRequiresNoIdle && (!state.wdaIdleFreeCapabilities
+          || Object.keys(defaultIdleSettings).some(key => idleSettings[key] !== 0))) return hang();
+        if (state.wdaPreparedTapCapturePid !== undefined) update({ dvtPidAfterCapture: state.wdaPreparedTapCapturePid });
+        if (state.wdaPreparedTapTimeout) return hang();
+        value = state.wdaRawTapReceipt ?? { outcome: 'ACKNOWLEDGED', setupMs: 2, synthesizeMs: 3, ackMs: 61 };
+      }
     } else if (route === '/wda/tap/0') {
       response.statusCode = 404;
       value = { error: 'unknown command' };

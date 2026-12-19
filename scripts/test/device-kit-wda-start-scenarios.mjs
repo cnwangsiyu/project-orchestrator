@@ -49,7 +49,7 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   frame.rows = frame.anchors.map(({ label, x, y, height }) => ({ text: label, x, y, height }));
   update({ coreVersion: version, coreAppsHangWithApp: true, wdaLookupHangWithApp: true, wdaBundle: runner,
     wdaTap: true, wdaRequireLiveRunner: true, wdaAppState: 4, wdaForegroundHangRoutes: snapshotRoutes,
-    wdaSpringboardAlertV1: true, wdaCoordinateRequiresNoIdle: true, profileClearanceFrame: frame });
+    wdaSpringboardAlertV1: true, wdaRawTapV1: true, wdaCoordinateRequiresNoIdle: true, profileClearanceFrame: frame });
   const prepare = ['wda-prepare', id, '--bundle', bundle, '--wda-bundle', runner];
   const calibrate = ['wda-status', id, '--bundle', bundle, '--wda-bundle', runner, '--calibrate', '--require-prepared-runner'];
   const inventory = ({ tool, args }) => tool === 'xcrun' && args[3] === 'apps' || tool === 'pymobiledevice3' && args[0] === 'apps';
@@ -111,8 +111,14 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   assert.deepEqual(wdaPost('/appium/settings').settings, {
     defaultActiveApplication: 'auto', autoClickAlertSelector: '', defaultAlertAction: '', respectSystemAlerts: true, ...idleSettings,
   });
-  const input = ({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch|alert\/accept/.test(args[1]);
-  assert.deepEqual(foreground.filter(input).map(({ args }) => args[1]), ['/wda/tap']);
+  const rawTap = '/wda/tapRaw';
+  const input = ({ tool, args }) => tool === 'wda' && (args[1] === '/actions'
+    || args[0] === 'POST' && /tap|click|apps\/launch|alert\/accept/.test(args[1]));
+  assert.deepEqual(foreground.filter(input).map(({ args }) => args), [['POST', rawTap]]);
+  assert.deepEqual(wdaPost(rawTap), { x: 373, y: 833, width: 414, height: 896 });
+  assert.deepEqual(tap.readiness.tapDispatch.runner, { outcome: 'ACKNOWLEDGED', setupMs: 2, synthesizeMs: 3, ackMs: 61 });
+  assert.equal(tap.readiness.tapDispatch.endpoint, `POST ${rawTap}`);
+  assert.ok(tap.readiness.tapDispatch.durationMs >= 0);
   assert.ok(!foreground.some(({ tool, args }) => tool === 'wda' && snapshotRoutes.includes(args[1])));
   const alertPredicate = 'GET /wda/res/springboard-alert-v1';
   const inAppModal = 'DVT frame in-app modal and Profile target';
@@ -131,21 +137,27 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   assert.deepEqual(tap.readiness.foregroundReadbacks.find(row => row.stage === 'tap-pre-dispatch'
     && row.endpoint === 'GET /appium/settings').idleSettings, idleSettings);
 
-  for (const [name, changedPid] of [['late-ack', undefined], ['late-ack-changed-pid', 210]]) {
+  for (const [name, reason, ack, changedPid] of [
+    ['lost-http-response', 'ENDPOINT_TIMEOUT'],
+    ['late-ack', 'WDA_RAW_TAP_ACK_TIMEOUT', { outcome: 'ACK_TIMEOUT', setupMs: 2, synthesizeMs: 3 }],
+    ['failed-ack-changed-pid', 'WDA_RAW_TAP_ACK_FAILED', { outcome: 'ACK_FAILED', setupMs: 2, synthesizeMs: 3, ackMs: 61 }, 210],
+  ]) {
     const pending = makePlan(name);
-    update({ wdaPreparedTapTimeout: true, wdaPreparedTapCapturePid: changedPid });
+    update({ wdaPreparedTapTimeout: !ack, wdaRawTapReceipt: ack, wdaPreparedTapCapturePid: changedPid });
     const at = calls().length;
     const details = JSON.parse(blocked('TAP_UNVERIFIED', 'run', id, '--plan', pending.plan).stdout).details;
     assert.equal(details.evidence.tapped, 'UNVERIFIED');
-    assert.equal(details.evidence.reasonCode, 'ENDPOINT_TIMEOUT');
-    assert.equal(details.evidence.endpoint, 'POST /wda/tap');
+    assert.equal(details.evidence.reasonCode, reason);
+    assert.equal(details.evidence.endpoint, `POST ${rawTap}`);
+    assert.deepEqual(details.evidence.tapDispatch.runner, ack);
+    assert.ok(details.evidence.tapDispatch.durationMs >= 0);
     assert.equal(details.evidence.stage, 'tap-dispatch');
     assert.deepEqual(details.completed.map(row => row.action), ['wda-status']);
     assert.equal(details.cancelled, 0);
     assert.equal(details.runnerCleanup, 'PASS');
     assert.deepEqual(details.runnerCleanupReadback.pids, []);
     const trace = calls().slice(at);
-    assert.deepEqual(trace.filter(input).map(({ args }) => args[1]), ['/wda/tap']);
+    assert.deepEqual(trace.filter(input).map(({ args }) => args), [['POST', rawTap]]);
     const afterTap = trace.slice(trace.findIndex(input) + 1);
     assert.equal(afterTap.filter(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'screenshot').length, 1);
     assert.ok(!afterTap.some(({ tool }) => tool === 'wda'), 'only passive DVT after ambiguous dispatch');
@@ -159,7 +171,7 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
     }
     update({ iosPID: 200, dvtPidAfterCapture: undefined });
   }
-  update({ wdaPreparedTapTimeout: false, wdaPreparedTapCapturePid: undefined });
+  update({ wdaPreparedTapTimeout: false, wdaRawTapReceipt: undefined, wdaPreparedTapCapturePid: undefined });
 
   const requireGuardRefusal = (status, code, endpoint) => {
     const from = calls().length;
@@ -173,7 +185,14 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
     assert.equal(read().wdaRunnerPid, 0);
     return details;
   };
-  update({ wdaIgnoreIdleSettings: true });
+  update({ wdaRawTapV1: false });
+  const unsupported = requireGuardRefusal('IOS_TAP_UNAVAILABLE', 'WDA_RAW_TAP_UNSUPPORTED', `GET ${rawTap}`);
+  assert.equal(unsupported.action, 'tap');
+  update({ wdaRawTapV1: true, wdaRawTapPreflightHang: true });
+  requireGuardRefusal('WDA_UNAVAILABLE', 'WDA_RAW_TAP_TIMEOUT', `GET ${rawTap}`);
+  update({ wdaRawTapPreflightHang: false, wdaRawTapPreflight: { width: 896, height: 414 } });
+  requireGuardRefusal('WDA_UNAVAILABLE', 'WDA_RAW_TAP_UNVERIFIED', `GET ${rawTap}`);
+  update({ wdaRawTapPreflight: undefined, wdaIgnoreIdleSettings: true });
   const ignored = requireGuardRefusal('IOS_TAP_UNAVAILABLE', 'WDA_IDLE_SETTINGS_UNVERIFIED', 'GET /appium/settings');
   assert.equal(ignored.action, 'wda-status');
   update({ wdaIgnoreIdleSettings: false, wdaIdleDriftAtAlertPredicate: 2 });

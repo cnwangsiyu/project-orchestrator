@@ -51,6 +51,7 @@ const bundlePattern = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,253}\.[A-Za-z0-9_-]+$/;
 const provenancePattern = /^[a-f0-9]{64}$/;
 const legacyOriginalNote = 'original not recorded (loan predates proof recording)';
 const wdaOptions = ['wda-session', 'wda-bundle', 'wda-name'];
+const preparedTapEndpoint = 'POST /wda/tapRaw';
 const alertOptions = ['auto-alerts', 'no-auto-alerts', ...wdaOptions];
 const runOptions = ['bundle', 'artifact', 'sha256', 'terminate', 'fresh-container', 'approved-card', ...alertOptions];
 const uiInteractionOptions = interactionOptions(wdaOptions);
@@ -1584,7 +1585,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   const isScopedRunnerCandidate = (row, explicitBundle) => id === 'iphone11'
     && context.project === 'lynx-view' && context.task === 'R-iphone11-wda-app-foreground'
     && row.project === context.project && row.task === context.task && explicitBundle === scopedRunnerBundle
-    && row.name === 'SpringBoard Readback Candidate' && row.version === '1.0/2';
+    && row.name === 'SpringBoard Readback Candidate' && ['1.0/2', '1.0/3'].includes(row.version);
 
   const registeredRunners = explicitBundle => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]))
     .filter(row => (row.bundle === scopedRunnerBundle ? isScopedRunnerCandidate(row, explicitBundle)
@@ -2395,7 +2396,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (view.status === 'PASS' && tapped) await nativeProof('post-tap-readback');
       return { ...view, readiness: { calibrationSource: 'dvt-display', nativePixels: nativeDisplay,
         viewport: profile.wda.viewport, displayScale: nativeDisplayScale, rotation: 'upright-portrait',
-        foregroundReadbacks: allReads(completedWdaReads) } };
+        foregroundReadbacks: allReads(completedWdaReads), ...(view.tapDispatch && { tapDispatch: view.tapDispatch }) } };
     } catch (error) {
       error.details = { ...error.details, foregroundReadbacks: allReads(error.details?.foregroundReadbacks ?? completedWdaReads),
         tapped: tapped || (error.details?.tapped ?? (permitted ? UNKNOWN : false)) };
@@ -2461,7 +2462,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail(view.status, 'iOS tap stopped: ' + view.status, {
           ...(view.reasonCode && { reasonCode: view.reasonCode }), ...(view.stage && { stage: view.stage }),
           ...(view.lastReadback && { lastReadback: view.lastReadback }),
-          ...(preparedPoint && { endpoint: view.endpoint, foregroundReadbacks: view.readiness?.foregroundReadbacks }),
+          ...(preparedPoint && { endpoint: view.endpoint, foregroundReadbacks: view.readiness?.foregroundReadbacks,
+            ...(view.tapDispatch && { tapDispatch: view.tapDispatch }) }),
           ...(view.tapped !== undefined && (preparedIdleFree || opts['require-prepared-runner']) && { tapped: view.tapped }),
           ...iosForegroundEvidence(view),
           ...(view.status === 'UI_TARGET_UNRESOLVED' && { nextCommand: `res device tap ${id} --bundle ${app.bundle} --x X --y Y --by ${context.by} --project ${context.project} --task ${context.task}` }),
@@ -6767,7 +6769,7 @@ async function operate(verb, id, opts, profile, context, leased) {
           let cancelled = plan.length - completed.length - 1, postDispatchCapture;
           const pid = completed[0]?.result?.pid;
           if (preparedRun && action === 'tap' && error.kind === 'TAP_UNVERIFIED' && error.details?.tapped === UNKNOWN
-            && error.details.stage === 'tap-dispatch' && error.details.endpoint === 'POST /wda/tap'
+            && error.details.stage === 'tap-dispatch' && error.details.endpoint === preparedTapEndpoint
             && Number.isSafeInteger(pid) && pid > 0) {
             // Preserve the ambiguous tap receipt. The only continuation is the
             // already validated passive capture, pinned to this plan's PID.
