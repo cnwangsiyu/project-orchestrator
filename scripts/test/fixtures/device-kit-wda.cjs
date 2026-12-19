@@ -99,7 +99,15 @@ module.exports = ({ port, bundle, s }) => {
       response.statusCode = 404;
       value = { error: 'unknown command' };
     } else if (route === '/wda/tap' || route === '/element/field/value') {
-      if (route === '/wda/tap' && state.wdaPointReset) return response.destroy();
+      if (route === '/wda/tap') {
+        if (state.wdaPointReset) return response.destroy();
+        if (state.iosPID > 0 && state.wdaCoordinateRequiresNoIdle && (!state.wdaIdleFreeCapabilities
+          || Object.keys(defaultIdleSettings).some(key => idleSettings[key] !== 0))) return hang();
+        if (state.wdaPreparedTapTimeout) {
+          if (state.wdaPreparedTapCapturePid !== undefined) update({ dvtPidAfterCapture: state.wdaPreparedTapCapturePid });
+          return hang();
+        }
+      }
       value = null;
     } else if (route === '/element/active') value = element(state.interactionField ? 'approved-control' : 'field');
     else if (route === '/element/field/attribute/type') value = s.wdaFieldType ?? 'XCUIElementTypeTextField';
@@ -210,9 +218,10 @@ module.exports = ({ port, bundle, s }) => {
         return response.writeHead(404).end(JSON.stringify({ value: { error: 'unknown command' }, sessionId: null }));
       }
       if (state.wdaSpringboardPredicateHang) return hang();
-      if (state.wdaPidChangeAtAlertPredicate) {
+      if (state.wdaPidChangeAtAlertPredicate || state.wdaIdleDriftAtAlertPredicate) {
         const count = (state.wdaAlertPredicateCount ?? 0) + 1;
-        update({ wdaAlertPredicateCount: count, ...(count === state.wdaPidChangeAtAlertPredicate && { iosPID: appPid + 10 }) });
+        update({ wdaAlertPredicateCount: count, ...(count === state.wdaPidChangeAtAlertPredicate && { iosPID: appPid + 10 }),
+          ...(count === state.wdaIdleDriftAtAlertPredicate && { wdaIdleSettings: { ...idleSettings, animationCoolOffTimeout: '0' } }) });
       }
       value = { ...springboard, present: !!scene && !scene.appOwned, ...state.wdaSpringboardProofOverride };
     } else if (route === '/elements' && request.method === 'POST' && body.using === 'predicate string'

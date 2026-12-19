@@ -49,7 +49,7 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   frame.rows = frame.anchors.map(({ label, x, y, height }) => ({ text: label, x, y, height }));
   update({ coreVersion: version, coreAppsHangWithApp: true, wdaLookupHangWithApp: true, wdaBundle: runner,
     wdaTap: true, wdaRequireLiveRunner: true, wdaAppState: 4, wdaForegroundHangRoutes: snapshotRoutes,
-    wdaSpringboardAlertV1: true, profileClearanceFrame: frame });
+    wdaSpringboardAlertV1: true, wdaCoordinateRequiresNoIdle: true, profileClearanceFrame: frame });
   const prepare = ['wda-prepare', id, '--bundle', bundle, '--wda-bundle', runner];
   const calibrate = ['wda-status', id, '--bundle', bundle, '--wda-bundle', runner, '--calibrate', '--require-prepared-runner'];
   const inventory = ({ tool, args }) => tool === 'xcrun' && args[3] === 'apps' || tool === 'pymobiledevice3' && args[0] === 'apps';
@@ -74,12 +74,16 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   const foregroundAt = calls().length;
   const taskDir = path.join(dir, 'code/.claude-data/orchestrator/lynx-view/tasks/test-kit');
   fs.mkdirSync(taskDir, { recursive: true });
-  const plan = path.join(taskDir, 'profile-plan.json'), image = path.join(taskDir, 'profile.png');
-  fs.writeFileSync(plan, JSON.stringify([
-    [calibrate[0], ...calibrate.slice(2)],
-    ['tap', '--bundle', bundle, '--target', 'point:373,833', '--no-auto-alerts'],
-    ['screenshot', '--bundle', bundle, '--dvt', '--no-input', '--out', image],
-  ]));
+  const makePlan = name => {
+    const plan = path.join(taskDir, `${name}-plan.json`), image = path.join(taskDir, `${name}.png`);
+    fs.writeFileSync(plan, JSON.stringify([
+      [calibrate[0], ...calibrate.slice(2)],
+      ['tap', '--bundle', bundle, '--target', 'point:373,833', '--no-auto-alerts'],
+      ['screenshot', '--bundle', bundle, '--dvt', '--no-input', '--out', image],
+    ]));
+    return { plan, image };
+  };
+  const { plan, image } = makePlan('profile');
   const proof = pass('run', id, '--plan', plan);
   const [calibrated, tap, capture] = proof.completed.map(({ result }) => result);
   assert.equal(proof.runnerCleanup, 'PASS');
@@ -99,7 +103,14 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   assert.deepEqual(foreground.filter(inventory), []);
   assert.equal(foreground.filter(({ args }) => args.includes('--prepared-fixture')).length, 1);
   assert.ok(foreground.some(({ tool, args }) => tool === 'wda' && args[0] === 'GET' && args[1] === '/status'));
-  assert.ok(foreground.some(({ tool, args }) => tool === 'wda' && args[0] === 'POST' && args[1] === '/session'));
+  const wdaPost = route => foreground.find(({ tool, args }) => tool === 'wda' && args[0] === 'POST' && args[1] === route)?.body;
+  const idleSettings = { waitForIdleTimeout: 0, animationCoolOffTimeout: 0 };
+  const capabilities = wdaPost('/session').capabilities.alwaysMatch;
+  assert.equal(capabilities.shouldWaitForQuiescence, false);
+  assert.equal(capabilities.waitForIdleTimeout, 0);
+  assert.deepEqual(wdaPost('/appium/settings').settings, {
+    defaultActiveApplication: 'auto', autoClickAlertSelector: '', defaultAlertAction: '', respectSystemAlerts: true, ...idleSettings,
+  });
   const input = ({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch|alert\/accept/.test(args[1]);
   assert.deepEqual(foreground.filter(input).map(({ args }) => args[1]), ['/wda/tap']);
   assert.ok(!foreground.some(({ tool, args }) => tool === 'wda' && snapshotRoutes.includes(args[1])));
@@ -115,6 +126,38 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
     }
   }
   assert.ok(tap.readiness.foregroundReadbacks.some(row => row.stage === 'tap-pre-dispatch' && row.endpoint === 'CoreDevice target process'));
+  assert.deepEqual(tap.readiness.foregroundReadbacks.find(row => row.stage === 'tap-pre-dispatch'
+    && row.endpoint === 'GET /appium/settings').idleSettings, idleSettings);
+
+  for (const [name, changedPid] of [['late-ack', undefined], ['late-ack-changed-pid', 210]]) {
+    const pending = makePlan(name);
+    update({ wdaPreparedTapTimeout: true, wdaPreparedTapCapturePid: changedPid });
+    const at = calls().length;
+    const details = JSON.parse(blocked('TAP_UNVERIFIED', 'run', id, '--plan', pending.plan).stdout).details;
+    assert.equal(details.evidence.tapped, 'UNVERIFIED');
+    assert.equal(details.evidence.reasonCode, 'ENDPOINT_TIMEOUT');
+    assert.equal(details.evidence.endpoint, 'POST /wda/tap');
+    assert.equal(details.evidence.stage, 'tap-dispatch');
+    assert.deepEqual(details.completed.map(row => row.action), ['wda-status']);
+    assert.equal(details.cancelled, 0);
+    assert.equal(details.runnerCleanup, 'PASS');
+    assert.deepEqual(details.runnerCleanupReadback.pids, []);
+    const trace = calls().slice(at);
+    assert.deepEqual(trace.filter(input).map(({ args }) => args[1]), ['/wda/tap']);
+    const afterTap = trace.slice(trace.findIndex(input) + 1);
+    assert.equal(afterTap.filter(({ tool, args }) => tool === 'pymobiledevice3' && args[2] === 'screenshot').length, 1);
+    assert.ok(!afterTap.some(({ tool }) => tool === 'wda'), 'only passive DVT after ambiguous dispatch');
+    assert.equal(fs.existsSync(pending.image), changedPid === undefined);
+    if (changedPid !== undefined) assert.equal(details.postDispatchCapture.status, 'APP_NOT_RUNNING');
+    else {
+      assert.equal(details.postDispatchCapture.status, 'PASS');
+      assert.equal(details.postDispatchCapture.capture.noInput, true);
+      assert.equal(details.postDispatchCapture.capture.source, 'dvt');
+      assert.deepEqual(details.postDispatchCapture.capture.pids, [200]);
+    }
+    update({ iosPID: 200, dvtPidAfterCapture: undefined });
+  }
+  update({ wdaPreparedTapTimeout: false, wdaPreparedTapCapturePid: undefined });
 
   const requireGuardRefusal = (status, code, endpoint) => {
     const from = calls().length;
@@ -123,11 +166,19 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
     assert.equal(details.evidence.tapped, false);
     assert.equal(details.evidence.endpoint, endpoint);
     assert.equal(details.evidence.foregroundReadbacks.at(-1).reasonCode, code);
+    assert.equal(details.postDispatchCapture, undefined);
     assert.ok(!calls().slice(from).some(input));
     assert.equal(read().wdaRunnerPid, 0);
     return details;
   };
-  update({ wdaSpringboardAlertV1: false });
+  update({ wdaIgnoreIdleSettings: true });
+  const ignored = requireGuardRefusal('IOS_TAP_UNAVAILABLE', 'WDA_IDLE_SETTINGS_UNVERIFIED', 'GET /appium/settings');
+  assert.equal(ignored.action, 'wda-status');
+  update({ wdaIgnoreIdleSettings: false, wdaIdleDriftAtAlertPredicate: 2 });
+  const drift = requireGuardRefusal('IOS_TAP_UNAVAILABLE', 'WDA_IDLE_SETTINGS_UNVERIFIED', 'GET /appium/settings');
+  assert.equal(drift.action, 'tap');
+  assert.equal(drift.evidence.stage, 'tap-pre-dispatch');
+  update({ wdaIdleDriftAtAlertPredicate: undefined, wdaAlertPredicateCount: 0, wdaSpringboardAlertV1: false });
   requireGuardRefusal('WDA_UNAVAILABLE', 'WDA_SPRINGBOARD_PREDICATE_UNSUPPORTED', alertPredicate);
   update({ wdaSpringboardAlertV1: true, wdaSpringboardPredicateHang: true });
   const hung = requireGuardRefusal('WDA_UNAVAILABLE', 'WDA_SPRINGBOARD_PREDICATE_TIMEOUT', alertPredicate);
@@ -211,6 +262,8 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   assert.ok(!fs.existsSync(journal));
   assert.deepEqual(pass(...cleanup).runnerPids, []);
 }, { project: 'lynx-view', bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok M-Staff' });
+
+if (process.env.WDA_START_TEST_CASE === 'prepared') process.exit(0);
 
 // T422 SMOKE-RECORD: the verified .ep IPA and warm WDA passed setup and
 // launch dispatched, but the diagnostic only retained IOS_TAP_UNAVAILABLE.

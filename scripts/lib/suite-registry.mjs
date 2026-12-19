@@ -71,6 +71,9 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // case and assertion; give this CPU-heavy fixture the tier matrix budget.
       ...(f === 'pipeline-invariants.mjs' ? { timeout: 600_000 } : {}),
     }));
+  const wdaStart = suites.find(suite => suite.name === 'device-kit-wda-start-scenarios.mjs');
+  if (wdaStart) suites.push({ ...wdaStart, name: `${wdaStart.name}:prepared`, timeout: 300_000,
+    targeted: true, overrides: { WDA_START_TEST_CASE: 'prepared' } });
   const devbox = suites.find(suite => suite.name === 'devbox-run-scenarios.mjs');
   if (devbox) for (const group of ['concurrency', 'employee-disk-reserve']) {
     suites.push({ ...devbox, name: `${devbox.name}:${group}`, targeted: true, overrides: { DEVBOX_TEST_CASE: group } });

@@ -125,6 +125,7 @@ const storageSnapshot = Symbol('storage snapshot for current test session');
 const cleanupLaunch = Symbol('verified unattended cleanup launch');
 const skipStorageCleanup = Symbol('storage guard is observational only');
 const foregroundCalibration = Symbol('read-only WDA foreground calibration');
+const preparedCapturePid = Symbol('calibrated PID for prepared post-tap capture');
 
 function parse(verb, args, global = false, warn = console.error) {
   if (!Object.hasOwn(options, verb)) fail('USAGE', `unknown or forbidden verb ${verb}`);
@@ -5017,7 +5018,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const wake = opts.wake ? { bundle: app.bundle, pid, method: 'already-visible' } : undefined;
       if (opts.dvt) {
         checkLaunchRegistration(app);
-        if (app?.verifiedLaunchPid && pid !== app.verifiedLaunchPid) {
+        if ((app?.verifiedLaunchPid && pid !== app.verifiedLaunchPid)
+          || (opts[preparedCapturePid] !== undefined && pid !== opts[preparedCapturePid])) {
           fail('FOREGROUND_MISMATCH', 'capture requires the exact app launch PID');
         }
         const capture = await iosDvtScreenshot(opts, app, pid, wake);
@@ -6744,25 +6746,42 @@ async function operate(verb, id, opts, profile, context, leased) {
     const completed = [];
     let failure, runnerCleanupReadback;
     const keepRunner = idleFree || preparedRun;
+    const requireNoWaiters = (message, details) => {
+      const holder = JSON.parse(runLocal(res, ['holder', id, '--by', context.by]));
+      if (holder.mine !== 'yes' || holder.waiters !== 0 || holder['yield-requested'] === 'yes') fail('PREEMPTED', message, details);
+    };
     try {
       for (const [action, arguments_] of plan) {
         try {
           checkLease();
           setAction(action);
-          if (preparedRun && action === 'tap') {
-            const holder = JSON.parse(runLocal(res, ['holder', id, '--by', context.by]));
-            if (holder.mine !== 'yes' || holder.waiters !== 0 || holder['yield-requested'] === 'yes') {
-              fail('PREEMPTED', 'another holder is waiting; no tap sent', { tapped: false });
-            }
-          }
+          if (preparedRun && action === 'tap') requireNoWaiters('another holder is waiting; no tap sent', { tapped: false });
           const result = await actions[action](arguments_, keepRunner);
           if (action === 'netroute' && arguments_.clear && (result.verdict !== 'CLEAN' || result.failed.length)) {
             fail('NETROUTE_CLEAR_UNVERIFIED', routeLine(result), result);
           }
           completed.push({ action, result });
         } catch (error) {
-          fail(error.kind ?? 'STEP_FAILED', error.message,
-            { action, completed, cancelled: plan.length - completed.length - 1, ...(error.details && { evidence: error.details }) });
+          let cancelled = plan.length - completed.length - 1, postDispatchCapture;
+          const pid = completed[0]?.result?.pid;
+          if (preparedRun && action === 'tap' && error.kind === 'TAP_UNVERIFIED' && error.details?.tapped === UNKNOWN
+            && error.details.stage === 'tap-dispatch' && error.details.endpoint === 'POST /wda/tap'
+            && Number.isSafeInteger(pid) && pid > 0) {
+            // Preserve the ambiguous tap receipt. The only continuation is the
+            // already validated passive capture, pinned to this plan's PID.
+            try {
+              checkLease();
+              requireNoWaiters('another holder is waiting; no post-dispatch frame captured');
+              setAction('screenshot');
+              cancelled--;
+              const capture = await actions.screenshot({ ...plan[2][1], [preparedCapturePid]: pid }, keepRunner);
+              postDispatchCapture = { status: 'PASS', capture };
+            } catch (captureError) {
+              postDispatchCapture = { status: captureError.kind ?? UNKNOWN, reasonCode: captureError.details?.reasonCode };
+            }
+          }
+          fail(error.kind ?? 'STEP_FAILED', error.message, { action, completed, cancelled,
+            ...(error.details && { evidence: error.details }), ...(postDispatchCapture && { postDispatchCapture }) });
         }
       }
     } catch (error) {
@@ -6770,8 +6789,12 @@ async function operate(verb, id, opts, profile, context, leased) {
       throw error;
     } finally {
       if (keepRunner) {
-        try { runnerCleanupReadback = await actions.finishIdleFreePlan(); }
-        catch (error) {
+        try {
+          runnerCleanupReadback = await actions.finishIdleFreePlan();
+          if (runnerCleanupReadback && failure?.details?.postDispatchCapture) {
+            Object.assign(failure.details, { runnerCleanup: 'PASS', runnerCleanupReadback });
+          }
+        } catch (error) {
           if (!failure) fail(error.kind ?? 'WDA_UNAVAILABLE', 'managed plan runner cleanup was not verified', { ...error.details, completed });
           failure.details = { ...failure.details, runnerCleanup: error.details?.runnerCleanup ?? error.kind ?? UNKNOWN,
             runnerCleanupIssue: { status: error.kind ?? UNKNOWN, phase: error.details?.phase ?? 'runner-cleanup',

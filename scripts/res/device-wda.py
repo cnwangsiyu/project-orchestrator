@@ -66,6 +66,11 @@ coordinate_tap_route = '/wda/tap'
 no_idle_settings = {'waitForIdleTimeout': 0, 'animationCoolOffTimeout': 0}
 
 
+def idle_settings_verified(settings):
+    return all(type(settings.get(key)) in (int, float) and settings[key] == value
+               for key, value in no_idle_settings.items())
+
+
 class BoundWda:
     strict_session = False
 
@@ -818,6 +823,9 @@ def run_prepared_foreground(target, session, request, width, height):
         if (conf.get('autoClickAlertSelector') != '' or conf.get('defaultAlertAction') != ''
                 or conf.get('respectSystemAlerts') is not True):
             raise TapRefused('IOS_TAP_UNAVAILABLE', reasonCode='WDA_ALERT_ROUTING_UNVERIFIED')
+        if not idle_settings_verified(conf):
+            raise TapRefused('IOS_TAP_UNAVAILABLE', reasonCode='WDA_IDLE_SETTINGS_UNVERIFIED')
+        reads[-1]['idleSettings'] = {key: conf[key] for key in no_idle_settings}
 
     def foreground(timeout):
         state = bound('/wda/apps/state', timeout, {'bundleId': request['bundle']})
@@ -874,8 +882,10 @@ def run_prepared_foreground(target, session, request, width, height):
         return dict(exc.result, stage=stage, tapped=tapped, foregroundReadbacks=reads)
     except (subprocess.TimeoutExpired,) + wda_errors as exc:
         failure = readback_failure(exc, stage)
-        return dict(failure, status='TAP_UNVERIFIED' if stage == 'tap-dispatch' else 'WDA_UNAVAILABLE',
-                    **({} if stage == 'tap-dispatch' else {'tapped': tapped}), foregroundReadbacks=reads)
+        if stage == 'tap-dispatch':
+            return dict(failure, status='TAP_UNVERIFIED', stage=stage, endpoint='POST ' + coordinate_tap_route,
+                        tapped='UNVERIFIED', foregroundReadbacks=reads)
+        return dict(failure, tapped=tapped, foregroundReadbacks=reads)
     return dict(status='PASS', tapped=tapped, foregroundReadbacks=reads,
                 **({'resolution': 'coordinates', 'point': dict(x=x, y=y)} if tapped else {}))
 
@@ -899,8 +909,7 @@ def run_tap(target, session, request, width, height):
                 if verify_idle_free:
                     stage = 'prelaunch-settings'
                 settings = client.safe_settings(request['bundle'], bool(marker) or verify_idle_free)
-                if verify_idle_free and any(type(settings.get(key)) not in (int, float) or settings[key] != value
-                                            for key, value in no_idle_settings.items()):
+                if verify_idle_free and not idle_settings_verified(settings):
                     raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'prelaunch-settings', 'idle-free settings did not read back',
                                          reasonCode='WDA_IDLE_SETTINGS_UNVERIFIED')
                 return dict(status='PASS', readiness=dict(client.readiness,
@@ -1638,30 +1647,33 @@ def manage_session(tool, target, override, config, width, height):
                 return session
 
             idle_free = config.get('idleFree') is True
+            prepared = bool(config.get('runnerApp'))
+            no_idle = idle_free or prepared
+            session_stage = 'prelaunch-session' if idle_free else 'session'
 
             def create():
                 capabilities = {'shouldTerminateApp': False, 'forceAppLaunch': False}
-                if idle_free:
+                if no_idle:
                     capabilities.update(shouldWaitForQuiescence=False, **no_idle_settings)
                 response = client.request('/session', {'capabilities': {'alwaysMatch': capabilities}}, envelope=True)
                 return checked(response.get('sessionId') or response['value'].get('sessionId'))
 
             def configure(session):
                 settings = {'defaultActiveApplication': 'auto', 'autoClickAlertSelector': '', 'defaultAlertAction': ''}
-                if config.get('runnerApp'):
+                if prepared:
                     settings['respectSystemAlerts'] = True
                 # WDA 10.2.1 accepts waitForIdleTimeout during session create,
                 # but animationCoolOffTimeout is only applied via settings.
-                if idle_free:
+                if no_idle:
                     settings.update(no_idle_settings)
-                reply = client.request('/session/' + checked(session) + '/appium/settings', {'settings': settings}, envelope=idle_free)
-                if idle_free and reply.get('sessionId') != session:
-                    raise InvalidSession('prelaunch settings response did not match the new session')
+                reply = client.request('/session/' + checked(session) + '/appium/settings', {'settings': settings}, envelope=no_idle)
+                if no_idle and reply.get('sessionId') != session:
+                    raise InvalidSession('settings response did not match the new session')
 
             try:
                 session = override or status.get('sessionId')
-                if idle_free and (not config['cold'] or session):
-                    raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'prelaunch-session', 'idle-free mode requires a fresh owned runner and session',
+                if no_idle and (not config['cold'] or session):
+                    raise SessionFailure('WDA_SESSION_UNAVAILABLE', session_stage, 'idle-free mode requires a fresh owned runner and session',
                                          reasonCode='WDA_IDLE_FREE_REQUIRES_FRESH_RUNNER')
                 if override:
                     checked(session)
@@ -1677,9 +1689,9 @@ def manage_session(tool, target, override, config, width, height):
             except SessionFailure:
                 raise
             except (ReadbackError, OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as error:
-                if idle_free:
-                    raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'prelaunch-session', 'could not create and configure the idle-free session',
-                                         reasonCode='SESSION_BIND_FAILED', lastReadback=readback_failure(error, 'prelaunch-session')) from None
+                if no_idle:
+                    raise SessionFailure('WDA_SESSION_UNAVAILABLE', session_stage, 'could not create and configure the idle-free session',
+                                         reasonCode='SESSION_BIND_FAILED', lastReadback=readback_failure(error, session_stage)) from None
                 raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'session', 'Registered WDA runner could not bind a session',
                                      reasonCode='SESSION_BIND_FAILED', lastReadback=readback_failure(error, 'session')) from None
             print(session, flush=True)
