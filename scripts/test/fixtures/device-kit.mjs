@@ -334,7 +334,7 @@ else if (tool === 'xcrun') {
         ...(s.iosSiblingPid ? [{ processIdentifier: s.iosSiblingPid,
           executable: (s.coreAppURL ?? appURL).replace(/\/$/, '-other/') + 'PlugIns/Fixture.appex/Fixture' }] : []),
         ...(s.wdaBundle && s.wdaRunnerPid ? [{ processIdentifier: s.wdaRunnerPid,
-          executable: '/private/var/containers/Bundle/Application/wda/Runner.app/Runner' }] : []),
+          executable: '/private/var/containers/Bundle/Application/wda/Runner.app/' + (s.wdaProcessExecutable ?? 'WebDriverAgentRunner-Runner') }] : []),
       ] } });
     } else if (args[3] === 'terminate') {
       if (after('--pid') === String(s.wdaRunnerPid)) {

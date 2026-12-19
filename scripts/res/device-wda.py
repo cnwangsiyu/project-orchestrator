@@ -1457,7 +1457,18 @@ def manage_session(tool, target, override, config, width, height):
                     command = (prepared_xctest_command(tool, target, config) if config.get('runnerApp') else
                                [tool, 'developer', 'dvt', 'xcuitest', *transport, '--env', 'USE_PORT=8100',
                                 '--env', 'USE_IP=127.0.0.1', '--env', 'WDA_PRODUCT_BUNDLE_IDENTIFIER=' + runner, runner])
-                    process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=errors, env=env)
+                    pass_fds = ()
+                    if config.get('runnerApp'):
+                        # Only the scoped launch PID crosses this descriptor;
+                        # the XCTest child's ordinary stdout stays discarded.
+                        pid_fd = os.dup(sys.stdout.fileno())
+                        pass_fds = (pid_fd,)
+                        command.append(str(pid_fd))
+                    try:
+                        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=errors, env=env, pass_fds=pass_fds)
+                    finally:
+                        for fd in pass_fds:
+                            os.close(fd)
                 except OSError:
                     raise SessionFailure('WDA_START_FAILED', 'xctest', 'could not start the XCTest launcher', reasonCode='XCTEST_SPAWN_FAILED') from None
             deadline = time.monotonic() + 25

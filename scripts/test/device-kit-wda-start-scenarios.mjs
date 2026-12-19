@@ -64,7 +64,23 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
 
   assert.deepEqual(pass('launch', id, '--bundle', bundle, '--no-auto-alerts').pids, [200]);
   const foregroundAt = calls().length;
-  const calibrated = pass(...calibrate);
+  const taskDir = path.join(dir, 'code/.claude-data/orchestrator/lynx-view/tasks/test-kit');
+  fs.mkdirSync(taskDir, { recursive: true });
+  const plan = path.join(taskDir, 'profile-plan.json'), image = path.join(taskDir, 'profile.png');
+  fs.writeFileSync(plan, JSON.stringify([
+    [calibrate[0], ...calibrate.slice(2)],
+    ['tap', '--bundle', bundle, '--target', 'point:373,833', '--no-auto-alerts'],
+    ['screenshot', '--bundle', bundle, '--dvt', '--no-input', '--out', image],
+  ]));
+  const proof = pass('run', id, '--plan', plan);
+  const [calibrated, tap, capture] = proof.completed.map(({ result }) => result);
+  assert.equal(proof.runnerCleanup, 'PASS');
+  assert.deepEqual(proof.runnerCleanupReadback, { status: 'PASS', pids: [], runnerPid: 201 });
+  assert.equal(tap.tapped, true);
+  assert.deepEqual(capture.pids, [200]);
+  assert.equal(capture.noInput, true);
+  assert.ok(fs.statSync(image).size > 0);
+  assert.equal(calibrated.runnerPid, 201);
   assert.equal(calibrated.runnerIdentitySource, 'prepared-receipt');
   assert.equal(calibrated.sessionBound, true);
   assert.equal(calibrated.foreground, true);
@@ -76,7 +92,7 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   assert.equal(foreground.filter(({ args }) => args.includes('--prepared-fixture')).length, 1);
   assert.ok(foreground.some(({ tool, args }) => tool === 'wda' && args[0] === 'GET' && args[1] === '/status'));
   assert.ok(foreground.some(({ tool, args }) => tool === 'wda' && args[0] === 'POST' && args[1] === '/session'));
-  assert.ok(!foreground.some(({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch/.test(args[1])));
+  assert.deepEqual(foreground.filter(({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch/.test(args[1])).map(({ args }) => args[1]), ['/wda/tap']);
 
   const staleAt = calls().length;
   row.at++;
@@ -90,6 +106,49 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   assert.ok(missing('WDA_RUNNER_PREPARATION_REQUIRED'));
   assert.deepEqual(calls().slice(staleAt).filter(inventory), [], 'strict calibration never falls back to foreground inventory');
   blocked('FOREGROUND_MISMATCH', ...prepare);
+  fs.writeFileSync(cacheFile, JSON.stringify(cached));
+
+  const journal = path.join(dir, 'locks/.device-kit-iphone11-wda-' + runner + '.json');
+  const signal = ({ tool, args }) => tool === 'xcrun' && args[3] === 'terminate' && args.includes('201');
+  const requireStatusFailure = out => {
+    const { details } = JSON.parse(out.stdout);
+    assert.equal(details.phase, 'status');
+    assert.equal(details.reasonCode, 'RUNNER_NOT_READY');
+    assert.equal(details.runnerPid, 201);
+    return details;
+  };
+  update({ wdaStatusHang: true, wdaCleanupUnverified: true, wdaLookupHangWithApp: false });
+  const immediateAt = calls().length;
+  const timeout = requireStatusFailure(blocked('WDA_START_FAILED', ...calibrate));
+  assert.equal(timeout.runnerCleanup, 'PASS');
+  assert.deepEqual(timeout.runnerCleanupReadback, { status: 'PASS', pids: [], runnerPid: 201, reaped: true });
+  assert.equal(calls().slice(immediateAt).filter(signal).length, 1);
+  assert.ok(!fs.existsSync(journal));
+
+  update({ wdaLookupHangWithApp: true });
+  const pendingAt = calls().length;
+  const deferred = requireStatusFailure(blocked('WDA_START_FAILED', ...calibrate));
+  assert.equal(deferred.runnerCleanup, 'DEFERRED');
+  assert.equal(deferred.runnerCleanupIssue.reasonCode, 'IOS_APP_INVENTORY_TIMEOUT');
+  assert.equal(calls().slice(pendingAt).filter(signal).length, 0);
+  assert.equal(calls().slice(pendingAt).filter(inventory).length, 1, 'one exact cleanup lookup, no retries');
+  assert.equal(JSON.parse(fs.readFileSync(journal)).pid, 201);
+  assert.ok(missing('WDA_RUNNER_CLEANUP_PENDING'));
+  const cleanup = ['wda-cleanup', id, '--bundle', bundle, '--wda-bundle', runner];
+  blocked('FOREGROUND_MISMATCH', ...cleanup);
+  assert.deepEqual(pass('terminate', id, '--bundle', bundle, '--yield-cleanup').pids, []);
+  update({ wdaRunnerPid: 202 });
+  const mismatchAt = calls().length;
+  blocked('OWNER_UNVERIFIED', ...prepare);
+  assert.equal(read().wdaRunnerPid, 202);
+  assert.ok(!calls().slice(mismatchAt).some(({ args }) => args[3] === 'terminate'));
+  update({ wdaRunnerPid: 201, wdaStatusHang: false });
+  const leftoverAt = calls().length;
+  assert.deepEqual(pass(...prepare).runnerCleanup, { status: 'PASS', pids: [], runnerPid: 201, reaped: true });
+  assert.equal(calls().slice(leftoverAt).filter(signal).length, 1);
+  assert.ok(!calls().slice(leftoverAt).some(({ args }) => args.includes('xcuitest')));
+  assert.ok(!fs.existsSync(journal));
+  assert.deepEqual(pass(...cleanup).runnerPids, []);
 }, { project: 'lynx-view', bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok M-Staff' });
 
 // T422 SMOKE-RECORD: the verified .ep IPA and warm WDA passed setup and

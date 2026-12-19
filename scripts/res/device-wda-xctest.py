@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import os
 import sys
 
 from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
@@ -9,14 +10,19 @@ from pymobiledevice3.services.dvt.testmanaged.xcuitest import TestConfig, XCUITe
 
 
 class LaunchReadback(logging.Handler):
+    def __init__(self, pid_fd):
+        super().__init__()
+        self.pid_fd = pid_fd
+
     def emit(self, record):
         if record.msg == 'Launched test runner pid=%d' and record.args[0] > 0:
+            os.write(self.pid_fd, f'WDA_XCTEST_PID {record.args[0]}\n'.encode('ascii'))
             print('WDA_XCTEST_LAUNCHED', file=sys.stderr, flush=True)
 
 
-async def run(target, runner):
+async def run(target, runner, pid_fd):
     logger = logging.getLogger('pymobiledevice3.services.dvt.testmanaged.xcuitest')
-    logger.addHandler(LaunchReadback())
+    logger.addHandler(LaunchReadback(pid_fd))
     logger.setLevel(logging.DEBUG)
     logger.propagate = False
     async with UserspaceRsdTunnel(serial=target, remotepairing_fallback=False) as rsd:
@@ -32,6 +38,6 @@ async def run(target, runner):
 
 if __name__ == '__main__':
     try:
-        asyncio.run(run(sys.argv[1], json.loads(sys.argv[2])))
+        asyncio.run(run(sys.argv[1], json.loads(sys.argv[2]), int(sys.argv[3])))
     except KeyboardInterrupt:
         pass

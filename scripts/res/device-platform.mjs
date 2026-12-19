@@ -1149,7 +1149,11 @@ export function platform(profile, target, invoke, cache) {
       if (typeof row.executable !== 'string') return false;
       const executable = normalize(row.executable);
       // Foreground checks need the main app; cleanup also needs nested services.
-      return includeServices ? executable.startsWith(prefix) : path.posix.dirname(executable) === directory;
+      const matches = includeServices ? executable.startsWith(prefix) : path.posix.dirname(executable) === directory;
+      if (matches && app.xctest && path.posix.basename(executable) !== app.xctest.CFBundleExecutable) {
+        throw Error('unverified XCTest runner executable for the installed path');
+      }
+      return matches;
     })
       .map(row => {
         if (!Number.isInteger(row.processIdentifier) || row.processIdentifier < 1) throw Error('unverified CoreDevice PID');
