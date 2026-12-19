@@ -1585,7 +1585,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   const isScopedRunnerCandidate = (row, explicitBundle) => id === 'iphone11'
     && context.project === 'lynx-view' && context.task === 'R-iphone11-wda-app-foreground'
     && row.project === context.project && row.task === context.task && explicitBundle === scopedRunnerBundle
-    && row.name === 'SpringBoard Readback Candidate' && ['1.0/2', '1.0/3'].includes(row.version);
+    && row.name === 'SpringBoard Readback Candidate' && ['1.0/2', '1.0/3', '1.0/4'].includes(row.version);
 
   const registeredRunners = explicitBundle => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]))
     .filter(row => (row.bundle === scopedRunnerBundle ? isScopedRunnerCandidate(row, explicitBundle)

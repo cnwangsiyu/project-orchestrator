@@ -27,10 +27,12 @@ withDeviceFixture(({ lease, register, bundle, registryPath, update, pass, blocke
   assert.equal(prepared.targetStopped, true);
   assert.equal(prepared.tapped, false);
 
-  const rawCandidateRow = { ...candidateRow, version: '1.0/3' };
-  save(rawCandidateRow);
-  update({ wdaBuild: '3' });
-  assert.deepEqual(pass(...prepare).runner, { ...prepared.runner, version: rawCandidateRow.version });
+  for (const build of ['3', '4']) {
+    const rawCandidateRow = { ...candidateRow, version: `1.0/${build}` };
+    save(rawCandidateRow);
+    update({ wdaBuild: build });
+    assert.deepEqual(pass(...prepare).runner, { ...prepared.runner, version: rawCandidateRow.version });
+  }
 
   const reuse = ['wda-status', id, '--reuse-only'];
   update({ wdaBundle: stock, wdaName: stockRow.name, wdaBuild: '1', wdaTap: true, wdaRunnerPid: 201,
