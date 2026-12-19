@@ -421,12 +421,13 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     if (action === 'logs-stream-stop') return { ...base(action), ...await ops.stopLogStream('requested') };
     if (action === 'logs-stream-start') {
       await grant(board, context, bundle, undefined);
-      const maxMiB = opts['max-mib'] ?? String(defaultLogMiB), tags = opts['keep-tags']?.split(','), keepUid = opts['keep-uid'];
+      const maxMiB = opts['max-mib'] ?? String(defaultLogMiB), tags = opts['keep-tags']?.split(','), uids = opts['keep-uid']?.split(',');
       need(/^[1-9]\d?$/.test(maxMiB) && Number(maxMiB) <= defaultLogMiB, 'Dora logcat --max-mib must be 1..64');
       need(!tags || tags.length <= 32 && new Set(tags).size === tags.length && tags.every(tag => /^[A-Za-z0-9_.:/-]{1,80}$/.test(tag)),
         'Dora logcat --keep-tags requires 1..32 unique exact comma-separated tags');
-      need(keepUid === undefined || /^(?:0|[1-9]\d{0,8})$/.test(keepUid), 'Dora logcat --keep-uid requires a numeric UID');
-      const filter = { ...(tags && { tags }), ...(keepUid !== undefined && { uid: keepUid }) };
+      need(!uids || uids.length <= 16 && new Set(uids).size === uids.length && uids.every(uid => /^(?:0|[1-9]\d{0,8})$/.test(uid)),
+        'Dora logcat --keep-uid requires 1..16 unique numeric UIDs, comma-separated');
+      const filter = { ...(tags && { tags }), ...(uids && (uids.length === 1 ? { uid: uids[0] } : { uids })) };
       ops.assertBudget(100_000);
       need(!ops.hasMarkerException(), 'Dora marker exception does not permit all-buffer capture');
       await ops.verify(bundle);

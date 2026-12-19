@@ -13,6 +13,7 @@ export const defaultLogMiB = 64;
 // after the latest open-url is protected from later screenshot/idle noise.
 export function logRetention(cap, filter) {
   const rows = new Set(), phases = [], reserveBytes = Math.floor((cap - footerBudget) / 4);
+  const uids = filter.uids ?? (filter.uid ? [filter.uid] : undefined);
   let evictable = [], head = 0, bytes = 0, protectedBytes = 0, protecting = false, inPrivateBlock = false;
   let phase, dropBytes = 0, dropLines = 0, firstDroppedEpoch, lastDroppedEpoch;
   const payloadCap = cap - footerBudget;
@@ -47,7 +48,7 @@ export function logRetention(cap, filter) {
     const originalBytes = Buffer.byteLength(line) + 1;
     phase.receivedLines++;
     phase.receivedBytes += originalBytes;
-    const omit = !structural && (filter.tags && !filter.tags.includes(row?.tag) || filter.uid && row?.uid !== filter.uid);
+    const omit = !structural && (filter.tags && !filter.tags.includes(row?.tag) || uids && !uids.includes(row?.uid));
     if (privateStart.test(line)) inPrivateBlock = true;
     if (inPrivateBlock) {
       if (privateEnd.test(line)) inPrivateBlock = false;

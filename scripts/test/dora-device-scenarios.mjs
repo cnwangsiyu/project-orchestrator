@@ -931,7 +931,9 @@ try {
     const line = (tag, msg) => stream.onOutput('stdout', Buffer.from(`1796389000.000001 0 301 301 I ${tag}: ${msg}\r\n`));
     const capture = createLogStream({ dir: streamDir, bundle, since: '1796389000.000000000',
       byteLimit: mode === 'capped' ? 5500 : 8 * 1024 * 1024, markerWait: 5, stopWait: 5,
-      device: async (_args, _timeout, opts) => {
+      ...(mode === 'capped' && { uid: '10234' }),
+      device: async (args, _timeout, opts) => {
+        if (args.includes('-d')) return { code: 0 };
         stream = opts.stream;
         opts.onDispatch();
         return new Promise((resolve, reject) => {
@@ -970,8 +972,17 @@ try {
     assert.equal(result.captureStatus, mode === 'not-ready' ? 'UNVERIFIED' : 'PARTIAL');
     assert.equal(result.gapDetected, mode !== 'capped');
     assert.equal(result.truncated, mode === 'capped');
-    if (mode === 'capped') assert.equal(result.lineCount, 4);
-    if (mode === 'chatty') assert.deepEqual({ ...result.gaps }, { chatty: 1, 'overrun-or-transport-marker': 1 });
+    if (mode === 'capped') {
+      assert.equal(result.lineCount, 4);
+      assert.equal(result.fallback.status, 'EMPTY');
+      assert.deepEqual(result.fallback.filter, { uid: '10234' });
+    }
+    if (mode === 'chatty') {
+      assert.deepEqual({ ...result.gaps }, { chatty: 1, 'overrun-or-transport-marker': 1 });
+      assert.equal(result.fallback.reason, 'uid-unverified');
+    }
+    if (mode === 'expired') assert.equal(result.fallback.reason, 'lease-expired');
+    if (mode === 'disconnected') assert.equal(result.gaps['reader-interrupted'], 1);
     assert.equal(result.endEpoch, ['chatty', 'capped'].includes(mode) ? '1796389000.000001' : null, mode);
     assert.equal(fs.statSync(result.log).mode & 0o777, 0o600);
     const masked = fs.readFileSync(result.log, 'utf8');
@@ -996,7 +1007,8 @@ try {
       byteLimit: 8192, markerWait: 12, stopWait: 12, rolloverMs: 15,
       ...(rotating && { clock: async () => stale }),
       ...(filtered && { filter: { tags: ['Effect'], uid: '1000' } }),
-      device: async (_args, _timeout, opts) => {
+      device: async (args, _timeout, opts) => {
+        if (args.includes('-d')) return { code: 0 };
         const { stream } = opts;
         channels.push(stream);
         opts.onDispatch();
@@ -1065,6 +1077,107 @@ try {
     assert.equal(result.discardedPartialAtStop, undrained);
     assert.equal(result.gaps['incomplete-last-line'], undefined);
     assert.doesNotMatch(body, /partial row after the stop fence/);
+  }
+  // T512 SDK 35: the last app line is followed by unrelated records and a
+  // stalled partial frame. Only the finite replay has the timeout and stop.
+  for (const mode of ['drain-on-close', 'recovered', 'no-marker', 'replay-timeout', 'replay-capped']) {
+    const since = '1797666199.317430173', ready = '1797666202.296083', attach = '1797666245.047448';
+    const timeout = '1797666248.047448', last = '1797666268.574427', stop = '1797666273.000000';
+    const label = mode === 'replay-capped' ? 'WebView:JNI' : 'WebView/JNI';
+    const filter = { tags: [label], uids: ['10300', '99042'] };
+    const row = (epoch, uid, tag, msg) => `${epoch} ${uid} 1011 1011 E ${tag}: ${msg}\n`;
+    const write = (stream, body) => stream.onOutput('stdout', Buffer.from(body));
+    const dumps = [];
+    let stream, started, nonce, stopWrites = 0;
+    const capture = createLogStream({ dir: streamDir, bundle, since, filter, byteLimit: 5500, markerWait: 10, stopWait: 10,
+      device: async (args, ms, { stream: output, onDispatch, operation, packageReply }) => {
+        if (args.includes('-d')) {
+          dumps.push({ args, ms, operation, packageReply, long: output.leaseLong,
+            logExists: fs.existsSync(started.log), receiptExists: fs.existsSync(started.receipt) });
+          if (args.includes('ResDoraLogcat:V')) {
+            write(output, row(last, 'shell', 'ResDoraLogcat', 'unrelated:stop'));
+            if (mode !== 'no-marker') write(output, row(stop, 'shell', 'ResDoraLogcat', nonce));
+          } else {
+            if (mode === 'replay-capped') write(output, row(attach, '10300', label, 'x'.repeat(2000)));
+            write(output, row('1797666199.317430172', '10300', label, 'BEFORE_START')
+              + row(attach, '10300', label, 'attachChecked')
+              + row(timeout, 'u0_i42', label, 'code=-2100 renderer timed out')
+              + row(timeout, 'u0_a300', label, ['pass', 'word=replay-must-mask'].join(''))
+              + row(timeout, 'u0_i43', label, 'WRONG_UID')
+              + row(timeout, '10300', 'Other', 'WRONG_TAG'));
+            if (mode !== 'no-marker') write(output, row('1797666273.000000001', '10300', label, 'AFTER_STOP'));
+            if (mode === 'replay-timeout') throw Object.assign(new DoraError('private fixture output'), { code: 'TIMEOUT' });
+          }
+          return { code: 0 };
+        }
+        stream = output;
+        onDispatch();
+        return new Promise((_, reject) => stream.signal.addEventListener('abort', () => setImmediate(() => {
+          if (mode === 'drain-on-close' && stream.drainOnAbort) {
+            write(stream, row(stop, '99042', label, 'final renderer row') + row(stop, 'shell', 'ResDoraLogcat', nonce)
+              + row(stop, '99042', label, 'AFTER_STOP'));
+          }
+          reject(Object.assign(new DoraError('cancelled'), { code: 'ABORTED' }));
+        }), { once: true }));
+      },
+      mark: async (tag, value, stopping) => {
+        if (!stopping) { write(stream, row(ready, 'shell', tag, value)); return; }
+        stopWrites++;
+        nonce = value;
+        if (mode !== 'drain-on-close') write(stream, '1797666268.574428 0 301');
+      },
+    });
+    started = await capture.ready();
+    write(stream, row(attach, 'u0_a300', label, 'attachChecked') + row(last, '99043', label, 'WRONG_UID'));
+    const result = await capture.finish('requested');
+    const live = fs.readFileSync(result.log, 'utf8');
+    assert.equal(stopWrites, 1);
+    assert.match(live, /attachChecked/);
+    assert.doesNotMatch(live, /WRONG_UID|AFTER_STOP|1797666268\.574428/);
+    assert.equal(result.endEpoch, mode === 'no-marker' ? null : stop);
+    const persisted = JSON.parse(fs.readFileSync(result.receipt, 'utf8'));
+    assert.equal(persisted.endEpoch, result.endEpoch);
+    assert.deepEqual(persisted.fallback, result.fallback);
+    if (mode === 'drain-on-close') {
+      assert.equal(result.captureStatus, 'COMPLETE');
+      assert.equal(result.stopFence, 'OBSERVED');
+      assert.equal(result.endEpochSource, 'live');
+      assert.equal(result.discardedPartialAtStop, false);
+      assert.match(live, /final renderer row/);
+      assert.equal(result.fallback, undefined);
+      assert.deepEqual(dumps, []);
+      continue;
+    }
+    assert.equal(result.captureStatus, 'PARTIAL');
+    assert.equal(result.stopFence, 'NOT_DRAINED');
+    assert.equal(result.endEpochSource, mode === 'no-marker' ? null : 'dump-marker');
+    assert.equal(result.lastReceivedEpoch, last);
+    assert.equal(result.lastPersistedEpoch, attach);
+    assert.equal(result.droppedLines, 0);
+    assert.equal(result.discardedPartialAtStop, true);
+    assert.equal(dumps.length, 2);
+    for (const [i, dump] of dumps.entries()) {
+      assert.deepEqual(dump.args.slice(0, 6), ['logcat', '-d', '-b', 'all', '-T', since]);
+      assert(dump.operation && dump.packageReply && !dump.long && dump.ms <= 8000);
+      assert.equal(dump.logExists, i === 1);
+      assert.equal(dump.receiptExists, false);
+    }
+    assert.deepEqual(dumps[0].args.slice(-2), ['ResDoraLogcat:V', '*:S']);
+    assert(dumps[1].args.includes('--uid=10300,99042'));
+    assert.deepEqual(dumps[1].args.slice(-2), mode === 'replay-capped' ? ['--', '*:V'] : ['WebView/JNI:V', '*:S']);
+    assert.deepEqual(result.fallback.filter, filter);
+    if (mode === 'replay-timeout') {
+      assert.equal(result.fallback.status, 'UNAVAILABLE');
+      assert.equal(result.fallback.reason, 'timeout');
+      assert.equal(result.fallback.log, undefined);
+    } else {
+      assert.equal(result.fallback.status, mode === 'replay-capped' ? 'PARTIAL' : 'CAPTURED');
+      const artifact = fs.readFileSync(result.fallback.log, 'utf8');
+      assert.match(artifact, /code=-2100 renderer timed out/);
+      assert.doesNotMatch(artifact, /BEFORE_START|AFTER_STOP|WRONG_UID|WRONG_TAG|replay-must-mask/);
+      assert.equal(fs.statSync(result.fallback.log).mode & 0o777, 0o600);
+      assert(Buffer.byteLength(artifact) <= 5500);
+    }
   }
   let observedBytes = 0;
   const bytes = 25 * 1024 * 1024;

@@ -7,7 +7,7 @@ export class DoraError extends Error {}
 export const need = (condition, message) => { if (!condition) throw new DoraError(message); };
 export const safeMessage = error => error instanceof DoraError ? error.message : 'Dora operation could not be verified';
 
-export function command(exe, args, label, { env, timeout = 15_000, captureStderr = false, input, timeoutEvidence, onOutput, signal, onExit, discardStdout = false, continuousStdout = false } = {}) {
+export function command(exe, args, label, { env, timeout = 15_000, captureStderr = false, input, timeoutEvidence, onOutput, signal, onExit, discardStdout = false, continuousStdout = false, drainOnAbort = false } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(exe, args, { env, detached: true, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
     if (input !== undefined) {
@@ -15,9 +15,11 @@ export function command(exe, args, label, { env, timeout = 15_000, captureStderr
       child.stdin.end(input);
     }
     const stdout = [], stderr = [];
-    let size = 0, failure;
+    let size = 0, failure, draining = false;
     const stop = (message, code) => {
       failure ??= Object.assign(new DoraError(message), { code });
+      // A reader can parse complete records in its pipes until child close.
+      draining = drainOnAbort && code === 'ABORTED' && failure.code === 'ABORTED';
       if (child.pid && child.exitCode === null && !child.signalCode) {
         try { process.kill(-child.pid, 'SIGKILL'); } catch { /* Already gone. */ }
       }
@@ -28,7 +30,7 @@ export function command(exe, args, label, { env, timeout = 15_000, captureStderr
       if (size > 24 * 1024 * 1024) stop(`${label}: output limit`);
       else {
         if (chunks) chunks.push(chunk);
-        if (onOutput && !failure) {
+        if (onOutput && (!failure || draining)) {
           try { onOutput(stream, chunk); } catch { stop(`${label}: diagnostic write failed`); }
         }
       }
