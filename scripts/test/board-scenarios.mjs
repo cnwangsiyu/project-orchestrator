@@ -379,19 +379,25 @@ try {
   recordWorkerItem({ owner: itemOwner, event: 'failed', account: 'fixture', runId: 'rule-work', task: 'rule-work',
     project: 'project-orchestrator', t: now - 40 * 60_000 });
   const watchFile = path.join(shared, 'unclaimed-load.json');
-  const offender = { pid: 8765, name: 'llvm-nm', project, task: 'W746', cpu: 52, elapsedMinutes: 31, reason: 'orphan' };
-  await fs.writeFile(watchFile, JSON.stringify({ schema: 1, at: now, tracks: {}, offenders: [{ ...offender, owner: 'not-for-board', cwd: '/not-for-board' }] }));
+  const offender = { pid: 8765, name: 'llvm-nm', project, task: 'W746', cpu: 52, elapsedMinutes: 31, reason: 'cpu' };
+  const idleOffender = { pid: 8766, name: 'perl', project, task: 'W746', cpu: 0, elapsedMinutes: 9120, reason: 'idle' };
+  const orphanOffender = { pid: 8767, name: 'zsh', project, task: 'W746', cpu: 0, elapsedMinutes: 15, reason: 'orphan' };
+  const offenders = [idleOffender, offender, orphanOffender];
+  await fs.writeFile(watchFile, JSON.stringify({ schema: 1, at: now, tracks: {},
+    offenders: offenders.map(row => ({ ...row, owner: 'not-for-board', cwd: '/not-for-board' })) }));
   const first = await collect(options);
   assert.deepEqual(first.blocks.sessionHealth.data,
     [{ ...healthRows[0], observedAt: first.at, inboxUnverified: true }]);
-  assert.deepEqual(first.machines.find(m => m.name === '主 mini').unclaimedLoad,
-    { at: new Date(now).toISOString(), state: 'ok', offenders: [offender] });
+  const mainMini = first.machines.find(m => m.name === '主 mini');
+  assert.deepEqual(mainMini.unclaimedLoad, { at: new Date(now).toISOString(), state: 'ok', offenders });
+  assert.equal(mainMini.load5, 4);
+  assert.deepEqual(mainMini.faults, []);
   assert.ok(first.machines.filter(m => m.name !== '主 mini').every(m => !m.unclaimedLoad));
   assert.doesNotMatch(JSON.stringify(first.blocks.unclaimedLoad), /not-for-board/);
   await fs.writeFile(watchFile, JSON.stringify({ schema: 1, at: now - 13 * 60_000, tracks: {}, offenders: [] }));
   const staleLoad = await collect({ ...options, prune: false });
   assert.equal(staleLoad.machines.find(m => m.name === '主 mini').unclaimedLoad.state, 'stale');
-  assert.deepEqual(staleLoad.machines.find(m => m.name === '主 mini').unclaimedLoad.offenders, [offender]);
+  assert.deepEqual(staleLoad.machines.find(m => m.name === '主 mini').unclaimedLoad.offenders, offenders);
   await fs.unlink(watchFile);
   assert.equal(first.sessionHealth[0].health.level, 'bad');
   assert.equal(first.health.level, 'bad');
@@ -470,6 +476,59 @@ try {
   assert.equal(first.releases.lastCycle.result, '已发布');
   assert.deepEqual(first.releases.nightly, { at: new Date(now - 60 * 60_000).toISOString(), passed: 1, total: 7,
     failed: true, failures: ['failed-1', 'failed-2', 'failed-3', 'failed-4', 'failed-5'] });
+  const triageRoot = path.join(root, 'nightly-triage');
+  const triageRun = path.join(triageRoot, 'vak-web/runs/20261218T010006-triage');
+  const gateDir = path.join(triageRun, 'gate-output-2');
+  const reportFile = path.join(triageRun, 'report.json'), markerFile = path.join(triageRun, 'triage.json');
+  const gateFile = path.join(gateDir, 'result.json');
+  await fs.mkdir(gateDir, { recursive: true });
+  const reportAt = new Date(now - 60_000).toISOString(), markerAt = new Date(now).toISOString();
+  const report = { end: reportAt, sha: 'abc1234', summary: null,
+    gateOutputs: ['/original-run/gate-output-1', '/original-run/gate-output-2'],
+    rows: [{ job: 'passed-job', status: 'PASS' }, { job: 'failed-job', status: 'RED' }] };
+  const receipt = { commit: report.sha, profile: 'nightly', suites: { expected: 7 } };
+  const reportText = JSON.stringify(report);
+  await fs.writeFile(reportFile, reportText);
+  await fs.writeFile(gateFile, JSON.stringify(receipt));
+  const readReleases = makeSources({ ...options, sourcePaths: { ...sourcePaths, nightlyRoot: triageRoot } }).releases;
+  const readNightly = async () => (await readReleases(new AbortController().signal)).nightly;
+  const rawNightly = { at: reportAt, passed: 1, total: 7, failed: true, failures: ['failed-job', 'missing:5'] };
+  const nightlyHealth = nightly => verdict(classifyBoardHealth({ releases: { nightly } }, now).health);
+  assert.deepEqual(await readNightly(), rawNightly);
+  const triage = { verdict: 'fixed', ref: 'abc2345 / W1234', by: project, at: markerAt };
+  const marker = { jobs: ['failed-job', 'missing:5'], ...triage };
+  const writeMarker = value => fs.writeFile(markerFile, JSON.stringify(value));
+  await fs.writeFile(markerFile, '{');
+  assert.deepEqual(await readNightly(), rawNightly);
+  for (const bad of [{ verdict: 'pending' }, { at: 42 }, { at: '2026-11-23' }, { by: '' }, { ref: ' ' }, { jobs: ['failed-job', 'missing:5', 1] }]) {
+    await writeMarker({ ...marker, ...bad });
+    assert.deepEqual(await readNightly(), rawNightly);
+  }
+  await writeMarker({ ...marker, jobs: ['failed-job', 'missing:4'] });
+  const partialNightly = await readNightly();
+  assert.deepEqual(partialNightly, { ...rawNightly, failures: ['missing:5'] });
+  assert.deepEqual(nightlyHealth(partialNightly), { level: 'warn', reasons: ['夜间回归有失败'] });
+  await writeMarker({ ...marker, jobs: ['missing:5'] });
+  assert.deepEqual(await readNightly(), { ...rawNightly, failures: ['failed-job'] });
+  await writeMarker(marker);
+  const fixedNightly = await readNightly();
+  assert.deepEqual(fixedNightly, { ...rawNightly, failed: false, failures: [], triage });
+  assert.deepEqual(nightlyHealth(fixedNightly), { level: 'ok', reasons: [] });
+  await writeMarker({ ...marker, verdict: 'accepted' });
+  const acceptedNightly = await readNightly();
+  assert.deepEqual(acceptedNightly, { ...fixedNightly, triage: { ...triage, verdict: 'accepted' } });
+  assert.equal(await fs.readFile(reportFile, 'utf8'), reportText, 'triage never rewrites the run report');
+  await fs.writeFile(gateFile, JSON.stringify({ ...receipt, commit: 'unrelated' }));
+  assert.deepEqual(await readNightly(), { ...rawNightly, total: 2, failures: ['无法核对缺失单元'] });
+  const newerRun = path.join(triageRoot, 'vak-web/runs/20261219T010006-triage');
+  await fs.mkdir(newerRun);
+  const newerReport = { end: markerAt, rows: report.rows, summary: { suites: { expected: 7 } } };
+  const newerFile = path.join(newerRun, 'report.json');
+  await fs.writeFile(newerFile, JSON.stringify(newerReport));
+  assert.deepEqual(await readNightly(), { ...rawNightly, at: markerAt }, 'triage does not carry to a newer run');
+  await fs.writeFile(newerFile, JSON.stringify({ ...newerReport, rows: [] }));
+  assert.deepEqual(await readNightly(), { ...rawNightly, at: markerAt, passed: 0, failures: ['missing:7'] });
+
   assert.equal(first.releases.productionToday, 1); assert.equal(first.releases.productionMalformed, 1);
   assert.ok(first.events.some((row) => row.text === 'W749 失败'));
   assert.ok(first.events.some((row) => row.text === 'W750-finished 已完成'));
@@ -865,9 +924,28 @@ try {
   };
   const context = vm.createContext({ checkedAt: fallback.quota.checkedAt, document, now, followUpRows: first.continuation });
   vm.runInContext(script.split("$('tabs').addEventListener")[0], context);
-  context.fixtureMachine = { name: '主 mini', claims: {}, holders: [], faults: [], unclaimedLoad: { state: 'ok', offenders: [offender] } };
+  for (const [nightly, expected] of [
+    [fixedNightly, /已处理（fixed, abc2345 \/ W1234） · 1\/7 通过/],
+    [acceptedNightly, /已处理（accepted, abc2345 \/ W1234） · 1\/7 通过/],
+    [partialNightly, /待处理单元missing:5/],
+  ]) {
+    context.fixtureReleases = { nightly };
+    const text = vm.runInContext('releaseDetails(fixtureReleases).textContent', context);
+    assert.match(text, expected);
+    if (nightly.failed) assert.doesNotMatch(text, /已处理|failed-job/);
+  }
+  context.fixtureMachine = { name: '主 mini', claims: {}, holders: [], faults: [], unclaimedLoad: { state: 'ok', offenders } };
   const [hostCard] = vm.runInContext('renderMachines([fixtureMachine])', context);
-  assert.match(hostCard.textContent, /未登记的重负载进程.*PID 8765 · llvm-nm.*CPU 52%.*工作轮次已结束/);
+  const [heavy, idle, other] = hostCard.children.at(-1).children;
+  assert.match(heavy.textContent, /^未登记的重负载进程.*PID 8765 · llvm-nm.*CPU 52%/);
+  assert.doesNotMatch(heavy.textContent, /PID 876[67]|空闲/);
+  assert.match(idle.textContent, /^长时间未退出的残留进程.*PID 8766 · perl.*空闲 · CPU 0%/);
+  assert.doesNotMatch(idle.textContent, /PID 876[57]/);
+  assert.match(other.textContent, /^其他未登记的进程.*PID 8767 · zsh.*工作轮次已结束/);
+  assert.doesNotMatch(other.textContent, /空闲/);
+  context.fixtureMachine.unclaimedLoad.offenders = [idleOffender];
+  assert.match(vm.runInContext('renderMachines([fixtureMachine])[0].textContent', context),
+    /未登记的重负载进程未发现长时间未退出的残留进程.*PID 8766/);
   for (const [board, expected] of [
     [staleStatus, '显示上次成功数据 · 12 秒前'], [olderStatus, '显示上次成功数据 · 2 分前'],
     [coldStatus, '暂无数据'], [recoveredStatus, null],

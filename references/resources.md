@@ -897,13 +897,19 @@ estimates use prior samples from the scheduled job, not time spent by the previe
 
 The watchdog uses only process names and ownership/timing metadata, with cwd read only for candidate PIDs. It never
 reads command arguments or kills anything. A matching local build/lane holder or descendant is covered; remote and
-unrelated task claims are not. A mapped unclaimed PID is flagged after 30 minutes of measured CPU at or above 50%
-of one core, two hours of wall time, or ten minutes after its distinctly attributed worker turn ended. Unknown or
-ambiguous turn status does not qualify as an orphan. Owner inbox alerts are deduplicated by process identity. The
-board's main-mini card shows the last sample and marks it stale after 12 minutes; a resumed worker sees recent flags
-for its own thread, and a live worker can get the same reminder alongside a rules push. Verify the current PID before
-stopping one of your processes, then use `res place` for a rerun. No change to allocator admission or live config is
-needed.
+unrelated task claims are not. The main-mini card separates unclaimed PIDs into three groups:
+
+- **未登记的重负载进程**: measured CPU at or above 50% of one core for 30 minutes, even if the owning turn ended.
+- **长时间未退出的残留进程**: CPU below 5% of one core over a valid sample interval, and either two hours of wall
+  time or ten minutes since the distinctly attributed worker turn ended. These rows are marked **空闲** and do not
+  affect host load or health.
+- **其他未登记的进程**: the same wall-time or ended-turn conditions without evidence of idle or sustained high CPU
+  (including when there is no valid sample interval). Unknown or ambiguous turn status does not count as ended.
+
+The card marks the last sample stale after 12 minutes. Owner inbox alerts are deduplicated by process identity; a
+resumed worker can see recent flags for its own thread, and a live worker can get a reminder alongside a rules push.
+For idle leftovers, verify the PID still belongs to the task before stopping it by PID. If sustained-CPU work needs
+rerunning, use `res place`. No change to allocator admission or live config is needed.
 
 Configure host telemetry delivery in `<shared>/monitor-owner.json` as `{"owner":"FULL-ORCHESTRATOR-SESSION-ID"}`
 (or set `MONITOR_OWNER` for the monitor process). Sampler, lock telemetry, hub supervisor failures and resource

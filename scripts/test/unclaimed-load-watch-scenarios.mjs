@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { mainMiniHostname } from '../lib/browser-host.mjs';
 import { inbox, readEvents } from '../lib/worker-events.mjs';
-import { classifyUnclaimed, indexWorkspaces, loadWatchFile, publicOffender, workerLoadNudge } from '../lib/unclaimed-load.mjs';
+import { classifyUnclaimed, indexWorkspaces, loadWatchFile, ownerLoadAlert, publicOffender, workerLoadNudge } from '../lib/unclaimed-load.mjs';
 import { installLoadWatch, parseCwds, parseProcessTable, runLoadWatch, sampleProcesses } from '../unclaimed-load-watch.mjs';
 
 const MIN = 60_000, base = Date.parse('2026-12-17T09:00:00Z');
@@ -25,20 +25,34 @@ for (let m = 0; m <= 30; m += 5) {
   prior = next;
 }
 assert.deepEqual(prior.offenders.map(publicOffender), [{ pid: 48, name: 'llvm-nm', project: 'lynx', task: 'T443', cpu: 50, elapsedMinutes: 30, reason: 'cpu' }]);
+assert.match(ownerLoadAlert(prior.offenders[0]), /heavy work: PID 48.*res place/);
 assert.equal(evaluate(base + 35 * MIN, { previous: prior, rows: [{ ...proc, cpuSeconds: 31 * 30 }] }).offenders.length, 0, 'one low interval resets sustained CPU');
 assert.equal(evaluate(base + 45 * MIN, { previous: prior, rows: [{ ...proc, cpuSeconds: 45 * 30 }] }).offenders.length, 0, 'a sleep/missed sampling gap resets sustained CPU');
 assert.equal(evaluate(base + 35 * MIN, { previous: prior, rows: [{ ...proc, started: 'reused', startedAt: base + 34 * MIN, cpuSeconds: 10_000 }] }).offenders.length, 0);
-assert.equal(evaluate(base + 120 * MIN - 1).offenders.length, 0);
-assert.equal(evaluate(base + 120 * MIN).offenders[0].reason, 'elapsed');
+const elapsedAt = base + 120 * MIN, elapsedPrior = evaluate(elapsedAt - 5 * MIN);
+assert.equal(evaluate(elapsedAt - 1, { previous: elapsedPrior }).offenders.length, 0);
+assert.equal(evaluate(elapsedAt).offenders[0].reason, 'elapsed', 'a zero ps reading without an interval does not establish idle');
+assert.equal(evaluate(elapsedAt, { previous: prior }).offenders[0].reason, 'elapsed', 'a stale interval does not establish idle');
+assert.deepEqual(evaluate(elapsedAt, { previous: elapsedPrior, rows: [{ ...proc, cpuPct: 52 }] }).offenders.map(publicOffender),
+  [{ pid: 48, name: 'llvm-nm', project: 'lynx', task: 'T443', cpu: 0, elapsedMinutes: 120, reason: 'idle' }]);
+assert.equal(evaluate(elapsedAt, { previous: elapsedPrior, rows: [{ ...proc, cpuSeconds: 15 }] }).offenders[0].reason,
+  'elapsed', 'at exactly 5%, an overdue process is not idle or sustained-heavy');
 
 const endedAt = base + MIN;
 const terminal = { ...turn, t: endedAt, event: 'finished', status: 'completed' };
 const resumed = { ...turn, turn: 'turn-2', runId: 'run-2', t: endedAt + MIN, mayRun: true };
 const endedRoots = rootsOf(turn, terminal, resumed);
-assert.equal(evaluate(endedAt + 10 * MIN - 1, { roots: endedRoots }).offenders.length, 0);
-const orphan = evaluate(endedAt + 10 * MIN, { roots: endedRoots }).offenders[0];
-assert.equal(orphan.reason, 'orphan');
-assert.equal(orphan.turn, 'turn-1', 'an ended worker cannot be confused with a later turn in the same worktree');
+const orphanAt = endedAt + 10 * MIN;
+assert.equal(evaluate(orphanAt - 1, { roots: endedRoots }).offenders.length, 0);
+const orphanPrior = evaluate(orphanAt - 5 * MIN, { roots: endedRoots });
+const idleOrphan = evaluate(orphanAt, { roots: endedRoots, previous: orphanPrior }).offenders[0];
+assert.equal(idleOrphan.reason, 'idle');
+assert.equal(idleOrphan.turn, 'turn-1', 'an ended worker cannot be confused with a later turn in the same worktree');
+assert.equal(evaluate(orphanAt, { roots: endedRoots }).offenders[0].reason, 'orphan');
+assert.equal(evaluate(orphanAt, { roots: endedRoots, previous: orphanPrior, rows: [{ ...proc, cpuSeconds: 150 }] }).offenders[0].reason,
+  'orphan', 'one hot interval does not establish sustained CPU');
+assert.equal(evaluate(base + 35 * MIN, { roots: endedRoots, previous: prior, rows: [{ ...proc, cpuSeconds: 35 * 30 }] }).offenders[0].reason,
+  'cpu', 'sustained CPU takes precedence over an ended owning turn');
 assert.equal(evaluate(endedAt + 10 * MIN, { roots: rootsOf(turn, { ...terminal, mayRun: true }) }).offenders.length, 0, 'a lost follower is not an ended turn');
 assert.equal(evaluate(endedAt + 10 * MIN, { roots: rootsOf(turn, terminal, { ...resumed, t: base - MIN }) }).offenders.length, 0, 'overlap does not prove an orphan');
 assert.equal(evaluate(base + 120 * MIN, { roots: rootsOf(turn, { ...resumed, t: base - MIN, owner: 'other-owner' }) }).offenders.length, 0, 'never assign a contested worktree across owners');
@@ -115,24 +129,26 @@ try {
     const config = { shared, resRoot: shared, host, sample: () => ({ rows: [proc], cwds: new Map([[proc.pid, cwd]]) }), history: () => [turn, terminal, resumed] };
     const now = endedAt + 10 * MIN;
     assert.equal(runLoadWatch({ ...config, host: 'non-main', write: true, now }).status, 'not-main-mini');
-    assert.equal(runLoadWatch({ ...config, now }).offenders.length, 1);
+    assert.equal(runLoadWatch({ ...config, now }).offenders[0].reason, 'orphan');
     assert.equal(fs.existsSync(loadWatchFile(shared)), false, 'preview never writes the incident snapshot');
     assert.equal(readEvents().length, 0, 'preview never appends an alert');
-    runLoadWatch({ ...config, write: true, now });
+    assert.deepEqual(runLoadWatch({ ...config, write: true, now: now - 5 * MIN }).offenders, []);
+    assert.equal(runLoadWatch({ ...config, write: true, now }).offenders[0].reason, 'idle');
     runLoadWatch({ ...config, write: true, now: now + MIN });
     const pending = inbox(readEvents(), turn.owner).pending;
     assert.equal(pending.length, 1);
     assert.equal(pending[0].kind, 'unclaimed-load');
-    assert.match(pending[0].text, /PID 48 \(llvm-nm\).*lynx\/T443.*CPU 0%.*elapsed 11m.*res place/);
-    assert.doesNotMatch(pending[0].text, /worktree\/src|worker-thread/);
-  } else fs.writeFileSync(loadWatchFile(shared), JSON.stringify({ schema: 1, at: endedAt + 10 * MIN, tracks: {}, offenders: [orphan] }));
+    assert.match(pending[0].text, /Idle leftover on the main mini: PID 48 \(llvm-nm\).*lynx\/T443.*CPU 0%.*elapsed 11m.*stop your own process by PID/);
+    assert.doesNotMatch(pending[0].text, /heavy|res place|worktree\/src|worker-thread/);
+  } else fs.writeFileSync(loadWatchFile(shared), JSON.stringify({ schema: 1, at: orphanAt, tracks: {}, offenders: [idleOrphan] }));
   const now = endedAt + 11 * MIN;
   const { ids, message } = workerLoadNudge(shared, turn, { now, exactTurn: true });
   assert.equal(ids.length, 1);
-  assert.match(message, /Main-mini res reminder.*\n- PID 48/);
+  assert.match(message, /Main-mini res reminder.*\n- PID 48.*idle.*\n.*stop your own process by PID/);
+  assert.doesNotMatch(message, /heavy|res place/);
   assert.equal(workerLoadNudge(shared, turn, { now, exactTurn: true, seen: ids }).message, null);
   assert.equal(workerLoadNudge(shared, resumed, { now, exactTurn: true }).message, null);
-  assert.match(workerLoadNudge(shared, resumed, { now }).message, /PID 48/, 'next turn in the same thread may see the prior-turn orphan');
+  assert.match(workerLoadNudge(shared, resumed, { now }).message, /PID 48/, 'next turn in the same thread may see the prior-turn leftover');
   assert.equal(workerLoadNudge(shared, { ...turn, owner: 'other-owner' }, { now }).message, null);
   assert.equal(workerLoadNudge(shared, turn, { now: now + 13 * MIN }).message, null);
 } finally {
