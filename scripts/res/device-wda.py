@@ -793,6 +793,7 @@ def run_prepared_foreground(target, session, request, width, height):
     tapped = False
     dispatch = None
     read_only = request['readOnly']
+    generic = request.get('preparedRaw') is True
 
     def probe(endpoint, prefix, read):
         timeout = 2
@@ -855,8 +856,8 @@ def run_prepared_foreground(target, session, request, width, height):
             raise TapRefused('ALERT_PRESENT', reasonCode='WDA_SPRINGBOARD_PREDICATE_MATCH')
 
     def raw_tap_preflight(timeout):
-        # The v1 runner boxes UIKit fixed-coordinate-space dimensions in
-        # points, not native pixels. DVT independently proved this viewport.
+        # The v1 runner reports XCTest device dimensions in points, not
+        # native pixels. DVT independently proved this viewport.
         expected = {'protocol': 1, 'width': width, 'height': height}
         evidence = dict(received=False, fields=[], units='points', expected=expected)
         reads[-1]['rawTapProof'] = evidence
@@ -899,12 +900,23 @@ def run_prepared_foreground(target, session, request, width, height):
             guard()
             if not read_only:
                 stage = 'tap-pre-dispatch'
-                x, y = map(int, request['value'].split(','))
-                if not (0 <= x < width and 0 <= y < height):
-                    raise TapRefused('UI_TARGET_UNRESOLVED', reasonCode='WDA_POINT_OUT_OF_BOUNDS')
+                def viewport_point(value):
+                    x, y = map(int, value.split(','))
+                    if not (0 <= x < width and 0 <= y < height):
+                        raise TapRefused('UI_TARGET_UNRESOLVED', reasonCode='WDA_POINT_OUT_OF_BOUNDS')
+                    return x, y
+
+                if not generic:
+                    x, y = viewport_point(request['value'])
                 probe('GET ' + raw_tap_route, 'WDA_RAW_TAP', raw_tap_preflight)
                 print('WDA_DISPATCH_READY', flush=True)
-                if sys.stdin.readline(4) != 'GO\n':
+                permit = sys.stdin.readline(32 if generic else 4)
+                if generic:
+                    match = re.fullmatch(r'GO ([0-9]{1,5},[0-9]{1,5})\n', permit)
+                    if match is None:
+                        raise TapRefused('FOREGROUND_MISMATCH', reasonCode='WDA_NATIVE_DISPATCH_UNVERIFIED')
+                    x, y = viewport_point(match[1])
+                elif permit != 'GO\n':
                     raise TapRefused('FOREGROUND_MISMATCH', reasonCode='WDA_NATIVE_DISPATCH_UNVERIFIED')
                 # Re-check foreground and alert state after the controller has
                 # verified both exact PIDs, the screen lock and the lease.
@@ -930,8 +942,9 @@ def run_prepared_foreground(target, session, request, width, height):
                 finally:
                     dispatch['durationMs'] = round((time.monotonic() - started) * 1000)
                 tapped = True
-                stage = 'post-tap-readback'
-                guard()
+                if not generic:
+                    stage = 'post-tap-readback'
+                    guard()
     except TapRefused as exc:
         return dict(exc.result, stage=stage, tapped=tapped, foregroundReadbacks=reads,
                     **({'tapDispatch': dispatch} if dispatch else {}))
