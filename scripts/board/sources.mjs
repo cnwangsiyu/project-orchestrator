@@ -649,7 +649,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
     unclaimedLoad: () => {
       const sample = readLoadWatch(shared);
       if (!sample) return { host: labels.local, state: 'unconfigured', offenders: [] };
-      if (!freshLoadWatch(sample, now)) throw boardError('重负载进程采样已过期');
+      if (!freshLoadWatch(sample, now)) throw boardError('未登记进程采样已过期');
       return { host: labels.local, at: iso(sample.at), state: 'ok', offenders: sample.offenders.map(publicOffender).map(projectRow) };
     },
     devices: async (signal) => (await getStatus(signal)).filter((row) => row.kind === 'device' && Object.hasOwn(deviceNames, row.id))
