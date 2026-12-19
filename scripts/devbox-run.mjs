@@ -32,6 +32,11 @@ import { gcTreeId, treeGitRetentionPython, treeSettings, treePreference, treeScr
 import { withHomebrewEnv, withHomebrewPath } from './lib/homebrew-path.mjs';
 import { toolchainFailure } from './lib/devbox-toolchain.mjs';
 
+const devboxDiskPython = fs.readFileSync(new URL('./res/devbox_disk.py', import.meta.url), 'utf8');
+const employeeDiskInfra = 'employee_disk_reserve';
+const employeeDiskExit = 75;
+const employeeDiskMarker = `DEVBOX_INFRA ${employeeDiskInfra}`;
+
 const script = fs.realpathSync(fileURLToPath(import.meta.url)), here = path.dirname(script);
 const GiB = 1024 ** 3;
 const sensitive = /password|passwd|token|secret|apikey|api_key|credential|authorization/i;
@@ -992,7 +997,7 @@ try:
                 reading=float(value)
                 if 0 <= reading <= 100: io[metric]=reading
 except (OSError,ValueError): pass
-print(json.dumps({'cores':os.cpu_count(),'load5':load5,'memAvailableGiB':mem,'freeGiB':disk.f_bavail*disk.f_frsize/1073741824,**io}))
+print(json.dumps({'cores':os.cpu_count(),'load5':load5,'memAvailableGiB':mem,'freeGiB':disk.f_bavail*disk.f_frsize/1073741824,'diskTotalGiB':disk.f_blocks*disk.f_frsize/1073741824,**io}))
 `,
   probe: pythonHeader + `import subprocess, datetime, tempfile
 data=pathlib.Path('/data00'); home=pathlib.Path(os.path.expanduser('~'))
@@ -1287,10 +1292,15 @@ sys.exit(subprocess.run(['git','apply','--index','--binary','--whitespace=nowarn
 `,
   // The SSH-owned supervisor is a Linux subreaper OUTSIDE the command group.
   // It continuously reaps adopted children and owns cancellation/start arbitration.
-  run: unitWorkerCode + retentionPython + runDataCleanupPython + runTmpdirPython + vakInstallPython + `import ctypes, resource, subprocess, shlex, shutil
+  run: unitWorkerCode + retentionPython + runDataCleanupPython + runTmpdirPython + vakInstallPython + devboxDiskPython + `import ctypes, resource, subprocess, shlex, shutil
 if d.get('root'):
-    disk=os.statvfs(d['root'])
-    if disk.f_bavail*disk.f_frsize<53*1073741824:
+    disk=os.statvfs(d.get('workspace') or d['root'])
+    free=disk.f_bavail*disk.f_frsize/GIB
+    floor=employee_disk_reserve_gib(disk.f_blocks*disk.f_frsize/GIB)
+    if floor is not None and free<=floor:
+        print('${employeeDiskMarker}',file=sys.stderr,flush=True); sys.exit(${employeeDiskExit})
+    root_disk=os.statvfs(d['root'])
+    if root_disk.f_bavail*root_disk.f_frsize<53*GIB:
         print('DEVBOX_LAUNCH_DISK_GUARD',file=sys.stderr,flush=True); sys.exit(72)
 ctl=pathlib.Path(d['control']); cancelled=False
 # The streaming SSH process follows a detached, bounded supervisor. Only the
@@ -2546,8 +2556,9 @@ export async function refreshHostMetrics(rows, state, { force = false, timeout =
           const at = Date.now() / 1000;
           const result = await ssh(row, 'metrics', periodic ? { root, user: row.user } : { root },
             { state, timeout: deadline - Date.now(), ...(periodic ? { noRetry: true, killGrace: 1000 } : {}) });
-          const { cores, load5, memAvailableGiB, freeGiB, ...readings } = JSON.parse(checked(result, 'host sample'));
+          const { cores, load5, memAvailableGiB, freeGiB, diskTotalGiB, ...readings } = JSON.parse(checked(result, 'host sample'));
           const sample = { at, cores, load5, memAvailableGiB, freeGiB };
+          if (Number.isFinite(diskTotalGiB) && diskTotalGiB > 0) sample.diskTotalGiB = diskTotalGiB;
           for (const name of ['io_some_avg10', 'io_some_avg60', 'io_full_avg10']) {
             const reading = readings[name];
             sample[name] = Number.isFinite(reading) && reading >= 0 && reading <= 100 ? reading : null;
@@ -3244,7 +3255,7 @@ async function shard(opts) {
     if (!logFailed) try { fs.writeSync(fd, line); } catch { logFailed = true; state.stop(74); }
     if (!process.stdout.destroyed) process.stdout.write(line);
   };
-  const attempts = []; let firstFailure = 0, diskRetries = 0, reruns = 0, avoid;
+  const attempts = []; let firstFailure = 0, diskRetries = 0, reruns = 0, avoid, employeeDiskRetry;
   const failedSlots = new Set(), diskHosts = new Set(), transferRefusals = new Map(), uploadBudgetRefusals = new Map();
   const noUploadFit = () => uploadBudgetError('upload estimate exceeds budget on all measured eligible hosts; no other host with a known fit or immediately available for a probe', uploadBudgetRefusals);
   let softExclusionsDropped = opts.batchSoftExclusionsDropped;
@@ -3295,6 +3306,12 @@ async function shard(opts) {
       opts.deadline = budgets.queue();
       const attempt = { slot: assigned?.slot || null, host: null, exit: 1, durationSec: 0, log, returned: false };
       const toolchain = toolchainFailure();
+      let employeeDiskReported = false;
+      const observeCommandOutput = line => {
+        if (line.trimEnd() === employeeDiskMarker) employeeDiskReported = true;
+        toolchain.observe(line);
+        emit(line);
+      };
       const attemptStart = Date.now(); let row, data, acquiredAt, prepared = false, launched = false, clean = true, ownsParentSlot = false;
       liveState.update({ admittedAt: null, commandStartedAt: null, slot: assigned?.slot || null });
       liveState.phase('slotWaitAdmission');
@@ -3430,7 +3447,7 @@ async function shard(opts) {
           // but do not queue blindly when all remaining cold links need a probe.
           const unknownOnly = () => uploadBudgetRefusals.size > 0 && !Object.values(attempt.inputPlan?.slots || {})
             .some(score => score.eligible && !score.unmeasuredUpload);
-          const immediateOnly = unknownOnly();
+          const immediateOnly = Boolean(employeeDiskRetry) || unknownOnly();
           const args = ['wait-pool', opts.pool, ...weightArgs, ...common, '--timeout', immediateOnly ? '0' : String(remaining() / 60000), ...diskArgs, ...(opts.placementInputs.length ? ['--placement-file',placementFile] : []), ...(opts.priority ? ['--priority', opts.priority] : [])];
           if (opts.leaseEstimateSupported) {
             const timing = readTimings(opts.snapshot.storeKey).commands?.[opts.commandKey];
@@ -3495,7 +3512,7 @@ async function shard(opts) {
           const match = /^slot=(\S+)$/m.exec(acquire.stdout);
           if (match) attempt.slot = match[1];
           if (acquire.code && placementError) throw placementError;
-          if (immediateOnly && acquire.code === 2) throw noUploadFit();
+          if (immediateOnly && !employeeDiskRetry && acquire.code === 2) throw noUploadFit();
           checked(acquire, 'slot acquisition');
           if (!attempt.slot) throw Error('res did not return slot=');
           rows = runRows(opts);
@@ -3505,11 +3522,11 @@ async function shard(opts) {
             await release(row.slot); attempt.slot = null;
             if (opts.unitWorkers) throw Error('worker lease no longer satisfies its placement constraints');
             if (opts.prewarm) { attempt.returned = true; attempt.skipped = true; attempt.exit = 0; attempt.prewarmSkipReason = 'slot became ineligible'; break; }
-            if (immediateOnly) throw noUploadFit();
+            if (immediateOnly && !employeeDiskRetry) throw noUploadFit();
             // Old controllers have no preference/exclusion flag. Keep arbitration in res.
             row = choices.find(item => avoid && item.host !== avoid.host) || choices[0];
             if (!row) throw Error('no alternate slot meets the requested placement constraints');
-            const result = await runRes(['wait', row.slot, ...common, ...diskArgs, '--timeout', String(remaining() / 60000)]);
+            const result = await runRes(['wait', row.slot, ...common, ...diskArgs, '--timeout', employeeDiskRetry ? '0' : String(remaining() / 60000)]);
             if (!result.code) attempt.slot = row.slot;
             checked(result, 'alternate slot acquisition');
           }
@@ -3697,7 +3714,7 @@ async function shard(opts) {
         };
         const result = await ssh(row, 'run', { ...data, memoryBytes, cpuWeightCores, stream: true, command: job, commandMarker, measureClaim, cpus: attempt.cpus, validateVakInstall: opts.validateVakInstall, env: { ...caches, ...opts.env, ...cpuEnvironment(attempt.cpus), DEVBOX_MEMORY_BYTES: String(memoryBytes), DEVBOX_RUN_RECEIPT: `${workspace}/.devbox-run.json`, ...(inputMap?{DEVBOX_INPUTS_FILE:inputMap,DEVBOX_INPUTS_DIR:`${root}/inputs`}:{}) }, seconds: opts.timeout * 60 }, {
           state, timeout: remaining(), deferOutputEnd: true, interceptStderr: observeUsage,
-          onOutput: line => { toolchain.observe(line); emit(line); },
+          onOutput: observeCommandOutput,
           onStdoutLine: line => {
             if (line !== commandMarker || attempt.commandStarted) return;
             if (!budgets.command()) return;
@@ -3727,9 +3744,8 @@ async function shard(opts) {
         if (result.signal) attempt.commandSignal = result.signal;
         if (result.code === 72 && /(?:^|\n)DEVBOX_LAUNCH_DISK_GUARD(?:\n|$)/.test(result.stderr)) attempt.diskGuard = true;
         if (attempt.sshDropped) {
-          const recoveredExit = await recoverRunResult(row, data, state, result.stdoutBytes, line => {
-            toolchain.observe(line); emit(line);
-          }, result.stdoutPrivateBlockOpen, result.stdoutSink);
+          const recoveredExit = await recoverRunResult(row, data, state, result.stdoutBytes, observeCommandOutput,
+            result.stdoutPrivateBlockOpen, result.stdoutSink);
           if (recoveredExit !== null) {
             attempt.exit = state.cancel || recoveredExit;
             attempt.commandExit = recoveredExit;
@@ -3754,7 +3770,10 @@ async function shard(opts) {
         // Execution has ended; readback has its own bounded connection budgets.
         budgets.finish();
         Object.assign(attempt, commandOutcome(state.cancel || (attempt.commandExit ?? attempt.exit), budgets.expiredBudget, attempt.commandSignal, launched));
-        if (!state.cancel && attempt.outcome === 'command-failed' && attempt.commandExit !== undefined
+        if (!state.cancel && !budgets.expiredBudget && employeeDiskReported && attempt.commandExit === employeeDiskExit) {
+          Object.assign(attempt, { outcome: 'infra', reason: employeeDiskInfra,
+            message: 'infrastructure: employee disk reserve' });
+        } else if (!state.cancel && attempt.outcome === 'command-failed' && attempt.commandExit !== undefined
             && (!attempt.sshDropped || attempt.sshDropRecovered)) {
           const failure = toolchain.reason(attempt.commandExit);
           if (failure) Object.assign(attempt, failure, { outcome: 'infra',
@@ -3970,6 +3989,13 @@ async function shard(opts) {
         emit(`[shard ${opts.shard}] ${guidance}\n`);
       }
       if (state.cancel || opts.prewarm || attempt.cleanupUnconfirmed || attempt.returnError || attempt.authenticationBlocked || attempt.infraFailure) break;
+      // Retry the exact command only after the failing host has been released.
+      // A second reserve response, or any result from the alternate, ends this retry.
+      if (employeeDiskRetry) break;
+      if (attempt.reason === employeeDiskInfra && attempt.returned) {
+        employeeDiskRetry = attempt;
+        diskHosts.add(row.host); avoid = row; continue;
+      }
       if (attempt.diskGuard && diskRetries++ === 0) { diskHosts.add(row.host); avoid = row; continue; }
       if (attempt.inputTransferDeadline && row) {
         if (attempt.uploadBudgetRefusal) uploadBudgetRefusals.set(row.host, attempt.error);
@@ -3999,8 +4025,11 @@ async function shard(opts) {
     const flaky = Boolean(firstFailure && last?.exit === 0);
     // A measured refusal on an alternate must not hide a hard failure
     // on a host already tried (for example a disk guard).
-    const result = last?.exit === 75 && last.uploadBudgetRefusal && !last.cleanupUnconfirmed && !last.returnError
-      ? attempts.findLast(attempt => attempt.diskGuard || failedSlots.has(attempt.slot)) || last : last;
+    const alternateUnavailable = employeeDiskRetry && last !== employeeDiskRetry && last.exit &&
+      (last.commandExit === undefined || last.diskGuard) && !last.cleanupUnconfirmed && !last.returnError && !last.authenticationBlocked;
+    const result = alternateUnavailable ? employeeDiskRetry
+      : last?.exit === 75 && last.uploadBudgetRefusal && !last.cleanupUnconfirmed && !last.returnError
+        ? attempts.findLast(attempt => attempt.diskGuard || failedSlots.has(attempt.slot)) || last : last;
     let exit = state.cancel || (flaky && !opts.allowFlaky ? firstFailure : result?.exit ?? 1);
     const outcome = state.cancel ? commandOutcome(exit, budgets.expiredBudget, undefined, Boolean(last?.commandExit !== undefined)) : commandOutcome(exit, result?.expiredBudget, undefined, Boolean(result?.commandExit !== undefined));
     const decisive = flaky && !opts.allowFlaky ? attempts.find(attempt => attempt.exit === firstFailure) : result;

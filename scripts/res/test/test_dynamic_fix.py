@@ -253,10 +253,11 @@ class DynamicFixTests(unittest.TestCase):
         helper=dict(native_memory_readings=lambda:(vm,"used = 0K"),
                     memory_probe=lambda *args,**kwargs:dict(memory="NORMAL"))
         actual={"available":24}
-        statvfs=os.statvfs
         def materialize(root):
             actual["available"]-=8
-            return statvfs(root)
+            # Keep the disk gate open independently of the fixture's temp mount.
+            blocks=1000*2**30//4096
+            return os.statvfs_result((4096,4096,blocks,blocks,blocks,0,0,0,0,255))
         def hardware(command,*args,**kwargs):
             self.assertEqual(command,["/usr/sbin/sysctl","-n","hw.physicalcpu","hw.memsize",
                                       "kern.memorystatus_vm_pressure_level"])
@@ -268,6 +269,7 @@ class DynamicFixTests(unittest.TestCase):
             now=time.time()
             sample=local.refresh_metrics(self.root,{},dict(cpuIdleFraction=1,cpuWindowAt=now,cpuWindowStart=now-3))
         self.assertEqual(sample["availableGiB"],24)
+        self.assertEqual(sample["freeGiB"],1000)
         self.assertEqual(actual["available"],16)
         self.assertNotIn("leaseUsage",sample)
         self.assertEqual(local.gate(self.root,local.DEFAULTS,sample,[4,8,16]),"memory")

@@ -14,7 +14,7 @@ const documentation = /\.md$/i;
 const modulePath = /(?:\bfrom\s+|\bimport(?:\s*\(\s*|\s+)|\brequire\(\s*)['"](\.{1,2}\/[^'"]+)['"]/g;
 const driver = 'scripts/test/run-all.mjs';
 const placementInputs = {
-  devbox: ['scripts/res/res', 'scripts/res/dynamic_capacity.py', 'scripts/res/host_records.py', 'scripts/res/host_samples.py'],
+  devbox: ['scripts/res/res', 'scripts/res/devbox_disk.py', 'scripts/res/dynamic_capacity.py', 'scripts/res/host_records.py', 'scripts/res/host_samples.py'],
   mini2: ['scripts/mini2-run.mjs', 'scripts/res/mini2_control.py', 'scripts/res/mini2_link.py',
     'scripts/res/dynamic_capacity.py', 'scripts/res/host_records.py', 'scripts/res/host_samples.py',
     'scripts/res/simulator-costs.json', 'scripts/res/sim_devices.py', 'scripts/res/sim_boot_cost.py'],

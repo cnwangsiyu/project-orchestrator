@@ -162,6 +162,25 @@ archive while old live admissions still need their budget protection.
 
 For the owner switch, back up the current executable and machine configuration, then stage and atomically rename the new executable and any config updates in the shared directory. Keep the current host enrollment and registry. Publish the runner and watcher from the same revision and re-arm active owner watches. Before rolling back to v1.9, quiesce devbox admissions, disable dynamic admission and atomically restore the previous configuration without the new keys. Archive the v1.10 reservation JSON ledgers before enabling dynamic admission on v1.9, which only understands three/four-field entries. Wait 15 minutes after the last v1.10 admission before archiving if outstanding disk reservations still matter. Resolve marked retained light holds before restoring a controller that cannot recognize the marker.
 
+### Devbox employee disk reserve
+
+Normal devbox placement additionally preserves the stock VAK employee reserve:
+`max(2 GiB, ceil(10% of workspace filesystem bytes))`. Free space after the
+existing applicable reservations and incoming disk cost must be **above** that
+floor; the 53 GiB scheduler floor still applies independently. `res place`
+marks a refusal `eligible: false, reason: "employee-disk-reserve"`; direct
+claims, pooled claims and `pool-capacity` share the gate. This applies even with
+zero disk cost and does not affect explicit cleanup-only maintenance leases.
+
+The Linux sampler and runner metrics publish filesystem size as `diskTotalGiB`
+(`totalGiB` is RAM in admission samples). Older samples can use the fresh hardware
+probe for the exact registered root. When filesystem size is unavailable, the
+prior admission policy remains in force, and `devbox-run` checks the actual
+workspace again before launch. Refresh both the sampler and runner at rollout.
+Versioned activation and rollback use complete kit worktrees. When staging or
+backing up controller files by hand, keep `devbox_disk.py` beside `res` with the
+other Python helpers.
+
 ### Devbox I/O pressure admission (2026-11-19)
 
 The runner reads Linux `/proc/pressure/io` with each load/memory/disk sample and
