@@ -327,15 +327,14 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
   const shell = async (...args) => text(await device(['shell', args.map(shellQuote).join(' ')]));
   const startLogStream = async ({ bundle, uid, dir, filter, byteLimit }) => {
     need(!logStream, 'Dora lease already has a logcat stream');
-    const clock = () => shell('date', '+%s.%N');
-    const since = await clock();
+    const since = await shell('date', '+%s.%N');
     const mark = async (tag, value, stopping) => {
       if (stopping) await checkpoint(cleaningUp);
       const args = ['log', '-p', 'i', '-t', tag, value].map(shellQuote).join(' ');
       const result = await device(['shell', args], 4000, { packageReply: true });
       need(result.code === 0, 'Dora logcat marker could not be written');
     };
-    logStream = createLogStream({ device, mark, clock, dir, bundle, uid, since, filter, byteLimit });
+    logStream = createLogStream({ device, mark, dir, bundle, uid, since, filter, byteLimit });
     logStream.setDeadline(deadline - now());
     return logStream.ready();
   };

@@ -113,5 +113,15 @@ export function logRetention(cap, filter) {
     return { keptBytes, lastPersistedEpoch, droppedBytes: dropBytes, droppedLines: dropLines, firstDroppedEpoch, lastDroppedEpoch, phases,
       openUrlReservedBytes: reserveBytes, truncated: dropLines !== 0 };
   };
-  return { boundary, add, omitLongLine, flush };
+  // Used only after collection, when a fence resolves after a replay began.
+  const clipAfter = end => {
+    const upper = end.padEnd(20, '0');
+    for (const row of rows) {
+      if (!row.epoch || row.epoch.padEnd(20, '0') <= upper) continue;
+      rows.delete(row);
+      row.phase.keptLines--;
+      row.phase.filteredLines++;
+    }
+  };
+  return { boundary, add, omitLongLine, flush, clipAfter, hasRows: () => rows.size > 0 };
 }
