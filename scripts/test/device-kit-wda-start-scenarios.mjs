@@ -18,6 +18,80 @@ function withWdaFixture(run, options) {
   }, options);
 }
 
+// Real CLI sequence: verify the shared runner while M is stopped, then start
+// XCTest, bind a session and calibrate by the launch PID without inventory.
+withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryPath, bundle, dir, env }) => {
+  const id = 'iphone11', runner = 'com.example.T44WDA.xctrunner', version = '48.1.0/481000';
+  lease(id); register(id, 'lynx-view', version);
+  const registry = JSON.parse(fs.readFileSync(registryPath));
+  const row = { project: 'webview-followup', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
+  registry.devices[id][runner] = row;
+  fs.writeFileSync(registryPath, JSON.stringify(registry));
+  const pmdPackage = path.join(dir, 'pmd');
+  const pmdModule = fileURLToPath(new URL('./fixtures/wda-prepared-xctest.py', import.meta.url));
+  for (const module of ['remote/userspace_tunnel.py', 'services/dvt/testmanaged/xcuitest.py']) {
+    const file = path.join(pmdPackage, 'pymobiledevice3', module);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.symlinkSync(pmdModule, file);
+  }
+  env.PYTHONPATH += path.delimiter + pmdPackage;
+  env.FIXTURE_PMD_DISPATCH = path.join(dir, 'pymobiledevice3');
+  const pmd = path.join(dir, 'bin/pymobiledevice3');
+  fs.symlinkSync(path.join(dir, 'bin/fixture'), env.FIXTURE_PMD_DISPATCH);
+  fs.unlinkSync(pmd);
+  fs.writeFileSync(pmd, '#!/usr/bin/env python3\nimport os, sys\ntool = os.environ["FIXTURE_PMD_DISPATCH"]\nos.execv(tool, [tool, *sys.argv[1:]])\n', { mode: 0o700 });
+
+  update({ coreVersion: version, coreAppsHangWithApp: true, wdaLookupHangWithApp: true, wdaBundle: runner, wdaTap: true });
+  const prepare = ['wda-prepare', id, '--bundle', bundle, '--wda-bundle', runner];
+  const calibrate = ['wda-status', id, '--bundle', bundle, '--wda-bundle', runner, '--calibrate', '--require-prepared-runner'];
+  const inventory = ({ tool, args }) => tool === 'xcrun' && args[3] === 'apps' || tool === 'pymobiledevice3' && args[0] === 'apps';
+  const missing = kind => JSON.parse(blocked('INFRA', ...calibrate).stdout).details.reasonCode === kind;
+  assert.ok(missing('WDA_TARGET_LAUNCH_REQUIRED'));
+  update({ wdaBuild: '2' });
+  blocked('OWNER_UNVERIFIED', ...prepare);
+  update({ wdaBuild: undefined, wdaExecutable: 'wrong' });
+  assert.equal(JSON.parse(blocked('INFRA', ...prepare).stdout).details.reasonCode, 'WDA_XCTEST_METADATA_UNVERIFIED');
+  update({ wdaExecutable: undefined });
+  const preflightAt = calls().length;
+  const prep = pass(...prepare);
+  assert.equal(prep.targetStopped, true);
+  assert.deepEqual(prep.runnerPids, []);
+  assert.deepEqual(prep.runner, { bundle: runner, name: row.name, version: row.version,
+    url: 'file:///private/var/containers/Bundle/Application/wda/Runner.app/' });
+  const preflight = calls().slice(preflightAt);
+  assert.deepEqual(preflight.filter(inventory).map(({ args }) => args.slice(0, 3)), [['apps', 'query', bundle], ['apps', 'query', runner]]);
+  assert.ok(!preflight.some(({ tool, args }) => tool === 'wda' || args.includes('xcuitest')));
+
+  assert.deepEqual(pass('launch', id, '--bundle', bundle, '--no-auto-alerts').pids, [200]);
+  const foregroundAt = calls().length;
+  const calibrated = pass(...calibrate);
+  assert.equal(calibrated.runnerIdentitySource, 'prepared-receipt');
+  assert.equal(calibrated.sessionBound, true);
+  assert.equal(calibrated.foreground, true);
+  assert.equal(calibrated.pid, 200);
+  assert.equal(calibrated.tapped, false);
+  assert.equal(read().wdaRunnerPid, 0, 'managed runner exited without a signal to an on-device PID');
+  const foreground = calls().slice(foregroundAt);
+  assert.deepEqual(foreground.filter(inventory), []);
+  assert.equal(foreground.filter(({ args }) => args.includes('--prepared-fixture')).length, 1);
+  assert.ok(foreground.some(({ tool, args }) => tool === 'wda' && args[0] === 'GET' && args[1] === '/status'));
+  assert.ok(foreground.some(({ tool, args }) => tool === 'wda' && args[0] === 'POST' && args[1] === '/session'));
+  assert.ok(!foreground.some(({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch/.test(args[1])));
+
+  const staleAt = calls().length;
+  row.at++;
+  fs.writeFileSync(registryPath, JSON.stringify(registry));
+  assert.ok(missing('WDA_RUNNER_PREPARATION_REQUIRED'));
+  row.at--;
+  fs.writeFileSync(registryPath, JSON.stringify(registry));
+  const cacheFile = path.join(dir, 'locks/.device-kit-iphone11-installed.json');
+  const cached = JSON.parse(fs.readFileSync(cacheFile));
+  fs.writeFileSync(cacheFile, JSON.stringify({ ...cached, lease: 'old-generation' }));
+  assert.ok(missing('WDA_RUNNER_PREPARATION_REQUIRED'));
+  assert.deepEqual(calls().slice(staleAt).filter(inventory), [], 'strict calibration never falls back to foreground inventory');
+  blocked('FOREGROUND_MISMATCH', ...prepare);
+}, { project: 'lynx-view', bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok M-Staff' });
+
 // T422 SMOKE-RECORD: the verified .ep IPA and warm WDA passed setup and
 // launch dispatched, but the diagnostic only retained IOS_TAP_UNAVAILABLE.
 // Simulate a bad WDA response after dispatch; the live endpoint cause is unknown.
@@ -572,80 +646,6 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   assert.equal(reused.output.sessionBound, true);
   assert.equal(lookups(reused.trace).length, 0);
   assert.equal(read().wdaRunnerPid, 201, 'read-only status leaves the live runner untouched');
-}, { project: 'lynx-view', bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok M-Staff' });
-
-// Real CLI sequence: verify the shared runner while M is stopped, then start
-// XCTest, bind a session and calibrate by the launch PID without inventory.
-withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryPath, bundle, dir, env }) => {
-  const id = 'iphone11', runner = 'com.example.T44WDA.xctrunner', version = '48.1.0/481000';
-  lease(id); register(id, 'lynx-view', version);
-  const registry = JSON.parse(fs.readFileSync(registryPath));
-  const row = { project: 'webview-followup', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
-  registry.devices[id][runner] = row;
-  fs.writeFileSync(registryPath, JSON.stringify(registry));
-  const pmdPackage = path.join(dir, 'pmd');
-  const pmdModule = fileURLToPath(new URL('./fixtures/wda-prepared-xctest.py', import.meta.url));
-  for (const module of ['remote/userspace_tunnel.py', 'services/dvt/testmanaged/xcuitest.py']) {
-    const file = path.join(pmdPackage, 'pymobiledevice3', module);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.symlinkSync(pmdModule, file);
-  }
-  env.PYTHONPATH += path.delimiter + pmdPackage;
-  env.FIXTURE_PMD_DISPATCH = path.join(dir, 'pymobiledevice3');
-  const pmd = path.join(dir, 'bin/pymobiledevice3');
-  fs.symlinkSync(path.join(dir, 'bin/fixture'), env.FIXTURE_PMD_DISPATCH);
-  fs.unlinkSync(pmd);
-  fs.writeFileSync(pmd, '#!/usr/bin/env python3\nimport os, sys\ntool = os.environ["FIXTURE_PMD_DISPATCH"]\nos.execv(tool, [tool, *sys.argv[1:]])\n', { mode: 0o700 });
-
-  update({ coreVersion: version, coreAppsHangWithApp: true, wdaLookupHangWithApp: true, wdaBundle: runner, wdaTap: true });
-  const prepare = ['wda-prepare', id, '--bundle', bundle, '--wda-bundle', runner];
-  const calibrate = ['wda-status', id, '--bundle', bundle, '--wda-bundle', runner, '--calibrate', '--require-prepared-runner'];
-  const inventory = ({ tool, args }) => tool === 'xcrun' && args[3] === 'apps' || tool === 'pymobiledevice3' && args[0] === 'apps';
-  const missing = kind => JSON.parse(blocked('INFRA', ...calibrate).stdout).details.reasonCode === kind;
-  assert.ok(missing('WDA_TARGET_LAUNCH_REQUIRED'));
-  update({ wdaBuild: '2' });
-  blocked('OWNER_UNVERIFIED', ...prepare);
-  update({ wdaBuild: undefined, wdaExecutable: 'wrong' });
-  assert.equal(JSON.parse(blocked('INFRA', ...prepare).stdout).details.reasonCode, 'WDA_XCTEST_METADATA_UNVERIFIED');
-  update({ wdaExecutable: undefined });
-  const preflightAt = calls().length;
-  const prep = pass(...prepare);
-  assert.equal(prep.targetStopped, true);
-  assert.deepEqual(prep.runnerPids, []);
-  assert.deepEqual(prep.runner, { bundle: runner, name: row.name, version: row.version,
-    url: 'file:///private/var/containers/Bundle/Application/wda/Runner.app/' });
-  const preflight = calls().slice(preflightAt);
-  assert.deepEqual(preflight.filter(inventory).map(({ args }) => args.slice(0, 3)), [['apps', 'query', bundle], ['apps', 'query', runner]]);
-  assert.ok(!preflight.some(({ tool, args }) => tool === 'wda' || args.includes('xcuitest')));
-
-  assert.deepEqual(pass('launch', id, '--bundle', bundle, '--no-auto-alerts').pids, [200]);
-  const foregroundAt = calls().length;
-  const calibrated = pass(...calibrate);
-  assert.equal(calibrated.runnerIdentitySource, 'prepared-receipt');
-  assert.equal(calibrated.sessionBound, true);
-  assert.equal(calibrated.foreground, true);
-  assert.equal(calibrated.pid, 200);
-  assert.equal(calibrated.tapped, false);
-  assert.equal(read().wdaRunnerPid, 0, 'managed runner exited without a signal to an on-device PID');
-  const foreground = calls().slice(foregroundAt);
-  assert.deepEqual(foreground.filter(inventory), []);
-  assert.equal(foreground.filter(({ args }) => args.includes('--prepared-fixture')).length, 1);
-  assert.ok(foreground.some(({ tool, args }) => tool === 'wda' && args[0] === 'GET' && args[1] === '/status'));
-  assert.ok(foreground.some(({ tool, args }) => tool === 'wda' && args[0] === 'POST' && args[1] === '/session'));
-  assert.ok(!foreground.some(({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch/.test(args[1])));
-
-  const staleAt = calls().length;
-  row.at++;
-  fs.writeFileSync(registryPath, JSON.stringify(registry));
-  assert.ok(missing('WDA_RUNNER_PREPARATION_REQUIRED'));
-  row.at--;
-  fs.writeFileSync(registryPath, JSON.stringify(registry));
-  const cacheFile = path.join(dir, 'locks/.device-kit-iphone11-installed.json');
-  const cached = JSON.parse(fs.readFileSync(cacheFile));
-  fs.writeFileSync(cacheFile, JSON.stringify({ ...cached, lease: 'old-generation' }));
-  assert.ok(missing('WDA_RUNNER_PREPARATION_REQUIRED'));
-  assert.deepEqual(calls().slice(staleAt).filter(inventory), [], 'strict calibration never falls back to foreground inventory');
-  blocked('FOREGROUND_MISMATCH', ...prepare);
 }, { project: 'lynx-view', bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok M-Staff' });
 
 console.log('device kit WDA startup scenarios passed');
