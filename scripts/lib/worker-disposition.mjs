@@ -72,6 +72,7 @@ function recordItem(row, shared, closure) {
       rows[id] = { id, owner, event, account, thread, turn, runId, questionId, at: row.t, seq: row.seq, startedAt: row.startedAt,
         project: row.project ?? null, task: row.task ?? row.name ?? null, name: row.name ?? thread ?? runId,
         resultFile: row.reportStatus ? row.reportFile : row.outFile ?? row.logFile ?? null,
+        ...(typeof row.mayRun === 'boolean' && { mayRun: row.mayRun }),
         ...((event === 'incomplete-report' || row.reportProblem) && { problem: row.reportProblem ?? row.reason }) };
       changed = true;
     }

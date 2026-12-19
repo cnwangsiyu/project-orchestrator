@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { nightlyReviewTask, readBoardAliases } from '../lib/board-projects.mjs';
+import { boardTaskId, nightlyReviewTask, readBoardAliases } from '../lib/board-projects.mjs';
 import { isMain } from '../lib/is-main.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -210,7 +210,7 @@ const healthDate = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'nu
 const cooldownEnd = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
 
 export function classifyBoardHealth({ sessionHealth = [], continuation = [], machines = [], releases = {},
-  cards = [], blocks = {}, modelCooldowns = [] }, now) {
+  cards = [], blocks = {}, modelCooldowns = [] }, now, aliases = readBoardAliases()) {
   const headerIssues = [], night = isNightMode(now);
   const fresh = id => blocks[id]?.stale !== true;
   const issue = (level, reason, source, at, verified = true) => {
@@ -259,11 +259,24 @@ export function classifyBoardHealth({ sessionHealth = [], continuation = [], mac
     headerIssues.push(...health.issues.map(item => ({ ...item, reason: `${row.title}（${item.reason}）` })));
     return { ...row, health };
   });
+  const unverifiedRunning = new Map();
   for (const row of continuation) {
     if (!represented.has(row.project)) headerIssues.push(...followUpIssues(row).map(item => ({ ...item,
       reason: `${projects[row.project] ?? row.project ?? '未归属主对话'}（${item.reason}）` })));
-    const unknown = row.items?.filter(item => item.unverified) ?? [];
-    if (unknown.length) headerIssues.push(issue('warn', `${unknown.length} 个进行中任务缺少本轮 worker 终态证据`, '项目任务板 + Worker 状态', oldest(unknown), false));
+    const project = aliases.resolve(row.project);
+    for (const item of row.items ?? []) {
+      if (!item.unverified || item.kind !== 'running-without-worker') continue;
+      const tasks = unverifiedRunning.get(project) ?? new Map();
+      const task = boardTaskId(project, item.task, aliases);
+      const at = oldest([item, tasks.get(task) ?? {}]);
+      tasks.set(task, { at });
+      unverifiedRunning.set(project, tasks);
+    }
+  }
+  for (const [project, tasks] of unverifiedRunning) {
+    const label = aliases.names(project).map(id => projects[id]).find(Boolean) ?? project ?? '未归属主对话';
+    headerIssues.push(issue('warn', `${label}：${tasks.size} 个进行中任务缺少本轮 worker 终态证据`,
+      '项目任务板 + Worker 状态', oldest([...tasks.values()]), false));
   }
   const failed = machines.filter(row => row.faults?.includes('res-failed'));
   if (failed.length) headerIssues.push(issue('bad', `资源状态读取失败（${failed.map(row => row.name).join('、')}）`, 'res status', blocks.audit?.since ?? blocks.devboxLeases?.since));
@@ -280,7 +293,7 @@ export function classifyBoardHealth({ sessionHealth = [], continuation = [], mac
   return { sessionHealth: sessions, health: classify(headerIssues) };
 }
 
-function derive(blocks, now) {
+function derive(blocks, now, aliases) {
   const get = (id) => blocks[id]?.data ?? emptySource(id);
   const audit = get('audit');
   const metrics = get('hostMetrics');
@@ -362,7 +375,7 @@ function derive(blocks, now) {
     return { ...row, readyTasks, readyIdleWithCapacity: readyTasks.filter(task => task.capacityFree && task.readyIdleMs > 10 * 60_000).length };
   });
   const health = classifyBoardHealth({ sessionHealth: get('sessionHealth'), continuation, machines, releases, cards, blocks,
-    modelCooldowns: get('modelCooldowns') }, now);
+    modelCooldowns: get('modelCooldowns') }, now, aliases);
   return { tasks, machines, devices, quota, companyLogins: get('companyLogins'), cards, nightDeferredCards: cardData.nightDeferred ?? [], nightMode: isNightMode(now), recentCards: cardData.recent ?? [], cardMalformed: cardData.malformed ?? 0,
     continuation, ...health, releases, events };
 }
@@ -379,11 +392,11 @@ export async function collect({ data = defaultBoardData, now = Date.now(), timeo
   const active = (await pending.workers).data;
   pending.notes = fetch('notes', active);
   const routeWorkers = [...active, ...(await pending.notes).data.failed];
-  const { resolve } = readBoardAliases(shared);
-  const projectTabs = Object.fromEntries(Object.keys(projects).map(project => [project, resolve(project)]));
+  const aliases = readBoardAliases(shared);
+  const projectTabs = Object.fromEntries(Object.keys(projects).map(project => [project, aliases.resolve(project)]));
   for (const id of ['routes', ...new Set(Object.values(projectTabs).map(p => `tasks:${p}`))]) pending[id] = fetch(id, routeWorkers);
   const blocks = Object.fromEntries(await Promise.all(Object.entries(pending).map(async ([id, value]) => [id, await value])));
-  const snapshot = { at, version: 1, projectTabs, ...derive(blocks, now), blocks };
+  const snapshot = { at, version: 1, projectTabs, ...derive(blocks, now, aliases), blocks };
   await fs.mkdir(data, { mode: 0o700, recursive: true });
   const history = path.join(data, 'history');
   snapshot.archived = await archiveSnapshot(history, snapshot, before.archived);
