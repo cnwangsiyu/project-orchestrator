@@ -301,6 +301,7 @@ else if (tool === 'xcrun') {
       if (legacy) error('CoreDevice lock state is unsupported on iOS 16');
       json({ result: s.nativeLockUnknown ? {} : { passcodeRequired: !!s.rebootLocked, unlockedSinceBoot: !s.rebootLocked } });
     } else if (args[3] === 'apps') {
+      if (s.coreAppsHangWithApp && s.iosPID) { setInterval(() => {}, 1000); return; }
       if (s.coreAppsError) error('CoreDevice app inventory timed out');
       if (s.dropRead) { s.dropRead = false; save(); error('CoreDeviceError 7000 connection closed'); }
       const full = args.includes('--include-all-apps');
@@ -452,7 +453,18 @@ else if (tool === 'xcrun') {
   else if (args[1] === 'query') {
     const legacy = after('--udid') === 'FAKEIOS8';
     const [version, build] = (legacy ? s.legacyVersion : s.coreVersion ?? '1.0/1').split('/');
-    if (args[2] !== bundle) error('unexpected app lookup bundle');
+    const requested = args[2];
+    if (s.iosLookupHang === requested || s.wdaLiveLookupHang && requested === s.wdaBundle && s.wdaRunnerPid) {
+      setInterval(() => {}, 1000); return;
+    }
+    if (requested === s.wdaBundle) {
+      if (s.wdaMissing || s.wdaDvt && !s.wdaRunnerInstalled) return json({});
+      return json({ [requested]: { CFBundleIdentifier: requested, CFBundleDisplayName: s.wdaName ?? 'Fixture WDA',
+        CFBundleShortVersionString: s.wdaVersion ?? '1.0', CFBundleVersion: '1',
+        Path: s.wdaRunnerPath ?? (legacy ? '/Runner.app' : '/var/containers/Bundle/Application/wda/Runner.app') } });
+    }
+    if (requested !== bundle) error('unexpected app lookup bundle');
+    if (legacy ? s.legacyMissing : s.coreMissing) return json({});
     json({ [bundle]: { CFBundleIdentifier: bundle, CFBundleDisplayName: legacy ? label : s.coreName ?? label,
       CFBundleShortVersionString: version, CFBundleVersion: build,
       Path: legacy ? '/Fixture.app' : decodeURI((s.coreAppURL ?? appURL).slice(7)).replace(/^\/private\/var\//, '/var/').replace(/\/$/, ''),

@@ -61,6 +61,7 @@ module.exports = ({ port, bundle, s }) => {
     const latency = ms => response.setHeader('X-Fixture-WDA-Latency-Ms', ms);
     const hang = () => { latency('hang'); response.end(); };
     if (state.wdaUnhealthy) {
+      if (route === '/status' && state.wdaLookupHangAfterStatus) update({ iosLookupHang: state.wdaBundle });
       if (route === '/status' && state.wdaRecoveryFails) latency(2250);
       return response.writeHead(503).end('{}');
     }

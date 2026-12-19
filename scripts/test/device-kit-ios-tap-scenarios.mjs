@@ -251,6 +251,19 @@ withDeviceFixture(({ lease, register, update, commandFrom, blocked, calls, regis
   checkTrace(dryStart, 0);
   update({ nativeFocusMode: undefined, iosPID: 200 });
 
+  // Once the prepared plan has proven the launch, neither calibration nor
+  // coordinate tap should depend on the installed app lookup.
+  write(launch, probe, point, stop);
+  update({ iosPID: 0, iosLookupHang: bundle });
+  const proofStart = calls().length;
+  const proven = commandFrom(path.join(dir, 'bin'), ...run);
+  assert.equal(proven.status, 0, proven.stdout || proven.stderr);
+  assert.deepEqual(JSON.parse(proven.stdout).completed.slice(1, 3).map(({ result }) => result.tapped), [false, true]);
+  assert.ok(!calls().slice(proofStart).some(({ tool, args }) => tool === 'pymobiledevice3' && args[0] === 'apps'
+    && args[1] === 'query' && args[2] === bundle));
+  checkTrace(proofStart, 1);
+  update({ iosLookupHang: undefined, iosPID: 200 });
+
   const recovery = path.join(evidence, 'recovery.png');
   const snap = ['screenshot', id, ...capture.slice(1, -1), recovery];
   const outsideCwd = path.join(dir, 'bin');

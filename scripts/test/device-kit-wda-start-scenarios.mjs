@@ -343,7 +343,8 @@ withWdaFixture(({ dir, lease, register, update, pass, blocked, blockedAfterForeg
   const missing = blocked('RUNNER_MISSING', 'wda-status', id);
   assert.match(missing.stderr, /report to the rules owner: the shared runner must be rebuilt and re-registered/);
   assert.equal(JSON.parse(missing.stdout).details.bundle, runner);
-  assert.ok(!calls().slice(beforeMissing).some(({ tool }) => ['pymobiledevice3', 'wda', 'iproxy'].includes(tool)));
+  assert.ok(!calls().slice(beforeMissing).some(({ tool, args }) => ['wda', 'iproxy'].includes(tool)
+    || tool === 'pymobiledevice3' && args.includes('xcuitest')));
 });
 
 withWdaFixture(({ lease, register, update, blocked, registryPath, calls }) => {
@@ -472,5 +473,104 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, registryPath, a
   assert.ok(!calls().some(({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch/.test(args[1])));
   assert.deepEqual(pass('terminate', id, ...app).pids, []);
 }, { project: 'orchestrator', bundle: 'com.apple.Preferences', label: 'Settings' });
+
+// CoreDevice inventory hangs once M is up. The launch receipt and fresh PID
+// prove which app to calibrate; the WDA foreground check still has to pass.
+withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryPath, bundle, dir }) => {
+  const id = 'iphone11', runner = 'com.example.T44WDA.xctrunner', version = '48.1.0/481000';
+  lease(id); register(id, 'lynx-view', version);
+  const registry = JSON.parse(fs.readFileSync(registryPath));
+  registry.devices[id][runner] = { project: 'webview-followup', task: 'shared', name: 'Fixture WDA', version: '1.0/1', at: 1 };
+  fs.writeFileSync(registryPath, JSON.stringify(registry));
+  update({ coreVersion: version, coreAppsHangWithApp: true, wdaBundle: runner, wdaTap: true });
+  assert.deepEqual(pass('launch', id, '--bundle', bundle, '--no-auto-alerts').pids, [200]);
+  const fullInventory = ({ tool, args }) => tool === 'xcrun' && args[3] === 'apps';
+  const lookups = trace => trace.filter(({ tool, args }) => tool === 'pymobiledevice3' && args[0] === 'apps' && args[1] === 'query');
+  const mutations = trace => trace.filter(({ tool, args }) => tool === 'wda' && args[0] === 'POST' && /tap|click|apps\/launch/.test(args[1]));
+  function runWithoutInventory(run) {
+    const start = calls().length;
+    const output = run();
+    const trace = calls().slice(start);
+    assert.ok(!trace.some(fullInventory));
+    assert.deepEqual(mutations(trace), []);
+    assert.equal(read().iosPID, 200, 'M stays running');
+    return { output, trace };
+  }
+  update({ iosLookupHang: bundle });
+  const calibration = ['wda-status', id, '--bundle', bundle, '--calibrate'];
+  const calibrated = runWithoutInventory(() => pass(...calibration));
+  assert.equal(calibrated.output.sessionBound, true);
+  assert.equal(calibrated.output.foreground, true);
+  assert.equal(calibrated.output.tapped, false);
+  assert.equal(calibrated.output.readiness.calibrationSource, 'dvt-display');
+  assert.deepEqual(lookups(calibrated.trace).map(({ args }) => args[2]), [runner]);
+
+  update({ iosPID: 204 });
+  const staleAt = calls().length;
+  assert.equal(JSON.parse(blocked('FOREGROUND_MISMATCH', ...calibration).stdout).details.reasonCode, 'CALIBRATION_LAUNCH_PID_CHANGED');
+  assert.deepEqual(lookups(calls().slice(staleAt)), []);
+  assert.equal(read().wdaRunnerPid, 0);
+  update({ iosPID: 200, iosLookupHang: undefined });
+
+  // A missing receipt needs one exact lookup. A timeout isn't proof the runner
+  // is uninstalled and must not trigger startup or a broader inventory retry.
+  update({ iosLookupHang: runner });
+  const unavailable = runWithoutInventory(() => JSON.parse(blocked('INFRA', 'wda-status', id).stdout));
+  assert.equal(unavailable.output.details.phase, 'inventory');
+  assert.equal(unavailable.output.details.reasonCode, 'IOS_APP_INVENTORY_TIMEOUT');
+  assert.equal(unavailable.output.details.subject, 'runner');
+  assert.equal(lookups(unavailable.trace).length, 1);
+  assert.ok(!unavailable.trace.some(({ args }) => args.includes('xcuitest')));
+
+  update({ iosLookupHang: undefined, wdaStartDiagnostic: 'Unable to connect to tunneld' });
+  const start = runWithoutInventory(() => JSON.parse(blocked('WDA_START_FAILED', 'wda-status', id).stdout));
+  assert.equal(start.output.details.phase, 'runner-launch');
+  assert.equal(lookups(start.trace).length, 1);
+  update({ wdaStartDiagnostic: undefined, wdaRunnerPid: 201, wdaStatusHang: true });
+  const slow = runWithoutInventory(() => JSON.parse(blocked('WDA_UNAVAILABLE', 'wda-status', id, '--wda-session', 'FWDA').stdout));
+  assert.equal(slow.output.details.phase, 'status');
+  assert.equal(slow.output.details.runnerProcessCount, 1);
+  assert.equal(lookups(slow.trace).length, 1);
+  assert.equal(read().wdaRunnerPid, 201);
+
+  // A live warm runner would require fresh installation proof before recovery
+  // can signal it. If that lookup hangs, retain the original /status failure.
+  update({ wdaStatusHang: false, wdaUnhealthy: true, wdaLookupHangAfterStatus: true });
+  const recovery = runWithoutInventory(() => JSON.parse(blocked('WDA_START_FAILED', 'wda-status', id).stdout));
+  assert.equal(recovery.output.details.phase, 'status');
+  assert.deepEqual(recovery.output.details.recoveryIssue,
+    { status: 'INFRA', phase: 'inventory', reasonCode: 'IOS_APP_INVENTORY_TIMEOUT', subject: 'runner-recovery' });
+  assert.equal(lookups(recovery.trace).length, 2);
+  assert.ok(!recovery.trace.some(({ args }) => args[3] === 'terminate'));
+
+  update({ wdaUnhealthy: false, wdaRunnerPid: 0, wdaLookupHangAfterStatus: false, iosLookupHang: undefined, wdaSessionRejected: true });
+  const bind = runWithoutInventory(() => JSON.parse(blocked('WDA_SESSION_UNAVAILABLE', 'wda-status', id).stdout));
+  assert.equal(bind.output.details.phase, 'session');
+  assert.equal(bind.output.details.lastReadback.stage, 'session');
+  assert.equal(lookups(bind.trace).length, 1);
+  update({ wdaSessionRejected: false, wdaCleanupUnverified: true, wdaLiveLookupHang: true });
+  const cleanup = runWithoutInventory(() => JSON.parse(blocked('INFRA', ...calibration).stdout));
+  assert.equal(cleanup.output.details.phase, 'inventory');
+  assert.equal(cleanup.output.details.subject, 'runner-cleanup');
+  assert.equal(cleanup.output.details.reasonCode, 'IOS_APP_INVENTORY_TIMEOUT');
+  assert.equal(cleanup.output.details.wdaResult.sessionBound, true);
+  assert.equal(cleanup.output.details.wdaResult.foreground, true);
+  assert.equal(cleanup.output.details.wdaResult.tapped, false);
+  assert.equal(lookups(cleanup.trace).length, 2);
+  assert.ok(!cleanup.trace.some(({ args }) => args[3] === 'terminate'));
+
+  // A kit-verified current-lease install receipt supplies the URL and
+  // registered runner identity without even the exact-bundle lookup.
+  const { lease: generation } = JSON.parse(fs.readFileSync(path.join(dir, 'locks/.device-kit-iphone11-last-launch.json')));
+  const cached = { bundle: runner, name: 'Fixture WDA', version: '1.0/1', sha256: 'a'.repeat(64),
+    url: 'file:///private/var/containers/Bundle/Application/wda/Runner.app/' };
+  const fingerprint = JSON.stringify([cached.url, cached.name, cached.version]);
+  fs.writeFileSync(path.join(dir, 'locks/.device-kit-iphone11-installed.json'),
+    JSON.stringify({ lease: generation, entries: [[runner, { fingerprint, app: cached }]] }), { mode: 0o600 });
+  const reused = runWithoutInventory(() => pass('wda-status', id, '--reuse-only'));
+  assert.equal(reused.output.sessionBound, true);
+  assert.equal(lookups(reused.trace).length, 0);
+  assert.equal(read().wdaRunnerPid, 201, 'read-only status leaves the live runner untouched');
+}, { project: 'lynx-view', bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok M-Staff' });
 
 console.log('device kit WDA startup scenarios passed');

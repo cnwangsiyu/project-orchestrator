@@ -1424,9 +1424,12 @@ def manage_session(tool, target, override, config, width, height):
                 if not config['legacy']:
                     transport += ['--userspace']
                 env = {k: v for k, v in os.environ.items() if not k.startswith('PYMOBILEDEVICE3_') and k != 'USBMUXD_SOCKET_ADDRESS'}
-                process = subprocess.Popen([tool, 'developer', 'dvt', 'xcuitest', *transport, '--env', 'USE_PORT=8100',
-                                            '--env', 'USE_IP=127.0.0.1', '--env', 'WDA_PRODUCT_BUNDLE_IDENTIFIER=' + runner,
-                                            runner], stdout=subprocess.DEVNULL, stderr=errors, env=env)
+                try:
+                    process = subprocess.Popen([tool, 'developer', 'dvt', 'xcuitest', *transport, '--env', 'USE_PORT=8100',
+                                                '--env', 'USE_IP=127.0.0.1', '--env', 'WDA_PRODUCT_BUNDLE_IDENTIFIER=' + runner,
+                                                runner], stdout=subprocess.DEVNULL, stderr=errors, env=env)
+                except OSError:
+                    raise SessionFailure('WDA_START_FAILED', 'xctest', 'could not start the XCTest launcher', reasonCode='XCTEST_SPAWN_FAILED') from None
             deadline = time.monotonic() + 25
             while True:
                 if process and process.poll() is not None:
@@ -1518,7 +1521,8 @@ def manage_session(tool, target, override, config, width, height):
                 if idle_free:
                     raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'prelaunch-session', 'could not create and configure the idle-free session',
                                          reasonCode='SESSION_BIND_FAILED', lastReadback=readback_failure(error, 'prelaunch-session')) from None
-                raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'session', 'Registered WDA runner could not bind a session', reasonCode='SESSION_BIND_FAILED') from None
+                raise SessionFailure('WDA_SESSION_UNAVAILABLE', 'session', 'Registered WDA runner could not bind a session',
+                                     reasonCode='SESSION_BIND_FAILED', lastReadback=readback_failure(error, 'session')) from None
             print(session, flush=True)
             sys.stdin.read(1)
         finally:
