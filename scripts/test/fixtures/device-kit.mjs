@@ -470,7 +470,7 @@ else if (tool === 'xcrun') {
     }
     if (requested === s.wdaBundle) {
       if (s.wdaMissing || s.wdaDvt && !s.wdaRunnerInstalled) return json({});
-      return json({ [requested]: { CFBundleIdentifier: requested, CFBundleDisplayName: s.wdaName ?? 'Fixture WDA',
+      return json({ [requested]: { CFBundleIdentifier: requested, CFBundleDisplayName: s.wdaRunnerName ?? 'Fixture WDA',
         CFBundleShortVersionString: '1.0', CFBundleVersion: s.wdaBuild ?? '1',
         CFBundleExecutable: s.wdaExecutable ?? 'WebDriverAgentRunner-Runner',
         Container: '/var/mobile/Containers/Data/Application/fixture-wda',

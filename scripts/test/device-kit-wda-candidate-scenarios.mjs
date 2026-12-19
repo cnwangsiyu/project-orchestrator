@@ -24,7 +24,7 @@ withDeviceFixture(({ env, lease, register, bundle, registryPath, update, pass, b
     fs.writeFileSync(registryPath, JSON.stringify(registry));
   };
   save(candidateRow);
-  update({ wdaBundle: candidate, wdaName: candidateRow.name, wdaBuild: '2' });
+  update({ wdaBundle: candidate, wdaRunnerName: candidateRow.name, wdaBuild: '2' });
   const prepare = ['wda-prepare', id, '--bundle', bundle, ...explicit];
   const prepared = pass(...prepare);
   assert.deepEqual(prepared.runner, { bundle: candidate, name: candidateRow.name, version: candidateRow.version,
@@ -41,7 +41,7 @@ withDeviceFixture(({ env, lease, register, bundle, registryPath, update, pass, b
   }
 
   const reuse = ['wda-status', id, '--reuse-only'];
-  update({ wdaBundle: stock, wdaName: stockRow.name, wdaBuild: '1', wdaTap: true, wdaRunnerPid: 201,
+  update({ wdaBundle: stock, wdaRunnerName: stockRow.name, wdaBuild: '1', wdaTap: true, wdaRunnerPid: 201,
     wdaCreated: true, wdaConfigured: true });
   const stockByDefault = () => {
     const start = calls().length;
