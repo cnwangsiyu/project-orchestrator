@@ -9,6 +9,8 @@ import { writeNew } from './dora-lease-common.mjs';
 import { defaultLogMiB, logRetention } from './dora-log-retention.mjs';
 
 const overlapBytes = 2 * 1024 * 1024;
+const fallbackBytes = 4 * 1024 * 1024;
+const dumpTimeout = 8000;
 const maxPids = 4096;
 const tag = 'ResDoraLogcat';
 const clockPattern = /^\d{10}\.\d{3,9}$/;
@@ -22,15 +24,49 @@ async function within(promise, ms) {
   finally { timer.abort(); }
 }
 
+const epochKey = value => value.padEnd(20, '0');
+const dumpArgs = since => ['logcat', '-d', '-b', 'all', '-T', since, ...epochLogcatOptions];
+
+async function readDump(device, args, onLine) {
+  let problem;
+  const stdout = logcatLines(line => {
+    const row = epochLogcatRow(line);
+    if (overrun.test(line) || row && (row.tag === 'chatty' || chatty.test(row.payload))) problem ??= 'logd-loss-reported';
+    onLine(line, row);
+  }, () => { problem ??= 'oversized-line'; });
+  const stderr = logcatLines(line => { if (overrun.test(line)) problem ??= 'logd-loss-reported'; });
+  try {
+    // The private ADB command caps input at 24 MiB and never writes raw output to disk.
+    const result = await device(args, dumpTimeout, { operation: true, packageReply: true, stream: {
+      signal: new AbortController().signal, onOutput: (channel, chunk) => (channel === 'stdout' ? stdout : stderr).push(chunk),
+    } });
+    if (result.code !== 0) return { failure: 'command-unverified' };
+  } catch (error) {
+    return { failure: error?.code === 'TIMEOUT' ? 'timeout' : 'command-unverified' };
+  }
+  return { problem: problem ?? (stdout.hasTail() ? 'incomplete-last-line' : undefined) };
+}
+
+function flushLog(file, retained, endEpoch) {
+  const fd = fs.openSync(file, 'wx', 0o600);
+  try {
+    return retained.flush(fd, (target, data) => {
+      for (let sent = 0; sent < data.length;) sent += fs.writeSync(target, data, sent);
+    }, epochLogcatRow, endEpoch);
+  } finally { fs.closeSync(fd); }
+}
+
 export function createLogStream({ device, mark, clock, dir, bundle, uid, since, filter = {}, byteLimit = defaultLogMiB * 2 ** 20,
   markerWait = 6000, stopWait = 18_000, rolloverMs = 55_000 }) {
   const taskDir = fs.realpathSync(dir);
   need(clockPattern.test(since) && taskDir === path.resolve(dir) && !worktreeFor(taskDir),
     'Dora stream needs a device epoch and a canonical task directory outside a git worktree');
   const id = randomUUID(), log = path.join(taskDir, `dora-logcat-${id}.log`), receipt = path.join(taskDir, `dora-logcat-${id}.json`);
+  const stopValue = `${id}:stop`;
+  const verifyTaskDir = () => need(fs.realpathSync(taskDir) === taskDir && !worktreeFor(taskDir), 'Dora logcat task directory changed during capture');
   const retained = logRetention(byteLimit, filter), pids = new Set(), gaps = Object.create(null), readers = new Set();
   const phasesPending = new Map(), handoffs = [];
-  let firstRecordEpoch, lastReceivedEpoch, readyEpoch, endEpoch, stopResult, active, rotating, rollingTimer, expiry, ending, expired, finished;
+  let firstRecordEpoch, lastReceivedEpoch, readyEpoch, endEpoch, endEpochSource, stopResult, active, rotating, rollingTimer, expiry, ending, expired, finished;
   let lineCount = 0, pidListTruncated = false, phaseSerial = 0, handoffSerial = 0, discardedPartialAtStop = false;
   retained.boundary('start', since);
   const gap = (why, count = 1) => { gaps[why] = (gaps[why] ?? 0) + count; };
@@ -63,7 +99,10 @@ export function createLogStream({ device, mark, clock, dir, bundle, uid, since, 
           phasesPending.delete(row.payload);
         }
         if (row.payload === `${id}:start`) readyEpoch = row.time;
-        if (row.payload === `${id}:stop`) endEpoch = row.time;
+        if (row.payload === stopValue) {
+          endEpoch = row.time;
+          endEpochSource = 'live';
+        }
       }
     }
     if (overrun.test(line)) gap('overrun-or-transport-marker');
@@ -116,8 +155,9 @@ export function createLogStream({ device, mark, clock, dir, bundle, uid, since, 
     };
     reader.pending = device(['logcat', '-b', 'all', '-T', from, ...epochLogcatOptions, '*:V'], 0, {
       operation: true, packageReply: true, onDispatch: () => dispatched.resolve(true),
-      stream: { leaseLong: true, signal: abort.signal, onOutput: (channel, chunk) => (channel === 'stdout' ? stdout : stderr).push(chunk) },
-    }).then(() => closed(), error => closed(error?.code ?? 'ERROR'));
+      stream: { leaseLong: true, drainOnAbort: true, signal: abort.signal,
+        onOutput: (channel, chunk) => (channel === 'stdout' ? stdout : stderr).push(chunk) },
+    }).then(result => closed(result?.code ? 'ERROR' : undefined), error => closed(error?.code ?? 'ERROR'));
     return reader;
   };
   const cancel = reader => {
@@ -181,19 +221,53 @@ export function createLogStream({ device, mark, clock, dir, bundle, uid, since, 
     }, ms).unref();
   };
   active = makeReader(since);
-  const fence = async (name, ms, suffix = name) => {
-    const reader = active;
-    if (!await reader.dispatched.promise || reader.closed || reader.abort.signal.aborted) return 'READER_UNAVAILABLE';
-    const value = `${id}:${suffix}`, seen = watch(reader, value);
-    try { await mark(tag, value, name === 'stop'); }
+  const fence = async (name, ms) => {
+    const reader = active, stopping = name === 'stop';
+    const available = await reader.dispatched.promise && !reader.closed && !reader.abort.signal.aborted;
+    if (!available && !stopping) return 'READER_UNAVAILABLE';
+    const value = stopping ? stopValue : `${id}:${name}`, seen = watch(reader, value);
+    // Write the stop fence even if the stream disconnected; the dump can find it.
+    try { await mark(tag, value, stopping); }
     catch { return 'MARK_WRITE_UNVERIFIED'; }
+    if (!available) return 'READER_UNAVAILABLE';
     return await within(seen, ms) ? 'OBSERVED' : 'NOT_DRAINED';
   };
-  const stopFence = async suffix => {
-    // The stop payload must be identical on a replacement so accept() freezes
-    // the stream at the first received fence, regardless of which reader saw it.
-    stopResult = await fence('stop', stopWait, suffix);
-    if (endEpoch) stopResult = 'OBSERVED';
+  const recoverStopEpoch = async () => {
+    let observed;
+    // The marker is emitted by the device shell, outside the app UID scope.
+    const { failure } = await readDump(device, [...dumpArgs(since), `${tag}:V`, '*:S'], (_, row) => {
+      if (row?.tag === tag && row.payload === stopValue && epochKey(row.time) >= epochKey(readyEpoch)) observed ??= row.time;
+    });
+    if (!failure && observed) {
+      endEpoch = observed;
+      endEpochSource = 'dump-marker';
+    }
+  };
+  const fallbackDump = async () => {
+    const uids = filter.uids ?? [filter.uid ?? uid].filter(Boolean);
+    const scope = { ...(filter.tags && { tags: filter.tags }), ...(uids.length === 1 ? { uid: uids[0] } : { uids }) };
+    const cap = Math.min(byteLimit, fallbackBytes);
+    const details = { filter: scope, byteLimit: cap };
+    if (expired || !uids.length) return { status: 'UNAVAILABLE', reason: expired ? 'lease-expired' : 'uid-unverified', ...details };
+    const replay = logRetention(cap, scope);
+    replay.boundary('start', since);
+    // Android separates tags from priorities at ':'. For such a tag, keep the
+    // device-side UID scope and enforce exact tags only in the host filter.
+    const tags = filter.tags?.every(value => !value.includes(':')) ? [...filter.tags.map(value => `${value}:V`), '*:S'] : ['*:V'];
+    const { failure, problem } = await readDump(device, [...dumpArgs(since), `--uid=${uids.join(',')}`, '--', ...tags], (line, row) => {
+      if (row && row.tag !== tag && epochKey(row.time) >= epochKey(since) && (!endEpoch || epochKey(row.time) <= epochKey(endEpoch))) {
+        replay.add(line, row);
+      }
+    });
+    if (failure) return { status: 'UNAVAILABLE', reason: failure, ...details };
+    verifyTaskDir();
+    const file = path.join(taskDir, `dora-logcat-${id}-fallback.log`);
+    let saved;
+    try { saved = flushLog(file, replay, endEpoch); }
+    catch { return { status: 'UNAVAILABLE', reason: 'artifact-write-failed', ...details }; }
+    const status = saved.truncated || problem ? 'PARTIAL' : saved.phases[0].keptLines ? 'CAPTURED' : 'EMPTY';
+    return { status, ...details, log: file, lastPersistedEpoch: saved.lastPersistedEpoch, keptLines: saved.phases[0].keptLines,
+      droppedLines: saved.droppedLines, truncated: saved.truncated, ...(problem && { reason: problem }) };
   };
   return {
     bundle,
@@ -223,35 +297,29 @@ export function createLogStream({ device, mark, clock, dir, bundle, uid, since, 
       ending = true;
       clearTimeout(rollingTimer);
       await rotating;
-      if (readyEpoch && !expired) {
-        await stopFence('stop');
-        if (!endEpoch && await rotate()) {
-          // Record a failed initial drain even if a new reader can see a fence.
-          gap('stop-fence-recovery');
-          await stopFence('stop');
-        }
-      }
+      if (readyEpoch && !expired) stopResult = await fence('stop', stopWait);
+      clearTimeout(expiry);
+      const readerOpen = !active.closed;
+      // Even after cancellation, consume complete records already in the pipe
+      // before reporting the final fragment and flushing the filtered writer.
+      await Promise.all([...readers].map(cancel));
+      if (endEpoch) stopResult = 'OBSERVED';
       if (!readyEpoch) gap('start-marker-missing');
       if (readyEpoch && !endEpoch) {
         gap('stop-marker-missing');
-        discardedPartialAtStop = !active.closed && active.hasTail();
+        discardedPartialAtStop = readerOpen && active.hasTail();
+        if (stopResult && !expired) await recoverStopEpoch();
       }
-      clearTimeout(expiry);
-      await Promise.all([...readers].map(cancel));
       const unobservedPhases = [...phasesPending.values()];
       if (unobservedPhases.length) gap('action-marker-missing', unobservedPhases.length);
-      need(fs.realpathSync(taskDir) === taskDir && !worktreeFor(taskDir), 'Dora logcat task directory changed during capture');
-      // Mask bounded batches from memory. The output never contains raw log data.
-      const fd = fs.openSync(log, 'wx', 0o600);
-      let saved;
-      try {
-        saved = retained.flush(fd, (file, data) => {
-          for (let sent = 0; sent < data.length;) sent += fs.writeSync(file, data, sent);
-        }, epochLogcatRow, endEpoch);
-      } finally { fs.closeSync(fd); }
+      verifyTaskDir();
+      const saved = flushLog(log, retained, endEpoch);
       const captureStatus = !readyEpoch ? 'UNVERIFIED' : saved.truncated || !endEpoch || Object.keys(gaps).length ? 'PARTIAL' : 'COMPLETE';
+      const fallback = captureStatus === 'PARTIAL' ? await fallbackDump() : undefined;
+      if (fallback) verifyTaskDir();
       const result = { bundle, log, receipt, reason, captureStatus, buffers: 'all', filter, byteLimit,
-        startEpoch: since, readyEpoch: readyEpoch ?? null, endEpoch: endEpoch ?? null, firstRecordEpoch: firstRecordEpoch ?? null,
+        startEpoch: since, readyEpoch: readyEpoch ?? null, endEpoch: endEpoch ?? null, endEpochSource: endEpochSource ?? null,
+        firstRecordEpoch: firstRecordEpoch ?? null, ...(fallback && { fallback }),
         lastReceivedEpoch: lastReceivedEpoch ?? null, lineCount, pidsSeen: [...pids].sort((a, b) => a - b), pidListTruncated,
         gapDetected: Object.keys(gaps).length !== 0, gaps, stopFence: stopResult ?? 'NOT_ATTEMPTED', discardedPartialAtStop,
         handoffs, unobservedPhases, ...saved,

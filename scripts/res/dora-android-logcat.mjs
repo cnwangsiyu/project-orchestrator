@@ -22,7 +22,9 @@ export function epochLogcatRow(line) {
   if (!row) return;
   const [, time, sender, pid, tid, level, tag, payload] = row;
   const app = /^u0_a(\d{1,4})$/.exec(sender ?? '');
-  return { time, uid: app ? String(10000 + Number(app[1])) : sender, pid, tid, level, tag, payload };
+  const isolated = /^u0_i(\d{1,3})$/.exec(sender ?? '');
+  const uid = app ? String(10000 + Number(app[1])) : isolated ? String(99000 + Number(isolated[1])) : sender;
+  return { time, uid, pid, tid, level, tag, payload };
 }
 
 export function uidLogRow(line, uid, since, tag) {

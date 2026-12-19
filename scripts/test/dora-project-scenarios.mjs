@@ -329,6 +329,23 @@ try {
     ui: { async uiPoint() { return occluded ? { code: 'UI_TARGET_OCCLUDED', reason: 'covering-window',
       coveringWindow: { package: 'android', type: 'SYSTEM_DIALOG', notTouchable: false } } : null; } } });
   {
+    let verified = 0;
+    const streams = projectActions({ profile, context, board: root, dir: root, ops: {
+      assertBudget() {}, hasMarkerException: () => false,
+      async verify(app) { assert.equal(app, bundle); verified++; },
+      async shell() { return `package:${bundle} uid:10234`; },
+      async startLogStream({ uid, filter }) { assert.equal(uid, '10234'); return { filter }; },
+    } });
+    const start = uid => streams('logs-stream-start', { bundle, 'keep-tags': 'WebView/JNI', 'keep-uid': uid });
+    for (const invalid of ['10234,', '10234,10234', '10234,u0_i42', '10234,-42', Array.from({ length: 17 }, (_, i) => i + 10234).join(',')]) {
+      await assert.rejects(start(invalid), /--keep-uid requires 1\.\.16 unique numeric UIDs/);
+    }
+    assert.equal(verified, 0);
+    assert.deepEqual((await start('10234')).filter, { tags: ['WebView/JNI'], uid: '10234' });
+    assert.deepEqual((await start('10234,99042')).filter, { tags: ['WebView/JNI'], uids: ['10234', '99042'] });
+    assert.equal(verified, 2);
+  }
+  {
     const by = '9850afbb-edd7-492b-b885-913ccbf40020';
     const approved = { by, task: context.task, testApkSha256: [sha256] };
     const candidate = { bundle, name, sha256, version: '1', signers: ['signer'], artifact: '/private/test.apk', dispose() {} };
