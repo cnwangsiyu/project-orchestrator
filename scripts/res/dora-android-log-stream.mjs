@@ -25,7 +25,11 @@ async function within(promise, ms) {
 }
 
 const epochKey = value => value.padEnd(20, '0');
-const dumpArgs = since => ['logcat', '-d', '-b', 'all', '-T', since, ...epochLogcatOptions];
+const dumpArgs = buffer => ['logcat', '-d', '-b', buffer, ...epochLogcatOptions];
+const deviceTags = tags => tags?.length && tags.every(value => !value.includes(':'));
+const logcatTags = tags => ['--', ...[...new Set(tags)].map(value => `${value}:V`), '*:S'];
+const healthTags = ['ActivityManager', 'am_proc_start', 'chatty', 'logd', 'logcat', 'liblog'];
+const selectedUids = filter => filter.uids ?? (filter.uid ? [filter.uid] : []);
 
 async function readDump(device, args, onLine) {
   let problem;
@@ -56,13 +60,20 @@ function flushLog(file, retained, endEpoch) {
   } finally { fs.closeSync(fd); }
 }
 
-export function createLogStream({ device, mark, clock, dir, bundle, uid, since, filter = {}, byteLimit = defaultLogMiB * 2 ** 20,
-  markerWait = 6000, stopWait = 18_000, rolloverMs = 55_000 }) {
+export function createLogStream({ device, mark, dir, bundle, uid, since, filter = {}, byteLimit = defaultLogMiB * 2 ** 20,
+  markerWait = 6000, stopWait = 18_000, stopProbeDelay = 1000, rolloverMs = 55_000 }) {
   const taskDir = fs.realpathSync(dir);
   need(clockPattern.test(since) && taskDir === path.resolve(dir) && !worktreeFor(taskDir),
     'Dora stream needs a device epoch and a canonical task directory outside a git worktree');
   const id = randomUUID(), log = path.join(taskDir, `dora-logcat-${id}.log`), receipt = path.join(taskDir, `dora-logcat-${id}.json`);
   const stopValue = `${id}:stop`;
+  // Filter before the remote ADB link. Keep shell fences and attribution/health
+  // tags on the wire, and enforce the caller's UID/tag scope again on the host.
+  const wireTags = deviceTags(filter.tags) ? [...new Set([...filter.tags, tag, ...healthTags])] : null;
+  const wireSelectors = wireTags ? logcatTags(wireTags) : ['*:V'];
+  const requestedUids = selectedUids(filter);
+  const fallbackFilter = filter.tags || requestedUids.length ? filter : uid ? { uid } : null;
+  const fallbackDeviceUids = requestedUids.length ? requestedUids : [uid].filter(Boolean);
   const verifyTaskDir = () => need(fs.realpathSync(taskDir) === taskDir && !worktreeFor(taskDir), 'Dora logcat task directory changed during capture');
   const retained = logRetention(byteLimit, filter), pids = new Set(), gaps = Object.create(null), readers = new Set();
   const phasesPending = new Map(), handoffs = [];
@@ -115,29 +126,33 @@ export function createLogStream({ device, mark, clock, dir, bundle, uid, since, 
     retained.omitLongLine(bytes, lastReceivedEpoch);
     gap('oversized-line');
   };
-  const makeReader = from => {
+  const overlap = () => ({ rows: [], bytes: 0, lost: 0 });
+  const makeReader = (from, standby = false) => {
     const abort = new AbortController(), dispatched = Promise.withResolvers();
-    const reader = { abort, dispatched, queued: [], queuedBytes: 0, lost: 0 };
+    const reader = { abort, dispatched, tail: overlap(), prefix: standby ? overlap() : undefined };
     readers.add(reader);
-    const enqueue = (line, row, cost) => {
-      if (reader.queuedBytes + cost <= overlapBytes && !reader.lost) {
-        reader.queued.push([line, row, cost]);
-        reader.queuedBytes += cost;
-      } else reader.lost++;
+    const enqueue = (queue, line, row, cost = Buffer.byteLength(line) + 1) => {
+      if (queue.bytes + cost <= overlapBytes && !queue.lost) {
+        queue.rows.push([line, row, cost]);
+        queue.bytes += cost;
+      } else queue.lost++;
     };
     const stdout = logcatLines(line => {
       const row = epochLogcatRow(line);
       const watched = reader.watch;
       if (watched && row?.tag === tag && row.payload === watched.value) {
         if (reader === active && !reader.held) accept(line, row);
+        else if (reader.prefix && !reader.held) enqueue(reader.prefix, line, row);
         if (watched.hold) reader.held = true;
         watched.epoch = row.time;
         watched.seen.resolve(row.time);
-      } else if (reader.held) enqueue(line, row, Buffer.byteLength(line) + 1);
+      } else if (reader.held) enqueue(reader.tail, line, row);
       else if (reader === active) accept(line, row);
+      else if (reader.prefix && row) enqueue(reader.prefix, line, row);
     }, bytes => {
       if (reader === active && !reader.held) tooLong(bytes);
-      else if (reader.held) enqueue(null, null, bytes);
+      else if (reader.held) enqueue(reader.tail, null, null, bytes);
+      else if (reader.prefix) enqueue(reader.prefix, null, null, bytes);
     });
     const stderr = logcatLines(line => {
       if (reader === active && overrun.test(line)) gap('overrun-or-transport-marker');
@@ -153,7 +168,7 @@ export function createLogStream({ device, mark, clock, dir, bundle, uid, since, 
         if (stdout.hasTail()) gap('incomplete-last-line');
       }
     };
-    reader.pending = device(['logcat', '-b', 'all', '-T', from, ...epochLogcatOptions, '*:V'], 0, {
+    reader.pending = device(['logcat', '-b', 'all', '-T', from, ...epochLogcatOptions, ...wireSelectors], 0, {
       operation: true, packageReply: true, onDispatch: () => dispatched.resolve(true),
       stream: { leaseLong: true, drainOnAbort: true, signal: abort.signal,
         onOutput: (channel, chunk) => (channel === 'stdout' ? stdout : stderr).push(chunk) },
@@ -171,26 +186,34 @@ export function createLogStream({ device, mark, clock, dir, bundle, uid, since, 
     reader.watch = { value, hold, seen };
     return seen.promise;
   };
-  const promote = reader => {
+  const promote = (reader, bridgeAfter) => {
     active = reader;
     reader.watch = undefined;
     reader.held = false;
-    for (const [line, row, bytes] of reader.queued) {
+    if (bridgeAfter) {
+      // Preserve the replacement's already-replayed rows beyond the old
+      // watermark. This salvages data but cannot certify a missed fence.
+      for (const [line, row] of reader.prefix.rows) {
+        if (row && epochKey(row.time) > epochKey(bridgeAfter)) accept(line, row);
+      }
+      if (reader.prefix.lost) gap('handoff-overlap-overflow', reader.prefix.lost);
+    }
+    reader.prefix = undefined;
+    for (const [line, row, bytes] of reader.tail.rows) {
       if (line === null) tooLong(bytes);
       else accept(line, row);
     }
-    if (reader.lost) gap('handoff-overlap-overflow', reader.lost);
-    reader.queued = [];
-    reader.queuedBytes = reader.lost = 0;
+    if (reader.tail.lost) gap('handoff-overlap-overflow', reader.tail.lost);
+    reader.tail = overlap();
   };
   const rotate = async () => {
-    if (!clock || expired) return false;
-    const old = active, previousEpoch = lastReceivedEpoch;
-    let next, from, promoted = false;
+    if (expired) return false;
+    const old = active, from = lastReceivedEpoch ?? since;
+    let next, promoted = false;
     try {
-      from = await clock();
-      need(clockPattern.test(from) && !expired, 'Dora logcat rollover clock is unverified');
-      next = makeReader(from);
+      // The old reader can be tens of seconds behind the device clock. Start
+      // replay at its observed watermark, not at the time we requested rollover.
+      next = makeReader(from, true);
       if (!await next.dispatched.promise || expired) return false;
       const value = `${id}:handoff:${++handoffSerial}`;
       const oldSeen = watch(old, value, true), nextSeen = watch(next, value, true);
@@ -200,9 +223,10 @@ export function createLogStream({ device, mark, clock, dir, bundle, uid, since, 
       const replacement = next.watch.epoch, cutoff = old.watch.epoch;
       if (!replacement || next.closed || expired) return false;
       const verified = Boolean(cutoff) && cutoff === replacement;
-      handoffs.push({ verified, previousEpoch: cutoff ?? lastReceivedEpoch ?? previousEpoch, nextEpoch: replacement });
+      const previousEpoch = cutoff ?? lastReceivedEpoch ?? from;
+      handoffs.push({ verified, previousFenceSeen: Boolean(cutoff), replayFromEpoch: from, previousEpoch, nextEpoch: replacement });
       if (!verified) gap('reader-handoff-unverified');
-      promote(next);
+      promote(next, verified ? undefined : previousEpoch);
       promoted = true;
       await cancel(old);
       return true;
@@ -215,12 +239,13 @@ export function createLogStream({ device, mark, clock, dir, bundle, uid, since, 
     }
   };
   const schedule = (ms = rolloverMs) => {
-    if (!clock || ending || expired) return;
+    if (ending || expired) return;
     rollingTimer = setTimeout(() => {
       rotating = rotate().then(ok => schedule(ok ? rolloverMs : 10_000));
     }, ms).unref();
   };
   active = makeReader(since);
+  let stopReadback;
   const fence = async (name, ms) => {
     const reader = active, stopping = name === 'stop';
     const available = await reader.dispatched.promise && !reader.closed && !reader.abort.signal.aborted;
@@ -230,44 +255,84 @@ export function createLogStream({ device, mark, clock, dir, bundle, uid, since, 
     try { await mark(tag, value, stopping); }
     catch { return 'MARK_WRITE_UNVERIFIED'; }
     if (!available) return 'READER_UNAVAILABLE';
+    if (stopping && ms > stopProbeDelay) {
+      if (await within(seen, stopProbeDelay)) return 'OBSERVED';
+      // Don't wait out the full ADB drain deadline before checking the ring.
+      if (!expired) {
+        stopReadback = Promise.all([probeStop(), collectReplay()]).then(([proof, replay]) => ({ ...proof, replay }));
+      }
+      ms -= stopProbeDelay;
+    }
     return await within(seen, ms) ? 'OBSERVED' : 'NOT_DRAINED';
   };
-  const recoverStopEpoch = async () => {
-    let observed;
-    // The marker is emitted by the device shell, outside the app UID scope.
-    const { failure } = await readDump(device, [...dumpArgs(since), `${tag}:V`, '*:S'], (_, row) => {
-      if (row?.tag === tag && row.payload === stopValue && epochKey(row.time) >= epochKey(readyEpoch)) observed ??= row.time;
-    });
-    if (!failure && observed) {
-      endEpoch = observed;
-      endEpochSource = 'dump-marker';
+  const cap = Math.min(byteLimit, fallbackBytes);
+  const newReplay = () => {
+    const replay = logRetention(cap, fallbackFilter);
+    replay.boundary('start', since);
+    return replay;
+  };
+  const retainReplayRow = (replay, limit, line, row) => {
+    if (row && row.tag !== tag && epochKey(row.time) >= epochKey(since) && (!limit || epochKey(row.time) <= epochKey(limit))) {
+      replay.add(line, row);
     }
   };
-  const fallbackDump = async () => {
-    const uids = filter.uids ?? [filter.uid ?? uid].filter(Boolean);
-    const scope = { ...(filter.tags && { tags: filter.tags }), ...(uids.length === 1 ? { uid: uids[0] } : { uids }) };
-    const cap = Math.min(byteLimit, fallbackBytes);
-    const details = { filter: scope, byteLimit: cap };
-    if (expired || !uids.length) return { status: 'UNAVAILABLE', reason: expired ? 'lease-expired' : 'uid-unverified', ...details };
-    const replay = logRetention(cap, scope);
-    replay.boundary('start', since);
-    // Android separates tags from priorities at ':'. For such a tag, keep the
-    // device-side UID scope and enforce exact tags only in the host filter.
-    const tags = filter.tags?.every(value => !value.includes(':')) ? [...filter.tags.map(value => `${value}:V`), '*:S'] : ['*:V'];
-    const { failure, problem } = await readDump(device, [...dumpArgs(since), `--uid=${uids.join(',')}`, '--', ...tags], (line, row) => {
-      if (row && row.tag !== tag && epochKey(row.time) >= epochKey(since) && (!endEpoch || epochKey(row.time) <= epochKey(endEpoch))) {
-        replay.add(line, row);
-      }
+  const collectReplay = async limit => {
+    if (expired) return { status: 'UNAVAILABLE', reason: 'lease-expired' };
+    const exactTags = deviceTags(filter.tags);
+    if (!exactTags && !fallbackDeviceUids.length) return { status: 'UNAVAILABLE', reason: 'uid-unverified' };
+    // Exact tags already scope logcat. Apply the end/start bounds and any
+    // requested UID on the host, including for isolated processes and tags.
+    const select = exactTags ? logcatTags(filter.tags) : [`--uid=${fallbackDeviceUids.join(',')}`, '*:V'];
+    const replay = newReplay();
+    const { failure, problem } = await readDump(device, [...dumpArgs('all'), ...select],
+      (line, row) => retainReplayRow(replay, limit, line, row));
+    if (failure) return { status: 'UNAVAILABLE', reason: failure };
+    const status = replay.hasRows() ? problem ? 'PARTIAL' : 'CAPTURED' : problem ? 'UNAVAILABLE' : 'EMPTY';
+    return { replay, status, ...(problem && { reason: problem }) };
+  };
+  const probeStop = async () => {
+    let observed;
+    // `log` writes to main as shell. Avoid an all-buffer epoch seek for a
+    // marker we just wrote, and require the exact request nonce on readback.
+    const { failure, problem } = await readDump(device, [...dumpArgs('main'), ...logcatTags([tag])], (_, row) => {
+      if (row?.tag === tag && row.payload === stopValue && epochKey(row.time) >= epochKey(readyEpoch)) observed ??= row.time;
     });
-    if (failure) return { status: 'UNAVAILABLE', reason: failure, ...details };
+    if (failure || !observed && problem) return { status: 'UNVERIFIED', reason: failure ?? problem };
+    return observed ? { status: 'FOUND', epoch: observed } : { status: 'NOT_OBSERVED' };
+  };
+  const fallbackDump = async early => {
+    const { replay: deviceReplay, ...deviceStatus } = early ?? await collectReplay(endEpoch);
+    if (early && endEpoch && deviceReplay) {
+      deviceReplay.clipAfter(endEpoch);
+      if (!deviceReplay.hasRows() && deviceStatus.status === 'CAPTURED') deviceStatus.status = 'EMPTY';
+    }
+    let replay = deviceReplay, source = 'device-dump', reason = deviceStatus.reason;
+    const details = { filter: fallbackFilter, byteLimit: cap, deviceReplay: deviceStatus };
+    if (!replay?.hasRows() && fallbackFilter) {
+      verifyTaskDir();
+      const copy = newReplay();
+      const lines = logcatLines(line => retainReplayRow(copy, endEpoch, line, epochLogcatRow(line)));
+      // The ring is finite and may have wrapped before stop. Preserve any
+      // usable rows in the already-masked live artifact, with honest provenance.
+      const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW;
+      try {
+        for await (const chunk of fs.createReadStream(log, { flags, end: byteLimit - 1 })) lines.push(chunk);
+      } catch { return { status: 'UNAVAILABLE', reason: 'live-artifact-unreadable', ...details, source: null, keptLines: 0 }; }
+      if (copy.hasRows()) {
+        replay = copy;
+        source = 'live-retained';
+        reason ??= 'device-replay-empty';
+      }
+    }
+    if (!replay?.hasRows()) return { ...deviceStatus, ...details, source: null, keptLines: 0 };
     verifyTaskDir();
     const file = path.join(taskDir, `dora-logcat-${id}-fallback.log`);
     let saved;
     try { saved = flushLog(file, replay, endEpoch); }
     catch { return { status: 'UNAVAILABLE', reason: 'artifact-write-failed', ...details }; }
-    const status = saved.truncated || problem ? 'PARTIAL' : saved.phases[0].keptLines ? 'CAPTURED' : 'EMPTY';
-    return { status, ...details, log: file, lastPersistedEpoch: saved.lastPersistedEpoch, keptLines: saved.phases[0].keptLines,
-      droppedLines: saved.droppedLines, truncated: saved.truncated, ...(problem && { reason: problem }) };
+    const status = source === 'live-retained' || saved.truncated ? 'PARTIAL' : deviceStatus.status;
+    return { status, ...details, source, log: file, lastPersistedEpoch: saved.lastPersistedEpoch, keptLines: saved.phases[0].keptLines,
+      droppedLines: saved.droppedLines, truncated: saved.truncated, ...(reason && { reason }) };
   };
   return {
     bundle,
@@ -283,7 +348,7 @@ export function createLogStream({ device, mark, clock, dir, bundle, uid, since, 
     async ready() {
       need(await fence('start', markerWait) === 'OBSERVED' && !active.closed, 'Dora logcat stream did not read its start marker');
       schedule();
-      return { bundle, log, receipt, startEpoch: since, firstRecordEpoch, readyEpoch, filter, byteLimit };
+      return { bundle, log, receipt, startEpoch: since, firstRecordEpoch, readyEpoch, filter, wireTags, byteLimit };
     },
     async phase(action) {
       need(actionNames.has(action), 'invalid Dora logcat action phase');
@@ -308,18 +373,23 @@ export function createLogStream({ device, mark, clock, dir, bundle, uid, since, 
       if (readyEpoch && !endEpoch) {
         gap('stop-marker-missing');
         discardedPartialAtStop = readerOpen && active.hasTail();
-        if (stopResult && !expired) await recoverStopEpoch();
+        if (!stopReadback && stopResult && !expired) stopReadback = probeStop();
+      }
+      const { replay: earlyReplay, ...stopProbe } = await stopReadback ?? {};
+      if (!endEpoch && stopProbe.epoch) {
+        endEpoch = stopProbe.epoch;
+        endEpochSource = 'dump-marker';
       }
       const unobservedPhases = [...phasesPending.values()];
       if (unobservedPhases.length) gap('action-marker-missing', unobservedPhases.length);
       verifyTaskDir();
       const saved = flushLog(log, retained, endEpoch);
       const captureStatus = !readyEpoch ? 'UNVERIFIED' : saved.truncated || !endEpoch || Object.keys(gaps).length ? 'PARTIAL' : 'COMPLETE';
-      const fallback = captureStatus === 'PARTIAL' ? await fallbackDump() : undefined;
+      const fallback = captureStatus === 'PARTIAL' ? await fallbackDump(earlyReplay) : undefined;
       if (fallback) verifyTaskDir();
-      const result = { bundle, log, receipt, reason, captureStatus, buffers: 'all', filter, byteLimit,
+      const result = { bundle, log, receipt, reason, captureStatus, buffers: 'all', filter, wireTags, byteLimit,
         startEpoch: since, readyEpoch: readyEpoch ?? null, endEpoch: endEpoch ?? null, endEpochSource: endEpochSource ?? null,
-        firstRecordEpoch: firstRecordEpoch ?? null, ...(fallback && { fallback }),
+        firstRecordEpoch: firstRecordEpoch ?? null, ...(fallback && { fallback }), ...(stopProbe.status && { stopProbe }),
         lastReceivedEpoch: lastReceivedEpoch ?? null, lineCount, pidsSeen: [...pids].sort((a, b) => a - b), pidListTruncated,
         gapDetected: Object.keys(gaps).length !== 0, gaps, stopFence: stopResult ?? 'NOT_ATTEMPTED', discardedPartialAtStop,
         handoffs, unobservedPhases, ...saved,

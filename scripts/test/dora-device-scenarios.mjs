@@ -1004,8 +1004,7 @@ try {
       Buffer.from(`${time} ${sender} 12298 12298 I ${label}: ${message}\n`));
     const rotating = mode === 'stall' || mode === 'handoff', filtered = mode.startsWith('filtered'), undrained = mode.endsWith('undrained');
     const capture = createLogStream({ dir: streamDir, bundle, since: start,
-      byteLimit: 8192, markerWait: 12, stopWait: 12, rolloverMs: 15,
-      ...(rotating && { clock: async () => stale }),
+      byteLimit: 8192, markerWait: 12, stopWait: 12, rolloverMs: rotating ? 15 : 55_000,
       ...(filtered && { filter: { tags: ['Effect'], uid: '1000' } }),
       device: async (args, _timeout, opts) => {
         if (args.includes('-d')) return { code: 0 };
@@ -1157,26 +1156,135 @@ try {
     assert.equal(result.discardedPartialAtStop, true);
     assert.equal(dumps.length, 2);
     for (const [i, dump] of dumps.entries()) {
-      assert.deepEqual(dump.args.slice(0, 6), ['logcat', '-d', '-b', 'all', '-T', since]);
+      assert.deepEqual(dump.args.slice(0, 4), ['logcat', '-d', '-b', i === 0 ? 'main' : 'all']);
+      assert(!dump.args.includes('-T'));
       assert(dump.operation && dump.packageReply && !dump.long && dump.ms <= 8000);
       assert.equal(dump.logExists, i === 1);
       assert.equal(dump.receiptExists, false);
     }
     assert.deepEqual(dumps[0].args.slice(-2), ['ResDoraLogcat:V', '*:S']);
-    assert(dumps[1].args.includes('--uid=10300,99042'));
-    assert.deepEqual(dumps[1].args.slice(-2), mode === 'replay-capped' ? ['--', '*:V'] : ['WebView/JNI:V', '*:S']);
+    assert.deepEqual(dumps[1].args.slice(-2), mode === 'replay-capped' ? ['--uid=10300,99042', '*:V'] : ['WebView/JNI:V', '*:S']);
     assert.deepEqual(result.fallback.filter, filter);
     if (mode === 'replay-timeout') {
-      assert.equal(result.fallback.status, 'UNAVAILABLE');
-      assert.equal(result.fallback.reason, 'timeout');
-      assert.equal(result.fallback.log, undefined);
+      assert.equal(result.fallback.status, 'PARTIAL');
+      assert.deepEqual(result.fallback.deviceReplay, { status: 'UNAVAILABLE', reason: 'timeout' });
+      assert.equal(result.fallback.source, 'live-retained');
+      assert.match(fs.readFileSync(result.fallback.log, 'utf8'), /attachChecked/);
     } else {
+      assert.equal(result.fallback.source, 'device-dump');
       assert.equal(result.fallback.status, mode === 'replay-capped' ? 'PARTIAL' : 'CAPTURED');
       const artifact = fs.readFileSync(result.fallback.log, 'utf8');
       assert.match(artifact, /code=-2100 renderer timed out/);
       assert.doesNotMatch(artifact, /BEFORE_START|AFTER_STOP|WRONG_UID|WRONG_TAG|replay-must-mask/);
       assert.equal(fs.statSync(result.fallback.log).mode & 0o777, 0o600);
       assert(Buffer.byteLength(artifact) <= 5500);
+    }
+  }
+  // SDK 35 neg3: 84 MB crossed the old unfiltered wire for 95 app rows.
+  // Model a slow link without allocating the noise and a finite logd ring.
+  for (const mode of ['scoped-healthy', 'wrapped-ring', 'early-ring', 'early-ring-no-fence']) {
+    const since = '1797669342.494880902', ready = '1797669348.642697';
+    const link = '1797669717.990507', lastApp = '1797669754.122993', lastWire = '1797669761.015179', stop = '1797669790.120300';
+    const fences = ['1797669433.356635', '1797669565.785362', '1797669633.267958', '1797669694.903686'];
+    const watermarks = ['1797669393.173575', '1797669520.283567', '1797669600.000000', '1797669670.000000'];
+    const tags = ['TTKUT', 'WebView/JNI', 'WebView/Host', 'WebView/VirtualDisplay'];
+    const readers = [], dumps = [], handoffs = fences.map(() => Promise.withResolvers());
+    const wrap = mode === 'wrapped-ring', early = mode.startsWith('early-ring'), proof = mode === 'early-ring';
+    let epoch = ready, roll = 0, nonce, stopStarted = false;
+    const row = (at, sender, label, msg) => Buffer.from(`${at} ${sender} 1234 1234 I ${label}: ${msg}\n`);
+    const forwards = (reader, label) => !reader.args.includes('*:S') || reader.args.includes(`${label}:V`);
+    const send = (reader, label, msg, at = epoch, sender = 'shell') => {
+      if (!reader.output.signal.aborted && !reader.backlogged && forwards(reader, label)) {
+        reader.output.onOutput('stdout', row(at, sender, label, msg));
+      }
+    };
+    const load = (reader, bytes) => {
+      if (forwards(reader, 'UnrelatedChurn') && bytes > 16 * 1024 * 1024) reader.backlogged = true;
+    };
+    const capture = createLogStream({ dir: streamDir, bundle, uid: '10667', since, filter: { tags }, rolloverMs: 20,
+      markerWait: 10, stopWait: early ? 50 : 10, stopProbeDelay: early ? 2 : 1000,
+      device: async (args, _timeout, { stream: output, onDispatch, operation }) => {
+        if (args.includes('-d')) {
+          dumps.push({ args, operation, liveOpen: !readers.at(-1).output.signal.aborted });
+          if (proof && args[3] === 'main' && !args.includes('-T')) {
+            output.onOutput('stdout', row(stop, 'shell', 'ResDoraLogcat', nonce));
+          } else if (early && args[3] === 'all' && args.includes('WebView/JNI:V') && !args.includes('-T')) {
+            output.onOutput('stdout', row(lastApp, 'u0_i42', 'WebView/JNI', 'isolated renderer replay'));
+            if (proof) output.onOutput('stdout', row('1797669790.120300001', '10667', 'TTKUT', 'post-fence row'));
+          }
+          return { code: 0 };
+        }
+        const index = readers.push({ args, output, backlogged: false }) - 1;
+        onDispatch();
+        return new Promise((_, reject) => output.signal.addEventListener('abort', () => {
+          if (!stopStarted) handoffs[index]?.resolve();
+          reject(Object.assign(new DoraError('cancelled'), { code: 'ABORTED' }));
+        }, { once: true }));
+      },
+      mark: async (label, message) => {
+        const active = readers.at(-1);
+        if (message.includes(':handoff:')) {
+          const outgoing = readers.at(-2), index = roll++;
+          load(outgoing, index < 2 ? 18 * 1024 * 1024 : 0);
+          if (wrap && index < 2) {
+            outgoing.backlogged = true;
+            send(active, 'TTKUT', `bridged-${index}`, fences[index].replace(/\d$/, '0'), '10667');
+          }
+          send(outgoing, label, message, fences[index]);
+          send(active, label, message, fences[index]);
+        } else if (message.endsWith(':stop')) {
+          stopStarted = true;
+          nonce = message;
+          load(active, 18_778_921);
+          if (wrap || early) active.output.onOutput('stdout', Buffer.from('1797669761.015180 shell 1234'));
+          else send(active, label, message, stop);
+        } else send(active, label, message);
+      },
+    });
+    const started = await capture.ready();
+    assert(started.wireTags.includes('ResDoraLogcat'));
+    for (const [i, handoff] of handoffs.entries()) {
+      send(readers.at(-1), 'ActivityManager', 'watermark', watermarks[i]);
+      const deadline = setTimeout(() => handoff.reject(Error(`SDK 35 fixture did not rotate: ${i}`)), 1000);
+      try { await handoff.promise; } finally { clearTimeout(deadline); }
+    }
+    epoch = link;
+    await capture.phase('open-url');
+    send(readers.at(-1), 'TTKUT', 'last owned app row', lastApp, '10667');
+    send(readers.at(-1), 'ActivityManager', 'unrelated later row', lastWire, '1000');
+    const result = await capture.finish('requested');
+    assert.equal(readers.length, 5);
+    for (const reader of readers) {
+      assert(reader.args.includes('TTKUT:V') && reader.args.includes('ResDoraLogcat:V') && reader.args.includes('*:S'));
+      assert(!reader.args.some(arg => arg.startsWith('--uid=')));
+    }
+    assert.deepEqual(readers.slice(1).map(reader => reader.args[4]), watermarks);
+    assert.deepEqual(result.handoffs.map(handoff => handoff.previousFenceSeen), [!wrap, !wrap, true, true]);
+    assert.deepEqual(result.handoffs.map(handoff => handoff.verified), [!wrap, !wrap, true, true]);
+    assert.equal(result.droppedLines, 0);
+    if (mode === 'scoped-healthy') {
+      assert.equal(result.captureStatus, 'COMPLETE');
+      assert.equal(result.stopFence, 'OBSERVED');
+      assert.equal(result.endEpoch, stop);
+      assert.equal(result.endEpochSource, 'live');
+      assert.equal(result.fallback, undefined);
+      assert.deepEqual(dumps, []);
+    } else {
+      assert.equal(result.captureStatus, 'PARTIAL');
+      assert.equal(result.stopFence, 'NOT_DRAINED');
+      assert.equal(result.lastReceivedEpoch, lastWire);
+      assert.equal(result.lastPersistedEpoch, lastApp);
+      assert.equal(result.endEpoch, proof ? stop : null);
+      assert.equal(result.endEpochSource, proof ? 'dump-marker' : null);
+      assert.equal(result.stopProbe.status, proof ? 'FOUND' : 'NOT_OBSERVED');
+      assert(dumps.length === 2 && dumps.every(probe => probe.operation && probe.liveOpen === early));
+      assert(dumps.every(probe => !probe.args.includes('-T') && !probe.args.some(arg => arg.startsWith('--uid='))));
+      assert.equal(result.fallback.deviceReplay.status, early ? 'CAPTURED' : 'EMPTY');
+      assert.equal(result.fallback.source, early ? 'device-dump' : 'live-retained');
+      const evidence = fs.readFileSync(result.fallback.log, 'utf8');
+      assert.match(evidence, early ? /isolated renderer replay/ : /last owned app row/);
+      assert.doesNotMatch(evidence, /ResDoraLogcat|unrelated later row|post-fence row/);
+      if (wrap) assert.match(evidence, /bridged-0[\s\S]*bridged-1/);
     }
   }
   let observedBytes = 0;
