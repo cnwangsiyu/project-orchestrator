@@ -1579,8 +1579,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return await close?.();
   }
 
-  const registeredRunners = () => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]))
-    .filter(row => /WebDriverAgentRunner|(?:^|[. -])WDA(?:[. -]|$)/i.test(row.name) && !row.replacement && !row.reclaim && !row.iosInstallPending
+  const scopedRunnerBundle = 'com.example.T44WDA2.xctrunner';
+  const isScopedRunnerCandidate = (row, explicitBundle) => id === 'iphone11'
+    && context.project === 'lynx-view' && context.task === 'R-iphone11-wda-app-foreground'
+    && row.project === context.project && row.task === context.task && explicitBundle === scopedRunnerBundle
+    && row.name === 'SpringBoard Readback Candidate' && row.version === '1.0/2';
+
+  const registeredRunners = explicitBundle => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]))
+    .filter(row => (row.bundle === scopedRunnerBundle ? isScopedRunnerCandidate(row, explicitBundle)
+      : /WebDriverAgentRunner|(?:^|[. -])WDA(?:[. -]|$)/i.test(row.name))
+      && !row.replacement && !row.reclaim && !row.iosInstallPending
       && !protectedIdentity(row.bundle, row.name, row.project) && !/^com\.apple\./i.test(row.bundle));
 
   function verifyRunnerRegistration(runner) {
@@ -1612,7 +1620,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('IOS_WDA_RUNNER_MISMATCH', 'requested runner does not match the iPhone 8 profile');
       }
     }
-    const rows = (registered ?? registeredRunners()).filter(row => row.bundle !== targetBundle && (!opts['wda-bundle'] || row.bundle === opts['wda-bundle'])
+    const rows = (registered ?? registeredRunners(opts['wda-bundle'])).filter(row => row.bundle !== targetBundle && (!opts['wda-bundle'] || row.bundle === opts['wda-bundle'])
       && (!opts['wda-name'] || row.name === opts['wda-name']));
     if (pinnedDvt) {
       const row = rows.find(candidate => candidate.bundle === pin.bundle && candidate.name === pin.name);

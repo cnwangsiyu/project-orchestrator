@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 // Each suite gets private state, native-tool stubs, registries, leases and evidence.
 // Keep measured delays real; the foreground clock remains opt-in per command.
-export function withDeviceFixture(run, { removals = [], bundle = 'com.example.device.fixture', label = 'Device Fixture', project = 'fixture', foregroundClock = false, toolTimeoutMs = 2500, nativeFocus = false } = {}) {
+export function withDeviceFixture(run, { removals = [], bundle = 'com.example.device.fixture', label = 'Device Fixture', project = 'fixture', task = 'test-kit', foregroundClock = false, toolTimeoutMs = 2500, nativeFocus = false } = {}) {
   const res = fileURLToPath(new URL('../../res/res', import.meta.url));
   const rulesOwner = '9850afbb-edd7-492b-b885-913ccbf40020';
   const androidDumps = JSON.parse(fs.readFileSync(new URL('./android-launch-dumps.json', import.meta.url)));
@@ -16,7 +16,7 @@ export function withDeviceFixture(run, { removals = [], bundle = 'com.example.de
   const bin = path.join(dir, 'bin'), runtime = path.join(dir, 'runtime'), state = path.join(dir, 'state.json');
   const trace = path.join(dir, 'calls.jsonl');
   const ids = { iphone8: 'FAKEIOS8', iphone11: 'FAKEIOS11', s21: 'FAKEANDROID', 'ipad-air': 'FAKEIPAD', 'iphone15pm': 'PERSONAL' };
-  const by = 'device-kit-fixture', task = 'test-kit';
+  const by = 'device-kit-fixture';
   const env = { HOME: dir, PATH: [bin, runtime, '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(path.delimiter),
     RES_DIR: dir, FIXTURE_STATE: state, FIXTURE_TRACE: trace, FIXTURE_BUNDLE: bundle, FIXTURE_NAME: label,
     FIXTURE_LOCKS: path.join(dir, 'locks'),
@@ -470,7 +470,7 @@ else if (tool === 'xcrun') {
     }
     if (requested === s.wdaBundle) {
       if (s.wdaMissing || s.wdaDvt && !s.wdaRunnerInstalled) return json({});
-      return json({ [requested]: { CFBundleIdentifier: requested, CFBundleDisplayName: 'Fixture WDA',
+      return json({ [requested]: { CFBundleIdentifier: requested, CFBundleDisplayName: s.wdaName ?? 'Fixture WDA',
         CFBundleShortVersionString: '1.0', CFBundleVersion: s.wdaBuild ?? '1',
         CFBundleExecutable: s.wdaExecutable ?? 'WebDriverAgentRunner-Runner',
         Container: '/var/mobile/Containers/Data/Application/fixture-wda',
