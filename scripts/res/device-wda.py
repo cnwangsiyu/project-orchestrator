@@ -1407,6 +1407,29 @@ def readback_failure(error, stage):
     return result
 
 
+def prepared_xctest_command(tool, target, config):
+    # The installed CLI's interpreter owns its isolated pymobiledevice3 package.
+    # Do not fall back to its xcuitest subcommand: it would query the app again.
+    import os
+    import shutil
+    try:
+        with open(tool, 'rb') as launcher:
+            line = launcher.readline(1024).decode('utf-8').strip()
+        match = re.fullmatch(r'#!(/[^\s]*/python[0-9.]*)', line)
+        if match:
+            interpreter = match[1]
+        elif line == '#!/usr/bin/env python3':
+            interpreter = shutil.which('python3')
+        else:
+            interpreter = None
+        if not interpreter or not os.access(interpreter, os.X_OK):
+            raise OSError('pymobiledevice3 interpreter unavailable')
+    except (OSError, ValueError):
+        raise SessionFailure('WDA_START_FAILED', 'xctest', 'prepared XCTest needs a supported pymobiledevice3 Python launcher',
+                             reasonCode='XCTEST_PYTHON_UNAVAILABLE') from None
+    return [interpreter, '-B', '-c', config['xctestSource'], target, json.dumps(config['runnerApp'])]
+
+
 def manage_session(tool, target, override, config, width, height):
     import os
     import signal
@@ -1431,9 +1454,10 @@ def manage_session(tool, target, override, config, width, height):
                     transport += ['--userspace']
                 env = {k: v for k, v in os.environ.items() if not k.startswith('PYMOBILEDEVICE3_') and k != 'USBMUXD_SOCKET_ADDRESS'}
                 try:
-                    process = subprocess.Popen([tool, 'developer', 'dvt', 'xcuitest', *transport, '--env', 'USE_PORT=8100',
-                                                '--env', 'USE_IP=127.0.0.1', '--env', 'WDA_PRODUCT_BUNDLE_IDENTIFIER=' + runner,
-                                                runner], stdout=subprocess.DEVNULL, stderr=errors, env=env)
+                    command = (prepared_xctest_command(tool, target, config) if config.get('runnerApp') else
+                               [tool, 'developer', 'dvt', 'xcuitest', *transport, '--env', 'USE_PORT=8100',
+                                '--env', 'USE_IP=127.0.0.1', '--env', 'WDA_PRODUCT_BUNDLE_IDENTIFIER=' + runner, runner])
+                    process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=errors, env=env)
                 except OSError:
                     raise SessionFailure('WDA_START_FAILED', 'xctest', 'could not start the XCTest launcher', reasonCode='XCTEST_SPAWN_FAILED') from None
             deadline = time.monotonic() + 25
@@ -1478,6 +1502,11 @@ def manage_session(tool, target, override, config, width, height):
                         continue
                     remaining = deadline - time.monotonic()
                     if not process or remaining <= 0.25:
+                        if config.get('runnerApp'):
+                            errors.seek(0)
+                            if b'WDA_XCTEST_LAUNCHED\n' not in errors.read(65536):
+                                raise SessionFailure('WDA_START_FAILED', 'xctest', 'prepared XCTest runner launch was not verified',
+                                                     reasonCode='XCTEST_LAUNCH_UNVERIFIED') from None
                         raise SessionFailure('WDA_START_FAILED', 'runner-status', 'Registered XCTest runner did not become ready', reasonCode='RUNNER_NOT_READY',
                                              lastReadback=readback_failure(exc, 'runner-status')) from None
                     time.sleep(0.25)

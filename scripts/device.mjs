@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagnose, fields, iosAlertDisplayName, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { iosFocusObserver } from './res/device-ios-focus.mjs';
@@ -60,7 +60,8 @@ const options = {
   'reclaim-run': [...runOptions, 'owner-attests-release'],
   region: ['bundle', 'expect-region', 'out'],
   info: [], storage: [], 'app-storage': ['bundle'], apps: ['by-size'], reboot: [], netroute: ['clear'],
-  'wda-status': [...wdaOptions, 'reuse-only', 'calibrate', 'bundle'],
+  'wda-prepare': ['bundle', 'name', 'wda-bundle'],
+  'wda-status': [...wdaOptions, 'reuse-only', 'calibrate', 'bundle', 'require-prepared-runner'],
   preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe', 'approved-card', 'offline-ok'],
   wake: ['bundle', 'name', 'out', 'approved-card', 'offline-ok'],
   'verify-wake-helper': ['bundle', 'name'],
@@ -134,7 +135,7 @@ function parse(verb, args, global = false, warn = console.error) {
       const flag = /^--[a-z][a-z0-9-]*$/.test(args[i]) ? ' ' + args[i] : '';
       fail('USAGE', `unknown option${flag} for ${verb}`);
     }
-    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'terminate-existing', 'audio', 'perfetto', 'clear', 'reuse-only', 'calibrate', 'wda-idle-free', 'dvt-url-argument', 'no-input', 'dvt', 'wda', 'include-system', 'region-check'].includes(name)) {
+    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'terminate-existing', 'audio', 'perfetto', 'clear', 'reuse-only', 'calibrate', 'require-prepared-runner', 'wda-idle-free', 'dvt-url-argument', 'no-input', 'dvt', 'wda', 'include-system', 'region-check'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -413,11 +414,14 @@ function readInstalledCache(file) {
 
 function installedCache(id, lease, checkLease, ios) {
   const file = path.join(root, 'locks', `.device-kit-${id}-installed.json`);
-  let entries = new Map(), apks = new Map();
+  let entries = new Map(), apks = new Map(), preparedRunners = new Map();
   try {
     const saved = readInstalledCache(file);
     if (saved) {
-      if (saved.lease === lease.generation) entries = new Map(saved.entries);
+      if (saved.lease === lease.generation) {
+        entries = new Map(saved.entries);
+        if (ios && Array.isArray(saved.preparedRunners)) preparedRunners = new Map(saved.preparedRunners);
+      }
       // Only generation bindings expire at lease boundaries. Metadata indexed
       // by the APK digest is reusable after a new live SHA check.
       if (!ios && Array.isArray(saved.apks)) apks = new Map(saved.apks);
@@ -428,13 +432,17 @@ function installedCache(id, lease, checkLease, ios) {
       }
     }
   } catch { /* No usable cache. */ }
-  const save = (required = false) => {
+  const save = (required = false, preparing = false) => {
     checkLease();
     const temp = file + '.' + randomUUID();
     try {
-      writeNew(temp, json({ lease: lease.generation, entries: [...entries], ...(!ios && { apks: [...apks] }) }));
+      writeNew(temp, json({ lease: lease.generation, entries: [...entries],
+        ...(ios ? { preparedRunners: [...preparedRunners] } : { apks: [...apks] }) }));
       fs.renameSync(temp, file);
     } catch {
+      if (preparing) fail('INFRA', 'could not persist WDA runner verification', {
+        phase: 'inventory', reasonCode: 'WDA_RUNNER_RECEIPT_WRITE_FAILED', subject: 'runner',
+      });
       if (required) fail('INSTALL_UNVERIFIED', 'could not invalidate prior install provenance');
     } finally { try { fs.rmSync(temp, { force: true }); } catch { /* Best effort. */ } }
   };
@@ -467,6 +475,16 @@ function installedCache(id, lease, checkLease, ios) {
       const fingerprint = iosInstallIdentity(entry?.app);
       return ios && fingerprint ? this.get(bundle, fingerprint) : undefined;
     },
+    // Metadata-only verification is never artifact provenance.
+    preparedRunner(bundle) { return preparedRunners.get(bundle); },
+    prepareRunner(bundle, receipt) {
+      const cleared = preparedRunners.delete(bundle);
+      if (receipt) {
+        preparedRunners.set(bundle, receipt);
+        if (preparedRunners.size > 16) preparedRunners.delete(preparedRunners.keys().next().value);
+      }
+      if (cleared || receipt) save(true, true);
+    },
     getBySha(bundle, digest) {
       const app = apks.get(digest);
       if (valid(bundle, app) && app.sha256 === digest && validApk(app)) return app;
@@ -480,7 +498,8 @@ function installedCache(id, lease, checkLease, ios) {
     },
     drop(bundle, required = ios) {
       const historical = ios && required ? readInstalledCache(file)?.entries : null;
-      if (entries.delete(bundle) || Array.isArray(historical) && historical.some(entry => entry[0] === bundle)) save(required);
+      const cleared = preparedRunners.delete(bundle);
+      if (entries.delete(bundle) || cleared || Array.isArray(historical) && historical.some(entry => entry[0] === bundle)) save(required);
     },
   };
 }
@@ -699,6 +718,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   const issueView = (error, fallbackPhase) => ({ status: error.kind ?? UNKNOWN,
     phase: error.details?.phase ?? wdaPhase(error.details?.stage) ?? fallbackPhase,
     reasonCode: error.details?.reasonCode, subject: error.details?.subject });
+
+  const preparedIdentityRequired = subject => fail('INFRA', `no verified same-lease ${subject} receipt for prepared WDA calibration`, {
+    stage: 'inventory', phase: 'inventory', reasonCode: subject === 'runner' ? 'WDA_RUNNER_PREPARATION_REQUIRED' : 'WDA_TARGET_LAUNCH_REQUIRED',
+    subject, tapped: false,
+  });
 
   async function wdaInventory(subject, read) {
     try { return await read(); }
@@ -1348,10 +1372,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         && JSON.stringify(launch.registration) === JSON.stringify(launchRegistration(row))) {
         const app = { bundle, name: launchedName, version, url };
         if (recentIosLaunch(app, launch) && (!preparedTapApp || launch.pid === preparedIdleFree.pid)) {
-          saved = { app, pid: launch.pid, registration: launch.registration };
+          saved = { app, pid: launch.pid, registration: launch.registration, launchedAtMs: launch.launchedAtMs };
         }
       }
     }
+    if (!saved && opts[foregroundCalibration] && opts['require-prepared-runner']) preparedIdentityRequired('target');
     const app = saved?.app ?? (wdaTarget ? await lookupWdaApp(bundle, 'target', lookupOptions) : await device.installed(bundle, lookupOptions));
     if (freshProof) {
       if (!app || app.split || app.sha256 !== freshProof.sha256) fail('ARTIFACT_MISMATCH', 'installed S21 APK differs from its test install receipt');
@@ -1467,7 +1492,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('IDENTITY_UNVERIFIED', 'alert requires this task’s live installed test build proof and matching card');
       }
     }
-    if (saved) verifiedApp = { ...verifiedApp, verifiedLaunchPid: saved.pid, verifiedLaunchRegistration: saved.registration };
+    if (saved) verifiedApp = { ...verifiedApp, verifiedLaunchPid: saved.pid, verifiedLaunchRegistration: saved.registration,
+      verifiedLaunchedAtMs: saved.launchedAtMs };
     if (lifecycle) verifiedApp = { ...verifiedApp, lifecycleClaim: row };
     if (wakeHelperClaim && (app.incomplete || verifyWakeHelper)) verifiedApp = { ...verifiedApp, wakeHelperClaim };
     if (launchOnly) return { ...verifiedApp, launchOnlyClaim: launchOnlyRow };
@@ -1551,7 +1577,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
   }
 
   const registeredRunners = () => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]))
-    .filter(row => /WebDriverAgentRunner|(?:^|[. -])WDA(?:[. -]|$)/i.test(row.name) && !row.replacement && !row.reclaim
+    .filter(row => /WebDriverAgentRunner|(?:^|[. -])WDA(?:[. -]|$)/i.test(row.name) && !row.replacement && !row.reclaim && !row.iosInstallPending
       && !protectedIdentity(row.bundle, row.name, row.project) && !/^com\.apple\./i.test(row.bundle));
 
   function verifyRunnerRegistration(runner) {
@@ -1562,7 +1588,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
   }
 
-  async function selectIosRunner(opts, targetBundle, registered) {
+  const validXctest = app => !!app?.xctest && app.xctest.CFBundleIdentifier === app.bundle
+    && /^\/[A-Za-z0-9_ ./-]+\.app$/.test(app.xctest.Path ?? '')
+    && /^[A-Za-z0-9_.-]+-Runner$/.test(app.xctest.CFBundleExecutable ?? '')
+    && /^\/[A-Za-z0-9_ ./-]+$/.test(app.xctest.Container ?? '')
+    && ![app.xctest.Path, app.xctest.Container].some(value => value.split('/').some(part => part === '.' || part === '..'))
+    && pathToFileURL(app.xctest.Path.replace(/^\/var\//, '/private/var/') + '/').href === app.url;
+
+  async function selectIosRunner(opts, targetBundle, registered, { fresh = false, preparedTarget } = {}) {
     if (!profile.wda) fail('WDA_UNAVAILABLE', 'no WDA backend for this device');
     const pin = pinnedDvt && profile.wda.runner;
     if (pinnedDvt) {
@@ -1599,9 +1632,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     verifyRunnerRegistration(runner);
     // Modern PID readback independently matches the install URL. The pinned
     // classic DVT backend reads PID by bundle only; it still needs live path proof.
-    const cached = !device.legacy && cache.iosReceipt(runner.bundle);
-    const useReceipt = cached && cached.name === runner.name && cached.version === runner.version;
-    const wda = useReceipt ? cached : await lookupWdaApp(runner.bundle, 'runner');
+    const prepared = !fresh && !device.legacy && cache.preparedRunner(runner.bundle);
+    const app = prepared?.app;
+    const matchesPreparation = app?.bundle === runner.bundle && app.name === runner.name && app.version === runner.version
+      && validXctest(app)
+      && JSON.stringify(prepared.registration) === JSON.stringify(runner)
+      && Number.isSafeInteger(prepared.verifiedAtMs) && prepared.verifiedAtMs >= lease.startedAtMs && prepared.verifiedAtMs <= Date.now()
+      && (!preparedTarget || prepared.verifiedAtMs <= preparedTarget.verifiedLaunchedAtMs
+        && JSON.stringify(prepared.targetRegistration) === JSON.stringify(preparedTarget.verifiedLaunchRegistration));
+    if (preparedTarget && !matchesPreparation) preparedIdentityRequired('runner');
+    const cached = !fresh && !device.legacy && cache.iosReceipt(runner.bundle);
+    const useInstallReceipt = cached && cached.name === runner.name && cached.version === runner.version;
+    const wda = matchesPreparation ? app : useInstallReceipt ? cached : await lookupWdaApp(runner.bundle, 'runner', { xctestMetadata: fresh });
     verifyRunnerRegistration(runner);
     if (!wda && pinnedDvt) fail('IOS_WDA_RUNNER_NOT_INSTALLED', 'the registered iOS 16 runner is not installed', { stage: 'inventory', phase: 'inventory' });
     if (!wda) fail('RUNNER_MISSING', `registered WDA runner ${runner.bundle} is not installed; report to the rules owner: the shared runner must be rebuilt and re-registered`,
@@ -1613,7 +1655,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (pinnedDvt && (!identity || cache.get(wda.bundle, identity)?.sha256 !== pin.sha256)) {
       fail('IOS_WDA_RUNNER_UNVERIFIED', 'install the profile-pinned WDA runner with its verified digest in this lease');
     }
-    return { wda, source, runner, toolLookup };
+    return { wda, source, runner, toolLookup,
+      runnerIdentitySource: matchesPreparation ? 'prepared-receipt' : useInstallReceipt ? 'install-receipt' : 'inventory' };
   }
 
   function wdaHelper({ wda, source, toolLookup }, session, details = {}, runnerMarker) {
@@ -1733,7 +1776,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         const managed = cold;
         let managedPid;
         let pipe, buffer = '';
-        const args = [lease.target, session || '', JSON.stringify({ runner: wda.bundle, cold, legacy: device.legacy, pinnedDvt, toolLookup, idleFree }), ...profile.wda.viewport.map(String), 'session'];
+        const preparedXctest = cold && selected.runnerIdentitySource === 'prepared-receipt';
+        const args = [lease.target, session || '', JSON.stringify({ runner: wda.bundle, cold, legacy: device.legacy, pinnedDvt, toolLookup, idleFree,
+          ...(preparedXctest && { runnerApp: wda.xctest, xctestSource: fs.readFileSync(path.join(here, 'res/device-wda-xctest.py'), 'utf8') }),
+        }), ...profile.wda.viewport.map(String), 'session'];
         const sessionSource = pinnedDvt ? fs.readFileSync(path.join(here, 'res/device-wda-dvt.py'), 'utf8') + '\n' + source : source;
         const job = invoke('sh', ['-c', 'exec python3 -B -c "$1" "$device_tool" "$2" "$3" "$4" "$5" "$6" "$7"',
           'wda-session', sessionSource, ...args], { deviceTool: 'pymobiledevice3', leaseHelper: true,
@@ -3777,6 +3823,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     checkLease();
     if (JSON.stringify(registryRow(bundle)) !== JSON.stringify(registration)
       || JSON.stringify(await device.installed(bundle, { fresh: true })) !== JSON.stringify(app)) fail('APP_GUARD_REFUSED', 'app changed before uninstall');
+    if (device.ios) cache.prepareRunner(bundle);
     const result = await device.uninstall(bundle);
     const output = requireResult(result, 'uninstall');
     if (s21Mode && (androidCommandRejected(result) || !/^Success\s*$/m.test(output))) {
@@ -4370,7 +4417,44 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     'reprove-own-build': opts => reinstallOwnBuild(opts, false),
     'fresh-container-reinstall': opts => reinstallOwnBuild(opts, true),
     ...interactions,
+    'wda-prepare': async opts => {
+      if (!device.ios || device.legacy || !nativeDisplayScale || !profile.wda) {
+        fail('WDA_UNAVAILABLE', 'runner preparation requires modern iOS WDA with native display calibration');
+      }
+      if (!bundlePattern.test(opts.bundle ?? '') || !bundlePattern.test(opts['wda-bundle'] ?? '') || opts['wda-bundle'] === opts.bundle) {
+        fail('USAGE', 'specify the exact target --bundle and distinct --wda-bundle');
+      }
+      cache.prepareRunner(opts['wda-bundle']);
+      const row = readRegistryApp(opts.bundle);
+      const targetRegistration = launchRegistration(row);
+      if (!targetRegistration || row.project !== context.project) fail('OWNER_UNVERIFIED', 'runner preparation requires an ordinary project-owned target');
+      const target = await owned({ ...opts, dvt: true }, 'screenshot');
+      if ((await wdaPids(target, true)).length) {
+        fail('FOREGROUND_MISMATCH', 'stop the target before preparing the WDA runner', { phase: 'foreground-readback', tapped: false });
+      }
+      const { wda, runner } = await selectIosRunner(opts, target.bundle, undefined, { fresh: true });
+      if (!validXctest(wda)) fail('INFRA', 'runner lookup did not verify XCTest launch metadata', {
+        phase: 'inventory', subject: 'runner', reasonCode: 'WDA_XCTEST_METADATA_UNVERIFIED',
+      });
+      const runnerPids = await wdaPids(wda, true);
+      if ((await wdaPids(target, true)).length) {
+        fail('FOREGROUND_MISMATCH', 'target started during runner preparation', { phase: 'foreground-readback', tapped: false });
+      }
+      if (JSON.stringify(launchRegistration(readRegistryApp(target.bundle))) !== JSON.stringify(targetRegistration)) {
+        fail('OWNER_UNVERIFIED', 'target registration changed during runner preparation');
+      }
+      verifyRunnerRegistration(runner);
+      const verifiedAtMs = Date.now();
+      cache.prepareRunner(runner.bundle, { app: wda, registration: runner, targetRegistration, verifiedAtMs });
+      return { status: 'PASS', phase: 'inventory', runner: { bundle: wda.bundle, name: wda.name, version: wda.version, url: wda.url },
+        runnerPids, target: target.bundle,
+        targetStopped: true, verifiedAt: new Date(verifiedAtMs).toISOString(), tapped: false };
+    },
     'wda-status': async opts => {
+      if (opts['require-prepared-runner'] && (!opts.bundle || !opts.calibrate || opts['reuse-only']
+        || !bundlePattern.test(opts['wda-bundle'] ?? '') || opts['wda-bundle'] === opts.bundle || preparedIdleFree)) {
+        fail('USAGE', '--require-prepared-runner requires standalone managed --calibrate with --bundle and exact --wda-bundle');
+      }
       if (opts.bundle !== undefined) {
         if (!opts.calibrate || !nativeDisplayScale || opts['reuse-only']) {
           fail('USAGE', '--bundle requires managed --calibrate on a device with native display calibration');
@@ -4387,7 +4471,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             stage: 'foreground-readback', ...(app.verifiedLaunchPid && { reasonCode: 'CALIBRATION_LAUNCH_PID_CHANGED' }), tapped: false,
           });
         }
-        const backend = await iosWda(opts, app.bundle, undefined, false, { deferCalibration: true });
+        const selection = opts['require-prepared-runner']
+          ? await selectIosRunner(opts, app.bundle, undefined, { preparedTarget: app }) : undefined;
+        const backend = await iosWda(opts, app.bundle, undefined, false, { deferCalibration: true, selection });
         const view = await backend('tap', { bundle: app.bundle, name: app.name, pid: pids[0], kind: 'point',
           readOnly: true, nativeDisplay: await readNativeDisplay() });
         if (view.status !== 'PASS') fail(view.status, 'foreground calibration refused; no input sent', {
@@ -4395,7 +4481,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           ...(view.lastReadback && { lastReadback: view.lastReadback }), ...iosForegroundEvidence(view), tapped: false,
         });
         checkLaunchRegistration(app);
-        return { status: 'PASS', sessionBound: true, bundle: app.bundle, pid: pids[0], foreground: true, tapped: false, readiness: view.readiness };
+        return { status: 'PASS', sessionBound: true, bundle: app.bundle, pid: pids[0], foreground: true, tapped: false,
+          ...(selection && { runnerIdentitySource: selection.runnerIdentitySource }), readiness: view.readiness };
       }
       if (opts.calibrate && !opts['reuse-only']) fail('USAGE', '--calibrate requires --bundle or --reuse-only');
       if (opts['reuse-only']) {

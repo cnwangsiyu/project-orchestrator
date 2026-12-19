@@ -1041,7 +1041,7 @@ export function platform(profile, target, invoke, cache) {
   }
 
   async function installed(bundle, { fresh = false, allowMissingVersion = false, reconcile = false, includeSystemApp = false, bounded = false,
-    knownApks = [], requireSigners = true, includeInspection = false, targetedIOS = false } = {}) {
+    knownApks = [], requireSigners = true, includeInspection = false, targetedIOS = false, xctestMetadata = false } = {}) {
     if (fresh && ios) cache?.drop(bundle);
     if (!ios) {
       const observed = await androidProbe(bundle);
@@ -1094,7 +1094,10 @@ export function platform(profile, target, invoke, cache) {
       }
       const dir = item.Path.replace(/\/$/, '');
       const url = legacy ? dir : pathToFileURL(dir.replace(/^\/var\//, '/private/var/') + '/').href;
-      return appMetadata(bundle, item.CFBundleDisplayName || item.CFBundleName, item.CFBundleShortVersionString, item.CFBundleVersion, url, allowMissingVersion);
+      const metadata = appMetadata(bundle, item.CFBundleDisplayName || item.CFBundleName, item.CFBundleShortVersionString, item.CFBundleVersion, url, allowMissingVersion);
+      if (xctestMetadata) metadata.xctest = { CFBundleIdentifier: bundle, Path: dir,
+        CFBundleExecutable: item.CFBundleExecutable, Container: item.Container };
+      return metadata;
     }
     // The iOS inventory already contains the full identity; always read it live.
     if (legacy) {

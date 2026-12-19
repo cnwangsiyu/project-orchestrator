@@ -411,6 +411,8 @@ else if (tool === 'xcrun') {
     s.rebootDetach = 'FAKEIOS8'; save();
   } else if (args[2] === 'xcuitest') {
     if (args.at(-1) !== s.wdaBundle || !(args.includes('FAKEIOS11') || args.includes('FAKEIOS8'))) error('wrong runner or device');
+    // The stock XCTest CLI fetches runner metadata internally before launching.
+    if (s.wdaLookupHangWithApp && s.iosPID && !args.includes('--prepared-fixture')) { setInterval(() => {}, 1000); return; }
     if (s.wdaDvt) {
       const marker = args.find(arg => arg.startsWith('WDA_PRODUCT_BUNDLE_IDENTIFIER='));
       if (!args.includes('FAKEIOS8') || !args.includes('--no-mobdev2') || args.includes('--userspace')
@@ -454,13 +456,16 @@ else if (tool === 'xcrun') {
     const legacy = after('--udid') === 'FAKEIOS8';
     const [version, build] = (legacy ? s.legacyVersion : s.coreVersion ?? '1.0/1').split('/');
     const requested = args[2];
-    if (s.iosLookupHang === requested || s.wdaLiveLookupHang && requested === s.wdaBundle && s.wdaRunnerPid) {
+    if (s.iosLookupHang === requested || requested === s.wdaBundle
+      && (s.wdaLiveLookupHang && s.wdaRunnerPid || s.wdaLookupHangWithApp && s.iosPID)) {
       setInterval(() => {}, 1000); return;
     }
     if (requested === s.wdaBundle) {
       if (s.wdaMissing || s.wdaDvt && !s.wdaRunnerInstalled) return json({});
       return json({ [requested]: { CFBundleIdentifier: requested, CFBundleDisplayName: 'Fixture WDA',
-        CFBundleShortVersionString: '1.0', CFBundleVersion: '1',
+        CFBundleShortVersionString: '1.0', CFBundleVersion: s.wdaBuild ?? '1',
+        CFBundleExecutable: s.wdaExecutable ?? 'WebDriverAgentRunner-Runner',
+        Container: '/var/mobile/Containers/Data/Application/fixture-wda',
         Path: s.wdaRunnerPath ?? (legacy ? '/Runner.app' : '/var/containers/Bundle/Application/wda/Runner.app') } });
     }
     if (requested !== bundle) error('unexpected app lookup bundle');
