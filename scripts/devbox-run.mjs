@@ -24,6 +24,7 @@ import { sharedHostSamples } from './lib/shared-host-samples.mjs';
 import { controlOptions, muxFailure, muxRetrySafe } from './lib/devbox-ssh.mjs';
 import { uploadProbePython } from './lib/devbox-upload-probe.mjs';
 import { retentionPython } from './lib/devbox-retention.mjs';
+import { archiveRun, coldArchiveConfig, coldArchivePython, coldRemoteOps, companyOrigin, retireColdArchive } from './lib/devbox-cold-archive.mjs';
 import { cleanupEvidencePython } from './lib/devbox-cleanup-pending.mjs';
 import { runTmpdirPython } from './lib/devbox-tmpdir.mjs';
 import { vakInstallPython } from './lib/devbox-vak-install.mjs';
@@ -948,6 +949,7 @@ def probe_toolchains():
 `;
 
 export const remoteScripts = {
+  ...Object.fromEntries(Object.entries(coldRemoteOps).map(([op, body]) => [op, pythonHeader + coldArchivePython + body + '\n'])),
   toolchains: pythonHeader + toolchainsPython + `tools=probe_toolchains()
 receipt={'tools':tools}
 if d.get('diagnostic') and not (tools['clang++'] or {}).get('version'):
@@ -1121,7 +1123,7 @@ if d.get('reuseAllowed') and result['present'] and all(item['present'] for item 
     if result['sameRefClean']:
         result['sameRefClean']=old.get('repository')==d['repository'] and old.get('slot')==d['slot'] and not old.get('untracked')
         if result['sameRefClean']:
-            meta.write_text(json.dumps({'slot':d['slot'],'repository':d['repository'],'lastUsed':time.time(),'untracked':[],'job':d['job'],'holder':d['holder'],'runId':d['runId'],'affinity':d.get('affinity')}))
+            meta.write_text(json.dumps({'slot':d['slot'],'repository':d['repository'],'lastUsed':time.time(),'untracked':[],'job':d['job'],'holder':d['holder'],'runId':d['runId'],'affinity':d.get('affinity'),'origin':d.get('archiveOrigin')}))
             for name in ['gradle','npm','pnpm','ccache','pip','toolchains']: (root/'shared'/name).mkdir(parents=True,exist_ok=True)
 print(json.dumps(result))
 `,
@@ -1165,7 +1167,8 @@ with open(str(repo)+'.lock','a') as lock:
                     if not (child/'.git').is_file(): raise ValueError('cannot retire embedded repository: '+str(child))
                     retire.append(child/'.git')
         inspect_children(ws,d['commit'])
-        for tree in trees: slot_archive(tree,ws,d,saved,untracked)
+        origin=old.get('origin') if old.get('origin')==d.get('archiveOrigin') else None
+        for tree in trees: slot_archive(tree,ws,d,saved,untracked,origin)
         if saved or untracked:
             owner=d.get('previousOwner') or {}
             print(json.dumps({'previousJob':owner.get('job') or 'unknown (legacy slot receipt)','previousOwner':owner,'patches':saved,'untracked':untracked}),flush=True)
@@ -1199,7 +1202,7 @@ with open(str(repo)+'.lock','a') as lock:
         if ws.exists() and any(ws.iterdir()): raise ValueError('unowned partial checkout: '+str(ws))
         ws.parent.mkdir(parents=True,exist_ok=True)
         subprocess.run(['git','--git-dir='+str(repo),'worktree','add','--detach',str(ws),d['commit']],check=True,stdout=subprocess.DEVNULL)
-    meta.write_text(json.dumps({'slot':d['slot'],'repository':d['repository'],'lastUsed':time.time(),'untracked':d['untracked'],'job':d.get('job','unknown'),'holder':d['holder'],'runId':d['runId'],'affinity':d.get('affinity')}))
+    meta.write_text(json.dumps({'slot':d['slot'],'repository':d['repository'],'lastUsed':time.time(),'untracked':d['untracked'],'job':d.get('job','unknown'),'holder':d['holder'],'runId':d['runId'],'affinity':d.get('affinity'),'origin':d.get('archiveOrigin')}))
     exclude=pathlib.Path(subprocess.check_output(['git','-C',str(ws),'rev-parse','--path-format=absolute','--git-path','info/exclude'],text=True).strip())
     exclude.parent.mkdir(parents=True,exist_ok=True)
     previous=exclude.read_bytes() if exclude.exists() else b''
@@ -1726,6 +1729,25 @@ async function sshCall(row, operation, data, opts = {}) {
     if (retry === 3) return { ...result, infraFailure: true, stderr: `SSH establishment failed after 4 attempts: ${result.stderr}` };
     await pause(2000 + Math.floor(Math.random() * 8001));
   }
+}
+
+export async function archiveCompletedRun(row, data, { config, state, out, maskScope, shared = sharedDir(), sweep = true, justVerified = false }) {
+  const deadline = Date.now() + 180000;
+  const transport = (op, payload, opts) => ssh(row, op, { root: data.root, control: data.control, ...payload }, {
+    state, deadline, timeout: 30000, noRetry: true, ...opts
+  });
+  const runCommand = (bin, args, { extraEnv, ...opts } = {}) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return { code: 124 };
+    const env = { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', COPYFILE_DISABLE: '1', ...extraEnv };
+    for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_LFS_SKIP_SMUDGE']) delete env[name];
+    if (!extraEnv?.GIT_INDEX_FILE) delete env.GIT_INDEX_FILE;
+    return execute(bin, args, { state, ...opts, env, timeout: Math.min(remaining, opts.timeout || 30000), killGrace: 1000 });
+  };
+  const args = { host: row.host, shared, control: data.control, config, scope: maskScope, scratch: out, ssh: transport, runCommand };
+  const result = await archiveRun(args);
+  if (!state?.cancel && (sweep || justVerified && result.indexed)) Object.assign(result, await retireColdArchive({ ...args, justVerified }));
+  return result;
 }
 
 // Cleanup/reconnect stdout is the exact group status; optional evidence travels on stderr.
@@ -3571,6 +3593,7 @@ async function shard(opts) {
           emit(`[shard ${opts.shard}] tree placement=${JSON.stringify(tree)}\n`);
         }
         data = { root, workspace, repository, slot: row.slot, runId: opts.runId, ...(tree || state.treeSettings[row.host] ? { treeConfig: tree ? state.treeSettings[row.host] : null, ...tree } : {}), dataInputPaths: opts.inputs.filter(input=>input.path).map(input=>input.path), job: `${opts.project}/${opts.task}`, affinity:opts.affinity, holder:by, slotRepository:repository, previousOwner:previousWorkspaceOwner(row,workspace), control: `${root}/runs/${randomUUID()}`, commit: opts.snapshot.commit, untracked: opts.snapshot.untracked };
+        data.archiveOrigin = companyOrigin(opts.snapshot.scanOrigin);
         data.modules = opts.snapshot.modules.map(mod => ({ repository: `${root}/repos/submodules/${mod.storeKey}`, commit: mod.commit, parent: mod.parent, relative: mod.relative }));
         data.reuseAllowed = !opts.snapshot.extra && !(opts.snapshot.patchFile && fs.statSync(opts.snapshot.patchFile).size) && !opts.snapshot.untracked.length;
         recordRun(row, data);
@@ -3955,6 +3978,20 @@ async function shard(opts) {
               attempt.artifactsRetained = { host: row.host, slot: row.slot, control: data.control };
               emit(`[shard ${opts.shard}] artifact manifest=${archive}; retained outside reusable workspace\n`);
             } else attempt.artifact = archive;
+          }
+        }
+        if (clean && launched && !state.cancel) {
+          try {
+            const config = coldArchiveConfig(sharedDir());
+            if (config?.projects.includes(opts.project) && (config.git || config.evidence)) {
+              attempt.coldArchive = await phases.measure('coldArchive', () => archiveCompletedRun(row, data, {
+                config, state, out: opts.out, maskScope: opts.maskScope
+              }));
+              emit(`[shard ${opts.shard}] cold archive indexed=${attempt.coldArchive.indexed} remaining=${attempt.coldArchive.remaining || 0} retiredBytes=${attempt.coldArchive.removedBytes || 0}\n`);
+            }
+          } catch {
+            attempt.coldArchive = { failed: true };
+            emit(`[shard ${opts.shard}] cold archive incomplete; unverified sources retained\n`);
           }
         }
         if (attempt.slot && clean && (!opts.parentSlot || ownsParentSlot)) {

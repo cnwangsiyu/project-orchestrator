@@ -67,26 +67,30 @@ def slot_links(tree,pin=None):
 export const slotHygienePython = slotScopePython + String.raw`
 import hashlib, uuid
 
-def slot_archive(tree,ws,d,saved,untracked):
-    # Stream binary overlays directly to disk (hydrated worktrees can be large).
+def slot_archive(tree,ws,d,saved,untracked,origin=None):
+    # Stream overlays directly to disk (hydrated worktrees can be large).
     paths=['--','.']+([':(exclude).data'] if tree==ws else [])
     names=slot_git(tree,'ls-files','--others','--exclude-standard','--directory','-z',*paths)
-    tracked=slot_git(tree,'diff','--no-ext-diff','--no-textconv','--name-only','-z','HEAD','--')
-    # A worktree edit can undo a staged edit: diff HEAD alone would lose the index.
-    staged=slot_git(tree,'diff','--cached','--name-only','-z','HEAD','--') and slot_git(tree,'diff','--name-only','--ignore-submodules=dirty','-z','--')
+    base=slot_git(tree,'rev-parse','HEAD').decode().strip()
+    tracked=slot_git(tree,'diff','--no-ext-diff','--no-textconv','--name-only','-z',base,'--')
+    # Preserve the index even when the worktree matches it or reverts it.
+    staged=slot_git(tree,'diff','--cached','--name-only','-z',base,'--')
     if not names and not tracked and not staged: return
     root=pathlib.Path(d['root']).resolve(); ctl=pathlib.Path(d['control']); folder=ctl/'slot-edits'
     if ctl.parent.resolve()!=root/'runs' or folder.resolve()!=root/'runs'/ctl.name/'slot-edits':
         raise ValueError('unsafe patch directory: '+str(folder))
     folder.mkdir(mode=0o700,exist_ok=True)
     rel=tree.relative_to(ws).as_posix(); stem=hashlib.sha256(rel.encode()).hexdigest()[:16]+'-'+uuid.uuid4().hex
+    with (folder/(stem+'.json')).open('x') as meta:
+        os.fchmod(meta.fileno(),0o600)
+        json.dump({'version':1,'tree':rel,'base':base,'origin':origin if tree==ws else None},meta)
     for changes,flags,suffix in [(tracked,[],'.patch'),(staged,['--cached'],'.index.patch')]:
         if not changes: continue
         patch=folder/(stem+suffix)
         with patch.open('xb') as out:
             os.fchmod(out.fileno(),0o600)
-            subprocess.run(['git','-C',str(tree),'diff',*flags,'--no-ext-diff','--no-textconv','--binary','HEAD','--'],stdout=out,check=True)
-        saved.append({'tree':rel,'patch':str(patch)})
+            subprocess.run(['git','-c','diff.algorithm=myers','-c','core.quotePath=true','-C',str(tree),'diff',*flags,'--no-ext-diff','--no-textconv','--no-renames','--binary',base,'--'],stdout=out,check=True)
+        saved.append({'tree':rel,'patch':str(patch),'base':base})
     if names:
         manifest=folder/(stem+'.untracked.zlist')
         with manifest.open('xb') as out:

@@ -1340,6 +1340,50 @@ Explicit retirement takes a same-host light lease and returns it on every exit.
 Only retire your task's exact receipt after all consumers finish. Do not retire
 another task's artifacts. Fetching itself does not consume/delete a receipt.
 
+### Cold run evidence archive
+
+The rules owner can opt in individual projects through
+`$RULES_SHARED/devbox-cold-archive.json`, for example
+`{"version":1,"projects":["example-project"],"git":true,"evidence":true}`.
+Absent config means no publishing or cold retirement. The runner works after
+checking that the remote group is gone and before returning its lease; archive
+failure does not change the command result. The controller needs Python 3,
+`zstd`, Git, and Git LFS, with its normal access to the existing company remotes.
+No storage or Git policy is enabled by the runner itself.
+
+- The slot capture retains the pre-reset HEAD and previous checkout's origin.
+  One replayable source group goes to `archive/devbox/<host>/<run-id>` in the
+  matching Codebase repo. Git diff parity is checked against the captured bytes.
+  If there is a staged patch, the tip's parent is the staged commit and the tip
+  represents the final worktree. Already-configured LFS pointer changes stay on
+  that branch only after the backing objects download and hash correctly.
+- Logs, runner receipts and screened non-replayable text patches go to the
+  restricted `wangsiyu.chris/devbox-archive` repo, branch `runs`, as
+  `<host>/<yyyy-mm>/<run-id>.tar.zst` with an adjacent SHA-256 NDJSON file.
+  Verification downloads the LFS object through an empty cache and checks size
+  and SHA-256. The run-end transfer is bounded at 32 MiB; opaque binary patches,
+  changed or unsafe files, and items exceeding that bound stay on the host for
+  separately reviewed intake. Retained build artifacts and source worktrees are
+  not part of this sweep.
+- Every verified source is appended and synced to `archive/index.ndjson`
+  before the runner writes its host-side pointer. A bounded sweep removes only
+  indexed logs or slot-edit files at least 24 hours old with a matching pointer,
+  terminal owner records, and unchanged bytes. It reads back absence and appends
+  a retirement event. Small control receipts remain for runner consumers.
+
+To restore a source change in a fresh checkout, fetch the indexed `ref` from
+`destination`, check `git rev-parse FETCH_HEAD` equals `commit`, then run
+`git diff --binary <base> FETCH_HEAD`. Diff `<base> <stagedCommit>` separately
+for the staged state. For a code-bound LFS change also run
+`git lfs fetch origin <commit>` and verify indexed object hashes.
+
+To restore an evidence bundle, clone the archive into a fresh directory with
+`GIT_LFS_SKIP_SMUDGE=1`, fetch the indexed `commit` from `refs/heads/runs`, then
+run `git lfs pull --include='<objectPath>' --exclude=''` with that commit checked
+out. Verify size and SHA-256 against `archiveSize` and `archiveSha256` before
+`tar --zstd -xf <objectPath> -C <fresh-extraction-directory>`. Verify member
+hashes against `sha256.ndjson`; never extract over a checkout or live run.
+
 Each `stop` invocation emits a separate `stopId` in human and JSON output,
 and stores its result in `stop-STOP_ID.json` alongside the compatible
 `stop-result.json`, so later stop attempts do not hide earlier receipts.
