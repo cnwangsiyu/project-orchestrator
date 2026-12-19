@@ -262,13 +262,13 @@ function taskNode(task) {
 function releaseDetails(value) {
   const details = el('details', 'release');
   details.append(el('summary', '', '发布与回归详情'));
-  const nightly = value.nightly;
+  const nightly = value.nightly, triage = nightly?.triage;
   const pairs = [
     ['PPE', `${value.ppe?.version || '未知'}${value.ppe?.build ? ` / 构建 ${value.ppe.build}` : ' / 构建未知'} · ${time(value.ppe?.at, fullClock)}`],
     [value.production?.fallback ? '最近观测（可能过期）' : '生产', `${value.production?.version || '未知'}${value.production?.build ? ` / 构建 ${value.production.build}` : ' / 构建未知'}${value.production?.commit ? ` / ${value.production.commit}` : ''} · ${value.production?.atPt ? `约 ${value.production.atPt} PT` : time(value.production?.at, fullClock)}`],
     ['上次 PPE 周期', value.lastCycle ? `${value.lastCycle.result} · ${time(value.lastCycle.at, fullClock)}` : '未知'],
-    ['上次夜间回归', nightly ? `${nightly.passed}/${nightly.total} 通过 · ${time(nightly.at, fullClock)}` : '未知'],
-    ['失败单元', nightly?.failures?.length ? nightly.failures.join('、') : nightly ? '无' : '未知'],
+    ['上次夜间回归', nightly ? `${triage ? `已处理（${triage.verdict}, ${triage.ref}） · ` : ''}${nightly.passed}/${nightly.total} 通过 · ${time(nightly.at, fullClock)}` : '未知'],
+    ['待处理单元', nightly?.failures?.length ? nightly.failures.join('、') : nightly ? '无' : '未知'],
     ['今天生产发布', value.productionToday == null ? '未知' : `${value.productionToday} 次`],
   ];
   details.append(el('dl', '', ...pairs.flatMap(([k, v]) => [el('dt', '', k), el('dd', '', v)])));
@@ -339,15 +339,19 @@ function renderMachines(machines) {
       'metrics-old-with-lease': '有租约，机器样本已超过 6 小时', 'link-down': '链路未就绪', 'res-failed': '资源状态读取失败',
       'sampler-auth': '需要登录（Kerberos 票据过期）' };
     const watch = m.unclaimedLoad;
-    const heavy = watch ? el('div', '', el('b', '', '未登记的重负载进程'),
+    const processSection = (title, rows, empty = false) => rows.length || empty ? el('div', '', el('b', '', title),
+      ...rows.map(row => el('small', '', `PID ${row.pid} · ${row.name} · ${holderText(row)} · ${row.reason === 'idle' ? '空闲 · ' : ''}CPU ${row.cpu}% · ${duration(row.elapsedMinutes * 60_000)}${row.reason === 'orphan' ? ' · 工作轮次已结束' : ''}`)),
+      rows.length ? null : el('small', '', '未发现')) : null;
+    const processes = watch ? el('div', '',
       watch.state === 'stale' ? el('small', '', '采样不可用（下列记录可能已过期）') :
-        watch.state === 'unconfigured' ? el('small', '', '采样尚未启用') :
-          !watch.offenders.length ? el('small', '', '未发现') : null,
-      ...watch.offenders.map(row => el('small', '', `PID ${row.pid} · ${row.name} · ${holderText(row)} · CPU ${row.cpu}% · ${duration(row.elapsedMinutes * 60_000)}${row.reason === 'orphan' ? ' · 工作轮次已结束' : ''}`))) : null;
+        watch.state === 'unconfigured' ? el('small', '', '采样尚未启用') : null,
+      processSection('未登记的重负载进程', watch.offenders.filter(row => row.reason === 'cpu'), watch.state === 'ok'),
+      processSection('长时间未退出的残留进程', watch.offenders.filter(row => row.reason === 'idle')),
+      processSection('其他未登记的进程', watch.offenders.filter(row => row.reason === 'elapsed' || row.reason === 'orphan'))) : null;
     return el('div', 'host', el('div', 'h', `${m.name}${m.cores ? ` · ${m.cores} 核` : ''}${m.memGiB ? ` / ${m.memGiB} GiB` : ''}`, el('span', '', status)),
       meter(load ? 100 * m.load5 / m.cores : null, `${m.name} 负载`, m.fault ? 'warn' : ''),
       el('small', '', m.held ? `${m.held} 个租约${list.length ? '：' : ' · 持有者未知'}` : watch ? '无登记租约' : '空闲', ...list),
-      el('small', '', metrics.filter(Boolean).join(' · ')), heavy,
+      el('small', '', metrics.filter(Boolean).join(' · ')), processes,
       m.fault ? el('p', 'notice', m.faults.map((f) => faultLabels[f] ?? f).join(' · ')) : null);
   });
 }

@@ -2517,6 +2517,7 @@ async function registryScopeScenarios() {
     fs.copyFileSync(script, f.runner);
     fs.symlinkSync(path.join(path.dirname(script), 'lib'), path.join(f.dir, 'lib'), 'dir');
     fs.mkdirSync(path.join(f.dir, 'res'));
+    fs.symlinkSync(path.join(path.dirname(script), 'res', 'devbox_disk.py'), path.join(f.dir, 'res', 'devbox_disk.py'));
     const extra = [
       { slot: 'mini2-exec-1', kind: 'remote', policy: 'open', dynamic: true, host: darwin, user: 'mini', target: `mini@${darwin}` },
       { slot: 'heavy-build', kind: 'slot', policy: 'open', dynamic: true, host: darwin, user: 'mini', target: `mini@${darwin}` },
@@ -2666,8 +2667,61 @@ async function toolchainScenarios() {
   console.log('PASS observed compiler placement and typed missing-toolchain results');
 }
 
+async function employeeDiskReserveScenarios() {
+  const reserve = "printf '%s\\n' 'DEVBOX_INFRA employee_disk_reserve' >&2; exit 75";
+  const outcome = result => result.summary.shards[0].attempts;
+  const first = '192.0.2.1', second = '192.0.2.2';
+  const recovered = fixture();
+  const pass = await run(recovered, [], `case "$PWD" in */devbox-cn-1) ${reserve};; esac; exit 0`);
+  ok(pass);
+  assert.equal(pass.summary.outcome, 'success');
+  assert.equal(pass.summary.shards[0].flaky, false);
+  assert.deepEqual(outcome(pass).map(row => [row.host, row.outcome, row.reason]), [
+    [first, 'infra', 'employee_disk_reserve'], [second, 'success', undefined],
+  ]);
+  const events = recovered.events();
+  assert.ok(events.findIndex(e => e.op === 'return' && e.slot === 'devbox-cn-1') <
+    events.findIndex(e => e.op === 'take' && e.slot === 'devbox-cn-2'));
+  returned(recovered);
+
+  const repeated = fixture();
+  const blocked = await run(repeated, ['--rerun-on-fail'], reserve);
+  assert.equal(blocked.code, 75, blocked.stdout + blocked.stderr);
+  assert.deepEqual(outcome(blocked).map(row => row.host), [first, second]);
+  for (const row of [blocked.summary, blocked.summary.shards[0], ...outcome(blocked)]) {
+    assert.equal(row.outcome, 'infra');
+    assert.equal(row.reason, 'employee_disk_reserve');
+  }
+  returned(repeated);
+
+  const unavailable = fixture();
+  fs.mkdirSync(path.join(unavailable.shared, 'locks', 'devbox-cn-2.d'));
+  fs.writeFileSync(path.join(unavailable.shared, 'locks', 'devbox-cn-2.d', 'info'), 'by\tother\npid\t1\n');
+  const noRetry = await run(unavailable, [], reserve);
+  assert.equal(noRetry.code, 75, noRetry.stdout + noRetry.stderr);
+  assert.equal(noRetry.summary.reason, 'employee_disk_reserve');
+  assert.deepEqual(unavailable.events().filter(e => e.op === 'run').map(row => row.host), [first]);
+  assert.deepEqual(fs.readdirSync(path.join(unavailable.shared, 'locks')), ['devbox-cn-2.d']);
+
+  const product = fixture();
+  const fail = await run(product, ['--rerun-on-fail'], `case "$PWD" in */devbox-cn-1) ${reserve};; esac; exit 9`);
+  assert.equal(fail.code, 9, fail.stdout + fail.stderr);
+  assert.equal(fail.summary.outcome, 'command-failed');
+  assert.deepEqual(outcome(fail).map(row => row.host), [first, second]);
+  returned(product);
+
+  const untyped = fixture();
+  const unclassified = await run(untyped, [], "printf '%s\\n' 'HTTP 507 employee_storage_limit' >&2; exit 75");
+  assert.equal(unclassified.code, 75);
+  assert.equal(unclassified.summary.outcome, 'command-failed');
+  assert.equal(outcome(unclassified).length, 1);
+  returned(untyped);
+  console.log('PASS employee reserve INFRA classification, one alternate, and ordinary failure controls');
+}
+
 async function scenarios() {
   const only = process.env.DEVBOX_TEST_CASE;
+  if (!only || only === 'employee-disk-reserve') { await employeeDiskReserveScenarios(); if (only) return; }
   if (!only || only === 'toolchains') { await toolchainScenarios(); if (only) return; }
   if (!only || only === 'parent-slot') { await parentSlotScenario(); if (only) return; }
   if (!only || only === 'cli-entry') { await cliEntryScenarios(); if (only) return; }

@@ -349,7 +349,7 @@ async function runRemoteGroups(place, groups, parallel, out, reason, mini2Mode) 
     return fs.readFileSync(log, 'utf8');
   };
   const details = path.join(out, 'summary.json');
-  const receipts = shards > 1 && fs.existsSync(details) ? JSON.parse(fs.readFileSync(details, 'utf8')).shards : [];
+  const receipts = place === 'devbox' && fs.existsSync(details) ? JSON.parse(fs.readFileSync(details, 'utf8')).shards ?? [] : [];
   const results = new Map();
   const missing = new Set();
   for (const [index, group] of groups.entries()) {
@@ -357,8 +357,12 @@ async function runRemoteGroups(place, groups, parallel, out, reason, mini2Mode) 
     const output = shards > 1 ? readLog(path.join(out, `shard-${index + 1}.log`))
       : (run.stdout ?? '') + (place === 'mini2' ? readLog(path.join(out, 'build.log')) : '');
     const status = shards > 1 ? receipt?.exit ?? null : run.status;
-    const rows = readRemoteBatch(place, group, output, status);
-    if (!rows) {
+    const reserveInfra = place === 'devbox' && receipt?.exit === 75 && receipt.outcome === 'infra' && receipt.reason === 'employee_disk_reserve';
+    const rows = reserveInfra ? null : readRemoteBatch(place, group, output, status);
+    if (reserveInfra) {
+      for (const file of group) results.set(file, { file, place, pass: false, status: infraStatus, reason: receipt.reason,
+        exit: null, error: null, durationSec: 0, log: null });
+    } else if (!rows) {
       if (place === 'mini2' && (run.infrastructure === 'resource-busy' || strictRemote || explicitOn === 'devbox')) {
         const reason = run.infrastructure ?? 'transport-no-receipt';
         for (const file of group) results.set(file, { file, place, pass: false, status: infraStatus, reason,

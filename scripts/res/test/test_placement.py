@@ -70,6 +70,53 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(ranked["chosen"],"devbox:"+hosts[0], ranked)
         self.assertIn("facts-stale", [r["reason"] for r in ranked["candidates"]])
 
+    def test_employee_disk_reserve_closes_placement_and_claims(self):
+        import datetime
+        self.configure()
+        full, spare, legacy = '192.0.2.1', '192.0.2.2', '192.0.2.3'
+        with (self.root/'resources.tsv').open('a') as registry:
+            registry.write(f'devbox-host-full\tremote\topen\t-\trunner@{full} caps=node,vak,chromium prefer=vak root=/fixture\n'
+                           f'devbox-host-spare\tremote\topen\t-\trunner@{spare} caps=node,vak,chromium root=/other\n'
+                           f'devbox-cn-1\tremote\topen\t-\trunner@{legacy} caps=node,vak,chromium\n')
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        facts = {host: dict(probedAt=now) for host in (full, spare, legacy)}
+        facts[full].update(root='/fixture', totalGiB=1200)  # legacy sampler compatibility
+        self.write('devbox-hosts.json', facts)
+
+        def sample(host, free, **extra):
+            self.write(f'devbox-metrics/{host}.json', dict(at=time.time(), cores=64, load5=1,
+                       memAvailableGiB=100, freeGiB=free, **extra))
+
+        sample(full, 120)
+        sample(spare, 130, diskTotalGiB=1200)
+        sample(legacy, 119, diskTotalGiB=1200)
+        options = ('--pin', 'devbox', '--need', 'node,vak,chromium', '--disk-gib', '0')
+        placement = self.place(*options)
+        self.assertEqual(placement['chosen'], 'devbox:'+spare)
+        for host in (full, legacy):
+            row = next(row for row in placement['candidates'] if row['machine'] == 'devbox:'+host)
+            self.assertFalse(row['eligible'])
+            self.assertEqual(row['reason'], 'employee-disk-reserve')
+        owner = ('--by', 'reserve-fixture', '--project', 'fixture', '--task', 'disk',
+                 '--for', 'fixture', '--pid', str(os.getpid()))
+        denied = self.cli('take', 'devbox-cn-1', *owner)
+        self.assertEqual(denied.returncode, 2, denied.stderr)
+        self.assertIn('employee-disk-reserve', denied.stderr)
+        grant = self.cli('claim-any', *options, *owner, '--timeout', '0')
+        self.assertEqual(grant.returncode, 0, grant.stderr)
+        self.assertIn('machine=devbox:'+spare, grant.stdout)
+        slot = grant.stdout.split(' lease=', 1)[1].splitlines()[0]
+        self.assertEqual(self.cli('return', slot, '--by', 'reserve-fixture').returncode, 0)
+        capacity = self.cli('pool-capacity', 'devbox-cn', '--cores', '1', '--mem-gib', '1', '--disk-gib', '5')
+        self.assertEqual(capacity.returncode, 0, capacity.stderr)
+        self.assertEqual(json.loads(capacity.stdout), {full: {'claims': 0, 'gate': 'employee-disk-reserve'},
+                                                       spare: {'claims': 1, 'gate': 'headroom'}})
+        # The preferred host is usable above the floor, but an incoming task
+        # that would consume all remaining margin cannot take it.
+        sample(full, 121, diskTotalGiB=1200)
+        self.assertEqual(self.place(*options)['chosen'], 'devbox:'+full)
+        self.assertEqual(self.place(*options[:-2], '--disk-gib', '1')['chosen'], 'devbox:'+spare)
+
     def test_claim_retains_queue_until_mini2_opens(self):
         import subprocess
         cap = self.configure()

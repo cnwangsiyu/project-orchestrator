@@ -72,7 +72,7 @@ def decision(root, host, project, task, profile, cost, gate, opened, evidence):
 
 
 def evidence(sample, reserved=None, limits=None, window=None, charged=None, available=None):
-    fields=("at","cores","load5","totalGiB","memAvailableGiB","availableGiB","freeGiB","pressure","io_some_avg60","io_full_avg10")
+    fields=("at","cores","load5","totalGiB","memAvailableGiB","availableGiB","freeGiB","diskTotalGiB","pressure","io_some_avg60","io_full_avg10")
     return dict(source="shared" if sample.get("sampleSource")=="shared" else "probe",
                 sample={k:sample[k] for k in fields if numeric_metric(sample.get(k)) is not None},
                 reserved=reserved,limits=limits,window=window,chargedCores=charged,availableBeforeFloorGiB=available)

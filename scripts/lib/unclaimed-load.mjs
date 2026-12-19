@@ -124,7 +124,9 @@ export function classifyUnclaimed({ now, rows, cwds, roots, leases, host, previo
     const hotMs = intervalCpu >= 50 ? prior.hotMs + gap : 0;
     tracks[id] = { workspace: worker.key ?? worker.runId, cpuSeconds: proc.cpuSeconds, hotMs, notified: prior?.notified === worker.owner ? worker.owner : null };
     const orphan = Number.isFinite(worker.end) && now - worker.end >= 10 * MIN;
-    const reason = orphan ? 'orphan' : hotMs >= 30 * MIN ? 'cpu' : elapsed >= 120 * MIN ? 'elapsed' : null;
+    const overdue = orphan || elapsed >= 120 * MIN;
+    const reason = hotMs >= 30 * MIN ? 'cpu' : !overdue ? null
+      : intervalCpu !== null && intervalCpu < 5 ? 'idle' : orphan ? 'orphan' : 'elapsed';
     if (!reason) continue;
     offenders.push({ id, pid, name: proc.name, project: worker.project, task: worker.task, owner: worker.owner,
       runId: worker.runId, account: worker.account, thread: worker.thread, turn: worker.turn,
@@ -140,15 +142,19 @@ export function readLoadWatch(shared) {
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
   if (value?.schema !== 1 || !Number.isFinite(value.at) || !Array.isArray(value.offenders) || !value.tracks
       || value.offenders.some(row => !Number.isSafeInteger(row.pid) || row.pid <= 1 || !processName.test(row.name)
-        || !Number.isFinite(row.cpu) || !Number.isFinite(row.elapsedMinutes) || !safeId(row.task) || !['cpu', 'elapsed', 'orphan'].includes(row.reason)))
+        || !Number.isFinite(row.cpu) || !Number.isFinite(row.elapsedMinutes) || !safeId(row.task) || !['cpu', 'idle', 'elapsed', 'orphan'].includes(row.reason)))
     throw Error('invalid unclaimed-load sample');
   return value;
 }
 
 export const freshLoadWatch = (sample, now) => sample && now - sample.at >= 0 && now - sample.at <= SAMPLE_TTL;
-const advice = 'Verify the PID still belongs to your task, then stop your own process by PID or rerun the work via `res place`.';
-export const offenderLine = row => `PID ${row.pid} (${row.name}), ${row.project ? `${row.project}/` : ''}${row.task}, CPU ${row.cpu}%, elapsed ${row.elapsedMinutes}m${row.reason === 'orphan' ? ', owning turn ended' : ''}`;
-export const ownerLoadAlert = row => `Unclaimed main-mini work: ${offenderLine(row)}. ${advice}`;
+const cleanupAdvice = 'Verify the PID still belongs to your task, then stop your own process by PID.';
+const rerunAdvice = ' If you need to rerun sustained CPU work, use `res place`.';
+export const offenderLine = row => `PID ${row.pid} (${row.name}), ${row.project ? `${row.project}/` : ''}${row.task}${row.reason === 'idle' ? ', idle' : ''}, CPU ${row.cpu}%, elapsed ${row.elapsedMinutes}m${row.reason === 'orphan' ? ', owning turn ended' : ''}`;
+export const ownerLoadAlert = row => {
+  const label = row.reason === 'idle' ? 'Idle leftover on the main mini' : row.reason === 'cpu' ? 'Unclaimed main-mini heavy work' : 'Unclaimed main-mini process';
+  return `${label}: ${offenderLine(row)}. ${cleanupAdvice}${row.reason === 'cpu' ? rerunAdvice : ''}`;
+};
 
 export function workerLoadNudge(shared, target, { now = Date.now(), exactTurn = false, seen = [] } = {}) {
   if (!identifier(target.owner) || !identifier(target.account) || !identifier(target.thread)) return { ids: [], message: null };
@@ -158,5 +164,5 @@ export function workerLoadNudge(shared, target, { now = Date.now(), exactTurn = 
   const matched = sample.offenders.filter(row => row.owner === target.owner && row.account === target.account
     && row.thread === target.thread && (!exactTurn || target.turn && row.turn === target.turn) && !seen.includes(row.id)).slice(0, 5);
   return { ids: matched.map(row => row.id), message: matched.length
-    ? `Main-mini res reminder (sampled ${new Date(sample.at).toISOString()}):\n${matched.map(row => `- ${offenderLine(row)}`).join('\n')}\n${advice}` : null };
+    ? `Main-mini res reminder (sampled ${new Date(sample.at).toISOString()}):\n${matched.map(row => `- ${offenderLine(row)}`).join('\n')}\n${cleanupAdvice}${matched.some(row => row.reason === 'cpu') ? rerunAdvice : ''}` : null };
 }

@@ -68,6 +68,8 @@ def probe(mode, root):
     result["load1"], result["load5"], result["load15"] = os.getloadavg()
     if mode == "mini2": result["load1WindowSeconds"] = 60
     result["freeGiB"] = disk.f_bavail * disk.f_frsize / 2**30
+    if mode == "linux":
+        result["diskTotalGiB"] = disk.f_blocks * disk.f_frsize / 2**30
     return result
 
 

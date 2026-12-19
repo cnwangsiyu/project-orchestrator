@@ -159,6 +159,19 @@ is retained. In TAP output, a missing-tool diagnostic must explain every failed
 record; unrelated assertion failures remain command failures. Consumers should
 use the typed receipt, not infer a product red from TAP `not ok` alone.
 
+A command that verifies HTTP 507 from `/media/visibility-sync` with response
+code `employee_disk_reserve` should write the exact line
+`DEVBOX_INFRA employee_disk_reserve` to stderr and exit 75. If it captures
+child output into an artifact, it must still publish this line and propagate
+the exit. A bare 75 or a different HTTP 507 is not this signal. After verified
+cleanup and lease return, the runner tries once on a different, currently
+admissible host with the same constraints and input pins. A parent-owned
+lease cannot move. The runner's live workspace guard reports the same signal
+if disk drops to or below the reserve before launch. If no alternate can run
+or it reports the same error, consumers get `exit: 75`, `outcome: "infra"`,
+`reason: "employee_disk_reserve"` in `summary.json`. `run-all` counts this as
+`INFRA RETRYABLE`, not as a test failure or a local fallback.
+
 Timeouts also record `expiredBudget: "command"` or `"queue-transfer"` on shards
 and attempts. Queue/transfer expiry prints “queue/transfer limit reached;
 command did not get its budget” and is a preparation limit, with exit 125.
@@ -1700,6 +1713,29 @@ scheduled `gate-command` templates once the pinned gate tooling parses it)
 keeps manual and implementation-worker gates normal. Roll out the updated kit
 runner and controller before enabling the opt-in. No live templates are changed
 by the kit patch.
+
+<a id="vak-nightly-triage"></a>
+
+**Duty-board triage.** After reviewing a VAK nightly run, the project owner
+can write `triage.json` next to that run's `report.json` under
+`$RULES_SHARED/nightly/vak-web/runs/<run-id>/`. Leave `report.json` unchanged.
+For example:
+
+```json
+{"jobs":["services/agent/test/example.test.ts","missing:5"],"verdict":"fixed","ref":"1a2b3c4 / W1234","by":"video-agent","at":"2026-12-18T18:00:00Z"}
+```
+
+List the exact `rows[].job` IDs for the non-`PASS` rows you handled. For jobs
+with no row, use one `missing:<n>` entry, where `n` is the planned suite count
+minus the number of reported rows. The board takes the plan count from
+`summary.suites.expected` or the run's final `gate-output-N/result.json` when
+there is no usable summary. Use `fixed` for a fix or `accepted` for an explicitly
+accepted outcome; include a commit/task reference, the owning project, and an
+ISO timestamp with timezone. Once every failed or missing job is covered, the
+board shows `已处理（fixed/accepted, ref）` without a nightly health warning;
+partial coverage leaves the warning and lists the uncovered jobs. The board
+retains the original pass count, and the marker does not carry forward to a
+newer run.
 
 Owner migration (never performed automatically by the runner):
 

@@ -96,12 +96,13 @@ admission nor lift limits. `res cap list` shows the active records and notices.
 
 `DEVBOX_RANK_BY_SPARE=1` is the default; `0` restores slot-count ranking.
 With fresh five-minute admission metrics, candidates within each `prefer=` tier
-rank by projected absolute spare cores: `cores - max(load5, reserved cores) - task cores`.
+rank by projected absolute spare cores: `CPU limit - charged cores - task cores`.
 Memory headroom, fresh free disk and slot ID resolve ties. Slot/host affinity and
 verified warm worktrees may lead only when spare cores are at least 50% of the
-best free, admitted, compatible host in that tier. FIFO and the conservative
-additive admission gate are unchanged. Explicit rebuild-cost placement still
-minimizes wait plus rebuild cost, retaining the VESDK warm-slot behavior.
+best free, admitted, compatible host in that tier. Input placement still honors
+hard input requirements. When a measured host can admit the waiter now, only
+hosts with at least half its best compatible spare cores compete on rebuild
+cost, cached seeds or warm workspaces. FIFO continues to protect older waiters.
 Without fresh metrics the labelled slot-count fallback remains. Hardware comes
 from fresh metrics, a fresh probe, registry tags, or a labelled stale probe;
 unknown hardware is shown as unknown, never fabricated as eight cores. Probe
@@ -161,6 +162,25 @@ archive while old live admissions still need their budget protection.
 
 For the owner switch, back up the current executable and machine configuration, then stage and atomically rename the new executable and any config updates in the shared directory. Keep the current host enrollment and registry. Publish the runner and watcher from the same revision and re-arm active owner watches. Before rolling back to v1.9, quiesce devbox admissions, disable dynamic admission and atomically restore the previous configuration without the new keys. Archive the v1.10 reservation JSON ledgers before enabling dynamic admission on v1.9, which only understands three/four-field entries. Wait 15 minutes after the last v1.10 admission before archiving if outstanding disk reservations still matter. Resolve marked retained light holds before restoring a controller that cannot recognize the marker.
 
+### Devbox employee disk reserve
+
+Normal devbox placement additionally preserves the stock VAK employee reserve:
+`max(2 GiB, ceil(10% of workspace filesystem bytes))`. Free space after the
+existing applicable reservations and incoming disk cost must be **above** that
+floor; the 53 GiB scheduler floor still applies independently. `res place`
+marks a refusal `eligible: false, reason: "employee-disk-reserve"`; direct
+claims, pooled claims and `pool-capacity` share the gate. This applies even with
+zero disk cost and does not affect explicit cleanup-only maintenance leases.
+
+The Linux sampler and runner metrics publish filesystem size as `diskTotalGiB`
+(`totalGiB` is RAM in admission samples). Older samples can use the fresh hardware
+probe for the exact registered root. When filesystem size is unavailable, the
+prior admission policy remains in force, and `devbox-run` checks the actual
+workspace again before launch. Refresh both the sampler and runner at rollout.
+Versioned activation and rollback use complete kit worktrees. When staging or
+backing up controller files by hand, keep `devbox_disk.py` beside `res` with the
+other Python helpers.
+
 ### Devbox I/O pressure admission (2026-11-19)
 
 The runner reads Linux `/proc/pressure/io` with each load/memory/disk sample and
@@ -197,11 +217,13 @@ by any lower explicit request. Cold classes retain the requested or pool default
 budget. Kit fixture batches use their per-suite p75 observations and planned
 concurrent width; explicit unit-worker batches retain their per-worker contract.
 
-On a dynamic host row, the CPU and memory estimate covers transfer and startup.
-While exact-owner workload observations are fresh and a fresh host sample covers
-execution, measured pressure takes over: live CPU provides a floor on host load
-rather than adding a second charge. Missing or stale evidence restores the
-estimate. Disk and remote cleanup ownership remain held until confirmed return.
+On a dynamic host row, each heavy or light claim's declared CPU cost is reserved
+until its hold returns or ownership-proven cleanup completes. Charge the larger
+of the full declared total and the measured/pending CPU charge; do not add both.
+Live CPU can raise the measured charge but cannot release declared capacity.
+Admission, ranking and pool capacity use `min(cores, cores × load-per-core)` as
+this host row's CPU limit. Live memory, disk, cleanup ownership and legacy
+numbered-row fallback retain their existing rules.
 Mini2 facts appear in Mini2 status and audit, not the Linux devbox probe summary.
 
 ## Changes in v1.9
