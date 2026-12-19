@@ -459,8 +459,8 @@ else if (tool === 'xcrun') {
     }
     if (requested === s.wdaBundle) {
       if (s.wdaMissing || s.wdaDvt && !s.wdaRunnerInstalled) return json({});
-      return json({ [requested]: { CFBundleIdentifier: requested, CFBundleDisplayName: s.wdaName ?? 'Fixture WDA',
-        CFBundleShortVersionString: s.wdaVersion ?? '1.0', CFBundleVersion: '1',
+      return json({ [requested]: { CFBundleIdentifier: requested, CFBundleDisplayName: 'Fixture WDA',
+        CFBundleShortVersionString: '1.0', CFBundleVersion: '1',
         Path: s.wdaRunnerPath ?? (legacy ? '/Runner.app' : '/var/containers/Bundle/Application/wda/Runner.app') } });
     }
     if (requested !== bundle) error('unexpected app lookup bundle');

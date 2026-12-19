@@ -410,7 +410,11 @@ def usb_wda(client_type, target, session, width, height, *, calibrate=True, runn
         else:
             raise ReadbackError('WDA USB endpoint unavailable')
         if not bootstrap and runner is not None:
-            wait_runner_status(client, runner, runner_marker)
+            try:
+                wait_runner_status(client, runner, runner_marker)
+            except wda_errors as error:
+                error.stage = 'runner-status'
+                raise
         if not bootstrap and calibrate:
             calibrate_display(client)
         if proxy.poll() is not None:
