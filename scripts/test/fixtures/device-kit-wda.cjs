@@ -41,6 +41,8 @@ module.exports = ({ port, bundle, s }) => {
       return response.destroy();
     }
     if (route === '/source' && state.wdaSourceHang) return;
+    if (state.iosPID > 0 && state.wdaForegroundHangRoutes?.includes(route)
+      && (route !== '/appium/settings' || request.method === 'GET')) return;
     if (state.wdaNamedAlertClicked && state.wdaPostNamedAlert === null && state.wdaClearanceRetryDelay?.[route]) {
       await new Promise(resolve => setTimeout(resolve, state.wdaClearanceRetryDelay[route]));
     }
@@ -119,7 +121,9 @@ module.exports = ({ port, bundle, s }) => {
     } else if (route === '/appium/settings') {
       if (request.method === 'POST') {
         const desired = body.settings;
-        update({ wdaConfigured: true, ...(state.wdaAppState !== undefined && desired.defaultActiveApplication && {
+        update({ wdaConfigured: true,
+          ...(Object.hasOwn(desired, 'respectSystemAlerts') && !state.wdaIgnoreRespectSystemAlerts && { wdaRespectSystemAlerts: desired.respectSystemAlerts }),
+          ...(state.wdaAppState !== undefined && desired.defaultActiveApplication && {
           wdaScopedDefault: desired.defaultActiveApplication,
         }), ...(!state.wdaIgnoreIdleSettings && Object.hasOwn(desired, 'waitForIdleTimeout') && {
           wdaIdleSettings: { ...idleSettings, waitForIdleTimeout: desired.waitForIdleTimeout, animationCoolOffTimeout: desired.animationCoolOffTimeout },
@@ -130,6 +134,7 @@ module.exports = ({ port, bundle, s }) => {
         defaultActiveApplication: defaultApp,
         autoClickAlertSelector: s.wdaAutoSelector ?? '',
         defaultAlertAction: s.wdaDefaultAlert ?? '',
+        ...(state.wdaRespectSystemAlerts !== undefined && { respectSystemAlerts: state.wdaRespectSystemAlerts }),
       };
     } else if (route === '/wda/apps/list') {
       guard++;
@@ -200,6 +205,13 @@ module.exports = ({ port, bundle, s }) => {
         if (preciseSwitch) update({ wdaSystemAlerts: [{ ...scene, precise: true }, ...state.wdaSystemAlerts.slice(1)] });
         else if (!scene.sticky) update({ wdaSystemAlerts: state.wdaSystemAlerts.slice(1), wdaSystemAlertIndex: (state.wdaSystemAlertIndex ?? 0) + 1 });
       } else response.statusCode = 404;
+    } else if (route === '/elements' && request.method === 'POST' && body.using === 'predicate string'
+      && body.value === "type == 'XCUIElementTypeAlert' OR type == 'XCUIElementTypeSheet'") {
+      if (state.wdaPidChangeAtAlertPredicate) {
+        const count = (state.wdaAlertPredicateCount ?? 0) + 1;
+        update({ wdaAlertPredicateCount: count, ...(count === state.wdaPidChangeAtAlertPredicate && { iosPID: appPid + 10 }) });
+      }
+      value = scene && (scene.appOwned || state.wdaRespectSystemAlerts) ? [element('fixture-alert')] : [];
     } else if (route === '/elements' && request.method === 'POST' && body.using === 'class name'
       && body.value === 'XCUIElementTypeApplication') value = s.wdaMissingRoot ? [] : [element('approved-root')];
     else if (route === '/element/approved-root/elements' && request.method === 'POST' && body.using === 'predicate string') {

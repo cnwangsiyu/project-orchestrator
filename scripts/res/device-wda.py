@@ -778,9 +778,103 @@ def dispatch_prepared_point(target, session, request, width, height):
         return dict(status='TAP_UNVERIFIED', reasonCode=failure['reasonCode'], stage=stage, lastReadback=failure)
 
 
+def run_prepared_foreground(target, session, request, width, height):
+    reads = []
+    stage = 'foreground-readback'
+    tapped = False
+    read_only = request['readOnly']
+
+    def probe(endpoint, prefix, read):
+        timeout = 2
+        started = time.monotonic()
+        receipt = dict(stage=stage, endpoint=endpoint, timeoutMs=timeout * 1000, startedAtMs=round(time.time() * 1000))
+        reads.append(receipt)
+        try:
+            read(timeout)
+            if time.monotonic() - started >= timeout:
+                raise TimeoutError()
+            receipt['status'] = 'PASS'
+        except TapRefused as exc:
+            receipt.update(status=exc.result['status'], reasonCode=exc.result['reasonCode'])
+            raise TapRefused(exc.result['status'], reasonCode=exc.result['reasonCode'], endpoint=endpoint) from None
+        except wda_errors as exc:
+            cause = readback_failure(exc, stage)['reasonCode']
+            code = prefix + ('_TIMEOUT' if cause == 'ENDPOINT_TIMEOUT' else '_UNVERIFIED')
+            receipt.update(status='FAIL', reasonCode=code, cause=cause)
+            raise TapRefused('WDA_UNAVAILABLE', reasonCode=code, endpoint=endpoint) from None
+        finally:
+            receipt['durationMs'] = round((time.monotonic() - started) * 1000)
+
+    def bound(route, timeout, payload=None):
+        return client.request(client.session + route, payload, bound=True, timeout=timeout, max_bytes=16384)
+
+    def settings(timeout):
+        conf = bound('/appium/settings', timeout)
+        if not isinstance(conf, dict) or conf.get('defaultActiveApplication') != 'auto':
+            raise TapRefused('IOS_TAP_UNAVAILABLE', reasonCode='WDA_ACTIVE_APPLICATION_MISMATCH')
+        if (conf.get('autoClickAlertSelector') != '' or conf.get('defaultAlertAction') != ''
+                or conf.get('respectSystemAlerts') is not True):
+            raise TapRefused('IOS_TAP_UNAVAILABLE', reasonCode='WDA_ALERT_ROUTING_UNVERIFIED')
+
+    def foreground(timeout):
+        state = bound('/wda/apps/state', timeout, {'bundleId': request['bundle']})
+        if type(state) is not int or state not in range(5):
+            raise ReadbackError('invalid XCTest application state', 'WDA_INVALID_APP_STATE')
+        if state != 4:  # XCUIApplicationStateRunningForeground, not merely a running PID.
+            raise TapRefused('FOREGROUND_MISMATCH', reasonCode='WDA_APP_NOT_FOREGROUND')
+
+    def alerts(timeout):
+        # Auto routing must respect system alerts (checked above). A single
+        # predicate avoids full app snapshots and blocks on any alert or sheet,
+        # including ones whose visibility would require another tree read.
+        matches = bound('/elements', timeout, {'using': 'predicate string',
+                        'value': "type == 'XCUIElementTypeAlert' OR type == 'XCUIElementTypeSheet'"})
+        if not isinstance(matches, list):
+            raise ReadbackError('invalid WDA alert predicate response', 'WDA_INVALID_ALERT_PREDICATE')
+        if matches:
+            raise TapRefused('ALERT_PRESENT', reasonCode='WDA_ALERT_PREDICATE_MATCH')
+
+    def guard():
+        probe('GET /appium/settings', 'WDA_SETTINGS', settings)
+        probe('POST /wda/apps/state', 'WDA_APP_STATE', foreground)
+        probe('POST /elements (alert predicate)', 'WDA_ALERT_PREDICATE', alerts)
+
+    try:
+        with usb_wda(TestTap, target, session, width, height, bootstrap=True, tool_lookup=request.get('toolLookup')) as client:
+            probe('GET /status', 'WDA_RUNNER_STATUS', lambda timeout: client.verify_runner(request['runnerBundle'], timeout=timeout))
+            guard()
+            if not read_only:
+                stage = 'tap-pre-dispatch'
+                x, y = map(int, request['value'].split(','))
+                if not (0 <= x < width and 0 <= y < height):
+                    raise TapRefused('UI_TARGET_UNRESOLVED', reasonCode='WDA_POINT_OUT_OF_BOUNDS')
+                print('WDA_DISPATCH_READY', flush=True)
+                if sys.stdin.readline(4) != 'GO\n':
+                    raise TapRefused('FOREGROUND_MISMATCH', reasonCode='WDA_NATIVE_DISPATCH_UNVERIFIED')
+                # Re-check foreground and alert state after the controller has
+                # verified both exact PIDs, the screen lock and the lease.
+                guard()
+                stage = 'tap-dispatch'
+                client.request(client.session + coordinate_tap_route, {'x': x, 'y': y},
+                               bound=True, max_bytes=16384, timeout=4)
+                tapped = True
+                stage = 'post-tap-readback'
+                guard()
+    except TapRefused as exc:
+        return dict(exc.result, stage=stage, tapped=tapped, foregroundReadbacks=reads)
+    except (subprocess.TimeoutExpired,) + wda_errors as exc:
+        failure = readback_failure(exc, stage)
+        return dict(failure, status='TAP_UNVERIFIED' if stage == 'tap-dispatch' else 'WDA_UNAVAILABLE',
+                    **({} if stage == 'tap-dispatch' else {'tapped': tapped}), foregroundReadbacks=reads)
+    return dict(status='PASS', tapped=tapped, foregroundReadbacks=reads,
+                **({'resolution': 'coordinates', 'point': dict(x=x, y=y)} if tapped else {}))
+
+
 def run_tap(target, session, request, width, height):
     if request.get('preparedIdleFree') is True:
         return dispatch_prepared_point(target, session, request, width, height)
+    if request.get('preparedForeground') is True:
+        return run_prepared_foreground(target, session, request, width, height)
     marker = request.get('runnerMarker')
     if request.get('checkBinding') is True:
         verify_idle_free = request.get('verifyIdleFree') is True
@@ -1544,6 +1638,8 @@ def manage_session(tool, target, override, config, width, height):
 
             def configure(session):
                 settings = {'defaultActiveApplication': 'auto', 'autoClickAlertSelector': '', 'defaultAlertAction': ''}
+                if config.get('runnerApp'):
+                    settings['respectSystemAlerts'] = True
                 # WDA 10.2.1 accepts waitForIdleTimeout during session create,
                 # but animationCoolOffTimeout is only applied via settings.
                 if idle_free:

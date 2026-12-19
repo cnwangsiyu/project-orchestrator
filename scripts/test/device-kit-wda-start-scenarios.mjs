@@ -41,7 +41,9 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   fs.unlinkSync(pmd);
   fs.writeFileSync(pmd, '#!/usr/bin/env python3\nimport os, sys\ntool = os.environ["FIXTURE_PMD_DISPATCH"]\nos.execv(tool, [tool, *sys.argv[1:]])\n', { mode: 0o700 });
 
-  update({ coreVersion: version, coreAppsHangWithApp: true, wdaLookupHangWithApp: true, wdaBundle: runner, wdaTap: true, wdaRequireLiveRunner: true });
+  const snapshotRoutes = ['/wda/apps/list', '/wda/activeAppInfo', '/alert/text', '/source', '/window/size', '/rotation'];
+  update({ coreVersion: version, coreAppsHangWithApp: true, wdaLookupHangWithApp: true, wdaBundle: runner,
+    wdaTap: true, wdaRequireLiveRunner: true, wdaAppState: 4, wdaForegroundHangRoutes: snapshotRoutes });
   const prepare = ['wda-prepare', id, '--bundle', bundle, '--wda-bundle', runner];
   const calibrate = ['wda-status', id, '--bundle', bundle, '--wda-bundle', runner, '--calibrate', '--require-prepared-runner'];
   const inventory = ({ tool, args }) => tool === 'xcrun' && args[3] === 'apps' || tool === 'pymobiledevice3' && args[0] === 'apps';
@@ -92,7 +94,48 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   assert.equal(foreground.filter(({ args }) => args.includes('--prepared-fixture')).length, 1);
   assert.ok(foreground.some(({ tool, args }) => tool === 'wda' && args[0] === 'GET' && args[1] === '/status'));
   assert.ok(foreground.some(({ tool, args }) => tool === 'wda' && args[0] === 'POST' && args[1] === '/session'));
-  assert.deepEqual(foreground.filter(({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch/.test(args[1])).map(({ args }) => args[1]), ['/wda/tap']);
+  const input = ({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch|alert\/accept/.test(args[1]);
+  assert.deepEqual(foreground.filter(input).map(({ args }) => args[1]), ['/wda/tap']);
+  assert.ok(!foreground.some(({ tool, args }) => tool === 'wda' && snapshotRoutes.includes(args[1])));
+  const alertPredicate = 'POST /elements (alert predicate)';
+  for (const receipt of [calibrated, tap]) {
+    const reads = receipt.readiness.foregroundReadbacks;
+    for (const endpoint of ['CoreDevice target process', 'CoreDevice runner process', 'CoreDevice lock state',
+      'DVT display geometry', 'SpringBoard interface orientation', 'GET /status', 'GET /appium/settings',
+      'POST /wda/apps/state', alertPredicate]) {
+      assert.ok(reads.some(row => row.endpoint === endpoint && row.status === 'PASS'
+        && row.durationMs >= 0 && row.timeoutMs > 0), endpoint);
+    }
+  }
+  assert.ok(tap.readiness.foregroundReadbacks.some(row => row.stage === 'tap-pre-dispatch' && row.endpoint === 'CoreDevice target process'));
+
+  const requireGuardRefusal = (status, code, endpoint) => {
+    const from = calls().length;
+    const details = JSON.parse(blocked(status, 'run', id, '--plan', plan).stdout).details;
+    assert.equal(details.evidence.reasonCode, code);
+    assert.equal(details.evidence.tapped, false);
+    assert.equal(details.evidence.endpoint, endpoint);
+    assert.equal(details.evidence.foregroundReadbacks.at(-1).reasonCode, code);
+    assert.ok(!calls().slice(from).some(input));
+    assert.equal(read().wdaRunnerPid, 0);
+    return details;
+  };
+  update({ wdaForegroundHangRoutes: [...snapshotRoutes, '/elements'] });
+  const hung = requireGuardRefusal('WDA_UNAVAILABLE', 'WDA_ALERT_PREDICATE_TIMEOUT', alertPredicate);
+  assert.equal(hung.cancelled, 2);
+  assert.equal(hung.evidence.wdaSessionBound, true);
+  assert.equal(hung.evidence.foregroundReadbacks.at(-1).timeoutMs, 2000);
+  update({ wdaForegroundHangRoutes: snapshotRoutes, wdaSystemAlerts: [{ title: 'Fixture permission', buttons: ['Allow'] }] });
+  requireGuardRefusal('ALERT_PRESENT', 'WDA_ALERT_PREDICATE_MATCH', alertPredicate);
+  update({ wdaSystemAlerts: [], wdaIgnoreRespectSystemAlerts: true, wdaRespectSystemAlerts: undefined });
+  requireGuardRefusal('IOS_TAP_UNAVAILABLE', 'WDA_ALERT_ROUTING_UNVERIFIED', 'GET /appium/settings');
+  update({ wdaIgnoreRespectSystemAlerts: false, wdaAppState: 3 });
+  requireGuardRefusal('FOREGROUND_MISMATCH', 'WDA_APP_NOT_FOREGROUND', 'POST /wda/apps/state');
+  update({ wdaAppState: 4, wdaPidChangeAtAlertPredicate: 2 });
+  const changed = requireGuardRefusal('FOREGROUND_MISMATCH', 'CALIBRATION_LAUNCH_PID_CHANGED', 'CoreDevice target process');
+  assert.equal(changed.action, 'tap');
+  assert.equal(changed.evidence.stage, 'tap-pre-dispatch');
+  update({ iosPID: 200, wdaPidChangeAtAlertPredicate: undefined });
 
   const staleAt = calls().length;
   row.at++;
