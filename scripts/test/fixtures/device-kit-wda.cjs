@@ -68,7 +68,7 @@ module.exports = ({ port, bundle, s }) => {
     if (route === '/status') {
       // In the never-idle fixture the proxy can listen before XCTest finishes
       // initializing. Don't let a session write race the runner's startup state.
-      if (state.wdaNeverIdle && !state.wdaRunnerPid) return response.writeHead(503).end('{}');
+      if ((state.wdaNeverIdle || state.wdaRequireLiveRunner) && !state.wdaRunnerPid) return response.writeHead(503).end('{}');
       if (state.wdaResetStatus) return response.destroy();
       if (state.wdaStatusHang) return hang();
       if (state.wdaStatusHangs > 0) {

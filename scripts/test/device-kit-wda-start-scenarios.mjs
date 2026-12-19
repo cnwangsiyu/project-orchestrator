@@ -41,7 +41,7 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   fs.unlinkSync(pmd);
   fs.writeFileSync(pmd, '#!/usr/bin/env python3\nimport os, sys\ntool = os.environ["FIXTURE_PMD_DISPATCH"]\nos.execv(tool, [tool, *sys.argv[1:]])\n', { mode: 0o700 });
 
-  update({ coreVersion: version, coreAppsHangWithApp: true, wdaLookupHangWithApp: true, wdaBundle: runner, wdaTap: true });
+  update({ coreVersion: version, coreAppsHangWithApp: true, wdaLookupHangWithApp: true, wdaBundle: runner, wdaTap: true, wdaRequireLiveRunner: true });
   const prepare = ['wda-prepare', id, '--bundle', bundle, '--wda-bundle', runner];
   const calibrate = ['wda-status', id, '--bundle', bundle, '--wda-bundle', runner, '--calibrate', '--require-prepared-runner'];
   const inventory = ({ tool, args }) => tool === 'xcrun' && args[3] === 'apps' || tool === 'pymobiledevice3' && args[0] === 'apps';

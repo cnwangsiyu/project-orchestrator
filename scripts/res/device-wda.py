@@ -1472,6 +1472,8 @@ def manage_session(tool, target, override, config, width, height):
                 except OSError:
                     raise SessionFailure('WDA_START_FAILED', 'xctest', 'could not start the XCTest launcher', reasonCode='XCTEST_SPAWN_FAILED') from None
             deadline = time.monotonic() + 25
+            prepared = bool(config.get('runnerApp'))
+            dispatched = not prepared
             while True:
                 if process and process.poll() is not None:
                     errors.seek(0)
@@ -1495,6 +1497,16 @@ def manage_session(tool, target, override, config, width, height):
                         r'password|passwd|secret|token|api_?key|access_?key|credential|auth|key|账号密码|密码|口令|密钥|令牌', line, re.I)
                         else line for line in diagnostic.splitlines())[-2048:]
                     raise SessionFailure('WDA_START_FAILED', 'xctest', reason, reasonCode=reason_code, exitCode=process.returncode, diagnostic=safe)
+                if not dispatched:
+                    # The marker is written after the PID was published on the
+                    # control descriptor; never bind to an endpoint before it.
+                    dispatched = b'WDA_XCTEST_LAUNCHED\n' in os.pread(errors.fileno(), 65536, 0)
+                    if not dispatched:
+                        if time.monotonic() >= deadline:
+                            raise SessionFailure('WDA_START_FAILED', 'xctest', 'prepared XCTest runner launch was not verified',
+                                                 reasonCode='XCTEST_LAUNCH_UNVERIFIED') from None
+                        time.sleep(0.2)
+                        continue
                 try:
                     if process:
                         remaining = deadline - time.monotonic()
@@ -1513,11 +1525,6 @@ def manage_session(tool, target, override, config, width, height):
                         continue
                     remaining = deadline - time.monotonic()
                     if not process or remaining <= 0.25:
-                        if config.get('runnerApp'):
-                            errors.seek(0)
-                            if b'WDA_XCTEST_LAUNCHED\n' not in errors.read(65536):
-                                raise SessionFailure('WDA_START_FAILED', 'xctest', 'prepared XCTest runner launch was not verified',
-                                                     reasonCode='XCTEST_LAUNCH_UNVERIFIED') from None
                         raise SessionFailure('WDA_START_FAILED', 'runner-status', 'Registered XCTest runner did not become ready', reasonCode='RUNNER_NOT_READY',
                                              lastReadback=readback_failure(exc, 'runner-status')) from None
                     time.sleep(0.25)
