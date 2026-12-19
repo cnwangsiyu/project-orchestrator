@@ -18,15 +18,19 @@ function withWdaFixture(run, options) {
   }, options);
 }
 
-function withPreparedWdaFixture(run, options) {
+function withPreparedWdaFixture(run, options, runner = 'com.example.T44WDA.xctrunner') {
   withWdaFixture(fixture => {
     const { dir, env } = fixture;
     const pmdPackage = path.join(dir, 'pmd');
     const pmdModule = fileURLToPath(new URL('./fixtures/wda-prepared-xctest.py', import.meta.url));
+    const stub = fs.readFileSync(pmdModule, 'utf8');
+    const expectedBundle = "bundle = 'com.example.T44WDA.xctrunner'";
+    assert.ok(stub.includes(expectedBundle));
     for (const module of ['remote/userspace_tunnel.py', 'services/dvt/testmanaged/xcuitest.py']) {
       const file = path.join(pmdPackage, 'pymobiledevice3', module);
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.symlinkSync(pmdModule, file);
+      // Keep the stub's runner-identity assertion independent of the kit request.
+      fs.writeFileSync(file, stub.replace(expectedBundle, `bundle = ${JSON.stringify(runner)}`));
     }
     env.PYTHONPATH += path.delimiter + pmdPackage;
     env.FIXTURE_PMD_DISPATCH = path.join(dir, 'pymobiledevice3');
@@ -419,7 +423,7 @@ withPreparedWdaFixture(({ lease, register, update, pass, blocked, calls, read, r
   assert.ok(!calls().slice(foregroundAt).some(({ tool, args }) =>
     (tool === 'xcrun' && args[3] === 'apps') || (tool === 'pymobiledevice3' && args[0] === 'apps')
     || (tool === 'wda' && snapshots.includes(args[1]))));
-}, { project: 'lynx-view', task: 'sticker-test' });
+}, { project: 'lynx-view', task: 'sticker-test' }, 'com.example.T44WDA2.xctrunner');
 
 // T422 SMOKE-RECORD: the verified .ep IPA and warm WDA passed setup and
 // launch dispatched, but the diagnostic only retained IOS_TAP_UNAVAILABLE.
