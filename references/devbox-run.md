@@ -1384,8 +1384,9 @@ future sweeps; `launchctl bootout` unloads the job. Each pass gives `.219`
 priority, then scans tiger, `.175`, the registered retired `.219` run root, and
 completed preflight gate reports on the mini. It does not remove live landing
 receipts, integration worktrees, retired checkout/Git stores, or VAK package
-inputs. `res fleet-report`/the duty status reports per-root cold allocated bytes,
-free bytes and sample age. A stale or missing sample is not zero backlog.
+inputs. `node scripts/fleet-report.mjs --hours 24 --json` and the text duty
+status report per-root cold allocated bytes, free bytes and sample age. A stale
+or missing sample is not zero backlog.
 
 Restore to a fresh directory from verified journal rows:
 
@@ -1394,8 +1395,9 @@ python3 scripts/devbox-archive-restore.py --index "$RULES_SHARED/archive/index.n
   --host 10.37.251.219 --run "$RUN_ID" --out /absolute/fresh/restore
 ```
 
-Use `--root` to distinguish live and retired copies, `--name` for one member,
-or `--host mini` for an indexed preflight report. Restore verifies the pinned
+Use `--root` with the root as recorded in the journal to distinguish live and
+retired copies, `--name` for one member, or `--host mini` for an indexed
+preflight report. Restore verifies the pinned
 commit and every requested object's and member's SHA-256 and size. Git restores
 emit the original staged/working patch files; any code-bound LFS bytes are in
 `lfs-objects/<sha256>`. Restore never extracts over a checkout or a live run.
