@@ -208,6 +208,26 @@ try {
   const infoFile=path.join(root,'locks',slot(weighted)+'.d','info');assert.match(fs.readFileSync(infoFile,'utf8'),/claim_cores\t7/);
   const reserveFile=path.join(root,'devbox-reservations',host+'.json');const records=JSON.parse(fs.readFileSync(reserveFile,'utf8'));records[0][0]-=1000;fs.writeFileSync(reserveFile,JSON.stringify(records));
   sample({cores:8});const persisted=wait('persisted','devbox-cn',['--cores','2']);assert.equal(persisted.status,2,persisted.stderr);release(slot(weighted),'weighted');
+  // Low live usage must not erase two existing 3-core declarations on an
+  // 8-core host, even when an old per-core setting allows more than 8.
+  const configFile=path.join(root,'machine.conf');const originalConfig=fs.readFileSync(configFile,'utf8');
+  fs.appendFileSync(configFile,'DEVBOX_LOAD_PER_CORE=1.5\nDEVBOX_MAX_CLAIMS=4\n');
+  const held=[wait('low-live-0','devbox-cn'),wait('low-live-1','devbox-cn')];
+  held.forEach(result=>assert.equal(result.status,0,result.stderr));
+  const liveDir=path.join(root,'devbox-live-usage');fs.mkdirSync(liveDir);
+  const observed=Date.now()/1000;
+  for(const [start, , , , owner] of JSON.parse(fs.readFileSync(reserveFile,'utf8'))) {
+    fs.writeFileSync(path.join(liveDir,owner.slot+'.json'),JSON.stringify({owner,at:observed,firstObservedAt:start,cores:0.25,rssBytes:1048576}));
+  }
+  sample({cores:8,load5:0.5});
+  assert.deepEqual(JSON.parse(run('pool-capacity','devbox-cn').stdout)[host],{claims:0,gate:'load'});
+  assert.deepEqual(JSON.parse(run('pool-capacity','devbox-cn-light').stdout)[host],{claims:2,gate:'headroom'});
+  const third=wait('third-heavy','devbox-cn');assert.equal(third.status,2,third.stderr);
+  assert.equal(run('take',lease(3),...args('named-heavy')).status,2);
+  release(slot(held[0]),'low-live-0');
+  const fits=wait('fits-after-return','devbox-cn');assert.equal(fits.status,0,fits.stderr);
+  release(slot(fits),'fits-after-return');release(slot(held[1]),'low-live-1');
+  fs.rmSync(liveDir,{recursive:true});fs.writeFileSync(configFile,originalConfig);
   assert.notEqual(wait('invalid','devbox-cn',['--cores','0']).status,0);
   // Pending receipts keep their ordinal unavailable; known IDs remain resolvable.
   fs.mkdirSync(path.join(root,'devbox-cleanup-pending'));fs.writeFileSync(path.join(root,'devbox-cleanup-pending',lease(1)+'.json'),'{}');

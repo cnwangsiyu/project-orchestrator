@@ -96,12 +96,13 @@ admission nor lift limits. `res cap list` shows the active records and notices.
 
 `DEVBOX_RANK_BY_SPARE=1` is the default; `0` restores slot-count ranking.
 With fresh five-minute admission metrics, candidates within each `prefer=` tier
-rank by projected absolute spare cores: `cores - max(load5, reserved cores) - task cores`.
+rank by projected absolute spare cores: `CPU limit - charged cores - task cores`.
 Memory headroom, fresh free disk and slot ID resolve ties. Slot/host affinity and
 verified warm worktrees may lead only when spare cores are at least 50% of the
-best free, admitted, compatible host in that tier. FIFO and the conservative
-additive admission gate are unchanged. Explicit rebuild-cost placement still
-minimizes wait plus rebuild cost, retaining the VESDK warm-slot behavior.
+best free, admitted, compatible host in that tier. Input placement still honors
+hard input requirements. When a measured host can admit the waiter now, only
+hosts with at least half its best compatible spare cores compete on rebuild
+cost, cached seeds or warm workspaces. FIFO continues to protect older waiters.
 Without fresh metrics the labelled slot-count fallback remains. Hardware comes
 from fresh metrics, a fresh probe, registry tags, or a labelled stale probe;
 unknown hardware is shown as unknown, never fabricated as eight cores. Probe
@@ -216,11 +217,13 @@ by any lower explicit request. Cold classes retain the requested or pool default
 budget. Kit fixture batches use their per-suite p75 observations and planned
 concurrent width; explicit unit-worker batches retain their per-worker contract.
 
-On a dynamic host row, the CPU and memory estimate covers transfer and startup.
-While exact-owner workload observations are fresh and a fresh host sample covers
-execution, measured pressure takes over: live CPU provides a floor on host load
-rather than adding a second charge. Missing or stale evidence restores the
-estimate. Disk and remote cleanup ownership remain held until confirmed return.
+On a dynamic host row, each heavy or light claim's declared CPU cost is reserved
+until its hold returns or ownership-proven cleanup completes. Charge the larger
+of the full declared total and the measured/pending CPU charge; do not add both.
+Live CPU can raise the measured charge but cannot release declared capacity.
+Admission, ranking and pool capacity use `min(cores, cores × load-per-core)` as
+this host row's CPU limit. Live memory, disk, cleanup ownership and legacy
+numbered-row fallback retain their existing rules.
 Mini2 facts appear in Mini2 status and audit, not the Linux devbox probe summary.
 
 ## Changes in v1.9

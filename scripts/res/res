@@ -3299,12 +3299,17 @@ try:
         soft_minutes = values.get('DEVBOX_SOFT_EXCLUDE_MINUTES', 5)
         enrolled = set(values.get('DEVBOX_DYNAMIC_HOSTS', '').split(',')) if values.get('DEVBOX_DYNAMIC_ADMISSION') == '1' else set()
         enrolled.update(host_rows)
-        return {box: dict({key: values.get('DEVBOX_' + key + '.' + box, values.get('DEVBOX_' + key, default))
-                           for key, default in defaults.items()},
-                          project_disk={kind: next((values[key] for key in ('DEVBOX_' + kind + '_DISK_GIB.project.' + slug
-                                                                      for slug in project_names(project)) if key in values), None)
-                                        for kind in ('HEAVY', 'LIGHT')})
-                for box in enrolled if box}, reclaim, soft_minutes
+        settings = {box: dict({key: values.get('DEVBOX_' + key + '.' + box, values.get('DEVBOX_' + key, default))
+                                for key, default in defaults.items()},
+                               project_disk={kind: next((values[key] for key in ('DEVBOX_' + kind + '_DISK_GIB.project.' + slug
+                                                                           for slug in project_names(project)) if key in values), None)
+                                             for kind in ('HEAVY', 'LIGHT')})
+                    for box in enrolled if box}
+        # The legacy load multiplier may exceed physical CPU capacity; a
+        # weighted host row must use the same hard ceiling in every read path.
+        for box in host_rows:
+            settings[box]['LOAD_PER_CORE'] = min(1, settings[box]['LOAD_PER_CORE'])
+        return settings, reclaim, soft_minutes
     def slot_type(id):
         if id in dynamic_ids:
             hold = info(os.path.join(locks, id + '.d'))
@@ -3518,6 +3523,11 @@ try:
         # A 5-minute EWMA can lag newly visible work. Keep measured live CPU
         # as a floor, not an additive charge on top of the host's own reading.
         charged = max(charged, live_cpu+cpu)
+        if box in host_rows:
+            # A live observation is not a release of declared CPU capacity.
+            # Use the larger charge to avoid both EWMA lag and double-counting.
+            cpu = sum(entry[1] for entry in entries)
+            charged = max(charged, cpu)
         if live_rss and numeric_metric(value.get('totalGiB'), True) is not None:
             available = min(available,value['totalGiB']-live_rss-mem)
         return cpu, mem, charged, available, window
@@ -3727,7 +3737,7 @@ try:
             else: cores, source = None, 'unknown'
             free = measured.get('freeGiB') if measured else probe.get('freeGiB') if fresh else None
             entries = reservations(box, now) if measured else []
-            reserved_cpu, _, charged, available, _ = claim_basis(box, measured, entries, now)
+            _, _, charged, available, _ = claim_basis(box, measured, entries, now)
             kind = 'LIGHT' if request == 'devbox-cn-light' else 'HEAVY'
             settings = dynamic.get(box, {})
             task_cpu = float(claim_cores) if claim_cores else settings.get(kind + '_CORES', (config_current_values or {}).get('DEVBOX_' + kind + '_CORES.' + box,
@@ -3739,7 +3749,7 @@ try:
                                probeStale=not fresh, platformOS=probe.get('os') if fresh else None,
                                platformArch=probe.get('arch') if fresh else None, metricsFresh=bool(measured), heldSlots=held[box],
                                score=held[box] / (cores or 1), nextScore=(held[box] + 1) / (cores or 1),
-                               spareCores=cores - (charged if box in host_rows else max(measured['load5'], reserved_cpu)) - task_cpu if measured else None,
+                               spareCores=cores * settings.get('LOAD_PER_CORE', 1) - charged - task_cpu if measured else None,
                                spareMemGiB=available - task_mem if measured else None,
                                freeGiB=free if number(free) and free >= 0 else None)
         return result
@@ -4291,11 +4301,13 @@ try:
     def preference_tier(id):
         preferences = remote[id][3]
         return 0 if not preferences else -1 if required & preferences else 1
+    def near_best(spare, best):
+        return spare is not None and (best is None or spare >= max(0, best * 0.5))
     def rank(id):
         tier = preference_tier(id)
         value = scores[remote[id][1]]; affinity = value['cores'] is None or value['nextScore'] <= 0.5
         if rank_spare and value['spareCores'] is not None:
-            affinity = value['spareCores'] >= max(0, best_spare.get(tier, value['spareCores']) * 0.5)
+            affinity = near_best(value['spareCores'], best_spare.get(tier))
             return (tier, 0, not (affinity and id == preferred_slot),
                     not (affinity and preferred_host and remote[id][1] == preferred_host),
                     not (affinity and remote[id][1] == prefer), -warm.get(id, 0) if affinity else 0,
@@ -4348,8 +4360,6 @@ try:
             platform = ' '.join(name+'='+value for name,value in
                                 (('os',scores[box]['platformOS']),('arch',scores[box]['platformArch']))
                                 if isinstance(value,str) and re.fullmatch(r'[a-zA-Z0-9_-]+',value))
-            if spare is not None and box in host_rows:
-                spare += scores[box]['cores'] * (dynamic[box]['LOAD_PER_CORE'] - 1)
             candidates.append((id, box, reason, spare, platform+' '+rows[id][3]))
         print(json.dumps(devbox_rows(candidates, rank)))
         committed = True; sys.exit(0)
@@ -4402,6 +4412,17 @@ try:
                               totalSec=round(wait_seconds+value['rebuildSec'],3), eligible=allowed,
                               hardReasons=hard, gate=reason, ready=ready, warm=warm_input, cachedSeed=value.get('cachedSeed',False), queuedAhead=len(queued)))
         options = [row for row in table if row['eligible'] and not (row['warm'] and row['queuedAhead'])]
+        if rank_spare:
+            # Rebuild estimates and workspace reuse are soft. Find the best
+            # compatible host this waiter can actually claim before applying them.
+            ready_by_spare = sorted((row for row in options if row['ready'] and scores[row['host']]['spareCores'] is not None),
+                                    key=lambda row: -scores[row['host']]['spareCores'])
+            fifo_head = is_head()
+            ready_slots = {row['slot'] for row in ready_by_spare if fifo_head or fifo_allows(row['slot'], state)}
+            best = next((scores[row['host']]['spareCores'] for row in ready_by_spare if row['slot'] in ready_slots), None)
+            if best is not None:
+                options = [row for row in options if near_best(scores[row['host']]['spareCores'], best)
+                           and (not row['ready'] or row['slot'] in ready_slots)]
         if workspace_warmth and not any(row['cachedSeed'] for row in options):
             ready_hosts = {row['host'] for row in options if row['ready']}
             warm_hosts = {row['host'] for row in table if row['eligible'] and row['warm']}
@@ -4798,8 +4819,16 @@ try:
                 print('slot=' + id)
             committed = True; sys.exit(0)
     if not gate_reasons and not batch:
+        reported_gates = set()
         for slot in members:
             if slot not in remote: continue
+            if input_placement and action == 'wait' and slot in gates and not gate_open(gates[slot]):
+                box = remote[slot][1]
+                refusal = (box, gates[slot])
+                if refusal not in reported_gates:
+                    reported_gates.add(refusal)
+                    evaluate(slot, box, override)
+                continue
             reason = 'fifo' if blocked else 'cleanup-pending' if os.path.lexists(pending_file(slot)) else 'held' if os.path.isdir(os.path.join(locks,slot+'.d')) else 'unavailable'
             record_resource_refusal(slot,reason)
     if action == 'take':
