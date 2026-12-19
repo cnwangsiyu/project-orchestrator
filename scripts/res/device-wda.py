@@ -855,6 +855,11 @@ def run_prepared_foreground(target, session, request, width, height):
             raise TapRefused('ALERT_PRESENT', reasonCode='WDA_SPRINGBOARD_PREDICATE_MATCH')
 
     def raw_tap_preflight(timeout):
+        # The v1 runner boxes UIKit fixed-coordinate-space dimensions in
+        # points, not native pixels. DVT independently proved this viewport.
+        expected = {'protocol': 1, 'width': width, 'height': height}
+        evidence = dict(received=False, fields=[], units='points', expected=expected)
+        reads[-1]['rawTapProof'] = evidence
         try:
             proof = client.request(client.session + raw_tap_route, bound=True, detect_unsupported=True,
                                    timeout=timeout, max_bytes=16384)
@@ -862,9 +867,25 @@ def run_prepared_foreground(target, session, request, width, height):
             if exc.reason_code == 'WDA_UNKNOWN_COMMAND':
                 raise TapRefused('IOS_TAP_UNAVAILABLE', reasonCode='WDA_RAW_TAP_UNSUPPORTED') from None
             raise
-        expected = {'protocol': 1, 'width': width, 'height': height}
-        if (not isinstance(proof, dict) or any(type(proof.get(key)) is not int or proof[key] != value
-                                              for key, value in expected.items())):
+
+        def receipt_value(value):
+            # Python can decode non-finite numbers; keep their evidence JSON-safe.
+            if type(value) is float and not math.isfinite(value):
+                return str(value)
+            if isinstance(value, dict):
+                return {key: receipt_value(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [receipt_value(item) for item in value]
+            return value
+
+        evidence.update(received=True, type=type(proof).__name__)
+        if isinstance(proof, dict):
+            evidence['fields'] = [dict(name=key, type=type(value).__name__, value=receipt_value(value))
+                                  for key, value in sorted(proof.items())]
+        else:
+            evidence['value'] = receipt_value(proof)
+        if (not isinstance(proof, dict) or proof.keys() != expected.keys()
+                or any(type(proof[key]) not in (int, float) or proof[key] != value for key, value in expected.items())):
             raise ReadbackError('raw tap route or portrait viewport mismatch', 'WDA_INVALID_RAW_TAP_PROOF')
 
     def guard():

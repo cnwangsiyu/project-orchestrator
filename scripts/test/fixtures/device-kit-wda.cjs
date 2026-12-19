@@ -101,7 +101,10 @@ module.exports = ({ port, bundle, s }) => {
         value = { error: 'unknown command' };
       } else if (request.method === 'GET') {
         if (state.wdaRawTapPreflightHang) return hang();
-        value = { protocol: 1, width: 414, height: 896, ...state.wdaRawTapPreflight };
+        if (state.wdaRawTapPreflightJson !== undefined) {
+          return response.end(`{"value":${state.wdaRawTapPreflightJson},"sessionId":${JSON.stringify(sessionId)}}`);
+        }
+        value = { protocol: 1, width: 414, height: 896 };
       } else {
         if (state.wdaCoordinateRequiresNoIdle && (!state.wdaIdleFreeCapabilities
           || Object.keys(defaultIdleSettings).some(key => idleSettings[key] !== 0))) return hang();

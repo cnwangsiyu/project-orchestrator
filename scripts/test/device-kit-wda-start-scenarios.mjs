@@ -84,7 +84,10 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
     return { plan, image };
   };
   const { plan, image } = makePlan('profile');
+  // JSON.stringify would round these to integer literals before WDA sees them.
+  update({ wdaRawTapPreflightJson: '{"protocol":1,"width":414.0,"height":8.96e2}' });
   const proof = pass('run', id, '--plan', plan);
+  update({ wdaRawTapPreflightJson: undefined });
   const [calibrated, tap, capture] = proof.completed.map(({ result }) => result);
   assert.equal(proof.runnerCleanup, 'PASS');
   assert.deepEqual(proof.runnerCleanupReadback, { status: 'PASS', pids: [], runnerPid: 201 });
@@ -111,7 +114,14 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   assert.deepEqual(wdaPost('/appium/settings').settings, {
     defaultActiveApplication: 'auto', autoClickAlertSelector: '', defaultAlertAction: '', respectSystemAlerts: true, ...idleSettings,
   });
-  const rawTap = '/wda/tapRaw';
+  const rawTap = '/wda/tapRaw', rawGet = `GET ${rawTap}`;
+  const rawProof = reads => reads.find(row => row.endpoint === rawGet).rawTapProof;
+  const noProof = { received: false, units: 'points', expected: { protocol: 1, width: 414, height: 896 }, fields: [] };
+  assert.deepEqual(rawProof(tap.readiness.foregroundReadbacks), { ...noProof, received: true, type: 'dict', fields: [
+    { name: 'height', type: 'float', value: 896 },
+    { name: 'protocol', type: 'int', value: 1 },
+    { name: 'width', type: 'float', value: 414 },
+  ] });
   const input = ({ tool, args }) => tool === 'wda' && (args[1] === '/actions'
     || args[0] === 'POST' && /tap|click|apps\/launch|alert\/accept/.test(args[1]));
   assert.deepEqual(foreground.filter(input).map(({ args }) => args), [['POST', rawTap]]);
@@ -152,6 +162,7 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
     assert.deepEqual(details.evidence.tapDispatch.runner, ack);
     assert.ok(details.evidence.tapDispatch.durationMs >= 0);
     assert.equal(details.evidence.stage, 'tap-dispatch');
+    assert.ok(rawProof(details.evidence.foregroundReadbacks).fields.every(field => field.type === 'int'));
     assert.deepEqual(details.completed.map(row => row.action), ['wda-status']);
     assert.equal(details.cancelled, 0);
     assert.equal(details.runnerCleanup, 'PASS');
@@ -186,13 +197,29 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
     return details;
   };
   update({ wdaRawTapV1: false });
-  const unsupported = requireGuardRefusal('IOS_TAP_UNAVAILABLE', 'WDA_RAW_TAP_UNSUPPORTED', `GET ${rawTap}`);
+  const unsupported = requireGuardRefusal('IOS_TAP_UNAVAILABLE', 'WDA_RAW_TAP_UNSUPPORTED', rawGet);
   assert.equal(unsupported.action, 'tap');
+  assert.deepEqual(rawProof(unsupported.evidence.foregroundReadbacks), noProof);
   update({ wdaRawTapV1: true, wdaRawTapPreflightHang: true });
-  requireGuardRefusal('WDA_UNAVAILABLE', 'WDA_RAW_TAP_TIMEOUT', `GET ${rawTap}`);
-  update({ wdaRawTapPreflightHang: false, wdaRawTapPreflight: { width: 896, height: 414 } });
-  requireGuardRefusal('WDA_UNAVAILABLE', 'WDA_RAW_TAP_UNVERIFIED', `GET ${rawTap}`);
-  update({ wdaRawTapPreflight: undefined, wdaIgnoreIdleSettings: true });
+  const rawTimeout = requireGuardRefusal('WDA_UNAVAILABLE', 'WDA_RAW_TAP_TIMEOUT', rawGet);
+  assert.deepEqual(rawProof(rawTimeout.evidence.foregroundReadbacks), noProof);
+  update({ wdaRawTapPreflightHang: false });
+  for (const [body, field] of [
+    ['{"protocol":1,"width":896,"height":414}', { name: 'width', type: 'int', value: 896 }],
+    ['{"protocol":1,"width":828,"height":1792,"scale":2}', { name: 'scale', type: 'int', value: 2 }],
+    ['{"protocol":true,"width":414,"height":896}', { name: 'protocol', type: 'bool', value: true }],
+    ['{"protocol":1,"width":"414","height":896}', { name: 'width', type: 'str', value: '414' }],
+    ['{"protocol":1,"width":414.01,"height":896}', { name: 'width', type: 'float', value: 414.01 }],
+    ['{"protocol":1,"width":414,"height":1e999}', { name: 'height', type: 'float', value: 'inf' }],
+  ]) {
+    update({ wdaRawTapPreflightJson: body });
+    const invalid = requireGuardRefusal('WDA_UNAVAILABLE', 'WDA_RAW_TAP_UNVERIFIED', rawGet);
+    const evidence = rawProof(invalid.evidence.foregroundReadbacks);
+    assert.equal(evidence.received, true);
+    assert.deepEqual(evidence.expected, noProof.expected);
+    assert.deepEqual(evidence.fields.find(row => row.name === field.name), field);
+  }
+  update({ wdaRawTapPreflightJson: undefined, wdaIgnoreIdleSettings: true });
   const ignored = requireGuardRefusal('IOS_TAP_UNAVAILABLE', 'WDA_IDLE_SETTINGS_UNVERIFIED', 'GET /appium/settings');
   assert.equal(ignored.action, 'wda-status');
   update({ wdaIgnoreIdleSettings: false, wdaIdleDriftAtAlertPredicate: 2 });
