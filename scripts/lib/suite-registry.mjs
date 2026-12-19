@@ -44,9 +44,9 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // This serial device-tool fixture takes 287–290s even in focused runs.
       // Leave headroom for shared Mini2 without extending its individual checks.
       ...(f === 'device-kit-ios-scenarios.mjs' ? { timeout: 420_000 } : {}),
-      // The serial Round 14/21 replays now also cover advisory OCR and the
-      // delayed cold-stop readback; the expanded matrix hit 420s on Mini2.
-      ...(f === 'device-kit-ios-alert-scenarios.mjs' ? { timeout: 540_000 } : {}),
+      // The serial permission/OCR and clearance matrix can exceed nine minutes
+      // on shared Mini2. The individual native and WDA read budgets stay bounded.
+      ...(f === 'device-kit-ios-alert-scenarios.mjs' ? { timeout: 660_000 } : {}),
       // The native-focus matrix cold-starts and cleans up a dedicated runner per case.
       ...(f === 'device-kit-ios-tap-scenarios.mjs' ? { timeout: 480_000 } : {}),
       // The additional recorder permission probes hit the 300s Mini2 watchdog.

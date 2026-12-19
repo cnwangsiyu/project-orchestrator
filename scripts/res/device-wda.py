@@ -1362,10 +1362,12 @@ def observe_bound(target, session, request, width, height):
                 return dict(status='PASS', pid=pid, readiness=client.readiness, **result, **evidence)
     except TapRefused as exc:
         return exc.result
-    except RunnerMismatch:
-        return dict(status='RUNNER_IDENTITY_MISMATCH')
-    except InvalidSession:
-        return dict(status='WDA_SESSION_UNAVAILABLE')
+    except RunnerMismatch as error:
+        receipt = readback_failure(error, stage) if op == 'status' else {}
+        return dict(receipt, status='RUNNER_IDENTITY_MISMATCH')
+    except InvalidSession as error:
+        receipt = readback_failure(error, stage) if op == 'status' else {}
+        return dict(receipt, status='WDA_SESSION_UNAVAILABLE')
     except wda_errors + (ET.ParseError, RecursionError) as error:
         if op == 'status':
             return dict(readback_failure(error, 'bound-readback' if stage == 'session-readback' else stage), status=issue)

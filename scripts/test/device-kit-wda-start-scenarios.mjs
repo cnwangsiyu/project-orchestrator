@@ -567,6 +567,7 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   const fingerprint = JSON.stringify([cached.url, cached.name, cached.version]);
   fs.writeFileSync(path.join(dir, 'locks/.device-kit-iphone11-installed.json'),
     JSON.stringify({ lease: generation, entries: [[runner, { fingerprint, app: cached }]] }), { mode: 0o600 });
+  update({ wdaCreated: true, wdaConfigured: true });
   const reused = runWithoutInventory(() => pass('wda-status', id, '--reuse-only'));
   assert.equal(reused.output.sessionBound, true);
   assert.equal(lookups(reused.trace).length, 0);
