@@ -8,7 +8,7 @@ import path from 'node:path';
 import { isOwnerAlert, readEvents, workerKey } from './worker-events.mjs';
 import { rolloutReadPath } from './rollout-redaction.mjs';
 import { acquireLock } from './shared-file.mjs';
-import { typedBlocker, validateBoardBlocker, workerBlocker } from './board-blocker.mjs';
+import { OWNER_VERIFY_BLOCKER, typedBlocker, validateBoardBlocker, workerBlocker } from './board-blocker.mjs';
 import { orchRoot, sharedDir, publicId, iso, timeOf, oneLine, maskSecrets, readJson, readText,
   jsonLines, atomicJson, appendLogLocked } from './task-storage.mjs';
 
@@ -59,8 +59,8 @@ export const mutateBoard = (project, fn, options = { timeoutMs: 1800, retryMs: 2
     return result ?? board;
   } finally { release(); }
 };
-// Unlike normal board mutations, reconciliation never imports aliases, creates
-// tasks, or rewrites their content. The callback runs under the normal board lock.
+// Unlike normal board mutations, reconciliation never imports aliases or creates
+// tasks. The callback runs under the normal board lock.
 export function normalizeBoardStates(project, { shared, root, now }, normalize, beforeWrite) {
   const aliases = readBoardAliases(shared);
   if (aliases.isRetired(project)) return [];
@@ -77,6 +77,7 @@ export function normalizeBoardStates(project, { shared, root, now }, normalize, 
     for (const change of changes) {
       const task = board.tasks.find(row => row.id === change.task && !row.aliasOf);
       Object.assign(task, change.after, { stateSource: 'reconciler', stateUpdatedAt: iso(now), updatedAt: iso(now) });
+      if (change.note !== undefined) task.note = change.note;
       if (change.clearQueueWait) { delete task.queueWait; delete task.userWaitSince; }
       validateBoardBlocker(project, task);
     }
@@ -432,7 +433,8 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
       const state = failed.length ? 'blocked' : active.length ? 'running' : workers.every(worker => worker.state === 'finished') ? 'review' : null;
       if (!state) continue;
       task.state = state; task.stateSource = 'worker'; task.stateUpdatedAt = iso(recent.eventAt);
-      const provisional = /^(?:external:)?worker /.test(task.blocker) || task.blocker === workerBlocker('blocked') || task.blocker === workerBlocker('review');
+      const provisional = /^(?:external:)?worker /.test(task.blocker) || task.blocker === workerBlocker('blocked') ||
+        task.blocker === workerBlocker('review') || task.blocker === OWNER_VERIFY_BLOCKER;
       if (failed.length) {
         const failedWorker = failed.sort((a, b) => b.eventAt - a.eventAt)[0];
         const event = facts.events.findLast(row => workerKey(row) === workerKey(failedWorker) && stateEvent(row.event));

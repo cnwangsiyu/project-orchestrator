@@ -65,8 +65,10 @@ try {
     event('future-start', 'finished'), event('future-start', 'running', { runId: 'just-launched', t: now + 1 }),
     event('may-run', 'failed', { mayRun: true }), event('rerouted', 'finished'),
     event('rerouted', 're-routed', { runId: 'later-route', t: now - 31 * minute }), event('recent', 'finished', { t: now - RUNNING_GRACE_MS }),
-    event('old-terminal', 'finished', { t: t - minute }), event('observed', 'observed', { status: 'completed', mayRun: false })];
-  await lines(path.join(shared, 'worker-events.jsonl'), terminal);
+    event('old-terminal', 'finished', { t: t - minute }), event('observed', 'observed', { status: 'completed', mayRun: false }),
+    event('newer-run', 'running', { runId: 'replacement-run', t: now - 31 * minute }),
+    event('hot-uncertain', 'failed', { mayRun: true })];
+  await lines(path.join(shared, 'worker-events.jsonl'), terminal.filter(row => row.task !== 'landed-result'));
   for (const [id, as] of [['handed', 'handed-off'], ['landed-result', 'landed'], ['wrong-turn', 'handed-off']]) {
     const row = terminal.find(row => row.task === id);
     const dispositionId = recordWorkerItem(id === 'wrong-turn' ? { ...row, turn: 'previous' } : row, { shared });
@@ -77,12 +79,24 @@ try {
     items[dispositionId].disposition.at = now - minute;
     await json(file, items);
   }
+  const reportFile = '/fixture/task/report.md';
+  for (const [id, state, extra] of [
+    ['rotated-done', 'finished', { project: 'project-orchestrator', reportStatus: 'DONE' }],
+    ['rotated-blocked', 'needs-user', { reportStatus: 'BLOCKED', mayRun: false }],
+    ['newer-run', 'finished', {}], ['cached-newer-run', 'finished', {}],
+    ['hot-uncertain', 'finished', {}], ['legacy-uncertain', 'failed', {}],
+    ['settled-failure', 'failed', { mayRun: false }],
+    ['other-project', 'finished', { project: 'lynx-view' }],
+  ]) recordWorkerItem(event(id, state, { reportFile, ...extra }), { shared });
   const original = [task('pinned-landed', 'review', { commit: landed }), task('pinned-unlanded', 'blocked', { sha: unlanded }),
     task('same-task-landing-failed', 'blocked'), task('stale-receipt-landing-failed', 'blocked'),
     task('batch', 'blocked'), task('failed-batch', 'blocked'), task('has-user-blocker', 'blocked', { commit: landed, blocker: 'user:approve' }),
     task('linked', 'waiting-user', { queueWait: { state: 'review', blocker: 'external:accept candidate' }, userWaitSince: iso(t) }),
-    ...['to-review', 'to-blocked', 'handed', 'landed-result', 'wrong-turn', 'live-worker', 'uncertain-worker', 'never-started',
-      'future-start', 'may-run', 'rerouted', 'recent', 'old-terminal', 'observed'].map(id => task(id, 'running'))];
+    task('owner-verify', 'done'), task('never-started', 'running', { stateUpdatedAt: iso(now - 25 * hour) }),
+    task('cached-newer-run', 'running', { auto: { workers: [{ state: 'running', account: 'trae', eventAt: now - 31 * minute }] } }),
+    ...['to-review', 'to-blocked', 'handed', 'landed-result', 'wrong-turn', 'live-worker', 'uncertain-worker',
+      'future-start', 'may-run', 'rerouted', 'recent', 'old-terminal', 'observed', 'rotated-done', 'rotated-blocked',
+      'newer-run', 'hot-uncertain', 'legacy-uncertain', 'settled-failure', 'other-project'].map(id => task(id, 'running'))];
   await json(boardPath('orchestrator'), { schemaVersion: 1, project: 'orchestrator', tasks: original });
   const project = 'video-agent';
   await json(boardPath(project), { schemaVersion: 1, project, tasks: [task('project-land', 'review'), task('project-wrong', 'blocked'),
@@ -109,17 +123,32 @@ try {
     'stale-receipt-landing-failed': 'blocked', batch: 'done', 'failed-batch': 'blocked', 'has-user-blocker': 'blocked', linked: 'review',
     'to-review': 'review', 'to-blocked': 'blocked', handed: 'done', 'landed-result': 'done', 'wrong-turn': 'review',
     'live-worker': 'running', 'uncertain-worker': 'running', 'never-started': 'running', 'future-start': 'running',
-    'may-run': 'running', rerouted: 'running', recent: 'running', 'old-terminal': 'running', observed: 'blocked' });
+    'may-run': 'running', rerouted: 'running', recent: 'running', 'old-terminal': 'running', observed: 'blocked',
+    'owner-verify': 'done', 'rotated-done': 'review', 'rotated-blocked': 'review', 'newer-run': 'running',
+    'cached-newer-run': 'running', 'hot-uncertain': 'running', 'legacy-uncertain': 'running',
+    'settled-failure': 'blocked', 'other-project': 'running' });
   assert.deepEqual(projectStates, { 'project-land': 'done', 'project-wrong': 'blocked', 'project-pin': 'review', 'project-land-landing-failed': 'done' });
   const first = current.tasks.find(row => row.id === 'to-review');
-  assert.match(first.blocker, /^external:/);
+  assert.equal(first.blocker, 'dep:owner-verify');
   for (const field of ['note', 'title', 'next', 'deps', 'auto']) assert.deepEqual(first[field], original.find(row => row.id === first.id)[field]);
+  for (const id of ['rotated-done', 'rotated-blocked']) {
+    const row = current.tasks.find(row => row.id === id);
+    assert.equal(row.blocker, 'dep:owner-verify');
+    assert.equal(row.note, `keep note\nWorker result: ${reportFile}`);
+    const issue = continuationIssues(current, { now: now + 3 * hour, workerStateOf: () => 'absent' }).find(issue => issue.task === id);
+    assert.equal(issue.ready, false, 'owner verification is not a dispatchable dependency');
+    assert.equal(issue.ownerActionSince, now);
+  }
   const folded = foldQueue(await readLines(queue));
   assert.deepEqual(folded.map(row => [row.id, row.status]), [['already-answered', 'answered'], ['freeform', 'open'], ['checked', 'closed'], ['legacy', 'closed']]);
   assert.ok(folded.filter(row => row.status === 'closed').every(row => row.resolution.as === 'condition-met' && row.approved === undefined));
   const auditFile = path.join(shared, 'board/reconciliation.jsonl'), audit = await readLines(auditFile);
   assert.equal(audit.length, result.changed);
   assert.ok(audit.every(row => row.at && row.before && row.after && row.reason && row.source));
+  const rotated = audit.find(row => row.task === 'rotated-done');
+  assert.equal(rotated.source, 'codex-worker mine');
+  assert.ok(rotated.evidence.item);
+  assert.ok(!JSON.stringify(rotated).includes(reportFile), 'owner notes and report paths stay out of the audit');
   assert.equal((await reconcileBoard(options)).changed, 0);
   assert.deepEqual(await readLines(auditFile), audit, 'idempotent ticks do not append duplicate changes');
   await json(boardPath(project), { schemaVersion: 1, project, tasks: [task('project-land', 'review')] });
@@ -146,6 +175,17 @@ try {
   assert.equal(fresh.issues.length, 3);
   assert.ok(fresh.issues.every(issue => issue.verified && issue.source && issue.since === iso(t)));
   assert.equal(classifyBoardHealth({ continuation: sampled.continuation }, now).health.level, 'warn', 'unassigned sessions do not hide pending results');
+  const unverified = (task, at) => ({ task, at, kind: 'running-without-worker', unverified: true });
+  const grouped = classifyBoardHealth({ continuation: [
+    { project: 'project-orchestrator', items: [unverified('duplicate', t), unverified('older', t - hour)] },
+    { project: 'orchestrator', items: [unverified('duplicate', t + minute), unverified('newest', t + 2 * minute)] },
+    { project, items: [unverified('duplicate', t)] },
+  ] }, now, aliases).health;
+  assert.equal(grouped.level, 'ok', 'unverified work is not a verified health problem');
+  assert.deepEqual(grouped.issues.map(row => [row.reason, row.since]), [
+    ['全局规则：3 个进行中任务缺少本轮 worker 终态证据', iso(t - hour)],
+    ['VAK：1 个进行中任务缺少本轮 worker 终态证据', iso(t)],
+  ]);
 
   // A still-fresh monitor sample can retain a result disposed since its poll.
   const sessionData = path.join(shared, 'board'), monitorAt = now - minute;

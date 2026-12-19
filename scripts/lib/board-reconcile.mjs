@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { publicKitPath } from './is-main.mjs';
 import { boardTaskId, readBoardAliases } from './board-projects.mjs';
 import { boardFile, normalizeBoardStates } from './task-board.mjs';
-import { typedBlocker, workerBlocker } from './board-blocker.mjs';
-import { iso, jsonLines, orchRoot, sharedDir, timeOf, withLock } from './task-storage.mjs';
+import { OWNER_VERIFY_BLOCKER, typedBlocker, workerBlocker } from './board-blocker.mjs';
+import { iso, jsonLines, oneLine, orchRoot, sharedDir, timeOf, withLock } from './task-storage.mjs';
 import { readWorkerItems } from './worker-disposition.mjs';
 import { hubTerminalStatus, workerKey, workerRunStates } from './worker-events.mjs';
 import { foldQueue, queueOpen, reconcileQueueChecks } from './user-queue.mjs';
@@ -22,8 +22,10 @@ const kitRepo = publicKitPath(fileURLToPath(new URL('../..', import.meta.url)));
 export const RUNNING_GRACE_MS = 30 * 60_000;
 let batchCache;
 const closed = new Set(['done', 'cancelled', 'parked', 'waiting-user']);
-const exactTerminal = row => row.mayRun !== true && (['finished', 'failed', 'needs-user', 'incomplete-report', 'cancelled'].includes(row.event)
-  || row.event === 'observed' && hubTerminalStatus(row.status));
+const resultEvents = ['finished', 'needs-user'];
+const exactTerminal = row => row.mayRun !== true &&
+  (!row.durableItem || row.mayRun === false || resultEvents.includes(row.event)) &&
+  ([...resultEvents, 'failed', 'incomplete-report', 'cancelled'].includes(row.event) || row.event === 'observed' && hubTerminalStatus(row.status));
 const stateTime = task => timeOf(task.stateUpdatedAt ?? task.updatedAt);
 const resultTime = row => timeOf(row.t ?? row.at);
 const identityMatches = (a, b) => a.account && a.account === b.account && (
@@ -48,15 +50,23 @@ export function runningChange(task, events, items, now) {
   const latest = events.at(-1);
   if (!latest || !exactTerminal(latest)) return null;
   const at = resultTime(latest), since = stateTime(task);
-  if (!since || at < since || now - Math.max(at, since) <= RUNNING_GRACE_MS) return null;
+  if (!since || at < since || now - at <= RUNNING_GRACE_MS ||
+      (task.auto?.workers ?? []).some(worker => worker.state === 'running' && timeOf(worker.eventAt) > at)) return null;
   const item = items.find(item => item.owner === latest.owner && sameTurn(latest, item) && item.event !== 'question');
   const ended = item?.disposition;
-  const evidence = { event: latest.event, at: iso(at), account: latest.account, runId: latest.runId, turn: latest.turn ?? null };
+  if (ended?.as === 'superseded') return null;
+  const evidence = { event: latest.event, at: iso(at), account: latest.account, runId: latest.runId, turn: latest.turn ?? null,
+    ...(item && { item: item.id }) };
   if (['landed', 'handed-off'].includes(ended?.as) && resultTime(ended) >= at && resultTime(ended) <= now)
-    return { state: 'done', blocker: '', reason: `worker-${ended.as}`, source: 'codex-worker mine', evidence: { ...evidence, item: item.id } };
-  const state = latest.event === 'finished' || latest.event === 'observed' && latest.status === 'completed' && item?.event === 'finished'
-    ? 'review' : 'blocked';
-  return { state, blocker: workerBlocker(state), reason: 'worker-terminal-without-live-turn', source: 'worker-events.jsonl', evidence };
+    return { state: 'done', blocker: '', reason: `worker-${ended.as}`, source: 'codex-worker mine', evidence };
+  const hasResult = resultEvents.includes(latest.event) ||
+    latest.event === 'observed' && latest.status === 'completed' && resultEvents.includes(item?.event);
+  const state = hasResult ? 'review' : 'blocked';
+  const report = ['DONE', 'BLOCKED'].includes(latest.reportStatus) ? latest.reportFile : item?.resultFile;
+  const line = hasResult && typeof report === 'string' && path.isAbsolute(report) ? `Worker result: ${oneLine(report, 1000)}` : '';
+  const note = line && !String(task.note ?? '').split('\n').includes(line) ? [task.note, line].filter(Boolean).join('\n') : undefined;
+  return { state, blocker: hasResult ? OWNER_VERIFY_BLOCKER : workerBlocker(state), note,
+    reason: 'worker-terminal-without-live-turn', source: latest.durableItem ? 'codex-worker mine' : 'worker-events.jsonl', evidence };
 }
 
 const optional = async (file, signal) => {
@@ -210,7 +220,7 @@ export async function reconcileBoard({ shared = sharedDir(), home = os.homedir()
     const mask = ({ blocker, ...row }) => ({ ...row, ...(blocker !== undefined && {
       blocker: typeof blocker === 'string' && /password|passwd|secret|token|api_?key|credential|auth/i.test(blocker) ? '[MASKED LINE: blocker]' : blocker,
     }) });
-    withLock(auditFile, () => appendFileSync(auditFile, rows.map(({ before, after, ...row }) =>
+    withLock(auditFile, () => appendFileSync(auditFile, rows.map(({ before, after, note, ...row }) =>
       JSON.stringify({ at: iso(now), event: 'normalize-intent', ...row, before: mask(before), after: mask(after) }) + '\n').join(''),
       { mode: 0o600, flush: true }), { timeoutMs: 0, ownerPid: true });
   };
@@ -235,9 +245,14 @@ export async function reconcileBoard({ shared = sharedDir(), home = os.homedir()
   let events = [];
   const stableEvents = before === revision(eventFile);
   if (stableEvents) {
-    events = [...workerRunStates(jsonLines(rawEvents).filter(row => row.runId && row.account && row.event !== 'retired' && resultTime(row) > 0)
-      .sort((a, b) => a.t - b.t || (a.seq ?? 0) - (b.seq ?? 0))).values()].map(({ row }) => row)
-      .sort((a, b) => a.t - b.t || (a.seq ?? 0) - (b.seq ?? 0));
+    // Acknowledged results can rotate out of the hot log. Fold durable items
+    // together with live lifecycle records so later attempts still take precedence.
+    const durable = items.filter(item => item.event !== 'question')
+      .map(item => ({ ...item, t: resultTime(item), durableItem: true }));
+    const byTime = (a, b) => a.t - b.t || (a.seq ?? 0) - (b.seq ?? 0);
+    events = [...workerRunStates([...durable, ...jsonLines(rawEvents)]
+      .filter(row => row.runId && row.account && row.event !== 'retired' && resultTime(row) > 0)
+      .sort(byTime)).values()].map(({ row }) => row).sort(byTime);
   }
   if (!stableEvents) unverified.push('worker-events');
   const projects = [...new Set(entries.filter(entry => (entry.isDirectory() || entry.isSymbolicLink()) && publicId.test(entry.name)).map(entry => aliases.resolve(entry.name)))];
@@ -254,7 +269,7 @@ export async function reconcileBoard({ shared = sharedDir(), home = os.homedir()
         const status = workerStatus(live, task, project, aliases);
         if (status !== 'absent' || !stableEvents) continue;
         const taskEvents = events.filter(row => workerMatches(row, task, project, aliases));
-        if (taskEvents.some(row => row.event === 'running' && resultTime(row) > now)) continue;
+        if (taskEvents.some(row => resultTime(row) > now)) continue;
         let answer;
         if (task.id.endsWith('-landing-failed') || ['review', 'blocked'].includes(task.state)) {
           const proof = await landing(project, task, now);
@@ -262,12 +277,12 @@ export async function reconcileBoard({ shared = sharedDir(), home = os.homedir()
         }
         if (!answer && task.state === 'running' && status === 'absent') {
           // Include task identity or an explicit link, never a project-wide match.
-          answer = runningChange(task, taskEvents.filter(row => resultTime(row) <= now), items, now);
+          answer = runningChange(task, taskEvents, items, now);
         }
         if (answer) {
-          const { state, blocker, ...evidence } = answer;
+          const { state, blocker, note, ...evidence } = answer;
           planned.set(task.id, { row: JSON.stringify(task), change: { project, task: task.id,
-            before: { state: task.state, blocker: task.blocker ?? '' }, after: { state, blocker }, ...evidence } });
+            before: { state: task.state, blocker: task.blocker ?? '' }, after: { state, blocker }, note, ...evidence } });
         }
       }
       if (!planned.size) continue;

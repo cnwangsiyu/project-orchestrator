@@ -17,6 +17,17 @@ const env = { ...process.env, HOME: home, RULES_SHARED: shared, RES_DIR: shared,
 const g = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false', '-C', cwd, ...args], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const cli = (...args) => spawnSync(process.execPath, [path.join(scripts, 'kit-release.mjs'), ...args], { env, encoding: 'utf8' });
 const passes = (...args) => { const r = cli(...args); assert.equal(r.status, 0, r.stderr); return r.stdout; };
+async function probeMessage(probe, expected) {
+  const exited = (code, signal) => assert.fail(`release probe exited before ${expected} (${signal ?? `exit ${code}`})`);
+  if (probe.exitCode !== null || probe.signalCode !== null) exited(probe.exitCode, probe.signalCode);
+  const wait = new AbortController();
+  try {
+    return await Promise.race([
+      once(probe, 'message', { signal: wait.signal }).then(([message]) => message),
+      once(probe, 'exit', { signal: wait.signal }).then(([code, signal]) => exited(code, signal)),
+    ]);
+  } finally { wait.abort(); }
+}
 let child;
 try {
   fs.mkdirSync(path.join(seed, 'scripts/res'), { recursive: true });
@@ -26,7 +37,7 @@ try {
   fs.cpSync(path.join(scripts, 'lib'), path.join(seed, 'scripts/lib'), { recursive: true });
   fs.mkdirSync(path.join(seed, 'scripts/board'), { recursive: true });
   fs.copyFileSync(path.join(scripts, 'board/projects.json'), path.join(seed, 'scripts/board/projects.json'));
-  for (const file of ['simulator-costs.json','sim_boot_cost.py','sim_devices.py']) fs.copyFileSync(path.join(scripts,'res',file),path.join(seed,'scripts/res',file));
+  for (const file of ['simulator-costs.json','sim_boot_cost.py','sim_devices.py','devbox_disk.py']) fs.copyFileSync(path.join(scripts,'res',file),path.join(seed,'scripts/res',file));
   for (const file of ['devbox-run.mjs', 'mini2-run.mjs', 'skill-autoupdate.mjs', 'render-hub-launchd.mjs', 'install-session-health-launchd.mjs']) fs.copyFileSync(path.join(scripts, file), path.join(seed, 'scripts', file));
   fs.writeFileSync(path.join(seed, 'scripts/probe.mjs'), `import { execFileSync } from 'node:child_process';
 import { runnerRes } from './devbox-run.mjs'; import { remoteSource } from './mini2-run.mjs';
@@ -55,7 +66,7 @@ else console.log(JSON.stringify(probe()));`);
   assert.equal(currentRelease(i), a);
   assert.equal(fs.statSync(path.join(original, 'scripts')).mode & 0o222, 0);
   child = fork(path.join(live, 'scripts/probe.mjs'), [], { cwd: live, env, execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
-  assert.equal((await once(child, 'message'))[0], 'ready');
+  assert.equal(await probeMessage(child, 'ready'), 'ready');
   assert.match(cli('undo', '--expect', a, '--quiesced').stderr, /still active/);
   prepareRelease(i, seed, b); activateRelease(i, a, b);
   assert.equal(fs.lstatSync(path.join(shared, 'res')).ino, resLink);
@@ -64,8 +75,8 @@ else console.log(JSON.stringify(probe()));`);
   assert.equal(execFileSync(path.join(shared, 'res'), { encoding: 'utf8' }).trim(), 'B');
   const fresh = execFileSync(process.execPath, [path.join(live, 'scripts/probe.mjs')], { env, encoding: 'utf8' });
   assert.deepEqual(JSON.parse(fresh), ['B', '# B']);
-  const reply = once(child, 'message'), exit = once(child, 'exit'); child.send('go');
-  assert.deepEqual((await reply)[0], ['A', '# A', 'A']); await exit; child = null;
+  const reply = probeMessage(child, 'its reply'), exit = once(child, 'exit'); child.send('go');
+  assert.deepEqual(await reply, ['A', '# A', 'A']); assert.deepEqual(await exit, [0, null]); child = null;
   const stage = path.join(home, 'staged-agents');
   execFileSync(process.execPath, [path.join(live, 'scripts/render-hub-launchd.mjs'), '--out', stage, '--accounts', 'main'], { env });
   const group = execFileSync(process.execPath, [path.join(live, 'scripts/install-session-health-launchd.mjs'), '--stage', stage], { env, encoding: 'utf8' });

@@ -1,4 +1,4 @@
-import { typedBlocker } from './board-blocker.mjs';
+import { ownerVerifyBlocker, typedBlocker } from './board-blocker.mjs';
 import { ownedTask } from './board-state.mjs';
 import { iso, timeOf } from './task-storage.mjs';
 
@@ -30,7 +30,8 @@ export function boardReadiness(board, archive = [], now = Date.now(), workerStat
     const blocker = typedBlocker(task.blocker, { legacy: true });
     const waiting = task.state === 'waiting-user' || blocker?.type === 'user';
     const missingDeps = (task.deps ?? []).filter(id => !done(id));
-    const released = blocker?.type === 'dep' && done(blocker.target) || blocker?.type === 'time' && timeOf(blocker.target) <= now;
+    const released = blocker?.type === 'dep' && !(task.state === 'review' && ownerVerifyBlocker(blocker)) && done(blocker.target) ||
+      blocker?.type === 'time' && timeOf(blocker.target) <= now;
     const ready = !task.aliasOf && !staleWorkerOnlyTask(task, now) && !['done', 'cancelled', 'parked'].includes(task.state) && !waiting && !active && !missingDeps.length &&
       (released || task.state === 'queued' && !blocker && !task.blocker?.trim());
     return [task.id, { ready, active, blocker, waiting, missingDeps, released }];
