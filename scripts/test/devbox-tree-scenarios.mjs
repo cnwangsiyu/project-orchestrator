@@ -368,8 +368,10 @@ with patch.object(pathlib.Path,'resolve',resolve):
   // donor-completeness, archive cache/probe, unit runner, metrics, hardware probe and GC separately.
   const legacyWire = value => value.replaceAll('|[A-Za-z0-9][A-Za-z0-9_.-]*-[1-9][0-9]*', '');
   const hash = value => createHash('sha256').update(legacyWire(value)).digest('hex');
-  const nonRun = Object.fromEntries(Object.entries(remoteScripts).filter(([operation]) => !['run', 'submodule', 'checkout', 'inspect', 'cleanup', 'reconnect', 'input-exists', 'probe', 'gc', 'units', 'inputs', 'inputs-ready', 'seed', 'upload-probe', 'toolchains', 'metrics'].includes(operation)));
+  const coldOps = ['cold-plan', 'cold-read', 'cold-record', 'cold-retire'];
+  const nonRun = Object.fromEntries(Object.entries(remoteScripts).filter(([operation]) => !['run', 'submodule', 'checkout', 'inspect', 'cleanup', 'reconnect', 'input-exists', 'probe', 'gc', 'units', 'inputs', 'inputs-ready', 'seed', 'upload-probe', 'toolchains', 'metrics', ...coldOps].includes(operation)));
   assert.equal(hash(JSON.stringify(nonRun)), 'b96af4b10eb7aeb2d0d0d496a327bceb70a7f086dd576f4e8898461980db7d62', 'unrelated remote scripts retain land-7 bytes except dynamic lease syntax');
+  assert.equal(hash(JSON.stringify(Object.fromEntries(coldOps.map(op => [op, remoteScripts[op]])))), '56b7830bf6d0d2b798167c015f03063197e5f352f0ea177cf9ee51551d50504d', 'cold archive operations pin completed-run proof, exact file reads and guarded retirement');
   assert.equal(hash(remoteScripts.metrics), 'b7979a53528ad4dfadd735a994d7128074c4348588c6fa0137c0279cabe72b3f', 'host metrics report filesystem size as well as available space');
   const metricsFixture = `import os,pathlib,types
 pathlib.Path.read_text=lambda p: {'/proc/loadavg':'0 1 2', '/proc/meminfo':'MemAvailable: 4194304 kB', '/proc/pressure/io':''}[str(p)]
@@ -391,9 +393,9 @@ os.statvfs=fixture_statvfs
   assert.equal(hash(remoteScripts.units), 'e1f1489dfac303f265a4c3a8219976426d4a82a07ad0c7842c95dcea22d39a27', 'serial unit entry incorporates the shared worker resource-readback module');
   assert.equal(hash(remoteScripts.probe), '266f43d35379eb247cf9c12b961594fd7a9b69818ebcbb6d664a8b37f9c878a6', 'hardware probe measures the registered root and reports OS/architecture for placement');
   assert.equal(hash(remoteScripts['input-exists']), 'b75a5826d9cce657b80642fcfe268406c6dcc9ba0a16e8049f4b98df2086f046', 'input creation diagnostic uses validated paths and stat-only existence checks');
-  assert.equal(hash(remoteScripts.inspect), '171a3a72fd8f2620d6b00450cac2ddbbd1e871d1569126531401273c7a08d937', 'inspect wire snapshot includes workspace ownership and recursive slot hygiene');
-  assert.equal(hash(remoteScripts.checkout), '72fb5ec6fc93aa6fa5461d443b771b27638aa1ff0d2ce06f50ae39fe143babd3', 'checkout wire snapshot includes workspace ownership and recursive slot hygiene');
-  assert.equal(hash(remoteScripts.submodule), '6e429f7f9f3ccd75488950fdce9e0db7c58da2905f50695a284d49ae80742f8a', 'submodule wire snapshot includes workspace ownership and recursive slot hygiene');
+  assert.equal(hash(remoteScripts.inspect), 'a956c1db29a8a35a0c6802df9d2f0dc40c461e92d70c89064694c2afa6c69440', 'inspect wire snapshot preserves workspace origin on clean reuse');
+  assert.equal(hash(remoteScripts.checkout), '086b7dbe1455455af5751aa4db6e6cbb99c4ee1163ee849f81aef6d67ac66db6', 'checkout wire snapshot records pre-reset origin and avoids duplicate index patches');
+  assert.equal(hash(remoteScripts.submodule), '6a610f935b1c5f36808d3d3905059a66292a2f5b533336cf6057ff0f3208526f', 'submodule wire snapshot shares the slot hygiene helpers');
   assert.match(remoteScripts.run, /scope_command\(scope,weight_cores,d\['memoryBytes'\],scope_receipt\)/);
   assert.match(remoteScripts.run, /save\('done\.json',[^\n]+?runtimeResources[^\n]+?observedUsage/);
   assert.match(remoteScripts.run, /print\('DEVBOX_LIVE_USAGE='\+usage,file=sys\.stderr/);

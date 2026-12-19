@@ -75,6 +75,7 @@ def slot_archive(tree,ws,d,saved,untracked,origin=None):
     tracked=slot_git(tree,'diff','--no-ext-diff','--no-textconv','--name-only','-z',base,'--')
     # Preserve the index even when the worktree matches it or reverts it.
     staged=slot_git(tree,'diff','--cached','--name-only','-z',base,'--')
+    same_index=bool(staged and tracked and not slot_git(tree,'diff','--no-ext-diff','--no-textconv','--name-only','--ignore-submodules=dirty','-z','--'))
     if not names and not tracked and not staged: return
     root=pathlib.Path(d['root']).resolve(); ctl=pathlib.Path(d['control']); folder=ctl/'slot-edits'
     if ctl.parent.resolve()!=root/'runs' or folder.resolve()!=root/'runs'/ctl.name/'slot-edits':
@@ -83,8 +84,8 @@ def slot_archive(tree,ws,d,saved,untracked,origin=None):
     rel=tree.relative_to(ws).as_posix(); stem=hashlib.sha256(rel.encode()).hexdigest()[:16]+'-'+uuid.uuid4().hex
     with (folder/(stem+'.json')).open('x') as meta:
         os.fchmod(meta.fileno(),0o600)
-        json.dump({'version':1,'tree':rel,'base':base,'origin':origin if tree==ws else None},meta)
-    for changes,flags,suffix in [(tracked,[],'.patch'),(staged,['--cached'],'.index.patch')]:
+        json.dump({'version':1,'tree':rel,'base':base,'origin':origin if tree==ws else None,'sameIndex':same_index},meta)
+    for changes,flags,suffix in [(tracked,[],'.patch'),(staged and not same_index,['--cached'],'.index.patch')]:
         if not changes: continue
         patch=folder/(stem+suffix)
         with patch.open('xb') as out:

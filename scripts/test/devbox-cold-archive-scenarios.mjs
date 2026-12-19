@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { archiveRun, coldArchiveConfig, companyOrigin, retireColdArchive } from '../lib/devbox-cold-archive.mjs';
 import { remoteScripts } from '../devbox-run.mjs';
+import { slotHygienePython } from '../lib/devbox-slot-hygiene.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'devbox-cold-archive-'));
 const root = path.join(tmp, 'runner'), shared = path.join(tmp, 'shared');
@@ -117,5 +118,27 @@ try {
   const link = path.join(control, 'output.log');
   fs.symlinkSync(path.join(control, 'done.json'), link);
   assert.notEqual((await ssh('cold-plan', { evidence: true })).code, 0);
+
+  // The common git apply --index case must not spool two identical patches.
+  const otherRun = 'aaaaaaaa-bbbb-cccc-dddd-ffffffffffff';
+  const other = path.join(root, 'runs', otherRun);
+  fs.mkdirSync(other);
+  work('checkout', '--', 'example.mjs');
+  const capture = `import json,os,pathlib,subprocess,sys,time\n${slotHygienePython}\n` +
+    `root,control,workspace,origin=sys.argv[1:]; tree=pathlib.Path(workspace)\n` +
+    `slot_archive(tree,tree,{'root':root,'control':control},[],[],origin)`;
+  const saved = turn('python3', ['-c', capture, root, other, source, sourceURL]);
+  assert.equal(saved.code, 0, saved.stderr);
+  const captured = fs.readdirSync(path.join(other, 'slot-edits'));
+  assert.equal(captured.filter(name => name.endsWith('.patch')).length, 1);
+  const metadata = JSON.parse(fs.readFileSync(path.join(other, 'slot-edits', captured.find(name => name.endsWith('.json'))), 'utf8'));
+  assert.equal(metadata.sameIndex, true);
+  assert.equal(metadata.base, base);
+  for (const name of ['done', 'owner', 'group']) fs.writeFileSync(path.join(other, `${name}.json`), JSON.stringify({ run: otherRun, gone: true, pid: 2147483647, start: '42' }));
+  const archived = await archiveRun({ ...args, control: other, config: { ...config, evidence: false },
+    ssh: (op, data, opts) => ssh(op, { control: other, ...data }, opts) });
+  assert.equal(archived.indexed, 1, JSON.stringify(archived));
+  const copied = readIndex().find(row => row.storage === 'git' && row.path.startsWith(`${other}/`));
+  assert.equal(git('--git-dir', sourceRemote, 'rev-parse', `${copied.stagedCommit}^{tree}`), git('--git-dir', sourceRemote, 'rev-parse', `${copied.commit}^{tree}`));
   console.log('devbox cold archive scenarios passed');
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }

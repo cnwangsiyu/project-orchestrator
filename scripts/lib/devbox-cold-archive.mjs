@@ -15,6 +15,10 @@ const hotSeconds = 24 * 60 * 60;
 const evidenceRepo = 'code.byted.org/wangsiyu.chris/devbox-archive';
 const evidenceRef = 'refs/heads/runs';
 const sshUrl = origin => `git@${origin.replace('/', ':')}.git`;
+const evidenceReason = name => name === 'output.log' ? 'run-log-independent-of-code-state'
+  : name.endsWith('.patch') ? 'screened-patch-without-verified-git-replay'
+  : name.endsWith('.zlist') ? 'untracked-name-inventory'
+  : edit.test(name) ? 'slot-capture-provenance' : 'runner-control-receipt';
 
 // A store can be keyed by project instead of origin. Never infer its origin from
 // the new run; use only the previous checkout's captured, validated identity.
@@ -128,7 +132,7 @@ async function archiveCommit(git, tree, parent, message) {
   return commit;
 }
 
-async function archiveGit({ root, url, run, host, base, entries, git, file, scope }) {
+async function archiveGit({ root, url, run, host, base, entries, sameIndex, git, file, scope }) {
   const ref = `refs/heads/archive/devbox/${host}/${run}`;
   await prepareRepo(root, url, git);
   // Fetch the base directly from its destination. Never push a devbox-only
@@ -165,8 +169,10 @@ async function archiveGit({ root, url, run, host, base, entries, git, file, scop
   };
   const staged = entries.find(f => f.name.endsWith('.index.patch'));
   const working = entries.find(f => !f.name.endsWith('.index.patch'));
-  const stagedCommit = staged ? await archiveCommit(git, await tree(staged), base, `Devbox archive ${host}/${run} (index)`) : null;
-  const tip = await archiveCommit(git, await tree(working), stagedCommit || base, `Devbox archive ${host}/${run} (working tree)`);
+  if (sameIndex && (staged || !working)) throw Error('invalid shared index/working patch');
+  const finalTree = await tree(working);
+  const stagedCommit = staged || sameIndex ? await archiveCommit(git, sameIndex ? finalTree : await tree(staged), base, `Devbox archive ${host}/${run} (index)`) : null;
+  const tip = await archiveCommit(git, finalTree, stagedCommit || base, `Devbox archive ${host}/${run} (working tree)`);
   if (lfs.size) {
     await checkLfsEndpoint(git, url);
     for (const [digest, object] of lfs) await verifyLfs(git, file, scope, object.pointer, object.name, digest, object.size);
@@ -219,7 +225,11 @@ with tarfile.open(sys.argv[2],'w') as tar:
   const archiveSize = fs.statSync(archive).size;
   const pointer = pointerText(archiveSha256, archiveSize);
   const published = pending.map(({ name, size, digest }) => JSON.stringify({ host, run, path: name, size,
-    sha256: digest, archiveSha256, archiveSize, destination: objectPath, reason: 'independent-run-evidence-or-unreplayable-patch' })).join('\n') + '\n';
+    sha256: digest, archiveSha256, archiveSize, destination: objectPath, reason: evidenceReason(name) })).join('\n') + '\n';
+  const contentIndex = value => value.trim().split('\n').map(line => {
+    const { reason, ...content } = JSON.parse(line);
+    return JSON.stringify(content);
+  }).join('\n');
   await prepareRepo(root, evidenceRepo, git);
   await checkLfsEndpoint(git, evidenceRepo);
   const readTip = async () => {
@@ -238,7 +248,9 @@ with tarfile.open(sys.argv[2],'w') as tar:
     if (entries) {
       const old = await git(['show', `${base}:${objectPath}`], 'existing LFS pointer readback');
       const oldIndex = await git(['show', `${base}:${objectPath}.ndjson`], 'existing LFS index readback');
-      if (old.stdout !== pointer || oldIndex.stdout !== published) throw Error('evidence run path already exists with different bytes');
+      let sameMembers = false;
+      try { sameMembers = contentIndex(oldIndex.stdout) === contentIndex(published); } catch { /* invalid existing index */ }
+      if (old.stdout !== pointer || !sameMembers) throw Error('evidence run path already exists with different bytes');
       tip = base;
       break;
     }
@@ -262,7 +274,7 @@ with tarfile.open(sys.argv[2],'w') as tar:
   if (!tip) throw Error('evidence branch advanced repeatedly');
   await verifyLfs(git, file, scope, pointer, objectPath, archiveSha256, archiveSize);
   return { destination: `https://${evidenceRepo}`, ref: evidenceRef, commit: tip, objectPath, archiveSha256, archiveSize,
-    storage: 'git-lfs', reason: 'independent-run-evidence-or-unreplayable-patch' };
+    storage: 'git-lfs' };
 }
 
 export async function archiveRun({ shared, host, control, config, scope, scratch, ssh, runCommand }) {
@@ -281,7 +293,7 @@ export async function archiveRun({ shared, host, control, config, scope, scratch
   const record = (entries, dest) => {
     const verified_at = new Date().toISOString();
     for (const f of entries) verified.push({ path: `${control}/${f.name}`, name: f.name, host, size: f.size,
-      sha256: f.digest, verified_at, ...dest });
+      sha256: f.digest, verified_at, ...dest, reason: dest.reason || evidenceReason(f.name) });
   };
   try {
     fs.mkdirSync(file('slot-edits'));
@@ -318,7 +330,7 @@ export async function archiveRun({ shared, host, control, config, scope, scratch
             plan.filter(f => f.name.endsWith('.patch')).length !== edits.length ||
             !edits.every(f => f.name === `${stem}.patch` || f.name === `${stem}.index.patch`)) throw Error('no single replayable source patch group');
         const root = file('git-store');
-        const dest = await archiveGit({ root, url, run, host, base: meta.base, entries: edits, git: git(root), file, scope });
+        const dest = await archiveGit({ root, url, run, host, base: meta.base, entries: edits, sameIndex: meta.sameIndex === true, git: git(root), file, scope });
         record(edits, dest);
       } catch (error) { warnings.push(error.message); }
     }
