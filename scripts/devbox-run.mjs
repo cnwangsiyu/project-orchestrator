@@ -1528,13 +1528,15 @@ def members():
         if fields[19]!=group['start']: return []
     except (FileNotFoundError,ProcessLookupError): pass
     found=[]
-    for file in pathlib.Path('/proc').glob('[0-9]*/stat'):
-        try: fields=file.read_text().rsplit(')',1)[1].split()
+    # glob probes stat before yielding, outside the handler for exiting PIDs.
+    for proc in pathlib.Path('/proc').iterdir():
+        if not proc.name.isdigit(): continue
+        try: fields=(proc/'stat').read_text().rsplit(')',1)[1].split()
         except (FileNotFoundError,ProcessLookupError): continue
         if fields[0]!='Z' and int(fields[2])==pgid:
             # A command group always owns its session. Refuse unrelated/reused IDs.
             if int(fields[3])!=pgid or int(fields[19])<int(group['start']): raise RuntimeError('group identity mismatch')
-            found.append(int(file.parent.name))
+            found.append(int(proc.name))
     return found
 def status():
     group_count=len(members()); owner_alive=bool(owner and alive(owner))
