@@ -34,6 +34,7 @@ try {
   const status = () => execFileSync(res, ['status', 'devbox-cn'], { encoding: 'utf8' });
   assert.doesNotMatch(status(), /Host mini2\.fixture/, 'Mini2 uses its dedicated facts/status instead of a stale devbox probe');
   const older = Date.now()/1000 - 10;
+  hold(who,{claim_cores:'50.75',claim_mem:'8'});
   records([[older-1,50.75,8,20,who]]);
   const metrics = path.join(scratch,'devbox-metrics',host+'.json');
   const usage = path.join(scratch,'devbox-live-usage',dynamic+'.json');
@@ -47,10 +48,18 @@ try {
   assert.match(status(), /gate=CLOSED reason=load.*reserved_cores=50.75/, 'usage cannot cover a different lease');
   live(who,older-30);
   assert.match(status(), /gate=CLOSED reason=load.*reserved_cores=50.75/, 'stale usage cannot release a reservation');
+  const capacity = () => JSON.parse(execFileSync(res, ['pool-capacity','devbox-cn','--cores','1','--mem-gib','1','--disk-gib','0'],{encoding:'utf8'}))[host];
   live(who);
-  assert.match(status(), /gate=OPEN.*reserved_cores=0 reserved_gib=0.*reserved_disk_gib=20/);
-  const cap = JSON.parse(execFileSync(res, ['pool-capacity','devbox-cn','--cores','1','--mem-gib','1','--disk-gib','0'],{encoding:'utf8'}));
-  assert.equal(cap[host].claims,11,'live CPU, rather than lagging load5 alone, sets the pressure floor');
+  assert.match(status(), /gate=CLOSED reason=load.*reserved_cores=50\.75 reserved_gib=0.*reserved_disk_gib=20/,
+    'fresh matching usage can replace the memory estimate, but not declared CPU or disk');
+  assert.deepEqual(capacity(), {claims:0,gate:'load'}, 'full declared CPU closes admission until return');
+
+  // Live CPU still sets the pressure floor when it exceeds the declared weight.
+  hold(who,{claim_cores:'4',claim_mem:'8'});
+  records([[older-1,4,8,20,who]]);
+  live(who);
+  assert.match(status(), /gate=OPEN.*reserved_cores=4 reserved_gib=0.*reserved_disk_gib=20/);
+  assert.deepEqual(capacity(), {claims:11,gate:'headroom'}, 'charge five live cores, not four reserved plus five live');
   hold(who,{by:'replacement',claim_disk:'7'});
   assert.equal(readbackReservedDisk(row),7,'replaced reservation does not survive; actual new hold is reserved');
   fs.rmSync(path.join(scratch,'locks',dynamic+'.d'),{recursive:true});
