@@ -24,9 +24,9 @@ function run(...args) {
   if (result.error) throw result.error;
   return result;
 }
-function sample(host, load5) {
+function sample(host, load5, { cores = 64, freeGiB = 2000 } = {}) {
   fs.writeFileSync(path.join(root, 'devbox-metrics', host + '.json'), JSON.stringify({
-    at: Date.now() / 1000, cores: 64, load5, memAvailableGiB: 256, freeGiB: 2000,
+    at: Date.now() / 1000, cores, load5, memAvailableGiB: 256, freeGiB,
   }));
 }
 function setRegistry(withSpill = false) {
@@ -42,11 +42,11 @@ function seedHold(id, elapsed, estimate) {
     ['start', Math.floor(Date.now() / 1000) - elapsed], ['expected_sec', estimate],
   ].map(pair => pair.join('\t')).join('\n') + '\n');
 }
-function scores(coldCost = 1109, cachedSeed = false) {
+function scores(coldCost = 1109, cachedSeed = false, workspaceWarmth = true) {
   const score = rebuildSec => ({ eligible: true, waitSec: 0, rebuildSec, extraDiskGiB: 0, hardReasons: [] });
   const warm = { ...score(0), warm: true, cachedSeed, coldRebuildSec: coldCost };
   fs.writeFileSync(placement, JSON.stringify({ version: 1, at: Date.now() / 1000,
-    waitCapSec: 2700, workspaceWarmth: true,
+    waitCapSec: 2700, workspaceWarmth,
     slots: { [lease(1)]: warm, [lease(2)]: warm, [lease(3)]: score(coldCost), [nextBox]: score(1000) },
   }));
 }
@@ -161,7 +161,36 @@ try {
   fs.writeFileSync(own,content+'affinity_blocked_since\t'+(Date.now()/1000-31)+'\n');
   eq(await bounded.closed,0,bounded.stderr);eq(assigned(bounded),lease(3),'warm wait spills after bounded cache preference');
   release(assigned(bounded),bounded.by);release(lease(1));release(lease(2));
-  console.log('Fixture: single warm=1; eight lanes warm=2 cold-on-warm-host=6; full host spill=1');
+
+  // A ready warm or seeded workspace is a hint, not permission to spend the
+  // last usable cores on an 8-core host when a 64-core host is ready.
+  sample(box, 1, { cores: 8 });
+  sample(spill, 7);
+  for (const cachedSeed of [false, true]) {
+    scores(1109, cachedSeed, !cachedSeed);
+    const lopsided = start(`lopsided-${cachedSeed}`);
+    eq(await lopsided.closed, 0, lopsided.stderr);
+    eq(assigned(lopsided), nextBox);
+    release(nextBox, lopsided.by);
+  }
+  scores();
+  const pinnedPlan = JSON.parse(fs.readFileSync(placement));
+  pinnedPlan.slots[nextBox].hardReasons = ['missing required host-bound input'];
+  fs.writeFileSync(placement, JSON.stringify(pinnedPlan));
+  const pinned = start('pinned');
+  eq(await pinned.closed, 0, pinned.stderr);
+  eq(assigned(pinned), lease(1), 'headroom cannot bypass a hard input requirement');
+  release(lease(1), pinned.by);
+
+  sample(box, 0, { freeGiB: 49.4 });
+  sample(spill, 0, { freeGiB: 49.4 });
+  scores();
+  const diskBlocked = start('disk-plan', '0');
+  eq(await diskBlocked.closed, 2, diskBlocked.stderr);
+  const events = fs.readFileSync(path.join(root, 'host-samples/admission.ndjson'), 'utf8').trim().split('\n').map(JSON.parse);
+  eq(events.slice(-2).map(({ gate, sample }) => [gate, sample.freeGiB]), [['disk', 49.4], ['disk', 49.4]],
+    'input-denied hosts report the measured gate instead of an empty unavailable receipt');
+  console.log('Fixture: single warm=1; eight lanes warm=2 cold-on-warm-host=6; full or far smaller host spills');
   console.log(`ALL ${assertions} ASSERTIONS PASSED`);
 } finally {
   for (const record of children) if (!record.done) record.child.kill('SIGTERM');
