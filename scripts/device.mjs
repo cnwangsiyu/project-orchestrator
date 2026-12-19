@@ -817,6 +817,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   const registryRows = () => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]));
   const registryRow = bundle => registryRows().find(row => row.bundle === bundle);
+  const readRegistryApp = bundle => {
+    // This is a recheck of an already guarded row, not a substitute for the CLI
+    // ownership check. Use the same registry reader without spawning a new CLI.
+    const { readState } = deviceAppState(root, (message, code) =>
+      fail(code === 2 ? 'REGISTRY_BUSY' : 'OWNER_UNVERIFIED', message));
+    const row = appProjectView(readState().devices[id]?.[bundle], projectView().resolve);
+    return row && { bundle, ...row };
+  };
   const ownedNameAliases = (bundle, row) => registeredAppNameAliases(id, bundle, context.project, row);
 
   async function updateDeviceApp(bundle, expected, update) {
@@ -1548,7 +1556,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   function verifyRunnerRegistration(runner) {
     checkLease();
-    const current = registeredRunners().find(row => row.bundle === runner.bundle);
+    const current = readRegistryApp(runner.bundle);
     if (!current || JSON.stringify(current) !== JSON.stringify(runner)) {
       fail('OWNER_UNVERIFIED', 'runner registration changed', { stage: 'runner-identity', phase: 'runner-identity' });
     }
@@ -2818,7 +2826,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     await beforeDispatch?.();
     const captureStarted = performance.now();
     const expectedPid = opts.expectedCapturePid;
-    const registration = launchRegistration(registryRow(app.bundle));
+    const registration = launchRegistration(readRegistryApp(app.bundle));
     // Invalidate the previous proof before dispatch, including an uncertain launch.
     recordIosLaunch();
     const launchedAtMs = Date.now();
@@ -2857,7 +2865,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return { bundle: opts.bundle, installedVersion: app.version, pids, foreground: UNKNOWN, dispatch: 'dvt-launch-argument' };
     }
     if (pids.length === 1) recordIosLaunch({ app: launchIdentity(app), pid: pids[0], launchedAtMs,
-      ...(registration && JSON.stringify(launchRegistration(registryRow(app.bundle))) === JSON.stringify(registration) && { registration }) });
+      ...(registration && JSON.stringify(launchRegistration(readRegistryApp(app.bundle))) === JSON.stringify(registration) && { registration }) });
     return { bundle: opts.bundle, installedVersion: app.version, pids, foreground: UNKNOWN, console: opts.out && !wake ? path.resolve(opts.out) : undefined,
       ...(coldStart && { coldStart }), ...(app.ownLaunchProof && { ownBuild: { source: 'installed-test-pin', sha256: app.ownLaunchProof.sha256 },
         ...(opts.out && !wake && { consoleSeconds: consoleTimeout / 1000,
@@ -2895,7 +2903,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   function checkLaunchRegistration(app) {
     if (app.verifiedLaunchRegistration
-      && JSON.stringify(launchRegistration(registryRow(app.bundle))) !== JSON.stringify(app.verifiedLaunchRegistration)) {
+      && JSON.stringify(launchRegistration(readRegistryApp(app.bundle))) !== JSON.stringify(app.verifiedLaunchRegistration)) {
       fail('OWNER_UNVERIFIED', 'app registration changed after the verified launch', { stage: 'foreground-readback', tapped: false });
     }
   }

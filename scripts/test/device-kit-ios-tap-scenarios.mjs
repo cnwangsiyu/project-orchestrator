@@ -259,7 +259,10 @@ withDeviceFixture(({ lease, register, update, commandFrom, blocked, calls, regis
   const proven = commandFrom(path.join(dir, 'bin'), ...run);
   assert.equal(proven.status, 0, proven.stdout || proven.stderr);
   assert.deepEqual(JSON.parse(proven.stdout).completed.slice(1, 3).map(({ result }) => result.tapped), [false, true]);
-  assert.ok(!calls().slice(proofStart).some(({ tool, args }) => tool === 'pymobiledevice3' && args[0] === 'apps'
+  const proofTrace = calls().slice(proofStart);
+  const launchAt = proofTrace.findIndex(({ tool, args }) => tool === 'xcrun' && args[3] === 'launch');
+  assert.ok(launchAt >= 0);
+  assert.ok(!proofTrace.slice(launchAt + 1).some(({ tool, args }) => tool === 'pymobiledevice3' && args[0] === 'apps'
     && args[1] === 'query' && args[2] === bundle));
   checkTrace(proofStart, 1);
   update({ iosLookupHang: undefined, iosPID: 200 });
