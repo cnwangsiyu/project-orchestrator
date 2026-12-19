@@ -3298,12 +3298,17 @@ try:
         soft_minutes = values.get('DEVBOX_SOFT_EXCLUDE_MINUTES', 5)
         enrolled = set(values.get('DEVBOX_DYNAMIC_HOSTS', '').split(',')) if values.get('DEVBOX_DYNAMIC_ADMISSION') == '1' else set()
         enrolled.update(host_rows)
-        return {box: dict({key: values.get('DEVBOX_' + key + '.' + box, values.get('DEVBOX_' + key, default))
-                           for key, default in defaults.items()},
-                          project_disk={kind: next((values[key] for key in ('DEVBOX_' + kind + '_DISK_GIB.project.' + slug
-                                                                      for slug in project_names(project)) if key in values), None)
-                                        for kind in ('HEAVY', 'LIGHT')})
-                for box in enrolled if box}, reclaim, soft_minutes
+        settings = {box: dict({key: values.get('DEVBOX_' + key + '.' + box, values.get('DEVBOX_' + key, default))
+                                for key, default in defaults.items()},
+                               project_disk={kind: next((values[key] for key in ('DEVBOX_' + kind + '_DISK_GIB.project.' + slug
+                                                                           for slug in project_names(project)) if key in values), None)
+                                             for kind in ('HEAVY', 'LIGHT')})
+                    for box in enrolled if box}
+        # The legacy load multiplier may exceed physical CPU capacity; a
+        # weighted host row must use the same hard ceiling in every read path.
+        for box in host_rows:
+            settings[box]['LOAD_PER_CORE'] = min(1, settings[box]['LOAD_PER_CORE'])
+        return settings, reclaim, soft_minutes
     def slot_type(id):
         if id in dynamic_ids:
             hold = info(os.path.join(locks, id + '.d'))
@@ -3569,10 +3574,6 @@ try:
                 # slot. Only verified host inputs carry over to the new slot.
                 input_placement['slots'][id] = dict(template, warm=False, waitSec=0,
                     holderStart='', rebuildSec=template.get('coldRebuildSec', template['rebuildSec'])) if wait_cap else dict(template)
-    def cpu_limit(box, value, settings):
-        cores = value['cores']
-        limit = cores * settings.get('LOAD_PER_CORE', 1)
-        return min(cores, limit) if box in host_rows else limit
     def gate(box, kind, settings, current, only_dynamic=False, override=False, id=None, weights=None, claimed=False, observed=None, claim_count=1, released=()):
         value = sample(box, current) if settings else {}
         entries = reservations(box, current) if settings else []
@@ -3609,7 +3610,7 @@ try:
             if ceiling and occupied + claim_count > ceiling:
                 if observed is not None: observed.update(occupied=occupied,maxClaims=ceiling)
                 return 'max-claims', detail + ' max_claims=' + str(ceiling), entries, cost
-        limit = cpu_limit(box, value, settings)
+        limit = value['cores'] * settings['LOAD_PER_CORE']
         floor = settings['MIN_AVAIL_GIB']
         detail += ' load_limit=%g mem_floor_gib=%g task_cores=%g task_gib=%g task_disk_gib=%g disk_floor_gib=53' % (limit, floor, *cost)
         if observed is not None: observed['limits']=[limit,floor,None if maintenance else 53]
@@ -3656,7 +3657,7 @@ try:
                 disk=sum(entry[3] for entry in entries if len(entry)>=4)
                 maximum=int(settings['MAX_CLAIMS']) or math.inf
                 held=sum(os.path.isdir(os.path.join(locks,id+'.d')) for id,member in remote.items() if member[1]==box and not id.startswith('devbox-host-'))
-                count=max(0,min(math.floor((cpu_limit(box,value,settings)-charged)/cost[0]),
+                count=max(0,min(math.floor((value['cores']*settings['LOAD_PER_CORE']-charged)/cost[0]),
                                 math.floor((available-settings['MIN_AVAIL_GIB'])/cost[1]),
                                 math.floor((value['freeGiB']-disk-53)/cost[2]) if cost[2] else maximum,
                                 maximum-held))
@@ -3708,7 +3709,7 @@ try:
                                probeStale=not fresh, platformOS=probe.get('os') if fresh else None,
                                platformArch=probe.get('arch') if fresh else None, metricsFresh=bool(measured), heldSlots=held[box],
                                score=held[box] / (cores or 1), nextScore=(held[box] + 1) / (cores or 1),
-                               spareCores=cpu_limit(box, measured, settings) - charged - task_cpu if measured else None,
+                               spareCores=cores * settings.get('LOAD_PER_CORE', 1) - charged - task_cpu if measured else None,
                                spareMemGiB=available - task_mem if measured else None,
                                freeGiB=free if number(free) and free >= 0 else None)
         return result
