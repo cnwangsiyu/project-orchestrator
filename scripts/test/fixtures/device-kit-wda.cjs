@@ -205,12 +205,18 @@ module.exports = ({ port, bundle, s }) => {
         if (preciseSwitch) update({ wdaSystemAlerts: [{ ...scene, precise: true }, ...state.wdaSystemAlerts.slice(1)] });
         else if (!scene.sticky) update({ wdaSystemAlerts: state.wdaSystemAlerts.slice(1), wdaSystemAlertIndex: (state.wdaSystemAlertIndex ?? 0) + 1 });
       } else response.statusCode = 404;
-    } else if (route === '/elements' && request.method === 'POST' && body.using === 'predicate string'
-      && body.value === "type == 'XCUIElementTypeAlert' OR type == 'XCUIElementTypeSheet'") {
+    } else if (route === '/wda/res/springboard-alert-v1' && request.method === 'GET') {
+      if (!state.wdaSpringboardAlertV1) {
+        return response.writeHead(404).end(JSON.stringify({ value: { error: 'unknown command' }, sessionId: null }));
+      }
+      if (state.wdaSpringboardPredicateHang) return hang();
       if (state.wdaPidChangeAtAlertPredicate) {
         const count = (state.wdaAlertPredicateCount ?? 0) + 1;
         update({ wdaAlertPredicateCount: count, ...(count === state.wdaPidChangeAtAlertPredicate && { iosPID: appPid + 10 }) });
       }
+      value = { ...springboard, present: !!scene && !scene.appOwned, ...state.wdaSpringboardProofOverride };
+    } else if (route === '/elements' && request.method === 'POST' && body.using === 'predicate string'
+      && body.value === "type == 'XCUIElementTypeAlert' OR type == 'XCUIElementTypeSheet'") {
       value = scene && (scene.appOwned || state.wdaRespectSystemAlerts) ? [element('fixture-alert')] : [];
     } else if (route === '/elements' && request.method === 'POST' && body.using === 'class name'
       && body.value === 'XCUIElementTypeApplication') value = s.wdaMissingRoot ? [] : [element('approved-root')];

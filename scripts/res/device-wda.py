@@ -107,7 +107,8 @@ class BoundWda:
                 raise ReadbackError('WDA source readback unavailable', failure['reasonCode'],
                                     last_readback=dict(failure, sourceAttempts=attempts)) from None
 
-    def request(self, route, data=None, *, bound=False, no_alert_ok=False, envelope=False, max_bytes=4 * 1024 * 1024, timeout=4):
+    def request(self, route, data=None, *, bound=False, no_alert_ok=False, detect_unsupported=False,
+                envelope=False, max_bytes=4 * 1024 * 1024, timeout=4):
         conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
         try:
             conn.connect()
@@ -127,6 +128,8 @@ class BoundWda:
             error = value.get('error') if isinstance(value, dict) else None
             if error == 'invalid session id':
                 raise InvalidSession('WDA session is no longer active')
+            if detect_unsupported and response.status == 404 and error == 'unknown command':
+                raise ReadbackError('WDA route is not implemented', 'WDA_UNKNOWN_COMMAND')
             if bound and payload.get('sessionId') != self.session_id:
                 raise InvalidSession('WDA session changed')
             if no_alert_ok and response.status == 404 and error == 'no such alert':
@@ -823,21 +826,28 @@ def run_prepared_foreground(target, session, request, width, height):
         if state != 4:  # XCUIApplicationStateRunningForeground, not merely a running PID.
             raise TapRefused('FOREGROUND_MISMATCH', reasonCode='WDA_APP_NOT_FOREGROUND')
 
+    springboard_route = '/wda/res/springboard-alert-v1'
+
     def alerts(timeout):
-        # Auto routing must respect system alerts (checked above). A single
-        # predicate avoids full app snapshots and blocks on any alert or sheet,
-        # including ones whose visibility would require another tree read.
-        matches = bound('/elements', timeout, {'using': 'predicate string',
-                        'value': "type == 'XCUIElementTypeAlert' OR type == 'XCUIElementTypeSheet'"})
-        if not isinstance(matches, list):
-            raise ReadbackError('invalid WDA alert predicate response', 'WDA_INVALID_ALERT_PREDICATE')
-        if matches:
-            raise TapRefused('ALERT_PRESENT', reasonCode='WDA_ALERT_PREDICATE_MATCH')
+        # Stock /elements can silently fall back to the foreground app. Only
+        # the dedicated, session-bound runner route can attest its query root.
+        try:
+            proof = client.request(client.session + springboard_route, bound=True, detect_unsupported=True,
+                                   timeout=timeout, max_bytes=16384)
+        except ReadbackError as exc:
+            if exc.reason_code == 'WDA_UNKNOWN_COMMAND':
+                raise TapRefused('WDA_UNAVAILABLE', reasonCode='WDA_SPRINGBOARD_PREDICATE_UNSUPPORTED') from None
+            raise
+        if (not isinstance(proof, dict) or proof.get('bundleId') != 'com.apple.springboard'
+                or type(proof.get('pid')) is not int or proof['pid'] <= 0 or type(proof.get('present')) is not bool):
+            raise ReadbackError('invalid SpringBoard alert proof', 'WDA_INVALID_SPRINGBOARD_PREDICATE')
+        if proof['present']:
+            raise TapRefused('ALERT_PRESENT', reasonCode='WDA_SPRINGBOARD_PREDICATE_MATCH')
 
     def guard():
         probe('GET /appium/settings', 'WDA_SETTINGS', settings)
         probe('POST /wda/apps/state', 'WDA_APP_STATE', foreground)
-        probe('POST /elements (alert predicate)', 'WDA_ALERT_PREDICATE', alerts)
+        probe('GET ' + springboard_route, 'WDA_SPRINGBOARD_PREDICATE', alerts)
 
     try:
         with usb_wda(TestTap, target, session, width, height, bootstrap=True, tool_lookup=request.get('toolLookup')) as client:

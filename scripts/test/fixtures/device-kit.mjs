@@ -278,6 +278,14 @@ else if (tool === 'xcrun') {
       out(s.legacyFrameClass ?? 'STATUS_BAR_CLOCK');
       process.exit(0);
     }
+    if (request.mode === 'profile-clearance') {
+      const image = Buffer.from(request.image, 'base64');
+      if (image.readUInt32BE(16) !== 828 || image.readUInt32BE(20) !== 1792) error('wrong Profile frame geometry');
+      const frame = s.profileClearanceFrames?.length ? s.profileClearanceFrames.shift() : s.profileClearanceFrame;
+      save();
+      json(frame ?? {});
+      process.exit(0);
+    }
     if (request.mode === 'permission-lines' || request.mode === 'alert-clearance-lines') {
       if (s.permissionOcrUnavailable) error('fixture permission OCR unavailable');
       json((request.mode === 'permission-lines' ? s.permissionLines : s.alertClearanceLines) ?? []);

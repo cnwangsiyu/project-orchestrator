@@ -6,7 +6,7 @@ import ImageIO
 do {
     let input = FileHandle.standardInput.readDataToEndOfFile()
     guard let request = try JSONSerialization.jsonObject(with: input) as? [String: String],
-          let encoded = request["image"], request["text"] != nil || ["permission-lines", "alert-clearance-lines", "classic-lock", "dora-alert-lines"].contains(request["mode"] ?? ""),
+          let encoded = request["image"], request["text"] != nil || ["permission-lines", "alert-clearance-lines", "profile-clearance", "classic-lock", "dora-alert-lines"].contains(request["mode"] ?? ""),
           let bytes = Data(base64Encoded: encoded), bytes.count <= 4 * 1024 * 1024,
           let source = CGImageSourceCreateWithData(bytes as CFData, nil),
           let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { exit(1) }
@@ -54,8 +54,9 @@ do {
         FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: ["rows": rows, "controls": controls]))
         exit(0)
     }
-    if request["mode"] == "permission-lines" || request["mode"] == "alert-clearance-lines" {
-        let clearance = request["mode"] == "alert-clearance-lines"
+    if request["mode"] == "permission-lines" || request["mode"] == "alert-clearance-lines" || request["mode"] == "profile-clearance" {
+        let profile = request["mode"] == "profile-clearance"
+        let clearance = profile || request["mode"] == "alert-clearance-lines"
         if !clearance {
             // The iPhone 8 portrait permission panel is centred. Ignore the status bar and other edge content.
             recognition.regionOfInterest = CGRect(x: 0.13, y: 0.23, width: 0.74, height: 0.54)
@@ -67,6 +68,53 @@ do {
             return ["text": candidate.string, "x": box.midX, "y": 1 - box.midY, "height": box.height]
         }
         guard rows.count <= (clearance ? 96 : 32) else { exit(1) }
+        if profile {
+            // Check the actual glyphs on the dark bottom rail, not the global
+            // brightness of the video. A dimmed but legible label is not clear.
+            func luminance(_ box: CGRect) -> [String: Int]? {
+                let width = CGFloat(image.width), height = CGFloat(image.height)
+                let rect = CGRect(x: box.minX * width, y: (1 - box.maxY) * height,
+                                  width: box.width * width, height: box.height * height).integral
+                guard let crop = image.cropping(to: rect), crop.width > 0, crop.height > 0,
+                      let ctx = CGContext(data: nil, width: crop.width, height: crop.height, bitsPerComponent: 8,
+                                          bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0),
+                      let data = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+                ctx.draw(crop, in: CGRect(x: 0, y: 0, width: crop.width, height: crop.height))
+                var histogram = [Int](repeating: 0, count: 256)
+                for y in 0..<crop.height {
+                    for x in 0..<crop.width { histogram[Int(data[y * ctx.bytesPerRow + x])] += 1 }
+                }
+                func quantile(_ percent: Int) -> Int {
+                    var remaining = crop.width * crop.height * percent / 100
+                    for (luma, count) in histogram.enumerated() {
+                        remaining -= count
+                        if remaining < 0 { return luma }
+                    }
+                    return 255
+                }
+                return ["ink": quantile(90), "background": quantile(25)]
+            }
+            var anchors: [[String: Any]] = []
+            for row in recognition.results ?? [] where (0.91...0.98).contains(1 - row.boundingBox.midY) {
+                guard let candidate = row.topCandidates(1).first, candidate.confidence >= 0.8 else { continue }
+                for label in ["home", "profile"] {
+                    var search = candidate.string.startIndex..<candidate.string.endIndex
+                    while let span = candidate.string.range(of: label, options: [.caseInsensitive], range: search) {
+                        let left = span.lowerBound == candidate.string.startIndex
+                            || !candidate.string[candidate.string.index(before: span.lowerBound)].isLetter
+                        let right = span.upperBound == candidate.string.endIndex || !candidate.string[span.upperBound].isLetter
+                        if left && right, let box = try candidate.boundingBox(for: span)?.boundingBox,
+                           let luma = luminance(box) {
+                            anchors.append(["label": label, "x": box.midX, "y": 1 - box.midY,
+                                            "width": box.width, "height": box.height, "luma": luma])
+                        }
+                        search = span.upperBound..<candidate.string.endIndex
+                    }
+                }
+            }
+            FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: ["rows": rows, "anchors": anchors]))
+            exit(0)
+        }
         FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: rows))
         exit(0)
     }

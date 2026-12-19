@@ -1,0 +1,40 @@
+--- a/WebDriverAgentLib/Commands/FBFindElementCommands.m
++++ b/WebDriverAgentLib/Commands/FBFindElementCommands.m
+@@ -40,6 +40,9 @@
+   @[
+     [[FBRoute POST:@"/element"] respondWithTarget:self action:@selector(handleFindElement:)],
+     [[FBRoute POST:@"/elements"] respondWithTarget:self action:@selector(handleFindElements:)],
++#if TARGET_OS_IOS
++    [[FBRoute GET:@"/wda/res/springboard-alert-v1"] respondWithTarget:self action:@selector(handleSpringBoardAlert:)],
++#endif
+     [[FBRoute POST:@"/element/:uuid/element"] respondWithTarget:self action:@selector(handleFindSubElement:)],
+     [[FBRoute POST:@"/element/:uuid/elements"] respondWithTarget:self action:@selector(handleFindSubElements:)],
+     [[FBRoute GET:@"/wda/element/:uuid/getVisibleCells"] respondWithTarget:self action:@selector(handleFindVisibleCells:)],
+@@ -75,6 +78,27 @@
+                     shouldReturnAfterFirstMatch:NO];
+   return FBResponseWithCachedElements(elements, request.session.elementCache, FBConfiguration.shouldUseCompactResponses);
+ }
++
++#if TARGET_OS_IOS
+++ (id<FBResponsePayload>)handleSpringBoardAlert:(FBRouteRequest *)request
++{
++  // Never consult session.activeApplication or change application focus.
++  XCUIApplication *springboard = XCUIApplication.fb_systemApplication;
++  NSString *bundleId = @"com.apple.springboard";
++  pid_t pid = springboard.processID;
++  if (pid <= 0 || ![springboard.bundleID isEqualToString:bundleId] || !springboard.exists) {
++    return FBResponseWithUnknownErrorFormat(@"SpringBoard query root is unverified");
++  }
++  NSPredicate *predicate = [NSPredicate predicateWithFormat:@"elementType == %d OR elementType == %d",
++                            (int)XCUIElementTypeAlert, (int)XCUIElementTypeSheet];
++  XCUIElementQuery *query = [[springboard descendantsMatchingType:XCUIElementTypeAny] matchingPredicate:predicate];
++  BOOL present = query.firstMatch.exists;
++  if (pid != XCUIApplication.fb_systemApplication.processID) {
++    return FBResponseWithUnknownErrorFormat(@"SpringBoard changed during the query");
++  }
++  return FBResponseWithObject(@{@"bundleId": bundleId, @"pid": @(pid), @"present": @(present)});
++}
++#endif
+
+ + (id<FBResponsePayload>)handleFindVisibleCells:(FBRouteRequest *)request
+ {

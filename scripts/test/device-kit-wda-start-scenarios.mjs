@@ -41,9 +41,15 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   fs.unlinkSync(pmd);
   fs.writeFileSync(pmd, '#!/usr/bin/env python3\nimport os, sys\ntool = os.environ["FIXTURE_PMD_DISPATCH"]\nos.execv(tool, [tool, *sys.argv[1:]])\n', { mode: 0o700 });
 
-  const snapshotRoutes = ['/wda/apps/list', '/wda/activeAppInfo', '/alert/text', '/source', '/window/size', '/rotation'];
+  const snapshotRoutes = ['/wda/apps/list', '/wda/activeAppInfo', '/alert/text', '/elements', '/source', '/window/size', '/rotation'];
+  const frame = { anchors: [
+    { label: 'home', x: 0.10, y: 0.93, width: 0.07, height: 0.01, luma: { ink: 246, background: 0 } },
+    { label: 'profile', x: 0.90, y: 0.93, width: 0.08, height: 0.01, luma: { ink: 210, background: 0 } },
+  ] };
+  frame.rows = frame.anchors.map(({ label, x, y, height }) => ({ text: label, x, y, height }));
   update({ coreVersion: version, coreAppsHangWithApp: true, wdaLookupHangWithApp: true, wdaBundle: runner,
-    wdaTap: true, wdaRequireLiveRunner: true, wdaAppState: 4, wdaForegroundHangRoutes: snapshotRoutes });
+    wdaTap: true, wdaRequireLiveRunner: true, wdaAppState: 4, wdaForegroundHangRoutes: snapshotRoutes,
+    wdaSpringboardAlertV1: true, profileClearanceFrame: frame });
   const prepare = ['wda-prepare', id, '--bundle', bundle, '--wda-bundle', runner];
   const calibrate = ['wda-status', id, '--bundle', bundle, '--wda-bundle', runner, '--calibrate', '--require-prepared-runner'];
   const inventory = ({ tool, args }) => tool === 'xcrun' && args[3] === 'apps' || tool === 'pymobiledevice3' && args[0] === 'apps';
@@ -97,12 +103,13 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
   const input = ({ tool, args }) => tool === 'wda' && /tap|click|apps\/launch|alert\/accept/.test(args[1]);
   assert.deepEqual(foreground.filter(input).map(({ args }) => args[1]), ['/wda/tap']);
   assert.ok(!foreground.some(({ tool, args }) => tool === 'wda' && snapshotRoutes.includes(args[1])));
-  const alertPredicate = 'POST /elements (alert predicate)';
+  const alertPredicate = 'GET /wda/res/springboard-alert-v1';
+  const inAppModal = 'DVT frame in-app modal and Profile target';
   for (const receipt of [calibrated, tap]) {
     const reads = receipt.readiness.foregroundReadbacks;
     for (const endpoint of ['CoreDevice target process', 'CoreDevice runner process', 'CoreDevice lock state',
       'DVT display geometry', 'SpringBoard interface orientation', 'GET /status', 'GET /appium/settings',
-      'POST /wda/apps/state', alertPredicate]) {
+      'POST /wda/apps/state', alertPredicate, 'Passive DVT alert-clearance frame', inAppModal]) {
       assert.ok(reads.some(row => row.endpoint === endpoint && row.status === 'PASS'
         && row.durationMs >= 0 && row.timeoutMs > 0), endpoint);
     }
@@ -120,14 +127,25 @@ withWdaFixture(({ lease, register, update, pass, blocked, calls, read, registryP
     assert.equal(read().wdaRunnerPid, 0);
     return details;
   };
-  update({ wdaForegroundHangRoutes: [...snapshotRoutes, '/elements'] });
-  const hung = requireGuardRefusal('WDA_UNAVAILABLE', 'WDA_ALERT_PREDICATE_TIMEOUT', alertPredicate);
+  update({ wdaSpringboardAlertV1: false });
+  requireGuardRefusal('WDA_UNAVAILABLE', 'WDA_SPRINGBOARD_PREDICATE_UNSUPPORTED', alertPredicate);
+  update({ wdaSpringboardAlertV1: true, wdaSpringboardPredicateHang: true });
+  const hung = requireGuardRefusal('WDA_UNAVAILABLE', 'WDA_SPRINGBOARD_PREDICATE_TIMEOUT', alertPredicate);
   assert.equal(hung.cancelled, 2);
   assert.equal(hung.evidence.wdaSessionBound, true);
   assert.equal(hung.evidence.foregroundReadbacks.at(-1).timeoutMs, 2000);
-  update({ wdaForegroundHangRoutes: snapshotRoutes, wdaSystemAlerts: [{ title: 'Fixture permission', buttons: ['Allow'] }] });
-  requireGuardRefusal('ALERT_PRESENT', 'WDA_ALERT_PREDICATE_MATCH', alertPredicate);
-  update({ wdaSystemAlerts: [], wdaIgnoreRespectSystemAlerts: true, wdaRespectSystemAlerts: undefined });
+  update({ wdaSpringboardPredicateHang: false, wdaSpringboardProofOverride: { bundleId: bundle } });
+  requireGuardRefusal('WDA_UNAVAILABLE', 'WDA_SPRINGBOARD_PREDICATE_UNVERIFIED', alertPredicate);
+  update({ wdaSpringboardProofOverride: undefined, wdaSystemAlerts: [{ title: 'Fixture permission', buttons: ['Allow'] }] });
+  requireGuardRefusal('ALERT_PRESENT', 'WDA_SPRINGBOARD_PREDICATE_MATCH', alertPredicate);
+  const modalFrame = { ...frame, rows: [...frame.rows, { text: 'Updates to our Terms', x: 0.5, y: 0.42, height: 0.02 },
+    { text: 'OK', x: 0.5, y: 0.65, height: 0.02 }] };
+  update({ wdaSystemAlerts: [], profileClearanceFrames: [frame, modalFrame] });
+  const modal = requireGuardRefusal('ALERT_PRESENT', 'DVT_IN_APP_MODAL_VISIBLE', inAppModal);
+  assert.equal(modal.action, 'tap', 'recheck the actual dispatch frame, not just calibration');
+  update({ profileClearanceFrame: { ...frame, anchors: frame.anchors.map(anchor => ({ ...anchor, luma: { ink: 120, background: 0 } })) } });
+  requireGuardRefusal('IOS_TAP_UNAVAILABLE', 'DVT_PROFILE_SCRIM_UNVERIFIED', inAppModal);
+  update({ profileClearanceFrame: frame, wdaIgnoreRespectSystemAlerts: true, wdaRespectSystemAlerts: undefined });
   requireGuardRefusal('IOS_TAP_UNAVAILABLE', 'WDA_ALERT_ROUTING_UNVERIFIED', 'GET /appium/settings');
   update({ wdaIgnoreRespectSystemAlerts: false, wdaAppState: 3 });
   requireGuardRefusal('FOREGROUND_MISMATCH', 'WDA_APP_NOT_FOREGROUND', 'POST /wda/apps/state');

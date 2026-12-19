@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagnose, fields, iosAlertDisplayName, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { iosFocusObserver } from './res/device-ios-focus.mjs';
-import { iosAlertFrameClearance, iosMStaffClearSurface, iosPermissionFrame } from './res/device-ios-permission-frame.mjs';
+import { iosAlertFrameClearance, iosMStaffClearSurface, iosPermissionFrame, iosProfileFrameClearance } from './res/device-ios-permission-frame.mjs';
 import { installerSpaceGap, iosInstallerRefusal, storageInterrupted, storageThresholds, storageWarnings } from './res/device-storage.mjs';
 import { cleanupTrigger, readCleanupMarker } from './res/device-unattended-cleanup.mjs';
 import { waitForReboot } from './res/device-reboot.mjs';
@@ -2302,7 +2302,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const reasonCode = error.details?.reasonCode ?? (timedOut ? `${prefix}_TIMEOUT` : `${prefix}_UNVERIFIED`);
       Object.assign(receipt, { status: 'FAIL', reasonCode, cause: error.kind ?? UNKNOWN });
       if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;
-      fail(kind, 'could not verify ' + endpoint, { stage, endpoint, reasonCode, tapped: false });
+      fail(error.kind === 'ALERT_PRESENT' ? 'ALERT_PRESENT' : kind, 'could not verify ' + endpoint,
+        { stage, endpoint, reasonCode, tapped: false });
     } finally {
       receipt.durationMs = Math.round(performance.now() - started);
     }
@@ -2361,6 +2362,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       const permitDispatch = !readOnly && (async () => {
         await orientation('tap-pre-dispatch');
+        await readPreparedAppPid(app, reads, 'tap-pre-dispatch');
+        const [x, y] = value.split(',').map(Number);
+        await readPreparedProfileClearance(app, reads, 'tap-pre-dispatch', nativeDisplay,
+          { x: x / profile.wda.viewport[0], y: y / profile.wda.viewport[1] });
         await nativeProof('tap-pre-dispatch');
         checkLease();
         checkLaunchRegistration(app);
@@ -2373,6 +2378,11 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const view = await backend('tap', { preparedForeground: true, bundle: app.bundle, readOnly, value }, undefined, permitDispatch);
       tapped = view.tapped === true;
       completedWdaReads = view.foregroundReadbacks;
+      if (view.status === 'PASS' && readOnly) {
+        await readPreparedAppPid(app, reads, stage);
+        await readPreparedProfileClearance(app, reads, stage, nativeDisplay);
+        await readPreparedAppPid(app, reads, stage);
+      }
       if (view.status === 'PASS' && tapped) await nativeProof('post-tap-readback');
       return { ...view, readiness: { calibrationSource: 'dvt-display', nativePixels: nativeDisplay,
         viewport: profile.wda.viewport, displayScale: nativeDisplayScale, rotation: 'upright-portrait',
@@ -3489,6 +3499,41 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   const permissionFrameLimit = 4 * 1024 * 1024;
 
+  function readIosAlertClearanceRows(bytes, mode = 'alert-clearance-lines') {
+    const request = JSON.stringify({ mode, image: bytes.toString('base64') });
+    return invoke('xcrun', ['swift', path.join(here, 'res/device-ocr.swift')],
+      { timeout: 6500, outputLimit: 64_000, onInput: input => input.end(request) });
+  }
+
+  async function readPreparedProfileClearance(app, reads, stage, pixels, point) {
+    const bytes = await preparedForegroundRead(reads, stage, 'Passive DVT alert-clearance frame', 10_500,
+      'DVT_ALERT_FRAME', 'IOS_TAP_UNAVAILABLE', async () => {
+        if (id !== 'iphone11' || app.bundle !== mStaffBundle) {
+          fail('IOS_TAP_UNAVAILABLE', 'no calibrated visual guard for this app', { reasonCode: 'DVT_PROFILE_CLEARANCE_UNSUPPORTED' });
+        }
+        const frame = await device.screenshot(false, { directDvt: true, retry: false, timeout: 6500, outputLimit: permissionFrameLimit });
+        if (frame.timedOut) fail('TIMEOUT', 'passive DVT frame timed out');
+        if (frame.code !== 0) fail('IOS_TAP_UNAVAILABLE', 'passive DVT frame unavailable');
+        const capture = screenCapture(frame.stdout, true);
+        if (capture.image !== 'visible' || capture.width !== pixels[0] || capture.height !== pixels[1]) {
+          fail('IOS_TAP_UNAVAILABLE', 'passive DVT frame not proven visible at native dimensions');
+        }
+        return frame.stdout;
+      });
+    await preparedForegroundRead(reads, stage, 'DVT frame in-app modal and Profile target', 6500,
+      'DVT_PROFILE_CLEARANCE', 'IOS_TAP_UNAVAILABLE', async () => {
+        const visual = await readIosAlertClearanceRows(bytes, 'profile-clearance');
+        checkLease();
+        if (visual.timedOut) fail('TIMEOUT', 'passive frame OCR timed out');
+        if (visual.code !== 0) fail('IOS_TAP_UNAVAILABLE', 'passive frame OCR unavailable');
+        const reasonCode = iosProfileFrameClearance(JSON.parse(visual.stdout), point);
+        if (reasonCode !== 'CLEAR') {
+          fail(reasonCode === 'DVT_IN_APP_MODAL_VISIBLE' ? 'ALERT_PRESENT' : 'IOS_TAP_UNAVAILABLE',
+            'passive DVT frame could not clear the Profile target', { reasonCode });
+        }
+      });
+  }
+
   async function readIosNativeAlertClearance(app, pid, observer, backboardPid, dispatchedAt, { requireFrame = true, focusWaitMs = 3000 } = {}) {
     const matches = row => row?.pid === pid && (row.bundle === null || row.bundle === app.bundle) && row.readAt >= dispatchedAt;
     const unverifiable = reasonCode => ({ reasonCode, nativeFocus: observer.evidence(pid, app.bundle, dispatchedAt) });
@@ -3501,9 +3546,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (frame.code !== 0 || frame.timedOut || screenCapture(frame.stdout, true).image !== 'visible') {
           return unverifiable('DVT_FRAME_UNVERIFIED');
         }
-        const request = JSON.stringify({ mode: 'alert-clearance-lines', image: frame.stdout.toString('base64') });
-        const visual = await invoke('xcrun', ['swift', path.join(here, 'res/device-ocr.swift')],
-          { timeout: 6500, outputLimit: 64_000, onInput: input => input.end(request) });
+        const visual = await readIosAlertClearanceRows(frame.stdout);
         if (visual.code !== 0 || visual.timedOut || !iosMStaffClearSurface(JSON.parse(visual.stdout))) {
           return unverifiable('DVT_CLEAR_SURFACE_UNVERIFIED');
         }
@@ -3529,9 +3572,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     try {
       const frame = await device.screenshot(false, { directDvt: true, retry: false, timeout: 6500, outputLimit: permissionFrameLimit });
       if (frame.code !== 0 || frame.timedOut || screenCapture(frame.stdout, true).image !== 'visible') return { status: 'DVT_FRAME_UNVERIFIED' };
-      const request = JSON.stringify({ mode: 'alert-clearance-lines', image: frame.stdout.toString('base64') });
-      const visual = await invoke('xcrun', ['swift', path.join(here, 'res/device-ocr.swift')],
-        { timeout: 6500, outputLimit: 64_000, onInput: input => input.end(request) });
+      const visual = await readIosAlertClearanceRows(frame.stdout);
       checkLease();
       if (visual.code !== 0 || visual.timedOut) return { status: 'DVT_FRAME_OCR_UNVERIFIED' };
       return iosAlertFrameClearance(JSON.parse(visual.stdout), probe);
