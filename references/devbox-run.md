@@ -1405,6 +1405,8 @@ emit the original staged/working patch files; any code-bound LFS bytes are in
 For volume work, `devbox-bulk-archive.py --grouped --group-gib 1 --pipelines 3`
 uses bounded multi-run objects and per-host pipelines under separate host locks.
 The shared `runs` ref is updated without force under a short publication lock.
+The hourly sweeper runs the three live hosts concurrently and waits before
+processing quarantine, the retired root, and Mini evidence.
 Patch digests are claimed across concurrent hosts and reuse the original archive
 member when already verified. Each batch prints elapsed seconds for planning,
 transport, screening, LFS upload, fresh readback and retirement. Readback stays
