@@ -3605,7 +3605,8 @@ async function shard(opts) {
               if (heldSlots(sharedDir(), candidate.host).length) { skipReason = 'host became busy'; break; }
               const inputScore=attempt.inputPlan?.slots[candidate.slot];
               if (inputScore && !inputScore.eligible) continue;
-              const prewarmArgs=[...diskArgs,...(inputScore ? ['--placement-file',placementFile] : [])];
+              const prewarmArgs = [...diskArgs, ...(inputScore ? ['--extra-disk-gib', String(inputScore.extraDiskGiB)] : []),
+                ...(candidate.inputsMount && inputScore?.inputsDiskGiB ? ['--extra-inputs-disk-gib', String(inputScore.inputsDiskGiB)] : [])];
               const take = await runRes(['take', candidate.slot, ...weightArgs, ...common, ...prewarmArgs]);
               if (!take.code) { acquire = { ...take, stdout: `slot=${candidate.slot}\n` }; break; }
               if (take.code !== 2 && take.code !== 3) checked(take, 'prewarm slot acquisition');

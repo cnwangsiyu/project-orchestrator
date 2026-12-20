@@ -377,10 +377,10 @@ with patch.object(pathlib.Path,'resolve',resolve):
   const legacyWire = value => value.replaceAll('|[A-Za-z0-9][A-Za-z0-9_.-]*-[1-9][0-9]*', '');
   const hash = value => createHash('sha256').update(legacyWire(value)).digest('hex');
   const coldOps = ['cold-plan', 'cold-read', 'cold-record', 'cold-retire'];
-  const nonRun = Object.fromEntries(Object.entries(remoteScripts).filter(([operation]) => !['run', 'submodule', 'checkout', 'inspect', 'cleanup', 'reconnect', 'input-exists', 'probe', 'gc', 'units', 'inputs', 'inputs-ready', 'seed', 'upload-probe', 'toolchains', 'metrics', ...coldOps].includes(operation)));
-  assert.equal(hash(JSON.stringify(nonRun)), 'b96af4b10eb7aeb2d0d0d496a327bceb70a7f086dd576f4e8898461980db7d62', 'unrelated remote scripts retain land-7 bytes except dynamic lease syntax');
+  const nonRun = Object.fromEntries(Object.entries(remoteScripts).filter(([operation]) => !['run', 'submodule', 'checkout', 'inspect', 'cleanup', 'reconnect', 'input-map', 'input-exists', 'probe', 'gc', 'units', 'inputs', 'inputs-ready', 'seed', 'upload-probe', 'toolchains', 'metrics', ...coldOps].includes(operation)));
+  assert.equal(hash(JSON.stringify(nonRun)), 'c2f5c53add1b67c07057b23b8f42d1007aff834ebec7dc5f79f3d88cd69b2aca', 'unrelated remote scripts retain land-7 bytes except dynamic lease syntax');
   assert.equal(hash(JSON.stringify(Object.fromEntries(coldOps.map(op => [op, remoteScripts[op]])))), '56b7830bf6d0d2b798167c015f03063197e5f352f0ea177cf9ee51551d50504d', 'cold archive operations pin completed-run proof, exact file reads and guarded retirement');
-  assert.equal(hash(remoteScripts.metrics), 'f1ec6c67cd0de4c8e5c93e6b0eb0526cf1db54b409781cbf1e35e83448bd02e8', 'host metrics report short load and filesystem capacity');
+  assert.equal(hash(remoteScripts.metrics), 'b1a56c8ecab8ff5794b9cb7232f3178351e75da43c26f1ca73f42ac02d0e1761', 'host metrics report short load and filesystem capacity');
   const metricsFixture = `import os,pathlib,types
 pathlib.Path.read_text=lambda p: {'/proc/loadavg':'0.5 1 2', '/proc/meminfo':'MemAvailable: 4194304 kB', '/proc/pressure/io':''}[str(p)]
 def fixture_statvfs(root):
@@ -396,13 +396,14 @@ os.statvfs=fixture_statvfs
   assert.equal(load5, 1, 'ordinary admission still measures the five-minute load');
   assert.equal(diskTotalGiB, 1024, 'employee reserve uses total blocks on the sampled workspace filesystem');
   assert.equal(freeGiB, 96, 'free disk still uses blocks available to the runner');
-  assert.equal(hash(remoteScripts.inputs), '2f7439d7f41be7d5edc228f60c77ef46a86790308d880d5f78b73fde583ff9d6', 'input verification can check the byte SHA without touching cached archives');
-  assert.equal(hash(remoteScripts['inputs-ready']), '177b0879df75553c261f896d019574b2aa52289945e55402890b7bbca7a45272', 'input preparation shares archive verification and guarded path-map publication');
-  assert.equal(hash(remoteScripts.seed), 'ede91105682880df3e735876db2dcb39b16fc369fb2fe894d39f219297f200cd', 'seed reports progress from receive start and verifies bytes before atomic publication');
+  assert.equal(hash(remoteScripts.inputs), '3f87310c365ca750bc598770a3574718928439d388f1d6c1938c7e2b5774d7ea', 'input verification can check the byte SHA without touching cached archives');
+  assert.equal(hash(remoteScripts['input-map']), '32b5fbc2432a7e461492f93207f9339c654bf1abe6e7a6b40df49c2941db25be', 'input map writes recheck the registered cache filesystem');
+  assert.equal(hash(remoteScripts['inputs-ready']), '98478dee546037b33981738360292675c096e900261dba0b39a6388d897b9052', 'input preparation shares archive verification and guarded path-map publication');
+  assert.equal(hash(remoteScripts.seed), '7f90ee97417fe289eb175da28b282275ab935f1baddff868c060962d9f074239', 'seed reports progress from receive start and verifies bytes before atomic publication');
   assert.equal(hash(remoteScripts['upload-probe']), '5e1ac7cf0d4c313e44b0f93516aae35b34189035242a45fd97e4163ad8b5f95a', 'upload probe measures receive/write/sync and cleans its owned UUID scratch directory');
   assert.equal(hash(remoteScripts.units), 'e1f1489dfac303f265a4c3a8219976426d4a82a07ad0c7842c95dcea22d39a27', 'serial unit entry incorporates the shared worker resource-readback module');
-  assert.equal(hash(remoteScripts.probe), '266f43d35379eb247cf9c12b961594fd7a9b69818ebcbb6d664a8b37f9c878a6', 'hardware probe measures the registered root and reports OS/architecture for placement');
-  assert.equal(hash(remoteScripts['input-exists']), 'b75a5826d9cce657b80642fcfe268406c6dcc9ba0a16e8049f4b98df2086f046', 'input creation diagnostic uses validated paths and stat-only existence checks');
+  assert.equal(hash(remoteScripts.probe), '0e588ca49c9990b44d630e7387c462e5a2438463e70e6f9f245866a018c36869', 'hardware probe measures the registered root and reports OS/architecture for placement');
+  assert.equal(hash(remoteScripts['input-exists']), '0262de5525e89179996e8ed57e591d620d36ca53c7754ee894705b98bb7a0d2e', 'input creation diagnostic uses validated paths and stat-only existence checks');
   assert.equal(hash(remoteScripts.inspect), 'a956c1db29a8a35a0c6802df9d2f0dc40c461e92d70c89064694c2afa6c69440', 'inspect wire snapshot preserves workspace origin on clean reuse');
   assert.equal(hash(remoteScripts.checkout), '086b7dbe1455455af5751aa4db6e6cbb99c4ee1163ee849f81aef6d67ac66db6', 'checkout wire snapshot records pre-reset origin and avoids duplicate index patches');
   assert.equal(hash(remoteScripts.submodule), '6a610f935b1c5f36808d3d3905059a66292a2f5b533336cf6057ff0f3208526f', 'submodule wire snapshot shares the slot hygiene helpers');

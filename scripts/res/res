@@ -2172,7 +2172,7 @@ show_build_waiters() {
 }
 
 parse() {
-  BY= PROJECT= PURPOSE= TASK= UNTIL= NOTE= FORCE= OFFLINE= DEVICE= POLICY= PID="$PPID" PID_EXPLICIT= EXPECT_HOLD= DISK_GIB= DISK_GIB_FILE= PLACEMENT_FILE= MAINTENANCE= EXTRA_DISK_GIB= CLAIM_CORES= CLAIM_MEM= DEVICE_PRIORITY=
+  BY= PROJECT= PURPOSE= TASK= UNTIL= NOTE= FORCE= OFFLINE= DEVICE= POLICY= PID="$PPID" PID_EXPLICIT= EXPECT_HOLD= DISK_GIB= DISK_GIB_FILE= PLACEMENT_FILE= MAINTENANCE= EXTRA_DISK_GIB= EXTRA_INPUTS_DISK_GIB= CLAIM_CORES= CLAIM_MEM= DEVICE_PRIORITY=
   while [ $# -gt 0 ]; do
     case "$1" in
       --by) BY="$2"; shift 2 ;;
@@ -2197,6 +2197,7 @@ parse() {
       --maintenance) MAINTENANCE=1; shift ;;
       --placement-file) [ $# -ge 2 ] || die "$1 needs a value"; PLACEMENT_FILE="$2"; shift 2 ;;
       --extra-disk-gib) [ $# -ge 2 ] || die "$1 needs a value"; EXTRA_DISK_GIB="$2"; shift 2 ;;
+      --extra-inputs-disk-gib) [ $# -ge 2 ] || die "$1 needs a value"; EXTRA_INPUTS_DISK_GIB="$2"; shift 2 ;;
       --disk-gib|--disk-gib-file)
         [ $# -ge 2 ] || die "$1 needs a value"
         if [ "$1" = --disk-gib ]; then
@@ -2969,7 +2970,7 @@ cmd_wait_pool_legacy() {
 pool_controller() {
   local runner=
   if [ "${POOL_EXEC_CHILD:-0}" = 1 ]; then runner=exec; fi
-  ${runner:+$runner} python3 -B - "$RES_DIR" "$@" "$BY" "$PROJECT" "$TASK" "$PURPOSE" "$PID" "$UNTIL" "${FORCE:-}" "${POOL_NEED:-}" "${prefer_host:-}" "${prefer_slot:-}" "${excluded_slots:-}" "${excluded_hosts:-}" "${WAITER_STALE_SECONDS}" "$$" "${POOL_EPISODE:-none}" "${exclude_reason:-}" "${hard_slots:-}" "${hard_hosts:-}" "${DISK_GIB:-}" "${DISK_GIB_FILE:-}" "${PLACEMENT_FILE:-}" "${MAINTENANCE:-}" "${EXTRA_DISK_GIB:-0}" "${WAIT_CONFIG_FILE:+$WAIT_CONFIG_FILE.devbox}" "${warm_family:-}" "${CLAIM_CORES:-}" "${CLAIM_MEM:-}" "${expected_seconds:-}" "${batch_file:-}" "${pool_priority:-0}" "${EXPECT_HOLD:-}" "${claim_profile:-}" <<'PY'
+  ${runner:+$runner} python3 -B - "$RES_DIR" "$@" "$BY" "$PROJECT" "$TASK" "$PURPOSE" "$PID" "$UNTIL" "${FORCE:-}" "${POOL_NEED:-}" "${prefer_host:-}" "${prefer_slot:-}" "${excluded_slots:-}" "${excluded_hosts:-}" "${WAITER_STALE_SECONDS}" "$$" "${POOL_EPISODE:-none}" "${exclude_reason:-}" "${hard_slots:-}" "${hard_hosts:-}" "${DISK_GIB:-}" "${DISK_GIB_FILE:-}" "${PLACEMENT_FILE:-}" "${MAINTENANCE:-}" "${EXTRA_DISK_GIB:-0}" "${WAIT_CONFIG_FILE:+$WAIT_CONFIG_FILE.devbox}" "${warm_family:-}" "${CLAIM_CORES:-}" "${CLAIM_MEM:-}" "${expected_seconds:-}" "${batch_file:-}" "${pool_priority:-0}" "${EXPECT_HOLD:-}" "${claim_profile:-}" "${EXTRA_INPUTS_DISK_GIB:-0}" <<'PY'
 import datetime, fcntl, hashlib, json, math, os, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
 from contextlib import contextmanager
 sys.path.insert(0, os.path.dirname(os.path.realpath(os.environ['RES_SELF_COMMAND'])))
@@ -2979,7 +2980,7 @@ from host_samples import shared, basis, small_file
 exec(os.environ['RES_DEVBOX_TOOLCHAIN_SOURCE'])
 from pathlib import Path
 from dynamic_capacity import headroom, json_safe, numeric_metric, cached_timestamp
-root, action, request, timeout, delay, by, project, task, purpose, pid, until, force, need, prefer, preferred_slot, excluded_slots, excluded_hosts, stale, controller, generation, exclude_reason, hard_slots, hard_hosts, disk_gib, disk_gib_file, placement_file, maintenance, extra_disk_gib, legacy_config_path, warm_family, claim_cores, claim_mem, expected_seconds, batch_file, priority, expect_hold, claim_profile = sys.argv[1:]
+root, action, request, timeout, delay, by, project, task, purpose, pid, until, force, need, prefer, preferred_slot, excluded_slots, excluded_hosts, stale, controller, generation, exclude_reason, hard_slots, hard_hosts, disk_gib, disk_gib_file, placement_file, maintenance, extra_disk_gib, legacy_config_path, warm_family, claim_cores, claim_mem, expected_seconds, batch_file, priority, expect_hold, claim_profile, extra_inputs_disk_gib = sys.argv[1:]
 aliases = dict(line.split('\t', 1) for line in os.environ.get('PROJECT_ALIASES', '').splitlines())
 def project_names(project):
     canonical = aliases.get(project, project)
@@ -3592,6 +3593,9 @@ try:
     if any(not number(value) or not 0 <= value <= 65536 for value in disk_costs.values()):
         raise ValueError('invalid per-slot disk cost')
     if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?',extra_disk_gib) or float(extra_disk_gib)>65536: raise ValueError('invalid extra disk GiB')
+    if (not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', extra_inputs_disk_gib)
+            or float(extra_inputs_disk_gib) > float(extra_disk_gib)):
+        raise ValueError('invalid extra input disk GiB')
     input_placement = None
     if placement_file:
         input_placement = json.loads(regular_text(placement_file))
@@ -3645,7 +3649,7 @@ try:
         if cost and weights is None:
             score = input_placement['slots'].get(id, {}) if input_placement else {}
             extra = score.get('extraDiskGiB', 0)
-            input_cost = score.get('inputsDiskGiB', 0) if inputs_mount else 0
+            input_cost = score.get('inputsDiskGiB', 0) + float(extra_inputs_disk_gib) if inputs_mount else 0
             cost = (*cost[:2], cost[2] + extra - input_cost)
             if inputs_mount: cost = (*cost, input_cost)
         if cost and maintenance: cost = (*cost[:2], 0, *((0,) if inputs_mount else ()))
@@ -5018,7 +5022,7 @@ cmd_wait_pool() {
           --hard-exclude-slot) hard_slots="$2" ;;
           --hard-exclude-host) hard_hosts="$2" ;;
         esac; shift 2 ;;
-      --by|--project|--for|--task|--until|--note|--pid|--disk-gib|--disk-gib-file|--placement-file|--extra-disk-gib|--cores|--mem-gib)
+      --by|--project|--for|--task|--until|--note|--pid|--disk-gib|--disk-gib-file|--placement-file|--extra-disk-gib|--extra-inputs-disk-gib|--cores|--mem-gib)
         [ $# -ge 2 ] || die "$1 needs a value"; args+=("$1" "$2"); shift 2 ;;
       --profile)
         [ "${2:-}" = browser-cold ] && [ -z "$claim_profile" ] || die '--profile requires browser-cold (once)'

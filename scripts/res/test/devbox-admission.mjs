@@ -136,6 +136,10 @@ function splitDisk() {
     placement(5);
     match(JSON.stringify(dry('--placement-file', plan)), /employee-inputs-disk-reserve/, 'existing claim keeps input reservation');
     release(slotId, 'seed');
+    const direct = run('take', id, ...args('prewarm'), '--disk-gib', '60', '--extra-disk-gib', '25', '--extra-inputs-disk-gib', '25');
+    eq(direct.status, 0, direct.stderr);
+    assert.deepEqual(JSON.parse(run('reserved-disk', id).stdout), { reservedGiB: 60, inputsReservedGiB: 25 });
+    release(id, 'prewarm');
     metrics(0, 100, 0, 160, { ...good, inputsFreeGiB: 200 });
     match(JSON.stringify(dry()), /employee-disk-reserve/);
     metrics(0, 100, 0, 180, { ...good, inputsFreeGiB: 30 });
