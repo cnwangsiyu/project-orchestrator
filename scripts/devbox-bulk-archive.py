@@ -94,11 +94,30 @@ def append(shared, rows):
 
 def screen_paths(node, paths):
     module = HERE/'lib/devbox-archive-screen.mjs'
-    result = command([node, str(module)], payload=json.dumps(paths).encode(), timeout=120)
+    try:
+        result = command([node, str(module)], payload=json.dumps(paths).encode(), timeout=120)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        if len(paths) == 1:
+            return paths  # A failed or unbounded scan never licenses archival.
+        split = len(paths)//2
+        return screen_paths(node, paths[:split])+screen_paths(node, paths[split:])
     held = json.loads(result.stdout)
     if not isinstance(held, list) or not all(path in paths for path in held):
         raise RuntimeError('invalid screening result')
     return held
+
+
+def screen_batches(paths):
+    batch, size = [], 0
+    for path in paths:
+        added = Path(path).stat().st_size
+        if batch and (len(batch) >= 128 or size+added > 16*1024**2):
+            yield batch
+            batch, size = [], 0
+        batch.append(path)
+        size += added
+    if batch:
+        yield batch
 
 
 def safe_archive_members(archive, expected, *, screen=False, scratch=None, node='node', allow_extra=False):
@@ -140,9 +159,8 @@ def safe_archive_members(archive, expected, *, screen=False, scratch=None, node=
                 raise RuntimeError('incomplete zstd archive')
             if pending:
                 try:
-                    names = list(pending)
-                    for pos in range(0, len(names), 512):
-                        for path in screen_paths(node, names[pos:pos+512]):
+                    for batch in screen_batches(pending):
+                        for path in screen_paths(node, batch):
                             held.update(pending[path])
                 finally:
                     for path in pending:
