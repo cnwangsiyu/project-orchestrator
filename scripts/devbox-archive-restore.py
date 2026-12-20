@@ -60,7 +60,14 @@ def fetch(repo, row, ref):
 
 
 def restore_lfs(repo, out, rows):
-    pin = rows[0]['commit']
+    pins = {}
+    for row in rows:
+        pins.setdefault(row['commit'], []).append(row)
+    for pin, entries in pins.items():
+        restore_lfs_commit(repo, out, pin, entries)
+
+
+def restore_lfs_commit(repo, out, pin, rows):
     if any(r['destination'] != ARCHIVE or r['ref'] != 'refs/heads/runs' for r in rows):
         raise RuntimeError('unexpected archive evidence branch')
     fetch(repo, rows[0], pin)

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Publish oldest closed devbox run evidence to the private Codebase LFS archive."""
 import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import itertools
 import datetime
 import fcntl
@@ -16,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
 from io import BytesIO
@@ -87,12 +91,24 @@ def append(shared, rows):
         os.close(fd)
 
 
-def safe_archive_members(archive, expected, *, screen=False, scratch=None, node='node'):
+def screen_paths(node, paths):
+    module = HERE/'lib/devbox-archive-screen.mjs'
+    result = command([node, str(module)], payload=json.dumps(paths).encode(), timeout=120)
+    held = json.loads(result.stdout)
+    if not isinstance(held, list) or not all(path in paths for path in held):
+        raise RuntimeError('invalid screening result')
+    return held
+
+
+def safe_archive_members(archive, expected, *, screen=False, scratch=None, node='node', allow_extra=False):
     with subprocess.Popen(['zstd', '-q', '-d', '-c', str(archive)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
         try:
-            seen, held = set(), set()
+            seen, held, pending = set(), set(), {}
             with tarfile.open(fileobj=proc.stdout, mode='r|') as tar:
                 for item in tar:
+                    if allow_extra and item.name not in expected:
+                        if not item.isfile(): raise RuntimeError('unsafe reused archive member')
+                        continue
                     if not item.isfile() or item.name not in expected or item.name in seen or item.size != expected[item.name]['size']:
                         raise RuntimeError('unexpected archive member')
                     seen.add(item.name)
@@ -105,12 +121,13 @@ def safe_archive_members(archive, expected, *, screen=False, scratch=None, node=
                             digest = hashlib.sha256(payload).hexdigest()
                             path = scratch/(f'check-{digest}' + ('.log' if item.name.endswith('.log') else '.txt'))
                             path.write_bytes(payload)
-                            try:
-                                js = "import fs from 'node:fs'; import { checkedLogStat, inspectLogMask } from '" + (HERE/'lib/log-redaction.mjs').as_uri() + "'; import { transferFindings } from '" + (HERE/'lib/devbox-transfer-check.mjs').as_uri() + "'; const f=process.argv[1]; if(f.endsWith('.log') && inspectLogMask(f,checkedLogStat(f)).masked || transferFindings(fs.readFileSync(f,'utf8'),{lineKeys:true}).length) process.exit(1);"
-                                if command([node, '--input-type=module', '-e', js, str(path)], timeout=40, check=False).returncode:
-                                    held.add(item.name)
-                            finally:
-                                path.unlink()
+                            if screen == 'group':
+                                pending.setdefault(str(path), []).append(item.name)
+                            else:
+                                try:
+                                    held.update({item.name} if screen_paths(node, [str(path)]) else set())
+                                finally:
+                                    path.unlink()
                         else:
                             sha = hashlib.sha256()
                             for block in iter(lambda: stream.read(1024 * 1024), b''):
@@ -120,6 +137,15 @@ def safe_archive_members(archive, expected, *, screen=False, scratch=None, node=
                         raise RuntimeError('source/member digest mismatch')
             if seen != expected.keys() or proc.wait(timeout=5):
                 raise RuntimeError('incomplete zstd archive')
+            if pending:
+                try:
+                    names = list(pending)
+                    for pos in range(0, len(names), 512):
+                        for path in screen_paths(node, names[pos:pos+512]):
+                            held.update(pending[path])
+                finally:
+                    for path in pending:
+                        Path(path).unlink()
             return held
         except BaseException:
             if proc.poll() is None:
@@ -194,6 +220,7 @@ class Archive:
     def plan(self, after=None):
         names = self.git('ls-tree', '-r', '-z', '--name-only', 'HEAD', '--', self.host).stdout.decode().split('\0')
         published = {Path(item).name.removesuffix('.tar.zst') for item in names if item.endswith('.tar.zst')}
+        published.update(getattr(self, 'grouped_runs', set()))
         return self.ssh('list', {'maxRuns': self.args.max_runs, 'skipRuns': sorted(published),
                                  'payloadFirst': self.args.payload_first, 'after': after})
 
@@ -519,6 +546,256 @@ class Archive:
                           'endOfPageCycle': not point['runs']}), flush=True)
 
 
+class GroupedArchive(Archive):
+    """Pack and transfer independent immutable groups, serialize only Git publication."""
+
+    def phase(self, name, fn, *args, **kwargs):
+        started = time.monotonic()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            with self.timing_lock:
+                self.times[name] += time.monotonic() - started
+
+    def existing_patches(self, hashes):
+        found = {}
+        index = self.args.shared/'archive/index.ndjson'
+        if not index.exists():
+            return found
+        with os.fdopen(os.open(index, os.O_RDONLY | os.O_NOFOLLOW)) as stream:
+            for line in stream:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                digest = row.get('sha256')
+                if (digest in hashes and row.get('verified_at') and row.get('storage') == 'git-lfs'
+                        and row.get('destination') == URL and row.get('ref') == REF
+                        and row.get('name', '').endswith('.patch') and 'member' in row):
+                    found[digest] = row
+        return {digest: row for digest, row in found.items()
+                if self.pointer(row['objectPath']) == (row['archiveSha256'], row['archiveSize'])}
+
+    def group(self, plans):
+        group, size = {}, 0
+        for plan in plans:
+            for row in plan['files']:
+                addition = row['size']
+                if group and size + addition > self.args.group_gib * GIB:
+                    yield list(group.values())
+                    group, size = {}, 0
+                group.setdefault(plan['run'], {**plan, 'files': []})['files'].append(row)
+                size += addition
+        if group:
+            yield list(group.values())
+
+    def stage_group(self, plans):
+        def make_entries(text_only=False, excluded=()):
+            return [{'run': p['run'], 'files': [f for f in p['files'] if f['member'] not in excluded
+                    and (not text_only or not f['name'].endswith('.patch'))]} for p in plans]
+
+        def flattened(entries):
+            return [(entry['run'], f) for entry in entries for f in entry['files']]
+
+        held = set()
+        with tempfile.TemporaryDirectory(prefix='group-', dir=self.scratch) as temp:
+            temp = Path(temp)
+            screen = temp/'screen.tar.zst'
+            text = make_entries(text_only=True)
+            expected = {f['member']: f for _run, f in flattened(text)}
+            if expected:
+                self.phase('screenTransfer', self.ssh, 'bundle-group', {'entries': text}, destination=screen)
+                held = self.phase('screenMembers', safe_archive_members, screen, expected, screen='group', scratch=temp, node=self.args.node)
+            entries = make_entries(excluded=held)
+            rows = [{'run': run, **{k: f[k] for k in ('name', 'member', 'size', 'sha256')}} for run, f in flattened(entries)]
+            if not rows:
+                return None
+            manifest = ''.join(json.dumps(row, separators=(',', ':'))+'\n' for row in rows)
+            digest = hashlib.sha256(manifest.encode()).hexdigest()
+            path = f'{self.host}/{plans[0]["month"]}/groups/{digest}.tar.zst'
+            expected = {row['member']: row for row in rows}
+            expected['sha256.ndjson'] = {'size': len(manifest.encode()), 'sha256': digest}
+            if not self.pointer(path):
+                self.phase('payloadTransfer', self.ssh, 'bundle-group', {'entries': entries, 'manifest': manifest}, destination=self.repo/path)
+                self.phase('localMemberProof', safe_archive_members, self.repo/path, expected)
+                (self.repo/(path+'.ndjson')).write_text(manifest)
+            return path, expected, rows, held
+
+    def publish(self, add):
+        if add:
+            self.phase('gitStage', self.git, 'add', '--', *add)
+            self.git('commit', '--quiet', '-m', f'Archive grouped cold run evidence from {self.host}')
+            oids = [self.pointer(path)[0] for path in add if path.endswith('.tar.zst')]
+            # Let hosts upload disjoint LFS objects concurrently. Only publication
+            # of the git ref is serialized; the hook still checks the final tree.
+            self.phase('gitLfsUpload', self.git, 'lfs', 'push', '--object-id', 'origin', *oids, timeout=1200)
+        archive_dir = self.args.shared/'archive'
+        with os.fdopen(os.open(archive_dir/'push.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.git('fetch', '--no-tags', 'origin', REF)
+            remote = self.git('rev-parse', 'FETCH_HEAD').stdout.strip()
+            if add:
+                self.git('rebase', 'FETCH_HEAD')
+            else:
+                self.git('merge', '--ff-only', 'FETCH_HEAD')
+            commit = self.git('rev-parse', 'HEAD').stdout.decode().strip()
+            if commit.encode() != remote:
+                self.phase('gitRefPush', self.git, 'push', 'origin', f'{commit}:{REF}', timeout=1200)
+            if self.git('ls-remote', '--refs', 'origin', REF).stdout.decode().strip() != f'{commit}\t{REF}':
+                raise RuntimeError('grouped archive branch verification failed')
+        return commit
+
+    def finalize_run(self, run, files, code, proof, pointers, commit):
+        rows, selected = [], []
+        for f in files:
+            row = proof.get((run, f['name'])) or (proof.get(f['sha256']) if f['name'].endswith('.patch') else None)
+            if not row:
+                continue
+            path = row['objectPath']
+            pin = pointers.get(path)
+            if pin is None:
+                raise RuntimeError('unverified grouped object')
+            rows.append({'name': f['name'], 'member': row['member'], 'size': f['size'], 'sha256': f['sha256'],
+                         'path': self.source_path(run, f['name']), 'host': self.host, 'run': run, 'root': str(self.root),
+                         'destination': URL, 'ref': REF, 'commit': commit, 'runBundle': path, 'objectPath': path,
+                         'archiveSha256': pin[0], 'archiveSize': pin[1], 'storage': 'git-lfs', 'verified_at': stamp(),
+                         'reason': ('opaque-patch-without-verified-git-replay' if f['name'].endswith('.patch') else
+                                    'independent-run-log' if f['name'] == 'output.log' else 'runner-control-evidence')})
+            if f['name'] == 'output.log' or f['name'].startswith('slot-edits/'):
+                selected.append(f)
+        append(self.args.shared, rows)
+        selected.extend(code)
+        if not selected:
+            return 0, 0
+        known = {f['name']: f for f in selected}
+        removed = []
+        for off in range(0, len(selected), 128):
+            object_path = rows[0]['objectPath'] if rows else None
+            events = self.ssh('retire', {'run': run, 'files': selected[off:off+128], 'commit': commit, 'ref': REF, 'object': object_path})
+            removed.extend({'event': 'retired', 'host': self.host, 'path': self.source_path(run, f['name']),
+                            'sha256': known[f['name']]['sha256'], 'removedBytes': f['bytes'], 'readback_at': stamp()} for f in events)
+        append(self.args.shared, removed)
+        return sum(r['removedBytes'] for r in removed), len(removed)
+
+    def execute(self):
+        self.times, self.timing_lock = Counter(), threading.Lock()
+        started = time.monotonic()
+        self.grouped_runs = set()
+        index = self.args.shared/'archive/index.ndjson'
+        if index.exists():
+            with os.fdopen(os.open(index, os.O_RDONLY | os.O_NOFOLLOW)) as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if (row.get('verified_at') and row.get('host') == self.host and row.get('root') == str(self.root)
+                            and '/groups/' in row.get('objectPath', '')):
+                        self.grouped_runs.add(row['run'])
+        after = self.read_cursor()
+        metric = self.phase('inventory', self.plan, after)
+        if after and not metric['runs']:
+            metric = self.phase('inventory', self.plan)
+        self.metric(metric)
+        print(json.dumps({k: metric[k] for k in ('free', 'coldBytes')}), flush=True)
+        if self.args.inventory:
+            return
+        ids, allocated = {}, 0
+        for when, run, size in metric['runs']:
+            if ids and allocated + size > self.args.batch_gib * GIB:
+                break
+            ids[run] = [when, run]
+            allocated += size
+        last = next(reversed(ids.values()), None)
+        plans = self.phase('remotePlan', self.ssh, 'describe-group', {'ids': list(ids)}) if ids else []
+        code, patches, all_files = {}, {}, {}
+        for plan in plans:
+            run = plan['run']
+            code[run] = self.phase('sourceReplay', self.replay_code, run, plan)
+            plan['files'] = [f for f in plan['files'] if not f.get('hold') and f not in code[run]]
+            all_files[run] = list(plan['files'])
+            for f in plan['files']:
+                if f['name'].endswith('.patch'):
+                    patches.setdefault(f['sha256'], (run, f['name']))
+        lockdir = self.args.shared/'archive'/'patch-claims'
+        lockdir.mkdir(mode=0o700, exist_ok=True)
+        if lockdir.is_symlink():
+            raise RuntimeError('unsafe patch claim directory')
+        with ExitStack() as stack:
+            previous = self.existing_patches(patches)
+            granted = set()
+            for digest in patches.keys() - previous.keys():
+                lock = stack.enter_context(os.fdopen(os.open(lockdir/digest, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'w'))
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    granted.add(digest)
+                except BlockingIOError:
+                    pass  # Another host owns the transfer; revisit this payload on the next page cycle.
+            if granted:
+                self.git('fetch', '--no-tags', 'origin', REF)
+                self.git('merge', '--ff-only', 'FETCH_HEAD')
+            refreshed = self.existing_patches(granted)
+            previous.update(refreshed)
+            granted -= refreshed.keys()
+            for plan in plans:
+                retained = []
+                for f in plan['files']:
+                    patch = f['name'].endswith('.patch')
+                    digest = f['sha256']
+                    if patch and not (digest in granted and patches[digest] == (plan['run'], f['name'])):
+                        continue
+                    f['member'] = 'patches/'+digest+'.patch' if patch else f'runs/{plan["run"]}/{f["name"]}'
+                    retained.append(f)
+                plan['files'] = retained
+            groups = list(self.group([plan for plan in plans if plan['files']]))
+            with ThreadPoolExecutor(max_workers=self.args.pipelines) as pool:
+                staged = [result for result in pool.map(self.stage_group, groups) if result]
+                new_paths = [name for path, _expected, _rows, _held in staged if not self.pointer(path) for name in (path, path+'.ndjson')]
+                commit = self.publish(new_paths) if new_paths or previous or staged else self.git('rev-parse', 'HEAD').stdout.decode().strip()
+                expected = {path: proof for path, proof, _rows, _held in staged}
+                proof = dict(previous)
+                # Prior receipts are hash-pinned at the same remote object path. Require fresh
+                # object/member proof also for opaque patches reused from earlier batches.
+                for digest, row in previous.items():
+                    prior = expected.setdefault(row['objectPath'], {})
+                    # Legacy and grouped formats have different other members; load their manifests below.
+                    prior[row['member']] = {'size': row['size'], 'sha256': digest}
+                pointers = self.phase('lfsReadback', self.verify_grouped, expected, commit, {p for p, *_ in staged}) if expected else {}
+                for path, _expected, rows, _held in staged:
+                    for row in rows:
+                        item = {**row, 'objectPath': path}
+                        proof[row['sha256'] if row['name'].endswith('.patch') else (row['run'], row['name'])] = item
+                t = time.monotonic()
+                finished = list(pool.map(lambda run: self.finalize_run(run, all_files[run], code[run], proof, pointers, commit), all_files))
+                self.times['retirement'] = time.monotonic() - t
+                self.grouped_runs.update(run for run, _name in (k for k in proof if isinstance(k, tuple)))
+        point = self.phase('inventory', self.plan, last) if last else metric
+        self.metric(point)
+        self.save_cursor(last)
+        print(json.dumps({'verifiedCommit': commit, 'runs': len(plans), 'groups': len(staged),
+                          'effectivePipelines': min(len(groups), self.args.pipelines), 'heldEvidence': sum(len(v[3]) for v in staged),
+                          'retiredFiles': sum(n for _b, n in finished), 'removedBytes': sum(b for b, _n in finished),
+                          'free': point['free'], 'coldBytes': point['coldBytes'], 'endOfPageCycle': not point['runs'],
+                          'timingSeconds': {k: round(v, 3) for k, v in self.times.items()},
+                          'wallSeconds': round(time.monotonic()-started, 3)}), flush=True)
+
+    def verify_grouped(self, required, commit, exact):
+        pins = {name: self.pointer(name) for name in required}
+        if not all(pins.values()):
+            raise RuntimeError('missing grouped or reused LFS pointer')
+        self.proofs.mkdir(exist_ok=False)
+        iterator = iter(pins)
+        while part := list(itertools.islice(iterator, 6)):
+            self.git('-c', f'lfs.storage={self.proofs}', 'lfs', 'fetch', '--refetch', '--include=' + ','.join(part), '--exclude=', 'origin', commit, timeout=1200)
+        for name, (sha, size) in pins.items():
+            local = self.proofs/'objects'/sha[:2]/sha[2:4]/sha
+            with local.open('rb') as f:
+                if os.fstat(f.fileno()).st_size != size or hashlib.file_digest(f, 'sha256').hexdigest() != sha:
+                    raise RuntimeError('fresh grouped LFS digest/size mismatch')
+            safe_archive_members(local, required[name], allow_extra=name not in exact)
+        return pins
+
+
 class KitArchive(Archive):
     """Retire gate reports only after their own successful preflight receipt."""
     def __init__(self, args, scratch):
@@ -653,9 +930,15 @@ def main():
     parser.add_argument('--cursor', action='store_true', help='resume after the previous page; revisit holdbacks on the next cycle')
     parser.add_argument('--payload-first', action='store_true', help='process oldest positive-size logs and edits first')
     parser.add_argument('--quarantine', action='store_true', help='archive detached browser-evidence quarantine')
+    parser.add_argument('--grouped', action='store_true', help='bundle multiple cold runs in each LFS object')
+    parser.add_argument('--group-gib', type=float, default=1)
+    parser.add_argument('--pipelines', type=int, default=3)
     args = parser.parse_args()
-    if not 0 < args.batch_gib <= 20 or not 1 <= args.max_runs <= 256 or not args.scratch.is_dir():
+    if (not 0 < args.batch_gib <= 20 or not 1 <= args.max_runs <= (2048 if args.grouped else 256)
+            or not 1 <= args.group_gib <= 4 or not 1 <= args.pipelines <= 4 or not args.scratch.is_dir()):
         parser.error('invalid batch size, run cap or scratch')
+    if args.grouped and (args.kit_mini or args.quarantine):
+        parser.error('--grouped supports standard devbox run archives only')
     if args.quarantine and (args.root or args.kit_mini or args.inventory or args.payload_first):
         parser.error('--quarantine requires a live devbox root')
     if args.kit_mini:
@@ -682,13 +965,19 @@ def main():
     if archive_dir.is_symlink():
         raise RuntimeError('unsafe archive directory')
     with os.fdopen(os.open(archive_dir/'bulk.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'w') as f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with tempfile.TemporaryDirectory(prefix='cold-batch-', dir=args.scratch) as scratch:
+        mode = fcntl.LOCK_SH if args.grouped else fcntl.LOCK_EX
+        fcntl.flock(f.fileno(), mode | fcntl.LOCK_NB)
+        with ExitStack() as locks:
+            if args.grouped:
+                host_lock = locks.enter_context(os.fdopen(os.open(archive_dir/f'bulk-{slot["host"]}.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'w'))
+                fcntl.flock(host_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            scratch = locks.enter_context(tempfile.TemporaryDirectory(prefix='cold-batch-', dir=args.scratch))
             if args.kit_mini:
                 KitArchive(args, Path(scratch)).execute()
                 return
             with tempfile.TemporaryDirectory(prefix='cold-ssh-', dir='/tmp') as sock:
-                archive = Archive(args, slot, Path(scratch), Path(sock)/'mux')
+                klass = GroupedArchive if args.grouped else Archive
+                archive = klass(args, slot, Path(scratch), Path(sock)/'mux')
                 try:
                     archive.execute_quarantine() if args.quarantine else archive.execute()
                 finally:

@@ -412,15 +412,57 @@ def browser_operation(mode, root, request):
         return print(json.dumps(removed))
 
 
+def group_operation(mode, runs, request):
+    if mode == 'describe-group':
+        plans = []
+        for run in request['ids']:
+            if not UUID.fullmatch(run):
+                raise ValueError('invalid grouped run UUID')
+            try:
+                plan = describe(runs/run, request)
+            except (OSError, ValueError):
+                continue
+            if plan:
+                plans.append(plan)
+        return print(json.dumps(plans))
+    if mode != 'bundle-group':
+        raise ValueError('unknown grouped archive operation')
+    seen = set()
+    with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as pack:
+        if 'manifest' in request:
+            add_bytes(pack, 'sha256.ndjson', request['manifest'].encode())
+        for row in request['entries']:
+            run = row['run']
+            if not UUID.fullmatch(run) or not terminal(runs/run, request):
+                raise ValueError('grouped run became active')
+            for item in row['files']:
+                name = item['name']
+                member = item['member']
+                if not allowed(name) or member in seen or not (member == f'runs/{run}/{name}' or
+                        name.endswith('.patch') and member == 'patches/'+item['sha256']+'.patch'):
+                    raise ValueError('invalid grouped member')
+                seen.add(member)
+                f, st = source(runs/run/name)
+                with f:
+                    if (str(st.st_ino), str(st.st_ctime_ns), st.st_size) != (item['inode'], item['ctime'], item['size']):
+                        raise ValueError('grouped source changed before packing')
+                    info = tarfile.TarInfo(member); info.mode = 0o600; info.size = item['size']
+                    pack.addfile(info, f)
+                    if os.fstat(f.fileno()).st_ctime_ns != st.st_ctime_ns:
+                        raise ValueError('grouped source changed during packing')
+
+
 def main(mode, request):
     root = Path(request['root']).resolve(strict=True); runs = root/'runs'
     if runs.is_symlink() or not runs.is_dir() or root == Path('/'):
         raise ValueError('invalid runner root')
     request['blocked'] = set(request['blocked'])
-    if mode in ('list', 'retire') or mode.startswith('quarantine-'):
+    if mode in ('list', 'retire', 'describe-group', 'bundle-group') or mode.startswith('quarantine-'):
         request['blocked'].update(protected_refs(runs))
     if mode.startswith('quarantine-'):
         return browser_operation(mode, root, request)
+    if mode in ('describe-group', 'bundle-group'):
+        return group_operation(mode, runs, request)
     if mode == 'list':
         rows = []
         total = 0

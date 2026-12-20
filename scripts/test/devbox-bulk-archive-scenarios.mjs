@@ -67,6 +67,29 @@ try {
     write(ctl, name, `diff --git ${pathname}\n`);
     assert.equal(request('describe').files.find(f => f.name === name).hold, true);
   }
+  write(ctl, name, patch);
+  for (const file of ['done.json', 'group.json', 'owner.json']) write(pendingRoot, file, JSON.stringify({ ...receipt, run: pending }));
+  fs.mkdirSync(path.join(pendingRoot, 'slot-edits'));
+  write(pendingRoot, name, patch);
+  write(ctl, 'output.log', 'first fixture output\n');
+  write(pendingRoot, 'output.log', 'second fixture output\n');
+  const grouped = request('describe-group', { ids: [run, pending] });
+  assert.equal(grouped.length, 2);
+  const primary = grouped[0].files.find(f => f.name === name);
+  const member = 'patches/' + primary.sha256 + '.patch';
+  assert.equal(grouped[1].files.find(f => f.name === name).sha256, primary.sha256);
+  const entries = grouped.map(plan => ({ run: plan.run, files: plan.files.filter(f => f.name === 'output.log')
+    .map(f => ({ ...f, member: 'runs/' + plan.run + '/output.log' })) }));
+  entries[0].files.push({ ...primary, member });
+  const combined = remote('bundle-group', { entries, manifest: '{}\n' });
+  assert.equal(combined.status, 0, combined.stderr.toString());
+  const unpack = spawnSync('tar', ['-tf', '-'], { input: combined.stdout, encoding: 'utf8' });
+  assert.equal(unpack.status, 0, unpack.stderr);
+  assert.deepEqual(unpack.stdout.trim().split('\n'), ['sha256.ndjson', `runs/${run}/output.log`, member, `runs/${pending}/output.log`]);
+  assert.notEqual(remote('bundle-group', { entries, blocked: [pending] }).status, 0, 'pending run refuses the group');
+  write(pendingRoot, 'output.log', 'changed after group planning');
+  assert.notEqual(remote('bundle-group', { entries }).status, 0, 'changed source refuses the group');
+
   const mini = spawnSync('python3', ['-c', `
 import json, os, runpy, sys, time
 from pathlib import Path

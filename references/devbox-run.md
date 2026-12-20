@@ -1402,6 +1402,14 @@ commit and every requested object's and member's SHA-256 and size. Git restores
 emit the original staged/working patch files; any code-bound LFS bytes are in
 `lfs-objects/<sha256>`. Restore never extracts over a checkout or a live run.
 
+For volume work, `devbox-bulk-archive.py --grouped --group-gib 1 --pipelines 3`
+uses bounded multi-run objects and per-host pipelines under separate host locks.
+The shared `runs` ref is updated without force under a short publication lock.
+Patch digests are claimed across concurrent hosts and reuse the original archive
+member when already verified. Each batch prints elapsed seconds for planning,
+transport, screening, LFS upload, fresh readback and retirement. Readback stays
+full unless an authenticated server interface can verify exact object SHA and size.
+
 Slot reuse treats `.data/vak-web-runs` as browser evidence, not disposable
 scratch. After the existing live-workspace and retained-input checks, it renames
 an abandoned tree into `archive-quarantine/<id>/payload` on the workspace's
