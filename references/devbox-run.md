@@ -99,6 +99,7 @@ advisory waiting demand; it does not automatically stop preparation or preempt a
 | `--ref HEAD\|worktree\|<commit-or-ref>` | Defaults to HEAD; worktree adds the tracked diff against HEAD and nonignored untracked files |
 | `--allow-lfs-pointers` | Explicitly permit intentional pointer text (for example fixture repositories). Defaults off; `summary.json` records `allowLfsPointers` and bounded pointer findings. Source-transfer gates still apply. |
 | `--pool devbox-cn\|devbox-cn-light` | Heavy default weights; light inherits small weights for checks under about five minutes; host capacity is shared |
+| `--profile browser-cold` | One host-exclusive `devbox-cn` lease for an isolated latency-sensitive command; see below |
 | `--shards N\|auto` | 1–64 independent shard holders; auto estimates weighted host headroom and duration history for host rows |
 | `--cores N`, `--mem-gib GiB` (or `--memory GiB`), `--disk-gib GiB` | Explicit per-claim reservations; omitted values inherit the category/host configuration |
 | `--workers N` | Set an explicit worker limit. N=1 selects serial execution. N>1 takes explicit per-worker claim weights |
@@ -1779,6 +1780,36 @@ still applies to its allowed IDs. A fitting older head
 always runs first; after the bypass budget, the host drains for it. The committed
 bypass count survives waiter heartbeat/retry publication in `pool-bypasses/`. Other hosts
 and disjoint capability requirements remain available.
+
+### Protect a cold browser case
+
+For VAK, run the cold browser case **with its export prerequisite** as one
+`devbox-run` command. Add `--profile browser-cold --shards 1` before `--` in
+that job's runner arguments, keep its original timeouts, and omit `--workers`.
+Leave the rest of the gate on ordinary weighted admission. Do not apply this
+profile to the entire parallel gate or retry an unprotected run on admission
+failure.
+
+The profile takes a new lease on an enrolled host (no numbered-slot or parent
+lease fallback). Direct `res` clients can use `res wait-pool devbox-cn --profile
+browser-cold` with the usual holder, project, purpose, PID and timeout options.
+The selected host must have no other managed leases or unresolved remote cleanup
+and a measured sample less than 90 seconds old. Admission uses the higher of
+1-minute load and the ordinary 5-minute/charged CPU basis, plus the declared
+CPU cost, against the lower of the configured limit and half the logical cores.
+The usual memory and disk floors still apply. I/O PSI `some` (10s and 60s) must
+be at most 5%, and `full` (10s) at most 1%; lower configured limits still apply.
+Missing metrics or pressure means wait, not a weaker gate.
+
+The queued request drains at most one compatible host; other hosts remain
+available. Its lease excludes **all** other `res` claims on that host, including
+light, batch and maintenance claims, until return (or verified cleanup of a
+stale/retained runner). Protection spans preparation, execution and cleanup.
+`summary.json` records `profile`, and `res` records `browser-cold` admission and
+completion events. This is admission isolation, not OS CPU or disk QoS: it
+cannot fence unmanaged host processes or other users of shared storage. Enable
+it in VAK after the shared admission controllers have upgraded; old controllers
+do not honor the exclusive profile.
 
 **VAK rollout (in `video-agent-kit`).** Both scheduled drivers under
 `_shared/nightly/vak-ppe-release` and `_shared/nightly/vak-web` delegate lease

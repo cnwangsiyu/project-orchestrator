@@ -72,7 +72,7 @@ export function parseArgs(args) {
   const opts = { ref: 'HEAD', pool: 'devbox-cn', shards: 1, timeout: 120, fetchTimeout: 15, artifactTimeout: 120, artifactFetch: 'all', artifactStreams: 1, retainHours: 24, artifacts: [], env: {}, days: 7, need: [], excludeSlot: [], excludeHost: [], inputs: [], allowLfsPointers: false };
   if (args[0] === 'gc') { opts.gc = true; args = args.slice(1); }
   if (args[0] === 'prewarm') { opts.prewarm = true; opts.ref = 'main'; opts.task = 'prewarm'; args = args.slice(1); }
-  const names = new Map(['project', 'task', 'repo', 'ref', 'pool', 'shards', 'workers', 'target-seconds', 'out', 'timeout', 'queue-timeout', 'wait-idle', 'prefer-host', 'watch-pid', 'affinity', 'host', 'days', 'units-file', 'commands-file', 'serial-units-file', 'command', 'parent-slot', 'parent-by', 'handoff-file', 'fetch-timeout', 'artifact-timeout', 'artifact-fetch', 'artifact-streams', 'retain-hours', 'exclude-reason', 'for', 'priority', 'prefer-slot', 'warm-cost', 'inputs', 'cores', 'mem-gib', 'disk-gib'].map(n => [`--${n}`, n.replace(/-([a-z])/g, (_, c) => c.toUpperCase())]));
+  const names = new Map(['project', 'task', 'repo', 'ref', 'pool', 'shards', 'workers', 'target-seconds', 'out', 'timeout', 'queue-timeout', 'wait-idle', 'prefer-host', 'watch-pid', 'affinity', 'host', 'days', 'units-file', 'commands-file', 'serial-units-file', 'command', 'parent-slot', 'parent-by', 'handoff-file', 'fetch-timeout', 'artifact-timeout', 'artifact-fetch', 'artifact-streams', 'retain-hours', 'exclude-reason', 'for', 'priority', 'profile', 'prefer-slot', 'warm-cost', 'inputs', 'cores', 'mem-gib', 'disk-gib'].map(n => [`--${n}`, n.replace(/-([a-z])/g, (_, c) => c.toUpperCase())]));
   for (let i = 0; i < args.length; i++) {
     const arg = args[i] === '--memory' ? '--mem-gib' : args[i];
     if (arg === '--') { if (opts.command) throw Error('provide only one command'); opts.command = args.slice(i + 1).join(' '); break; }
@@ -108,11 +108,18 @@ export function parseArgs(args) {
       const values = Array.isArray(declared) ? declared : declared.inputs;
       if (!Array.isArray(values)) throw Error('--inputs needs an input array');
       opts.inputs.push(...values);
-    } else opts[names.get(arg)] = value;
+    } else {
+      if (arg === '--profile' && opts.profile !== undefined) throw Error('duplicate --profile');
+      opts[names.get(arg)] = value;
+    }
   }
   if (opts.for !== undefined && (!opts.for.trim() || /[\t\r\n]/.test(opts.for))) throw Error('invalid --for reason');
   if (opts.priority !== undefined && (opts.priority !== 'high' || !opts.for || opts.prewarm || opts.gc || opts.parentSlot))
     throw Error('--priority high requires --for REASON and a new queued devbox claim');
+  if (opts.profile !== undefined && (opts.profile !== 'browser-cold' || opts.pool !== 'devbox-cn'
+      || Number(opts.shards) !== 1 || opts.workers !== undefined || opts.prewarm || opts.gc
+      || opts.parentSlot || opts.parentBy || opts.handoffFile))
+    throw Error('--profile browser-cold requires one new devbox-cn command claim (no workers, prewarm, GC or parent lease)');
   if (opts.commandsFile) {
     if (opts.command || opts.unitsFile || opts.prewarm || opts.serialUnitsFile || opts.parentSlot) throw Error('--commands-file conflicts with a command, source unit list or parent/prewarm run');
     const planned = projectCommandUnits(fs.readFileSync(opts.commandsFile, 'utf8'));
@@ -283,7 +290,7 @@ function previousWorkspaceOwner(row, workspace) {
 }
 const freeSlot = (dir, row) => !fs.existsSync(lockPath(dir, row.slot));
 const hasCapabilities = (opts, row) => opts.need.every(cap => row.caps.includes(cap));
-const eligibleSlot = (opts, row) => !row.resolverOnly && hasCapabilities(opts, row)
+const eligibleSlot = (opts, row) => !row.resolverOnly && (!opts.profile || row.dynamic) && hasCapabilities(opts, row)
   && (!opts.prewarm || opts.host === undefined || row.host === opts.host)
   && !opts.excludeSlot.includes(row.slot) && !opts.excludeHost.includes(row.host);
 const uniqueRows = rows => [...new Map(rows.map(row => [row.slot, row])).values()];
@@ -1018,7 +1025,7 @@ print(json.dumps(receipt))
   inputs: pythonHeader + inputPython,
   'input-exists': pythonHeader + inputPython.slice(0, inputPython.indexOf('records=[]')) + `print(json.dumps([{'name':item['name'],'path':item['path'],'exists':safe(item['path']).exists()} for item in d['inputs']]))\n`,
   seed: pythonHeader + seedPython,
-  metrics: pythonHeader + `load5=float(pathlib.Path('/proc/loadavg').read_text().split()[1])
+  metrics: pythonHeader + `load1,load5=map(float,pathlib.Path('/proc/loadavg').read_text().split()[:2])
 mem=next(int(line.split()[1])/1048576 for line in pathlib.Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:'))
 root=d.get('root')
 if root is None:
@@ -1040,7 +1047,7 @@ try:
                 reading=float(value)
                 if 0 <= reading <= 100: io[metric]=reading
 except (OSError,ValueError): pass
-print(json.dumps({'cores':os.cpu_count(),'load5':load5,'memAvailableGiB':mem,'freeGiB':disk.f_bavail*disk.f_frsize/1073741824,'diskTotalGiB':disk.f_blocks*disk.f_frsize/1073741824,**io}))
+print(json.dumps({'cores':os.cpu_count(),'load1':load1,'load5':load5,'memAvailableGiB':mem,'freeGiB':disk.f_bavail*disk.f_frsize/1073741824,'diskTotalGiB':disk.f_blocks*disk.f_frsize/1073741824,**io}))
 `,
   probe: pythonHeader + `import subprocess, datetime, tempfile
 data=pathlib.Path('/data00'); home=pathlib.Path(os.path.expanduser('~'))
@@ -2588,7 +2595,7 @@ function dynamicMetricHosts() {
   } catch { return new Set(); }
 }
 
-export async function refreshHostMetrics(rows, state, { force = false, timeout = 15000, periodic = false } = {}) {
+export async function refreshHostMetrics(rows, state, { force = false, timeout = 15000, periodic = false, profile } = {}) {
   if (state.cancel || timeout <= 0) return;
   const enabled = periodic ? new Set() : dynamicMetricHosts();
   const hosts = new Map(rows.filter(row => periodic || row.dynamic || enabled.has(row.host)).map(row => [row.host, row]));
@@ -2604,9 +2611,13 @@ export async function refreshHostMetrics(rows, state, { force = false, timeout =
         return valid(value) && Number.isFinite(value.at) && value.at <= Date.now() / 1000 ? value : null;
       } catch { return null; }
     };
-    const fresh = () => (currentSample()?.at ?? -Infinity) >= requestedAt - (periodic ? 3600 : force ? 0 : 60);
+    const fresh = () => {
+      const current = currentSample();
+      return (!profile || (Number.isFinite(current?.load1) && ['io_some_avg10', 'io_some_avg60', 'io_full_avg10'].every(name => Number.isFinite(current?.[name]))))
+        && (current?.at ?? -Infinity) >= requestedAt - (periodic ? 3600 : force ? 0 : 60);
+    };
     try {
-      if ((!periodic && samples[host]) || fresh()) {
+      if ((!periodic && samples[host] && (!profile || requestedAt - samples[host].at < 60)) || fresh()) {
         // Fresh admission metrics don't renew the independent hardware probe.
         if (row.dynamic && !periodic) await hostRoot(row, state, { deadline: requestedAt * 1000 + timeout });
         return;
@@ -2621,8 +2632,8 @@ export async function refreshHostMetrics(rows, state, { force = false, timeout =
           const at = Date.now() / 1000;
           const result = await ssh(row, 'metrics', periodic ? { root, user: row.user } : { root },
             { state, timeout: deadline - Date.now(), ...(periodic ? { noRetry: true, killGrace: 1000 } : {}) });
-          const { cores, load5, memAvailableGiB, freeGiB, diskTotalGiB, ...readings } = JSON.parse(checked(result, 'host sample'));
-          const sample = { at, cores, load5, memAvailableGiB, freeGiB };
+          const { cores, load1, load5, memAvailableGiB, freeGiB, diskTotalGiB, ...readings } = JSON.parse(checked(result, 'host sample'));
+          const sample = { at, cores, load1, load5, memAvailableGiB, freeGiB };
           if (Number.isFinite(diskTotalGiB) && diskTotalGiB > 0) sample.diskTotalGiB = diskTotalGiB;
           for (const name of ['io_some_avg10', 'io_some_avg60', 'io_full_avg10']) {
             const reading = readings[name];
@@ -3391,7 +3402,7 @@ async function shard(opts) {
       try {
         let rows = runRows(opts);
         if (!rows.length) throw Error('no open slots in pool');
-        const eligible = item => (!opts.unitWorkers || item.dynamic) && hasCapabilities(opts, item) && (!opts.prewarmSlots || opts.prewarmSlots.includes(item.slot));
+        const eligible = item => (!(opts.unitWorkers || opts.profile) || item.dynamic) && hasCapabilities(opts, item) && (!opts.prewarmSlots || opts.prewarmSlots.includes(item.slot));
         const callerAllows = item => softExclusionsDropped || eligibleSlot(opts, item);
         rows = rows.filter(eligible);
         if (!rows.length) throw Error('no open slot provides all required capabilities');
@@ -3459,7 +3470,7 @@ async function shard(opts) {
               if(!attempt.inputConfigWarned) emit(`[shard ${opts.shard}] invalid machine.conf reload; keeping last-good input settings\n`);
               attempt.inputConfigWarned=true;
             }
-            await phases.measure('metricsRefresh', () => refreshHostMetrics(possible, state, { timeout: Math.min(15000, remaining()) }));
+            await phases.measure('metricsRefresh', () => refreshHostMetrics(possible, state, { timeout: Math.min(15000, remaining()), profile: opts.profile }));
             if (opts.pool === 'devbox-cn' && heavyStaleEnabled()) {
               for (const candidate of possible) {
                 if (state.cancel || remaining() < 15000) break;
@@ -3513,7 +3524,7 @@ async function shard(opts) {
           const unknownOnly = () => uploadBudgetRefusals.size > 0 && !Object.values(attempt.inputPlan?.slots || {})
             .some(score => score.eligible && !score.unmeasuredUpload);
           const immediateOnly = Boolean(employeeDiskRetry) || unknownOnly();
-          const args = ['wait-pool', opts.pool, ...weightArgs, ...common, '--timeout', immediateOnly ? '0' : String(remaining() / 60000), ...diskArgs, ...(opts.placementInputs.length ? ['--placement-file',placementFile] : []), ...(opts.priority ? ['--priority', opts.priority] : [])];
+          const args = ['wait-pool', opts.pool, ...weightArgs, ...common, '--timeout', immediateOnly ? '0' : String(remaining() / 60000), ...diskArgs, ...(opts.placementInputs.length ? ['--placement-file',placementFile] : []), ...(opts.priority ? ['--priority', opts.priority] : []), ...(opts.profile ? ['--profile', opts.profile] : [])];
           if (opts.leaseEstimateSupported) {
             const timing = readTimings(opts.snapshot.storeKey).commands?.[opts.commandKey];
             const measured = median(timing?.leaseDurations || []);
@@ -3552,7 +3563,7 @@ async function shard(opts) {
               if (take.code !== 2 && take.code !== 3) checked(take, 'prewarm slot acquisition');
             }
             if (!acquire) { attempt.skipped = true; attempt.exit = 0; attempt.prewarmSkipReason = skipReason; emit(`[shard ${opts.shard}] prewarm skipped: ${skipReason}\n`); break; }
-          } else if (!opts.priority && !avoid && !opts.placementInputs.length) for (const candidate of preferredSlots) {
+          } else if (!opts.profile && !opts.priority && !avoid && !opts.placementInputs.length) for (const candidate of preferredSlots) {
             const take = await runRes(['take', candidate.slot, ...weightArgs, ...common, ...diskArgs]);
             if (!take.code) { acquire = { ...take, stdout: `slot=${candidate.slot}\n` }; break; }
             if (take.code !== 2 && take.code !== 3) checked(take, 'affinity slot acquisition');
@@ -3585,7 +3596,7 @@ async function shard(opts) {
           if (!row?.target) throw Error('acquired slot is no longer an open mapped pool member');
           if (!eligible(row) || !callerAllows(row) || !mayRetry(row)) {
             await release(row.slot); attempt.slot = null;
-            if (opts.unitWorkers) throw Error('worker lease no longer satisfies its placement constraints');
+            if (opts.unitWorkers || opts.profile) throw Error('admitted lease no longer satisfies its placement constraints');
             if (opts.prewarm) { attempt.returned = true; attempt.skipped = true; attempt.exit = 0; attempt.prewarmSkipReason = 'slot became ineligible'; break; }
             if (immediateOnly && !employeeDiskRetry) throw noUploadFit();
             // Old controllers have no preference/exclusion flag. Keep arbitration in res.
@@ -3595,6 +3606,12 @@ async function shard(opts) {
             if (!result.code) attempt.slot = row.slot;
             checked(result, 'alternate slot acquisition');
           }
+        }
+        if (opts.profile) {
+          const hold = readHold(row)?.fields;
+          if (!hold || hold.by !== by || hold.pid !== String(holdPid) || hold.claim_profile !== opts.profile || hold.admitted !== '1')
+            throw Error('res did not confirm the requested admission profile on the owned lease');
+          attempt.profile = opts.profile;
         }
         attempt.host = row.host;
         acquiredAt = Date.now();
@@ -4081,7 +4098,7 @@ async function shard(opts) {
         if (attempt.uploadBudgetRefusal) uploadBudgetRefusals.set(row.host, attempt.error);
         transferRefusals.set(row.host,(transferRefusals.get(row.host) || 0)+1);
         attempt.inputTransferRefusals=transferRefusals.get(row.host);
-        const remainingHosts=runRows(opts).filter(item=>(!opts.unitWorkers || item.dynamic) && hasCapabilities(opts,item)
+        const remainingHosts=runRows(opts).filter(item=>(!(opts.unitWorkers || opts.profile) || item.dynamic) && hasCapabilities(opts,item)
           && (!opts.prewarmSlots || opts.prewarmSlots.includes(item.slot)) && (softExclusionsDropped || !opts.excludeReason || eligibleSlot(opts,item))
           && !diskHosts.has(item.host) && !failedSlots.has(item.slot) && !quarantinedHosts(sharedDir()).has(item.host));
         if (remainingHosts.every(item=>uploadBudgetRefusals.has(item.host) || (transferRefusals.get(item.host) || 0)>=2)) {
@@ -4797,7 +4814,7 @@ async function main(args) {
     const commandKey = createHash('sha256').update(JSON.stringify([opts.command, opts.units || null, Boolean(opts.prewarm)])).digest('hex');
     // Width-controlled unit batches reserve per-worker weights independently.
     // Do not mix a shard's cost with whole-command measurements.
-    const costClass = !opts.units && !opts.prewarm && !opts.parentSlot && opts.shards === 1
+    const costClass = !opts.profile && !opts.units && !opts.prewarm && !opts.parentSlot && opts.shards === 1
       ? createHash('sha256').update(JSON.stringify([opts.project, opts.pool, opts.cores, opts.memGib])).digest('hex') : null;
     if (costClass) {
       const measured = usageP75(readTimings(opts.snapshot.storeKey).commands?.[commandKey]?.costs?.[costClass]);
@@ -4840,6 +4857,7 @@ async function main(args) {
       console.error('devbox-run: could not read res flags (`res help` and `res wait-pool --help` both failed); refusing to place shards without --need/--exclude-* constraints');
       return 2;
     }
+    if (opts.profile && !helpText.includes('--profile browser-cold')) throw Error('--profile browser-cold requires matching res pool admission');
     if (opts.priority && !helpText.includes('--priority high')) throw Error('--priority high requires matching res pool admission');
     opts.placementSupported=helpText.includes('--placement-file');
     opts.leaseEstimateSupported=helpText.includes('--expected-seconds');
@@ -4920,7 +4938,7 @@ async function main(args) {
       ...(opts.snapshot.snapshotCommit ? { sourceCommit: opts.snapshot.sourceCommit, snapshotCommit: opts.snapshot.snapshotCommit } : {}),
       commandHash: createHash('sha256').update(opts.command).digest('hex'),
       ...(opts.projectCommands ? { projectCommands: opts.projectCommands } : {}),
-      time: new Date().toISOString(), exit, outcome: warming?.outcome || (state.cancel ? commandOutcome(exit).outcome : decisive?.outcome || commandOutcome(exit).outcome), commandTimeoutMin: opts.timeout, queueTimeoutMin: opts.queueTimeout, ...(opts.preparationBudget ? { preparationBudget: opts.preparationBudget } : {}), mode: opts.prewarm ? 'prewarm' : 'run', requestedShards, shardPlan: plan, shards,
+      time: new Date().toISOString(), exit, outcome: warming?.outcome || (state.cancel ? commandOutcome(exit).outcome : decisive?.outcome || commandOutcome(exit).outcome), commandTimeoutMin: opts.timeout, queueTimeoutMin: opts.queueTimeout, ...(opts.profile ? { profile: opts.profile } : {}), ...(opts.preparationBudget ? { preparationBudget: opts.preparationBudget } : {}), mode: opts.prewarm ? 'prewarm' : 'run', requestedShards, shardPlan: plan, shards,
       ...(warming ? { prewarm:warming.receipt, message:warming.message } : {}) };
     try { await recordTimings(opts.snapshot.storeKey, commandKey, shards, costClass); }
     catch (error) { summary.timingError = error.message; summary.exit = exit ||= 74; console.error(`timing history: ${error.message}`); }

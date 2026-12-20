@@ -2548,6 +2548,19 @@ async function dynamicScenarios() {
   assert.match(r.summary.shards[0].slot, /^devbox-cn-first-[1-9]\d*$/);
   assert.equal(r.summary.shards[0].attempts[0].cpus, 2);
   assert.equal(readRegistry(f.shared, 'devbox-cn-light').some(row => row.slot === r.summary.shards[0].slot), true);
+  const cold = fixture({ dynamic: true, ioMetrics: { load1: 0, io_some_avg10: 0, io_some_avg60: 0, io_full_avg10: 0 } });
+  const protectedRun = await run(cold, ['--profile', 'browser-cold', '--cores', '1']);
+  ok(protectedRun); returned(cold);
+  assert.equal(protectedRun.summary.profile, 'browser-cold');
+  assert.equal(protectedRun.summary.shards[0].attempts[0].profile, 'browser-cold');
+  const legacy = fixture();
+  const refused = await run(legacy, ['--profile', 'browser-cold']);
+  assert.notEqual(refused.code, 0);
+  assert.match(refused.stdout + refused.stderr, /requires matching res pool admission|no open slot/);
+  assert.ok(legacy.events().every(event => event.op !== 'take' && event.op !== 'run'));
+  const profileArgs = ['--project', 'fixture', '--task', 'cold', '--repo', cold.repo, '--profile', 'browser-cold'];
+  for (const args of [['--shards', 'auto'], ['--workers', '1'], ['--pool', 'devbox-cn-light'], ['--parent-slot', 'devbox-cn-1'], ['--profile', 'browser-cold']])
+    assert.throws(() => parseArgs([...profileArgs, ...args, '--', 'true']), /--profile/);
   const auto = fixture({ dynamic:true });
   ok(await run(auto,['--shards','auto'])); returned(auto);
   const prewarm = fixture({ dynamic:true });

@@ -380,9 +380,9 @@ with patch.object(pathlib.Path,'resolve',resolve):
   const nonRun = Object.fromEntries(Object.entries(remoteScripts).filter(([operation]) => !['run', 'submodule', 'checkout', 'inspect', 'cleanup', 'reconnect', 'input-exists', 'probe', 'gc', 'units', 'inputs', 'inputs-ready', 'seed', 'upload-probe', 'toolchains', 'metrics', ...coldOps].includes(operation)));
   assert.equal(hash(JSON.stringify(nonRun)), 'b96af4b10eb7aeb2d0d0d496a327bceb70a7f086dd576f4e8898461980db7d62', 'unrelated remote scripts retain land-7 bytes except dynamic lease syntax');
   assert.equal(hash(JSON.stringify(Object.fromEntries(coldOps.map(op => [op, remoteScripts[op]])))), '56b7830bf6d0d2b798167c015f03063197e5f352f0ea177cf9ee51551d50504d', 'cold archive operations pin completed-run proof, exact file reads and guarded retirement');
-  assert.equal(hash(remoteScripts.metrics), 'b7979a53528ad4dfadd735a994d7128074c4348588c6fa0137c0279cabe72b3f', 'host metrics report filesystem size as well as available space');
+  assert.equal(hash(remoteScripts.metrics), 'f1ec6c67cd0de4c8e5c93e6b0eb0526cf1db54b409781cbf1e35e83448bd02e8', 'host metrics report short load and filesystem capacity');
   const metricsFixture = `import os,pathlib,types
-pathlib.Path.read_text=lambda p: {'/proc/loadavg':'0 1 2', '/proc/meminfo':'MemAvailable: 4194304 kB', '/proc/pressure/io':''}[str(p)]
+pathlib.Path.read_text=lambda p: {'/proc/loadavg':'0.5 1 2', '/proc/meminfo':'MemAvailable: 4194304 kB', '/proc/pressure/io':''}[str(p)]
 def fixture_statvfs(root):
     assert root == '/fixture/workspace'
     return types.SimpleNamespace(f_blocks=1024*2**18,f_bfree=128*2**18,f_bavail=96*2**18,f_frsize=4096)
@@ -391,7 +391,9 @@ os.statvfs=fixture_statvfs
   const metrics = spawnSync('python3', ['-c', metricsFixture + remoteScripts.metrics,
     Buffer.from(JSON.stringify({ root: '/fixture/workspace' })).toString('base64')], { encoding: 'utf8' });
   assert.equal(metrics.status, 0, metrics.stderr);
-  const { diskTotalGiB, freeGiB } = JSON.parse(metrics.stdout);
+  const { load1, load5, diskTotalGiB, freeGiB } = JSON.parse(metrics.stdout);
+  assert.equal(load1, 0.5, 'browser-cold measures short load in the same probe');
+  assert.equal(load5, 1, 'ordinary admission still measures the five-minute load');
   assert.equal(diskTotalGiB, 1024, 'employee reserve uses total blocks on the sampled workspace filesystem');
   assert.equal(freeGiB, 96, 'free disk still uses blocks available to the runner');
   assert.equal(hash(remoteScripts.inputs), '2f7439d7f41be7d5edc228f60c77ef46a86790308d880d5f78b73fde583ff9d6', 'input verification can check the byte SHA without touching cached archives');

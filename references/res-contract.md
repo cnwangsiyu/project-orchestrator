@@ -186,6 +186,12 @@ other Python helpers.
 The runner reads Linux `/proc/pressure/io` with each load/memory/disk sample and
 caches `io_some_avg10`, `io_some_avg60` and `io_full_avg10` in
 `devbox-metrics/<host>.json`. An absent or unreadable PSI file yields null readings.
+`res wait-pool devbox-cn --profile browser-cold` requests one
+[host-exclusive measured-admission lease](devbox-run.md#protect-a-cold-browser-case).
+It cannot be combined with a batch or maintenance claim. The ordinary light and
+heavy pools retain their normal gate unless the host is draining for a cold
+request or currently holds one.
+
 `DEVBOX_IO_SOME_AVG60_MAX=25` and `DEVBOX_IO_FULL_AVG10_MAX=10` accept numeric
 percentages from 0 through 100, with the same `.<host>` override precedence as
 other devbox settings. `res check-config` validates both global and host values.

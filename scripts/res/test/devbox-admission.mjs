@@ -99,11 +99,102 @@ for record in records:
   return result.status;
 }
 
+async function browserCold() {
+  const a = 'devbox-cn-cold-a-', b = 'devbox-cn-cold-b-';
+  const profile = ['--profile', 'browser-cold'];
+  const pinA = ['--hard-exclude-host', other];
+  const holdFile = id => path.join(root, 'locks', id + '.d', 'info');
+  const quiet = { load1: 0, io_some_avg10: 0, io_some_avg60: 0, io_full_avg10: 0 };
+  const batch = path.join(root, 'cold-batch.json');
+  fs.writeFileSync(batch, JSON.stringify({ target: 60, critical: [10, 5], overhead: 0, isolated: true, estimate: 'measured' }));
+  const batchArgs = ['--batch-file', batch, '--cores', '1', '--mem-gib', '1', '--disk-gib', '1'];
+  config(); metrics(0, 100, 0, 1000, quiet);
+  eq(wait('legacy', ...profile).status, 1, 'browser-cold does not fall back to numbered slots');
+  fs.writeFileSync(path.join(root, 'resources.tsv'), row('devbox-host-cold-a', host, 'caps=node')
+    + row('devbox-host-cold-b', other) + row('devbox-cn-light-1', host) + row('devbox-cn-1', host));
+  fs.writeFileSync(path.join(root, 'devbox-metrics', other + '.json'), JSON.stringify({ at: Date.now()/1000, cores: 8,
+    load5: 0, memAvailableGiB: 100, freeGiB: 1000, ...quiet }));
+  eq(run('wait-pool', light, ...args('wrong-pool'), '--timeout', '0', ...profile).status, 1);
+  eq(wait('batch-rejected', ...profile, ...batchArgs).status, 1);
+  eq(wait('invalid-profile', '--profile', 'unknown').status, 1);
+  eq(wait('duplicate-profile', ...profile, ...profile).status, 1);
+  eq(wait('maintenance-rejected', ...profile, '--maintenance').status, 1);
+  metrics(0, 100, 91, 1000, quiet);
+  eq(wait('stale', ...profile, ...pinA).status, 2);
+  metrics(0, 100, 0, 1000, { ...quiet, io_full_avg10: null });
+  eq(wait('missing-psi', ...profile, ...pinA).status, 2);
+  metrics(0, 100, 0, 1000, { ...quiet, io_some_avg10: 5.01 });
+  eq(wait('io', ...profile, ...pinA).status, 2);
+  metrics(0, 100, 0, 1000, { ...quiet, io_full_avg10: 1.01 });
+  eq(wait('full-io', ...profile, ...pinA).status, 2);
+  metrics(0, 100, 0, 1000, { ...quiet, load1: 1.01 });
+  eq(wait('short-load', ...profile, ...pinA).status, 2);
+  metrics(1.01, 100, 0, 1000, quiet);
+  eq(wait('sustained-load', ...profile, ...pinA).status, 2);
+  metrics(0, 4, 0, 1000, quiet);
+  eq(wait('memory', ...profile, ...pinA).status, 2);
+  metrics(0, 100, 0, 53, quiet);
+  eq(wait('disk', ...profile, ...pinA).status, 2);
+  metrics(0, 100, 0, 1000, quiet);
+
+  const barrier = path.join(root, 'cold-claim-barrier');
+  fs.mkdirSync(barrier);
+  const racing = start(['wait-pool', heavy, ...args('racing'), '--timeout', '0', ...profile, ...pinA],
+    { RES_TEST_POOL_CLAIM_BARRIER: barrier });
+  await until(() => fs.readdirSync(barrier).length > 0);
+  eq(take('devbox-cn-light-1', 'during-provisional').status, 2);
+  metrics(0, 100, 0, 1000, { ...quiet, io_full_avg10: 2 });
+  fs.writeFileSync(path.join(barrier, 'release'), '');
+  eq(await racing, 2, 'recheck rejects new I/O pressure before committing');
+  assert.deepEqual(fs.readdirSync(path.join(root, 'locks')), []);
+  metrics(0, 100, 0, 1000, quiet);
+
+  // A legacy light slot on the enrolled host is still a peer; the cold waiter
+  // drains just that host, then atomically excludes later light and heavy claims.
+  eq(take('devbox-cn-light-1', 'existing-light').status, 0);
+  eq(wait('busy', ...profile, ...pinA).status, 2);
+  const pauseMark = path.join(root, 'cold-drain-paused');
+  const queued = start(['wait-pool', heavy, ...args('cold'), '--timeout', '1', ...profile, ...pinA], { PAUSE_MARK: pauseMark });
+  await until(() => fs.existsSync(pauseMark));
+  eq(wait('no-refill', ...pinA, '--cores', '0.25').status, 2);
+  eq(take(b + '1', 'other-direct').status, 0); release(b + '1', 'other-direct');
+  match(wait('other-host').stdout, new RegExp('slot=' + b)); release(b + '1', 'other-host');
+  release('devbox-cn-light-1', 'existing-light');
+  // Keep draining if load has not yet settled after the last peer leaves.
+  metrics(2, 100, 0, 1000, quiet);
+  eq(wait('no-refill-after-return', ...pinA, '--cores', '0.25').status, 2);
+  metrics(0, 100, 0, 1000, quiet);
+  fs.writeFileSync(pauseMark + '.release', '');
+  eq(await queued, 0);
+  const id = a + '1';
+  match(fs.readFileSync(holdFile(id), 'utf8'), /^claim_profile\tbrowser-cold$/m);
+  eq(wait('cold', ...pinA).status, 1, 'no idempotent reuse under different profile');
+  eq(wait('singleton-peer', ...pinA, '--cores', '0.25').status, 2);
+  eq(run('wait-pool', light, ...args('light-peer'), '--timeout', '0', ...pinA).status, 2);
+  eq(run('take', 'devbox-cn-1', ...args('alias-peer'), '--maintenance').status, 2);
+  eq(wait('batch-peer', ...pinA, ...batchArgs).status, 2);
+  const capacity = JSON.parse(run('pool-capacity', heavy).stdout);
+  eq(capacity[host].gate, 'browser-cold-active');
+  match(wait('spillover').stdout, new RegExp('slot=' + b)); release(b + '1', 'spillover');
+  eq(run('retain-remote', id, '--by', 'cold', '--pid', String(process.pid)).status, 0);
+  eq(wait('retained-peer', ...pinA).status, 2);
+  release(id, 'cold');
+  const after = wait('available-again', ...pinA);
+  eq(after.status, 0, after.stderr);
+  release(/^slot=(\S+)$/m.exec(after.stdout)[1], 'available-again');
+  assert.deepEqual(fs.readdirSync(path.join(root, 'locks')), []);
+}
+
 try {
   fs.mkdirSync(path.join(root, 'devbox-metrics'));
   fs.writeFileSync(path.join(root, 'resources.tsv'), row(slot(1), host) + row(slot(2), host)
     + row(slot(3), host, 'caps=node dynamic-only') + row(slot(4), host, 'caps=node', 'never')
     + row(slot(5), other, 'caps=node,rust') + row(light, host));
+  config(); metrics(0, 100);
+  const legacyRegistry = fs.readFileSync(path.join(root, 'resources.tsv'), 'utf8');
+  await browserCold();
+  fs.writeFileSync(path.join(root, 'resources.tsv'), legacyRegistry);
+  fs.unlinkSync(path.join(root, 'devbox-metrics', other + '.json'));
   config(); metrics(0, 100);
   const ioMetrics = (some, full) => metrics(0, 100, 0, 1000,
     { io_some_avg10: some, io_some_avg60: some, io_full_avg10: full });

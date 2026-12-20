@@ -1107,7 +1107,7 @@ res take <id> --by <session> --project <slug> --for "<purpose>" [--task <id>] [-
 res wait <id> --by <session> --project <slug> --for "<purpose>" --timeout <minutes> [--disk-gib <GiB>] [--disk-gib-file <JSON>] [--placement-file <JSON>] [--maintenance] [take options]
                                       retry held resources; heavy-* waits also enforce the gate
                                       --pid names the long-lived holder (default: caller PID)
-res wait-pool <prefix> --by <session> --project <slug> --for "<purpose>" --timeout <minutes> [--need <cap,cap>] [--prefer-host <ip>] [--prefer-slot <id>] [--exclude-slot <id,...>] [--exclude-host <ip,...>] [--exclude-reason <text>] [--hard-exclude-slot <id,...>] [--hard-exclude-host <ip,...>] [--disk-gib <GiB>] [--disk-gib-file <JSON>] [--placement-file <JSON>] [--batch-file <JSON>] [--expected-seconds N] [--cores N] [--mem-gib GiB] [--maintenance] [--priority high] [take options]
+res wait-pool <prefix> --by <session> --project <slug> --for "<purpose>" --timeout <minutes> [--need <cap,cap>] [--prefer-host <ip>] [--prefer-slot <id>] [--exclude-slot <id,...>] [--exclude-host <ip,...>] [--exclude-reason <text>] [--hard-exclude-slot <id,...>] [--hard-exclude-host <ip,...>] [--disk-gib <GiB>] [--disk-gib-file <JSON>] [--placement-file <JSON>] [--batch-file <JSON>] [--expected-seconds N] [--cores N] [--mem-gib GiB] [--maintenance] [--priority high] [--profile browser-cold] [take options]
 res slot-host <id>                    resolve a current or legacy devbox lease as JSON
 res devbox-registry                   expanded devbox host/lease catalog as JSON
                                       FIFO wait for a compatible remote lease; prints slot=<id>
@@ -2969,7 +2969,7 @@ cmd_wait_pool_legacy() {
 pool_controller() {
   local runner=
   if [ "${POOL_EXEC_CHILD:-0}" = 1 ]; then runner=exec; fi
-  ${runner:+$runner} python3 -B - "$RES_DIR" "$@" "$BY" "$PROJECT" "$TASK" "$PURPOSE" "$PID" "$UNTIL" "${FORCE:-}" "${POOL_NEED:-}" "${prefer_host:-}" "${prefer_slot:-}" "${excluded_slots:-}" "${excluded_hosts:-}" "${WAITER_STALE_SECONDS}" "$$" "${POOL_EPISODE:-none}" "${exclude_reason:-}" "${hard_slots:-}" "${hard_hosts:-}" "${DISK_GIB:-}" "${DISK_GIB_FILE:-}" "${PLACEMENT_FILE:-}" "${MAINTENANCE:-}" "${EXTRA_DISK_GIB:-0}" "${WAIT_CONFIG_FILE:+$WAIT_CONFIG_FILE.devbox}" "${warm_family:-}" "${CLAIM_CORES:-}" "${CLAIM_MEM:-}" "${expected_seconds:-}" "${batch_file:-}" "${pool_priority:-0}" "${EXPECT_HOLD:-}" <<'PY'
+  ${runner:+$runner} python3 -B - "$RES_DIR" "$@" "$BY" "$PROJECT" "$TASK" "$PURPOSE" "$PID" "$UNTIL" "${FORCE:-}" "${POOL_NEED:-}" "${prefer_host:-}" "${prefer_slot:-}" "${excluded_slots:-}" "${excluded_hosts:-}" "${WAITER_STALE_SECONDS}" "$$" "${POOL_EPISODE:-none}" "${exclude_reason:-}" "${hard_slots:-}" "${hard_hosts:-}" "${DISK_GIB:-}" "${DISK_GIB_FILE:-}" "${PLACEMENT_FILE:-}" "${MAINTENANCE:-}" "${EXTRA_DISK_GIB:-0}" "${WAIT_CONFIG_FILE:+$WAIT_CONFIG_FILE.devbox}" "${warm_family:-}" "${CLAIM_CORES:-}" "${CLAIM_MEM:-}" "${expected_seconds:-}" "${batch_file:-}" "${pool_priority:-0}" "${EXPECT_HOLD:-}" "${claim_profile:-}" <<'PY'
 import datetime, fcntl, hashlib, json, math, os, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
 from contextlib import contextmanager
 sys.path.insert(0, os.path.dirname(os.path.realpath(os.environ['RES_SELF_COMMAND'])))
@@ -2979,7 +2979,7 @@ from host_samples import shared, basis, small_file
 exec(os.environ['RES_DEVBOX_TOOLCHAIN_SOURCE'])
 from pathlib import Path
 from dynamic_capacity import headroom, json_safe, numeric_metric, cached_timestamp
-root, action, request, timeout, delay, by, project, task, purpose, pid, until, force, need, prefer, preferred_slot, excluded_slots, excluded_hosts, stale, controller, generation, exclude_reason, hard_slots, hard_hosts, disk_gib, disk_gib_file, placement_file, maintenance, extra_disk_gib, legacy_config_path, warm_family, claim_cores, claim_mem, expected_seconds, batch_file, priority, expect_hold = sys.argv[1:]
+root, action, request, timeout, delay, by, project, task, purpose, pid, until, force, need, prefer, preferred_slot, excluded_slots, excluded_hosts, stale, controller, generation, exclude_reason, hard_slots, hard_hosts, disk_gib, disk_gib_file, placement_file, maintenance, extra_disk_gib, legacy_config_path, warm_family, claim_cores, claim_mem, expected_seconds, batch_file, priority, expect_hold, claim_profile = sys.argv[1:]
 aliases = dict(line.split('\t', 1) for line in os.environ.get('PROJECT_ALIASES', '').splitlines())
 def project_names(project):
     canonical = aliases.get(project, project)
@@ -3147,6 +3147,7 @@ try:
                     if hold.get('pool_controller') == controller_key and hold.get('by') == by and hold.get('pid') == str(pid) and hold.get('host') == host:
                         created = (directory, os.open(directory, os.O_RDONLY | os.O_DIRECTORY)); rollback()
         remove_waiter(); sys.exit(0)
+    if action == 'wait' and claim_profile and not alive(pid): raise ValueError('browser-cold requires a live holder')
     if action == 'wait' and priority == 'high' and (request not in DEVBOX_POOLS or PRIORITY_CALLERS.get((project, task)) != purpose or maintenance):
         raise ValueError('--priority high requires a registered release/nightly project, task and --for reason on a devbox pool (not maintenance); see res-contract.md')
     batch = None
@@ -3399,17 +3400,19 @@ try:
             updated = dict(closed=closed)
             if state != updated: machine_helpers['atomic_json'](file, updated)
             return closed
-    def sample(box, current):
+    def sample(box, current, cold=False):
         observed = shared(root, box, current)
-        if observed: return observed
+        max_age = 90 if cold else 300
+        if not cold and observed: return observed
+        if observed and current - observed['at'] >= max_age: observed = {}
         try:
             value = json.loads(regular_text(os.path.join(metrics_dir, box + '.json')))
             if (isinstance(value, dict) and all(number(value.get(key)) for key in ('at', 'cores', 'load5', 'memAvailableGiB', 'freeGiB'))
-                    and 0 <= current - value['at'] < 300 and value['cores'] > 0 and value['cores'] == int(value['cores'])
+                    and 0 <= current - value['at'] < max_age and value['cores'] > 0 and value['cores'] == int(value['cores'])
                     and min(value['load5'], value['memAvailableGiB'], value['freeGiB']) >= 0):
-                return value
+                if not cold or value['at'] > observed.get('at', 0): return value
         except (OSError, ValueError): pass
-        return {}
+        return observed
     host_probes = None
     def hardware_probes():
         global host_probes
@@ -3551,7 +3554,7 @@ try:
         weights = [float(hold[name]) for name in ("claim_cores","claim_mem","claim_disk")] if all(
             number_string and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?",number_string)
             for number_string in (hold.get("claim_cores"),hold.get("claim_mem"),hold.get("claim_disk"))) else None
-        completion(root,remote[id][1],id,dict(hold,weights=weights,profile=hold.get("claim_kind",slot_type(id)).lower()),False)
+        completion(root,remote[id][1],id,dict(hold,weights=weights,profile=hold.get("claim_profile") or hold.get("claim_kind",slot_type(id)).lower()),False)
     def forget_reservation(id, hold):
         if id not in remote or not slot_type(id): return
         box = remote[id][1]
@@ -3603,8 +3606,9 @@ try:
                 # slot. Only verified host inputs carry over to the new slot.
                 input_placement['slots'][id] = dict(template, warm=False, waitSec=0,
                     holderStart='', rebuildSec=template.get('coldRebuildSec', template['rebuildSec'])) if wait_cap else dict(template)
-    def gate(box, kind, settings, current, only_dynamic=False, override=False, id=None, weights=None, claimed=False, observed=None, claim_count=1, released=()):
-        value = sample(box, current)
+    def gate(box, kind, settings, current, only_dynamic=False, override=False, id=None, weights=None, claimed=False, observed=None, claim_count=1, released=(), profile=''):
+        cold = profile == 'browser-cold'
+        value = sample(box, current, cold=cold)
         entries = reservations(box, current) if settings else []
         ignored = set(released)
         if claimed: ignored.add(id)
@@ -3630,6 +3634,25 @@ try:
         detail += ' io_some_avg60=%s io_full_avg10=%s io=%s' % (
             some if some is not None else '?', full if full is not None else '?',
             'unknown' if some is None or full is None else 'known')
+        if box in host_rows:
+            peers = [slot for slot, member in remote.items() if member[1] == box and not slot.startswith('devbox-host-') and slot not in ignored]
+            held = [slot for slot in peers if os.path.isdir(os.path.join(locks, slot + '.d'))]
+            # A provisional hold already excludes peers. Do not use PID age,
+            # CPU weight, or expected end time to drop an active isolation lease.
+            if any(info(os.path.join(locks, slot + '.d')).get('claim_profile') == 'browser-cold' for slot in held):
+                return 'browser-cold-active', detail, entries, cost
+            if cold:
+                short_load = numeric_metric(value.get('load1'))
+                short_io = io_reading(value, 'io_some_avg10')
+                if not settings or id not in dynamic_ids:
+                    return 'closed-browser-cold-host', detail, entries, cost
+                if None in (short_load, short_io, some, full):
+                    return 'closed-browser-cold-metrics', detail, entries, cost
+                if any(os.path.lexists(pending_file(slot)) for slot in peers):
+                    return 'browser-cold-cleanup-pending', detail, entries, cost
+                if held: return 'browser-cold-busy', detail, entries, cost
+        elif cold:
+            return 'closed-browser-cold-host', detail, entries, cost
         free, employee_floor = employee_disk(box, value, current)
         if employee_floor is not None:
             detail += ' employee_disk_free_gib=%g employee_disk_reserve_gib=%g' % (free, employee_floor)
@@ -3643,7 +3666,7 @@ try:
             return ('closed-' if only_dynamic else 'static-') + reason, detail, entries, cost
         if box in host_rows:
             ceiling = int(settings['MAX_CLAIMS'])
-            occupied = sum(os.path.isdir(os.path.join(locks, slot + '.d')) for slot, member in remote.items() if member[1] == box and not slot.startswith('devbox-host-') and slot not in ignored)
+            occupied = len(held)
             if ceiling and occupied + claim_count > ceiling:
                 if observed is not None: observed.update(occupied=occupied,maxClaims=ceiling)
                 return 'max-claims', detail + ' max_claims=' + str(ceiling), entries, cost
@@ -3651,12 +3674,26 @@ try:
         floor = settings['MIN_AVAIL_GIB']
         detail += ' load_limit=%g mem_floor_gib=%g task_cores=%g task_gib=%g task_disk_gib=%g disk_floor_gib=53' % (limit, floor, *cost)
         if observed is not None: observed['limits']=[limit,floor,None if maintenance else 53]
-        if observed is not None: observed.update(ioSomeMax=settings['IO_SOME_AVG60_MAX'],ioFullMax=settings['IO_FULL_AVG10_MAX'])
+        some_limit, full_limit = settings['IO_SOME_AVG60_MAX'], settings['IO_FULL_AVG10_MAX']
+        if cold:
+            # Reserve the other half of the measured CPU budget and admit only
+            # on a quiet I/O sample, even if the ordinary gate allows pressure.
+            limit = min(limit, value['cores'] / 2)
+            some_limit, full_limit = min(some_limit, 5), min(full_limit, 1)
+            charged = max(charged, short_load)
+            detail += ' browser_cold_load1=%g io_some_avg10=%g cpu_ceiling=%g io_some_max=%g io_full_max=%g' % (
+                short_load, short_io, limit, some_limit, full_limit)
+            if observed is not None:
+                observed.update(limits=[limit,floor,53], load1=short_load, ioSomeAvg10=short_io,
+                                ioSomeMax=some_limit, ioFullMax=full_limit, chargedCores=charged)
+            if max(short_io, some) > some_limit or full > full_limit:
+                return 'browser-cold-io-pressure', detail, entries, cost
+        if observed is not None: observed.update(ioSomeMax=some_limit,ioFullMax=full_limit)
         if (kind == 'HEAVY' or box in host_rows) and io_closed(box, value, settings): return 'io-pressure', detail, entries, cost
         if observed is not None: observed.update(window=window,chargedCores=charged,availableBeforeFloorGiB=available)
         reason = headroom(charged, available, value['freeGiB'],
                           (0, 0, disk), cost, limit, floor, float('-inf') if maintenance else 53)
-        if reason == 'load' and override: reason = 'load-override'
+        if reason == 'load' and override and not cold: reason = 'load-override'
         return 'headroom' if reason == 'open' else reason, detail, entries, cost
     def record_resource_refusal(id, reason):
         kind=slot_type(id)
@@ -3669,7 +3706,7 @@ try:
         if settings:
             cost=[float(claim_cores or settings[kind+"_CORES"]),float(claim_mem or settings[kind+"_GIB"]),
                   float(disk_gib or disk_costs.get(id,settings[kind+"_DISK_GIB"]))+float(extra_disk_gib)]
-        record_decision(root,box,project,task,kind.lower(),cost,reason,False,evidence({}))
+        record_decision(root,box,project,task,claim_profile or kind.lower(),cost,reason,False,evidence({}))
     def gate_open(reason):
         return reason in ('headroom', 'load-override', 'static-disabled', 'static-stale-or-missing-metrics')
     dynamic, light_reclaim, soft_minutes = devbox_settings()
@@ -4020,7 +4057,7 @@ try:
             hard_boxes.update(box for box in hosts if box != selected[7:])
             excluded_boxes |= hard_boxes
         compatible = [id for id in rows if pool_member(id, request) and eligible(id, skip=hard_skip, boxes=hard_boxes)]
-        if batch: compatible = [id for id in compatible if id in dynamic_ids]
+        if batch or claim_profile: compatible = [id for id in compatible if id in dynamic_ids]
         if not compatible and os.environ.get('RES_PLACEMENT_REQUEST'):
             from placement import reconsider
             reconsider()
@@ -4035,6 +4072,7 @@ try:
         for id in members:
             hold = info(os.path.join(locks, id + '.d'))
             if not batch and hold.get('by') == by and hold.get('pid') == str(pid) and hold.get('host') == host:
+                if hold.get('claim_profile', '') != claim_profile: raise ValueError('existing lease has a different admission profile')
                 print('slot=' + id); committed = True; sys.exit(0)
         joining = not own
         if joining:
@@ -4048,6 +4086,7 @@ try:
                    exclude_reason=exclude_reason, worker_thread=os.environ.get('CODEX_WORKER_THREAD') or os.environ.get('CODEX_THREAD_ID') or os.environ.get('TRAECLI_THREAD_ID', ''),
                    worker_account=os.environ.get('CODEX_WORKER_ACCOUNT', ''),
                    worker_owner=os.environ.get('CODEX_WORKER_OWNER') or os.environ.get('ORCHESTRATOR_OWNER', ''))
+        if claim_profile: own['claim_profile'] = claim_profile
         if expected_seconds:
             own['expected_sec'] = expected_seconds
         if input_placement:
@@ -4218,10 +4257,14 @@ try:
             if (member and not slot.startswith('devbox-host-') and member[0] == 'open' and member[1] == box
                     and slot not in skipped_slots and box not in skipped_boxes and required_caps <= member[2]): anchors.append(slot)
         return anchors
+    def competing_waiters(id):
+        box = remote.get(id, (None, None))[1]
+        return [head for head in waiting() if head[2].get('claim_profile') != 'browser-cold'
+                or head[2].get('cold_drain_host') == box or current_waiter(head[1], head[2])]
     def fifo_allows(id, state, claimed=False, batch_weights=None):
         global bypass_pending
         bypass_pending = []
-        heads = waiting()
+        heads = competing_waiters(id)
         if action not in ('wait','place-devboxes'): return not heads
         if not heads or current_waiter(heads[0][1], heads[0][2]): return True
         if id in dynamic_ids:
@@ -4251,6 +4294,7 @@ try:
                 # selected ID can be empty while an eligible host is saturated.
                 anchors = waiter_anchors(value, box)
                 if not anchors: continue
+                if value.get('claim_profile') == 'browser-cold': return False # Drain this host, not the entire pool.
                 forecast = json.loads(value.get('batch_wait', '{}'))
                 if forecast and forecast['until'] <= time.time(): forecast = {}
                 if forecast and forecast['host'] != box: continue
@@ -4294,7 +4338,7 @@ try:
         # waiters, including overlaps in their capabilities and exclusions.
         return matching_size(options, free - {id}) == matching_size(options, free)
     heads = [] if action == 'place-devboxes' else waiting()
-    blocked = action == 'take' and bool(heads)
+    blocked = action == 'take' and bool(competing_waiters(request))
     preferred_host = remote.get(preferred_slot, (None, None))[1]
     rank_spare = (config_current_values or {}).get('DEVBOX_RANK_BY_SPARE', '1') == '1'
     best_spare = {}
@@ -4323,13 +4367,13 @@ try:
         current = time.time()
         kind = slot_type(id)
         observed = {}
-        reason, detail, entries, cost = gate(box, ('LIGHT' if request == 'devbox-cn-light' else 'HEAVY') if id in dynamic_ids else kind, dynamic.get(box), current, floating(id), override and box not in host_rows, id=id, claimed=claimed, observed=observed)
+        reason, detail, entries, cost = gate(box, ('LIGHT' if request == 'devbox-cn-light' else 'HEAVY') if id in dynamic_ids else kind, dynamic.get(box), current, floating(id), override and box not in host_rows, id=id, claimed=claimed, observed=observed, profile=claim_profile)
         if action == 'wait' and os.environ.get('RES_PLACEMENT_MACHINE','').startswith('devbox:'):
             if capacity({box})[box]['probeStale']: reason = 'facts-stale'
         if reason.startswith('static-') and static_full(box, kind, id if claimed else None):
             reason = 'static-cap'
         if not diagnostic and (not gate_open(reason) or final):
-            record_decision(root,box,project,task,kind.lower(),cost,reason,gate_open(reason),observed)
+            record_decision(root,box,project,task,claim_profile or kind.lower(),cost,reason,gate_open(reason),observed)
         if not gate_open(reason) and not diagnostic:
             gate_reasons.add(reason)
             log('gate-deny', id, holder, 'reason=' + reason + ' ' + detail)
@@ -4677,6 +4721,23 @@ try:
             tier = preference_tier(id)
             best_spare[tier] = max(best_spare.get(tier, 0), value['spareCores'])
         candidates = sorted(members, key=rank)
+        if claim_profile:
+            # Drain at most one host while queued, leaving unrelated hosts
+            # available. Keep the target through load/PSI decay after returns.
+            ready_hosts, drain_hosts = [], []
+            for id in candidates:
+                box = remote[id][1]
+                score = input_placement['slots'].get(id, {}) if input_placement else None
+                if quarantined(id, state) or (score is not None and (not score.get('eligible') or score['hardReasons'])): continue
+                reason = evaluate(id, box, diagnostic=True)[0]
+                if gate_open(reason): ready_hosts.append(box)
+                elif reason in ('browser-cold-busy', 'load', 'io-pressure', 'browser-cold-io-pressure'):
+                    drain_hosts.append(box)
+            drain = own.get('cold_drain_host')
+            options = ready_hosts or drain_hosts
+            if drain not in options:
+                own['cold_drain_host'] = next(iter(options), '')
+                refresh_waiter()
         if input_placement:
             override = can_override()
             gates = {}
@@ -4744,6 +4805,7 @@ try:
                     claim_kind = 'LIGHT' if request == 'devbox-cn-light' else 'HEAVY'
                     _, _, _, weights, _ = evaluate(id, box, claimed=True)
                     hold.update(claim_kind=claim_kind, claim_cores=str(weights[0]), claim_mem=str(weights[1]), claim_disk=str(weights[2]))
+                    if claim_profile: hold['claim_profile'] = claim_profile
                     catalog = os.path.join(root, 'devbox-leases'); os.makedirs(catalog, exist_ok=True)
                     machine_helpers['atomic_json'](os.path.join(catalog, id + '.json'), dict(slot=id, host=box, category=claim_kind))
                 publish(directory, hold)
@@ -4788,6 +4850,7 @@ try:
                         break
                     continue
                 if box:
+                    if claim_profile and not alive(pid): raise ValueError('browser-cold holder exited')
                     reason, detail, entries, cost, current = evaluate(id, box, can_override(), claimed=True, final=True)
                     if not gate_open(reason):
                         rollback()
@@ -4845,7 +4908,8 @@ try:
         own.setdefault('load_blocked_since', str(time.time()))
     else:
         own.pop('load_blocked_since', None)
-    own['blocked'] = ('io-pressure' if 'io-pressure' in gate_reasons else 'disk' if 'disk' in gate_reasons else 'memory' if 'memory' in gate_reasons else 'load' if 'load' in gate_reasons else
+    profile_reason = next(iter(sorted(r for r in gate_reasons if 'browser-cold-' in r)), '')
+    own['blocked'] = profile_reason or ('io-pressure' if 'io-pressure' in gate_reasons else 'disk' if 'disk' in gate_reasons else 'memory' if 'memory' in gate_reasons else 'load' if 'load' in gate_reasons else
                       'FIFO' if blocked else own.get('blocked', 'slot'))
     refresh_waiter()
     remaining = float(own['started_at']) + float(timeout) * 60 - time.time()
@@ -4885,7 +4949,7 @@ cmd_wait_pool() {
   [[ "$pool" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "wait-pool needs a resource prefix"
   local timeout= args=() ALLOW_PID=1 prefer_host= prefer_slot= POOL_NEED= excluded_slots= excluded_hosts= exclude_reason= hard_slots= hard_hosts= warm_family= expected_seconds= batch_file= delay=1 rc POOL_CHILD_PID=
   local POOL_EPISODE="$RANDOM.$RANDOM.$RANDOM"
-  local POOL_PENDING_SIGNAL=0 pool_priority=0
+  local POOL_PENDING_SIGNAL=0 pool_priority=0 claim_profile=
   while [ $# -gt 0 ]; do
     case "$1" in
       --timeout|--need|--prefer-host|--prefer-slot|--exclude-slot|--exclude-host|--exclude-reason|--hard-exclude-slot|--hard-exclude-host|--warm-family|--expected-seconds|--batch-file)
@@ -4910,6 +4974,9 @@ cmd_wait_pool() {
         esac; shift 2 ;;
       --by|--project|--for|--task|--until|--note|--pid|--disk-gib|--disk-gib-file|--placement-file|--extra-disk-gib|--cores|--mem-gib)
         [ $# -ge 2 ] || die "$1 needs a value"; args+=("$1" "$2"); shift 2 ;;
+      --profile)
+        [ "${2:-}" = browser-cold ] && [ -z "$claim_profile" ] || die '--profile requires browser-cold (once)'
+        claim_profile=browser-cold; shift 2 ;;
       --priority)
         [ "${2:-}" = high ] || die '--priority requires high for devbox pool waits'
         [ "$pool_priority" = 0 ] || die 'duplicate --priority'
@@ -4920,6 +4987,9 @@ cmd_wait_pool() {
   done
   [[ "$timeout" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "wait-pool needs --timeout <non-negative minutes>"
   parse ${args[@]+"${args[@]}"}; validate_pid
+  if [ -n "$claim_profile" ]; then
+    [ "$pool" = devbox-cn ] && [ -z "$batch_file" ] && [ -z "${MAINTENANCE:-}" ] || die '--profile browser-cold requires a single non-maintenance devbox-cn claim'
+  fi
   [ -n "$BY" ] && [ -n "$PROJECT" ] && [ -n "$PURPOSE" ] || die "wait-pool needs --by, --project and --for"
   pool_cancel() {
     local code="$1"
