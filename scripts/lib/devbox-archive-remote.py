@@ -496,9 +496,27 @@ def main(mode, request):
         raise ValueError('invalid archive operation')
 
 
+def retire_stream():
+    # Re-run the full lease/reference and inode gates for every command.
+    # Keeping SSH open does not reuse the prior command's safety snapshot.
+    from contextlib import redirect_stdout
+    from io import StringIO
+    for line in sys.stdin:
+        result = StringIO()
+        try:
+            with redirect_stdout(result):
+                main('retire', json.loads(line))
+            print(result.getvalue().strip(), flush=True)
+        except (OSError, TypeError, ValueError, RuntimeError):
+            print('{"refused":true}', flush=True)
+
+
 if __name__ == '__main__':
     try:
-        main(sys.argv[1], json.load(sys.stdin))
+        if sys.argv[1] == 'retire-stream':
+            retire_stream()
+        else:
+            main(sys.argv[1], json.load(sys.stdin))
     except (OSError, ValueError, RuntimeError):
         print('cold archive source operation refused', file=sys.stderr)
         sys.exit(1)

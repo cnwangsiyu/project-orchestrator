@@ -3,7 +3,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import itertools
 import datetime
 import fcntl
@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import shutil
 import stat
@@ -652,7 +653,46 @@ class GroupedArchive(Archive):
                 raise RuntimeError('grouped archive branch verification failed')
         return commit
 
-    def finalize_run(self, run, files, code, proof, pointers, commit):
+    @contextmanager
+    def retire_stream(self):
+        script = 'timeout 3600 python3 -c ' + shlex.quote(REMOTE) + ' retire-stream'
+        with subprocess.Popen([*self.connection, self.target, script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as proc:
+            pending = bytearray()
+
+            def request(details):
+                proc.stdin.write(json.dumps({**self.base, 'blocked': active_refs(self.args.shared), **details}).encode()+b'\n')
+                proc.stdin.flush()
+                deadline = time.monotonic()+360
+                while b'\n' not in pending:
+                    remaining = deadline-time.monotonic()
+                    if remaining <= 0 or not select.select([proc.stdout], [], [], remaining)[0]:
+                        raise RuntimeError('archive retirement readback timed out')
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    if not chunk:
+                        raise RuntimeError('archive retirement stream closed')
+                    pending.extend(chunk)
+                    if len(pending) > 1024**2:
+                        raise RuntimeError('invalid archive retirement response')
+                end = pending.index(b'\n')
+                rows = json.loads(bytes(pending[:end]))
+                del pending[:end+1]
+                if not isinstance(rows, list):
+                    raise RuntimeError('remote retirement refused')
+                return rows
+
+            try:
+                yield request
+            finally:
+                try:
+                    proc.stdin.close()
+                    proc.wait(timeout=12)
+                except (OSError, subprocess.TimeoutExpired):
+                    if proc.poll() is None:
+                        proc.terminate()
+                    proc.wait(timeout=15)
+
+    def finalize_run(self, run, files, code, proof, pointers, commit, retire):
         rows, selected = [], []
         for f in files:
             row = proof.get((run, f['name'])) or (proof.get(f['sha256']) if f['name'].endswith('.patch') else None)
@@ -678,7 +718,7 @@ class GroupedArchive(Archive):
         removed = []
         for off in range(0, len(selected), 128):
             object_path = rows[0]['objectPath'] if rows else None
-            events = self.ssh('retire', {'run': run, 'files': selected[off:off+128], 'commit': commit, 'ref': REF, 'object': object_path})
+            events = retire({'run': run, 'files': selected[off:off+128], 'commit': commit, 'ref': REF, 'object': object_path})
             removed.extend({'event': 'retired', 'host': self.host, 'path': self.source_path(run, f['name']),
                             'sha256': known[f['name']]['sha256'], 'removedBytes': f['bytes'], 'readback_at': stamp()} for f in events)
         append(self.args.shared, removed)
@@ -773,7 +813,12 @@ class GroupedArchive(Archive):
                         item = {**row, 'objectPath': path}
                         proof[row['sha256'] if row['name'].endswith('.patch') else (row['run'], row['name'])] = item
                 t = time.monotonic()
-                finished = list(pool.map(lambda run: self.finalize_run(run, all_files[run], code[run], proof, pointers, commit), all_files))
+                def retire_lane(ids):
+                    with self.retire_stream() as retire:
+                        return [self.finalize_run(run, all_files[run], code[run], proof, pointers, commit, retire) for run in ids]
+                ids = list(all_files)
+                lanes = [ids[off::self.args.pipelines] for off in range(self.args.pipelines) if off < len(ids)]
+                finished = [v for batch in pool.map(retire_lane, lanes) for v in batch]
                 self.times['retirement'] = time.monotonic() - t
                 self.grouped_runs.update(run for run, _name in (k for k in proof if isinstance(k, tuple)))
         point = self.phase('inventory', self.plan, last) if last else metric

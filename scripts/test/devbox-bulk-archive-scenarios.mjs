@@ -89,6 +89,15 @@ try {
   assert.notEqual(remote('bundle-group', { entries, blocked: [pending] }).status, 0, 'pending run refuses the group');
   write(pendingRoot, 'output.log', 'changed after group planning');
   assert.notEqual(remote('bundle-group', { entries }).status, 0, 'changed source refuses the group');
+  const streamed = spawnSync('python3', [path.join(tools, 'lib/devbox-archive-remote.py'), 'retire-stream'], {
+    input: [ [run], [] ].map(blocked => JSON.stringify({ root: dir, run, blocked, cutoff: Date.now()/1000 - 86400,
+      files: [primary], ref: 'refs/heads/runs', object: 'fixture', commit: 'fixture' })).join('\n') + '\n',
+    encoding: 'utf8',
+  });
+  assert.equal(streamed.status, 0, streamed.stderr);
+  const [blockedResult, completedResult] = streamed.stdout.trim().split('\n').map(JSON.parse);
+  assert.deepEqual(blockedResult, []);
+  assert.equal(completedResult[0].name, name);
 
   const mini = spawnSync('python3', ['-c', `
 import json, os, runpy, sys, time
