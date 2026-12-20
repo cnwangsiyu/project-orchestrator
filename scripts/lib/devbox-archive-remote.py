@@ -251,13 +251,218 @@ def retire(ctl, request):
         return removed
 
 
+BROWSER_TEXT = {'.json', '.jsonl', '.ndjson', '.log', '.txt', '.md', '.csv', '.xml', '.html', '.yaml', '.yml', '.partial'}
+BROWSER_MEDIA = {'.png', '.jpg', '.jpeg', '.webp', '.mp4', '.webm'}
+
+
+def quarantine(root, key, blocked):
+    if not UUID.fullmatch(key):
+        raise ValueError('invalid browser quarantine UUID')
+    record = root/'archive-quarantine'/key
+    if record.resolve() != record:
+        raise ValueError('non-canonical browser quarantine')
+    meta = read_control(record/'source.json')
+    tree = Path(meta['treeRoot'])
+    workspace = Path(meta['workspace'])
+    parts = workspace.parts[-4:]
+    if (meta.get('version') != 1 or meta.get('id') != key or not tree.is_absolute() or tree.resolve() != tree
+            or tree == Path('/') or len(parts) != 4 or parts[0] != 'wt' or not parts[2].startswith('id-')
+            or workspace != tree.joinpath(*parts) or parts[1] != meta['ownerProject'] or parts[3] != meta['slot']):
+        raise ValueError('invalid browser quarantine provenance')
+    if meta.get('ownerRun') in blocked:
+        return None
+    # A staging receipt is fsynced before rename. An interrupted rename leaves
+    # an empty pending entry, never a license to remove unrelated data.
+    payload = tree/'archive-quarantine'/key/'payload'
+    try:
+        info = payload.lstat()
+    except FileNotFoundError:
+        if (record/'bulk-archive.json').is_file():
+            return None
+        raise
+    if (payload.resolve() != payload or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or (info.st_dev, info.st_ino) != (meta['sourceDevice'], meta['sourceInode'])):
+        raise ValueError('unsafe browser quarantine payload')
+    return record, meta, payload
+
+
+def browser_names(payload, blocked):
+    names, directories = [], []
+    todo = [payload]
+    while todo:
+        directory = todo.pop()
+        for path in directory.iterdir():
+            name = path.relative_to(payload).as_posix()
+            st = path.lstat()
+            if (st.st_uid != os.getuid() or PRIVATE_PATH.search(name.encode()) or len(name) > 512
+                    or any(ord(c) < 32 or c == chr(92) for c in name)
+                    or any(match.group(0) in blocked for match in UUID.finditer(name))):
+                raise ValueError('browser quarantine member requires review')
+            if stat.S_ISDIR(st.st_mode):
+                directories.append(path)
+                todo.append(path)
+            elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                if path.suffix.lower() not in BROWSER_TEXT | BROWSER_MEDIA and path.name not in {'marker', 'run-marker'}:
+                    raise ValueError('unknown browser evidence file type')
+                names.append(name)
+            else:
+                raise ValueError('browser quarantine entry requires review')
+            if len(names) + len(directories) > 4096:
+                raise ValueError('browser quarantine entry limit exceeded')
+    return sorted(names), directories
+
+
+def browser_digest(f, name):
+    suffix = Path(name).suffix.lower()
+    sha = hashlib.sha256()
+    if suffix in BROWSER_MEDIA:
+        header = f.read(32)
+        valid = (header.startswith(bytes.fromhex('89504e470d0a1a0a')) if suffix == '.png' else
+                 header.startswith(bytes.fromhex('ffd8ff')) if suffix in ('.jpg', '.jpeg') else
+                 header[:4] == b'RIFF' and header[8:12] == b'WEBP' if suffix == '.webp' else
+                 header[4:8] == b'ftyp' if suffix == '.mp4' else header.startswith(bytes.fromhex('1a45dfa3')))
+        if not valid:
+            raise ValueError('unrecognized browser media')
+        sha.update(header)
+        for block in iter(lambda: f.read(1024 * 1024), b''):
+            sha.update(block)
+    else:
+        for line in iter(lambda: f.readline(1024 ** 2), b''):
+            if (len(line) == 1024 ** 2 and not line.endswith(b'\n')) or b'\0' in line or PRIVATE_TEXT.search(line):
+                raise ValueError('browser quarantine content requires review')
+            line.decode('utf-8')
+            sha.update(line)
+    return sha.hexdigest()
+
+
+def browser_plan(payload, blocked):
+    files = []
+    names, directories = browser_names(payload, blocked)
+    for name in names:
+        f, st = source(payload/name)
+        with f:
+            digest = browser_digest(f, name)
+            if os.fstat(f.fileno()).st_ctime_ns != st.st_ctime_ns:
+                raise ValueError('quarantine member changed')
+        files.append(dict(name=name, sha256=digest, size=st.st_size, bytes=st.st_blocks*512,
+                          inode=str(st.st_ino), ctime=str(st.st_ctime_ns)))
+    return files, directories
+
+
+def browser_operation(mode, root, request):
+    queue = root/'archive-quarantine'
+    if mode == 'quarantine-list':
+        if queue.is_symlink():
+            raise ValueError('quarantine queue symlink')
+        keys = []
+        if queue.is_dir():
+            for p in queue.iterdir():
+                if UUID.fullmatch(p.name) and not p.is_symlink() and not (p/'complete').is_file():
+                    keys.append((p.stat().st_mtime_ns, p.name))
+        return print(json.dumps([key for _stamp, key in sorted(keys)]))
+    entry = quarantine(root, request['run'], request['blocked'])
+    if not entry:
+        return print('null')
+    record, meta, payload = entry
+    if mode == 'quarantine-describe':
+        files, _directories = browser_plan(payload, request['blocked'])
+        return print(json.dumps({'files': files, **meta, 'month': time.strftime('%Y-%m', time.gmtime(record.stat().st_mtime))}))
+    if mode == 'quarantine-bundle':
+        names, _dirs = browser_names(payload, request['blocked'])
+        if {row['name'] for row in request['files']} != set(names):
+            raise ValueError('quarantine inventory changed before packing')
+        with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as pack:
+            add_bytes(pack, 'sha256.ndjson', request['manifest'].encode())
+            for row in request['files']:
+                f, st = source(payload/row['name'])
+                with f:
+                    if (str(st.st_ino), str(st.st_ctime_ns), st.st_size) != (row['inode'], row['ctime'], row['size']):
+                        raise ValueError('quarantine member changed before packing')
+                    info = tarfile.TarInfo('evidence/'+row['name']); info.mode = 0o600; info.size = row['size']
+                    pack.addfile(info, f)
+                    if os.fstat(f.fileno()).st_ctime_ns != st.st_ctime_ns:
+                        raise ValueError('quarantine member changed during packing')
+        return
+    if mode != 'quarantine-retire':
+        raise ValueError('unknown quarantine operation')
+    with os.fdopen(os.open(record/'.retire.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        actual, directories = browser_plan(payload, request['blocked'])
+        expected = {row['name']: row for row in request['files']}
+        if any(expected.get(row['name']) != row for row in actual):
+            raise ValueError('quarantine source changed since readback')
+        save_pointer(record, request)
+        removed = []
+        for row in actual:
+            path = payload/row['name']
+            st = path.lstat()
+            if (str(st.st_ino), str(st.st_ctime_ns)) != (row['inode'], row['ctime']):
+                raise ValueError('quarantine member changed during retirement')
+            path.unlink()
+            sync_directory(path.parent)
+            removed.append({'name': row['name'], 'bytes': row['bytes']})
+        for directory in sorted(directories, key=lambda p: len(p.parts), reverse=True):
+            directory.rmdir()
+        payload.rmdir()
+        sync_directory(payload.parent)
+        with (record/'complete').open('x') as complete:
+            complete.flush()
+            os.fsync(complete.fileno())
+        sync_directory(record)
+        return print(json.dumps(removed))
+
+
+def group_operation(mode, runs, request):
+    if mode == 'describe-group':
+        plans = []
+        for run in request['ids']:
+            if not UUID.fullmatch(run):
+                raise ValueError('invalid grouped run UUID')
+            try:
+                plan = describe(runs/run, request)
+            except (OSError, ValueError):
+                continue
+            if plan:
+                plans.append(plan)
+        return print(json.dumps(plans))
+    if mode != 'bundle-group':
+        raise ValueError('unknown grouped archive operation')
+    seen = set()
+    with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as pack:
+        if 'manifest' in request:
+            add_bytes(pack, 'sha256.ndjson', request['manifest'].encode())
+        for row in request['entries']:
+            run = row['run']
+            if not UUID.fullmatch(run) or not terminal(runs/run, request):
+                raise ValueError('grouped run became active')
+            for item in row['files']:
+                name = item['name']
+                member = item['member']
+                if not allowed(name) or member in seen or not (member == f'runs/{run}/{name}' or
+                        name.endswith('.patch') and member == 'patches/'+item['sha256']+'.patch'):
+                    raise ValueError('invalid grouped member')
+                seen.add(member)
+                f, st = source(runs/run/name)
+                with f:
+                    if (str(st.st_ino), str(st.st_ctime_ns), st.st_size) != (item['inode'], item['ctime'], item['size']):
+                        raise ValueError('grouped source changed before packing')
+                    info = tarfile.TarInfo(member); info.mode = 0o600; info.size = item['size']
+                    pack.addfile(info, f)
+                    if os.fstat(f.fileno()).st_ctime_ns != st.st_ctime_ns:
+                        raise ValueError('grouped source changed during packing')
+
+
 def main(mode, request):
     root = Path(request['root']).resolve(strict=True); runs = root/'runs'
     if runs.is_symlink() or not runs.is_dir() or root == Path('/'):
         raise ValueError('invalid runner root')
     request['blocked'] = set(request['blocked'])
-    if mode in ('list', 'retire'):
+    if mode in ('list', 'retire', 'describe-group', 'bundle-group') or mode.startswith('quarantine-'):
         request['blocked'].update(protected_refs(runs))
+    if mode.startswith('quarantine-'):
+        return browser_operation(mode, root, request)
+    if mode in ('describe-group', 'bundle-group'):
+        return group_operation(mode, runs, request)
     if mode == 'list':
         rows = []
         total = 0
@@ -291,9 +496,27 @@ def main(mode, request):
         raise ValueError('invalid archive operation')
 
 
+def retire_stream():
+    # Re-run the full lease/reference and inode gates for every command.
+    # Keeping SSH open does not reuse the prior command's safety snapshot.
+    from contextlib import redirect_stdout
+    from io import StringIO
+    for line in sys.stdin:
+        result = StringIO()
+        try:
+            with redirect_stdout(result):
+                main('retire', json.loads(line))
+            print(result.getvalue().strip(), flush=True)
+        except (OSError, TypeError, ValueError, RuntimeError):
+            print('{"refused":true}', flush=True)
+
+
 if __name__ == '__main__':
     try:
-        main(sys.argv[1], json.load(sys.stdin))
+        if sys.argv[1] == 'retire-stream':
+            retire_stream()
+        else:
+            main(sys.argv[1], json.load(sys.stdin))
     except (OSError, ValueError, RuntimeError):
         print('cold archive source operation refused', file=sys.stderr)
         sys.exit(1)

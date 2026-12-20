@@ -1402,6 +1402,27 @@ commit and every requested object's and member's SHA-256 and size. Git restores
 emit the original staged/working patch files; any code-bound LFS bytes are in
 `lfs-objects/<sha256>`. Restore never extracts over a checkout or a live run.
 
+For volume work, `devbox-bulk-archive.py --grouped --group-gib 1 --pipelines 3`
+uses bounded multi-run objects and per-host pipelines under separate host locks.
+The shared `runs` ref is updated without force under a short publication lock.
+The hourly sweeper runs the three live hosts concurrently and waits before
+processing quarantine, the retired root, and Mini evidence.
+Patch digests are claimed across concurrent hosts and reuse the original archive
+member when already verified. Each batch prints elapsed seconds for planning,
+transport, screening, LFS upload, fresh readback and retirement. Readback stays
+full unless an authenticated server interface can verify exact object SHA and size.
+
+Slot reuse treats `.data/vak-web-runs` as browser evidence, not disposable
+scratch. After the existing live-workspace and retained-input checks, it renames
+an abandoned tree into `archive-quarantine/<id>/payload` on the workspace's
+filesystem. The controller receipt under the primary runner root records the
+prior owner when known. The hourly sweep attempts publication and verifies
+LFS readback before removing quarantined files. Unrecognized, unsafe, or changed
+contents remain in quarantine without holding the slot. Worktree GC will not
+remove a checkout while that browser tree is still attached. Restore a verified
+browser capture with `--run <quarantine-id>`; the journal records `ownerProject`
+and `ownerRun` separately from that restore selector.
+
 Each `stop` invocation emits a separate `stopId` in human and JSON output,
 and stores its result in `stop-STOP_ID.json` alongside the compatible
 `stop-result.json`, so later stop attempts do not hide earlier receipts.

@@ -74,6 +74,85 @@ try {
   assert.deepEqual(gone.entries.map(entry => entry.name), ['old', 'recent']);
   console.log('PASS live ownership protects all workspace data; confirmed idle output can be removed');
 
+  const browser = fixture(), oldBrowserRun = randomUUID();
+  browser.write('vak-web-runs/run-marker', `run=${oldBrowserRun}\n`);
+  browser.write('vak-web-runs/raw/evidence.log', 'rendered 12 fixture frames\n');
+  browser.write('vak-web-runs/raw/run.partial', 'partial test evidence\n');
+  const previousOwner = { job: 'fixture/browser', runId: oldBrowserRun };
+  assert.equal(invoke(browser, 'data_group_live=lambda *args: True', { previousOwner }).quarantined, undefined);
+  const recycled = invoke(browser, 'data_group_live=lambda *args: False', { previousOwner, job: 'fixture/unrelated' });
+  assert.equal(recycled.entries.length, 0);
+  assert.equal(recycled.quarantined.length, 1, JSON.stringify(recycled.warnings));
+  const [detached] = recycled.quarantined;
+  assert.equal(detached.ownerRun, oldBrowserRun);
+  assert.equal(detached.ownerProject, 'fixture');
+  assert.ok(!fs.existsSync(path.join(browser.data, 'vak-web-runs')));
+  const archived = spawnSync('python3', ['-c', String.raw`
+import hashlib, json, os, runpy, shutil, subprocess, sys, tempfile
+from pathlib import Path
+from types import SimpleNamespace
+loader = runpy.run_path(sys.argv[1]); klass = loader['Archive']
+a = object.__new__(klass)
+a.root = Path(sys.argv[2]).resolve(); a.host = '10.37.251.219'; key = sys.argv[3]
+a.scratch = a.root/'scratch'; a.scratch.mkdir()
+a.repo = a.scratch/'repo'; a.repo.mkdir(); a.proofs = a.scratch/'proof'
+shared = a.scratch/'state'; (shared/'archive').mkdir(parents=True)
+a.args = SimpleNamespace(max_runs=8, batch_gib=1, node='node', shared=shared)
+a.base = {'root':str(a.root), 'blocked':[]}
+a.refs = {'local':False, 'remote':False}
+commit='1234567890123456789012345678901234567890'
+def git(*args, **kw):
+    if args[0]=='commit': a.refs['local']=True
+    elif args[0]=='push': a.refs['remote']=True
+    elif args[0]=='show':
+        if not a.refs['local']: return SimpleNamespace(returncode=1,stdout=b'')
+        filename=a.repo/args[1].split(':',1)[1]
+        if filename.suffix=='.ndjson': return SimpleNamespace(returncode=0,stdout=filename.read_bytes())
+        with filename.open('rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+        return SimpleNamespace(returncode=0,stdout=f'version https://git-lfs.github.com/spec/v1\noid sha256:{digest}\nsize {filename.stat().st_size}\n'.encode())
+    elif args[:3]==('-c', f'lfs.storage={a.proofs}', 'lfs'):
+        for filename in args[5].split('=',1)[1].split(','):
+            digest,_size=a.pointer(filename)
+            dest=a.proofs/'objects'/digest[:2]/digest[2:4]/digest
+            dest.parent.mkdir(parents=True,exist_ok=True); shutil.copyfile(a.repo/filename,dest)
+    elif args[0]=='rev-parse': return SimpleNamespace(stdout=(commit+'\n').encode())
+    elif args[0]=='ls-remote': return SimpleNamespace(stdout=(commit+'\trefs/heads/runs\n').encode() if a.refs['remote'] else b'')
+    return SimpleNamespace(returncode=int(args[0]=='diff'),stdout=b'')
+a.git=git
+remote=sys.argv[4]
+def ssh(op, details, *, destination=None):
+    result=subprocess.run(['python3',remote,op],input=json.dumps({**a.base,**details}).encode(),capture_output=True,check=True)
+    if destination:
+        destination.parent.mkdir(parents=True,exist_ok=True)
+        with destination.open('xb') as f: subprocess.run(['zstd','-q','-c'],input=result.stdout,stdout=f,check=True)
+        return
+    return json.loads(result.stdout)
+a.ssh=ssh
+payload=a.root/'archive-quarantine'/key/'payload'
+a.base['blocked']=[sys.argv[5]]
+assert ssh('quarantine-describe', {'run':key}) is None and payload.is_dir()
+a.base['blocked']=[]
+verify=a.verify_batch
+a.verify_batch=lambda *_: (_ for _ in ()).throw(RuntimeError('unavailable archive'))
+try: a.execute_quarantine()
+except RuntimeError as error: assert str(error)=='unavailable archive'
+else: raise AssertionError('unavailable verification was not detected')
+assert (payload/'raw/evidence.log').read_bytes()==b'rendered 12 fixture frames\n'
+assert not (shared/'archive/index.ndjson').exists()
+a.verify_batch=verify
+a.execute_quarantine()
+assert not payload.exists()
+rows=[json.loads(line) for line in (shared/'archive/index.ndjson').read_text().splitlines()]
+assert [r['name'] for r in rows[:3]]==['raw/evidence.log','raw/run.partial','run-marker']
+assert all(r.get('ownerRun')==sys.argv[5] and r.get('ownerProject')=='fixture' and r.get('verified_at') for r in rows[:3])
+assert len(rows)==6 and all(r['event']=='retired' for r in rows[3:])
+a.execute_quarantine()
+assert len((shared/'archive/index.ndjson').read_text().splitlines())==6
+`, new URL('../devbox-bulk-archive.py', import.meta.url).pathname, browser.root, detached.id,
+    new URL('../lib/devbox-archive-remote.py', import.meta.url).pathname, oldBrowserRun], { encoding: 'utf8' });
+  assert.equal(archived.status, 0, archived.stderr);
+  console.log('PASS crashed browser owner, unrelated reuse, archive failure holds bytes, verified retry and journal');
+
   const fault = fixture(); fault.write('blocked'); fault.write('removed/out', '123');
   const failed = invoke(fault, "original=os.unlink\ndef fail(name,*args,**kwargs):\n    if name=='blocked' and kwargs.get('dir_fd') is not None: raise PermissionError('fixture cleanup failure')\n    return original(name,*args,**kwargs)\nos.unlink=fail");
   assert.ok(failed.warnings.some(warning => warning.includes('fixture cleanup failure')));

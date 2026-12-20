@@ -271,6 +271,14 @@ d['coldOnly']=True
     slot: hashed.slot, tree: hashedStore.slice(3, 15), failed: 'tree check or removal failed',
   });
   assert.ok(fs.existsSync(hashedWs));
+  const abandonedBrowser = path.join(hashedWs, '.data/vak-web-runs');
+  fs.mkdirSync(abandonedBrowser, { recursive: true });
+  const evidence = path.join(abandonedBrowser, 'run-marker');
+  fs.writeFileSync(evidence, 'abandoned browser evidence');
+  assert.deepEqual(invokeGc(), { slot: hashed.slot, tree: hashedStore.slice(3, 15), skipped: 'unarchived browser evidence' });
+  assert.equal(fs.readFileSync(evidence, 'utf8'), 'abandoned browser evidence');
+  fs.unlinkSync(evidence);
+  fs.rmdirSync(abandonedBrowser);
   const gcReceipt = invokeGc();
   assert.equal(gcReceipt.reason, 'cold');
   assert.equal(gcReceipt.tree, hashedStore.slice(3, 15));
