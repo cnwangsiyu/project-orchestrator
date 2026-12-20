@@ -68,6 +68,7 @@ def tree_git_retention_reason(git,repo,index):
     common=subprocess.check_output(git+['rev-parse','--path-format=absolute','--git-common-dir'],text=True).strip()
     if pathlib.Path(common).resolve()!=repo: return 'foreign git worktree'
     worktree=pathlib.Path(subprocess.check_output(git+['rev-parse','--show-toplevel'],text=True).rstrip('\n'))
+    if os.path.lexists(worktree/'.data/vak-web-runs'): return 'unarchived browser evidence'
     env={**os.environ,'GIT_NO_LAZY_FETCH':'1','GIT_ALLOW_PROTOCOL':''}
     return tree_git_local_state(git,worktree,index,env)
 
