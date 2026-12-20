@@ -203,14 +203,15 @@ class Archive:
 
     def ssh(self, operation, details, *, destination=None):
         data = json.dumps({**self.base, 'blocked': active_refs(self.args.shared), **details}).encode()
-        script = 'timeout 330 python3 -c ' + shlex.quote(REMOTE) + ' ' + shlex.quote(operation)
+        bound = 1800 if operation in ('describe-group', 'bundle-group') else 330
+        script = f'timeout {bound} python3 -c ' + shlex.quote(REMOTE) + ' ' + shlex.quote(operation)
         if destination:
             script = 'set -o pipefail; nice -n 10 ' + script + ' | nice -n 10 zstd -q -T1 -1 -c'
             destination.parent.mkdir(parents=True, exist_ok=True)
             with destination.open('xb') as stream:
-                command([*self.connection, self.target, 'bash -c ' + shlex.quote(script)], out=stream, payload=data, timeout=420)
+                command([*self.connection, self.target, 'bash -c ' + shlex.quote(script)], out=stream, payload=data, timeout=bound+90)
             return
-        result = command([*self.connection, self.target, script], payload=data, timeout=360)
+        result = command([*self.connection, self.target, script], payload=data, timeout=bound+30)
         return json.loads(result.stdout)
 
     def pointer(self, path):
@@ -554,6 +555,9 @@ class GroupedArchive(Archive):
         started = time.monotonic()
         try:
             return fn(*args, **kwargs)
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+            print(json.dumps({'failedPhase': name, 'phaseSeconds': round(time.monotonic()-started, 3)}), flush=True)
+            raise
         finally:
             with self.timing_lock:
                 self.times[name] += time.monotonic() - started
@@ -591,9 +595,17 @@ class GroupedArchive(Archive):
             yield list(group.values())
 
     def describe_page(self, ids):
-        # Hash runner sources in bounded parallel batches instead of
-        # putting the whole host page under one SSH command's timeout.
-        chunks = [ids[index:index+128] for index in range(0, len(ids), 128)]
+        # Bound cold hashing by input bytes as well as run count. Isolate a
+        # large patch instead of serializing it behind a whole page of others.
+        chunks, keys, size = [], [], 0
+        for run, allocated in ids:
+            if keys and (len(keys) >= 128 or size+allocated > 192 * 1024**2):
+                chunks.append(keys)
+                keys, size = [], 0
+            keys.append(run)
+            size += allocated
+        if keys:
+            chunks.append(keys)
         with ThreadPoolExecutor(max_workers=self.args.pipelines) as pool:
             return [plan for batch in pool.map(lambda keys: self.ssh('describe-group', {'ids': keys}), chunks) for plan in batch]
 
@@ -747,14 +759,15 @@ class GroupedArchive(Archive):
         print(json.dumps({k: metric[k] for k in ('free', 'coldBytes')}), flush=True)
         if self.args.inventory:
             return
-        ids, allocated = {}, 0
+        ids, sizes, allocated = {}, [], 0
         for when, run, size in metric['runs']:
             if ids and allocated + size > self.args.batch_gib * GIB:
                 break
             ids[run] = [when, run]
+            sizes.append((run, size))
             allocated += size
         last = next(reversed(ids.values()), None)
-        plans = self.phase('remotePlan', self.describe_page, list(ids)) if ids else []
+        plans = self.phase('remotePlan', self.describe_page, sizes) if ids else []
         code, patches, all_files = {}, {}, {}
         for plan in plans:
             run = plan['run']
