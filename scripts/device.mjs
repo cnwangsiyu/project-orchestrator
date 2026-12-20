@@ -52,6 +52,10 @@ const provenancePattern = /^[a-f0-9]{64}$/;
 const legacyOriginalNote = 'original not recorded (loan predates proof recording)';
 const wdaOptions = ['wda-session', 'wda-bundle', 'wda-name'];
 const preparedTapEndpoint = 'POST /wda/tapRaw';
+const scopedRunnerBundle = 'com.example.T44WDA2.xctrunner';
+const scopedRunnerProject = 'lynx-view';
+const scopedRunnerTask = 'R-iphone11-wda-app-foreground';
+const pointTarget = /^point:(\d{1,5}),(\d{1,5})$/;
 const alertOptions = ['auto-alerts', 'no-auto-alerts', ...wdaOptions];
 const runOptions = ['bundle', 'artifact', 'sha256', 'terminate', 'fresh-container', 'approved-card', ...alertOptions];
 const uiInteractionOptions = interactionOptions(wdaOptions);
@@ -61,8 +65,8 @@ const options = {
   'reclaim-run': [...runOptions, 'owner-attests-release'],
   region: ['bundle', 'expect-region', 'out'],
   info: [], storage: [], 'app-storage': ['bundle'], apps: ['by-size'], reboot: [], netroute: ['clear'],
-  'wda-prepare': ['bundle', 'name', 'wda-bundle'],
-  'wda-cleanup': ['bundle', 'name', 'wda-bundle'],
+  'wda-prepare': ['bundle', 'name', 'wda-bundle', 'prepared-raw'],
+  'wda-cleanup': ['bundle', 'name', 'wda-bundle', 'prepared-raw'],
   'wda-status': [...wdaOptions, 'reuse-only', 'calibrate', 'bundle', 'require-prepared-runner'],
   preflight: ['bundle', 'name', 'thermal', 'wake', 'out', 'observe', 'approved-card', 'offline-ok'],
   wake: ['bundle', 'name', 'out', 'approved-card', 'offline-ok'],
@@ -86,7 +90,7 @@ const options = {
   'dismiss-debug-dialog': ['bundle', 'name', 'approved-card', 'out'],
   keyevent: ['bundle', 'name', 'key', 'approved-card', 'out'],
   'ui-dump': ['bundle', 'name', 'approved-card', 'out', 'task-dir', ...wdaOptions],
-  tap: ['bundle', 'name', 'approved-card', 'target', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', ...alertOptions, 'x', 'y', 'out'],
+  tap: ['bundle', 'name', 'approved-card', 'target', 'element-text', 'element-desc', 'element-id', 'row-text', 'task-dir', ...alertOptions, 'x', 'y', 'out', 'prepared-raw'],
   alert: ['bundle', 'name', 'approved-card', 'accept', 'dismiss', 'button', 'out', 'transfer-approved-by', 'reason', ...wdaOptions],
   text: ['bundle', 'name', 'approved-card', 'selector', 'value', 'submit', 'task-dir', 'out', ...wdaOptions],
   terminate: ['bundle', 'name', 'approved-card', 'unattended-proof', 'replace-approved-by', 'reclaim-for', 'yield-cleanup'],
@@ -127,6 +131,14 @@ const cleanupLaunch = Symbol('verified unattended cleanup launch');
 const skipStorageCleanup = Symbol('storage guard is observational only');
 const foregroundCalibration = Symbol('read-only WDA foreground calibration');
 const preparedCapturePid = Symbol('calibrated PID for prepared post-tap capture');
+const preparedRawTarget = Symbol('validated generic prepared raw target');
+
+function rawTapTarget(target) {
+  const point = pointTarget.exec(target ?? '');
+  if (point) return { kind: 'point', value: `${point[1]},${point[2]}` };
+  const label = /^ocr:(.+)$/.exec(target ?? '')?.[1];
+  if (label && label.trim() === label && Buffer.byteLength(label) <= 128) return { kind: 'ocr', value: label };
+}
 
 function parse(verb, args, global = false, warn = console.error) {
   if (!Object.hasOwn(options, verb)) fail('USAGE', `unknown or forbidden verb ${verb}`);
@@ -138,7 +150,7 @@ function parse(verb, args, global = false, warn = console.error) {
       const flag = /^--[a-z][a-z0-9-]*$/.test(args[i]) ? ' ' + args[i] : '';
       fail('USAGE', `unknown option${flag} for ${verb}`);
     }
-    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'terminate-existing', 'audio', 'perfetto', 'clear', 'reuse-only', 'calibrate', 'require-prepared-runner', 'yield-cleanup', 'wda-idle-free', 'dvt-url-argument', 'no-input', 'dvt', 'wda', 'include-system', 'region-check'].includes(name)) {
+    if (['by-size', 'thermal', 'wake', 'manual', 'submit', 'accept', 'dismiss', 'auto-alerts', 'no-auto-alerts', 'check-alerts-only', 'fresh-container', 'owner-waived-restore', 'terminate', 'terminate-existing', 'audio', 'perfetto', 'clear', 'reuse-only', 'calibrate', 'require-prepared-runner', 'prepared-raw', 'yield-cleanup', 'wda-idle-free', 'dvt-url-argument', 'no-input', 'dvt', 'wda', 'include-system', 'region-check'].includes(name)) {
       if (parsed[name]) fail('USAGE', `duplicate --${name}`);
       parsed[name] = true;
       continue;
@@ -1581,14 +1593,13 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     return await close?.();
   }
 
-  const scopedRunnerBundle = 'com.example.T44WDA2.xctrunner';
-  const isScopedRunnerCandidate = (row, explicitBundle) => id === 'iphone11'
-    && context.project === 'lynx-view' && context.task === 'R-iphone11-wda-app-foreground'
-    && row.project === context.project && row.task === context.task && explicitBundle === scopedRunnerBundle
-    && row.name === 'SpringBoard Readback Candidate' && ['1.0/2', '1.0/3', '1.0/4'].includes(row.version);
+  const isScopedRunnerCandidate = (row, explicitBundle, rawCandidate) => id === 'iphone11'
+    && context.project === scopedRunnerProject && explicitBundle === scopedRunnerBundle
+    && row.project === scopedRunnerProject && row.task === scopedRunnerTask && row.name === 'SpringBoard Readback Candidate'
+    && (rawCandidate ? row.version === '1.0/4' : context.task === scopedRunnerTask && ['1.0/2', '1.0/3', '1.0/4'].includes(row.version));
 
-  const registeredRunners = explicitBundle => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]))
-    .filter(row => (row.bundle === scopedRunnerBundle ? isScopedRunnerCandidate(row, explicitBundle)
+  const registeredRunners = (explicitBundle, rawCandidate) => JSON.parse(runLocal(res, ['device-app', 'list', '--device', id]))
+    .filter(row => (row.bundle === scopedRunnerBundle ? isScopedRunnerCandidate(row, explicitBundle, rawCandidate)
       : /WebDriverAgentRunner|(?:^|[. -])WDA(?:[. -]|$)/i.test(row.name))
       && !row.replacement && !row.reclaim && !row.iosInstallPending
       && !protectedIdentity(row.bundle, row.name, row.project) && !/^com\.apple\./i.test(row.bundle));
@@ -1608,7 +1619,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     && ![app.xctest.Path, app.xctest.Container].some(value => value.split('/').some(part => part === '.' || part === '..'))
     && pathToFileURL(app.xctest.Path.replace(/^\/var\//, '/private/var/') + '/').href === app.url;
 
-  async function selectIosRunner(opts, targetBundle, registered, { fresh = false, preparedTarget } = {}) {
+  async function selectIosRunner(opts, targetBundle, registered, { fresh = false, preparedTarget, rawCandidate = false } = {}) {
     if (!profile.wda) fail('WDA_UNAVAILABLE', 'no WDA backend for this device');
     const pin = pinnedDvt && profile.wda.runner;
     if (pinnedDvt) {
@@ -1622,7 +1633,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         fail('IOS_WDA_RUNNER_MISMATCH', 'requested runner does not match the iPhone 8 profile');
       }
     }
-    const rows = (registered ?? registeredRunners(opts['wda-bundle'])).filter(row => row.bundle !== targetBundle && (!opts['wda-bundle'] || row.bundle === opts['wda-bundle'])
+    const rows = (registered ?? registeredRunners(opts['wda-bundle'], rawCandidate)).filter(row => row.bundle !== targetBundle && (!opts['wda-bundle'] || row.bundle === opts['wda-bundle'])
       && (!opts['wda-name'] || row.name === opts['wda-name']));
     if (pinnedDvt) {
       const row = rows.find(candidate => candidate.bundle === pin.bundle && candidate.name === pin.name);
@@ -1694,7 +1705,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             let allowed = false;
             try { allowed = waiting.startsWith(dispatchReady) && await permitDispatch(); }
             catch (error) { dispatchGateError = error; }
-            if (!stream.destroyed) stream.end(allowed ? 'GO\n' : undefined);
+            if (!stream.destroyed) stream.end(!allowed ? undefined : request.preparedRaw ? `GO ${allowed.x},${allowed.y}\n` : 'GO\n');
           })();
         },
       };
@@ -2330,7 +2341,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     });
   }
 
-  async function preparedPointReadback(app, backend, { readOnly, value }, reads = []) {
+  async function preparedPointReadback(app, backend, { readOnly, value, rawTarget }, reads = []) {
     const stage = 'foreground-readback';
     const orientation = phase => preparedForegroundRead(reads, phase, 'SpringBoard interface orientation', 5000,
       'WDA_NATIVE_ORIENTATION', 'WDA_UNAVAILABLE', async () => {
@@ -2373,9 +2384,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const permitDispatch = !readOnly && (async () => {
         await orientation('tap-pre-dispatch');
         await readPreparedAppPid(app, reads, 'tap-pre-dispatch');
-        const [x, y] = value.split(',').map(Number);
-        await readPreparedProfileClearance(app, reads, 'tap-pre-dispatch', nativeDisplay,
-          { x: x / profile.wda.viewport[0], y: y / profile.wda.viewport[1] });
+        let point;
+        if (rawTarget) {
+          point = await readPreparedRawPoint(rawTarget, reads, nativeDisplay);
+        } else {
+          const [x, y] = value.split(',').map(Number);
+          await readPreparedProfileClearance(app, reads, 'tap-pre-dispatch', nativeDisplay,
+            { x: x / profile.wda.viewport[0], y: y / profile.wda.viewport[1] });
+        }
         await nativeProof('tap-pre-dispatch');
         checkLease();
         checkLaunchRegistration(app);
@@ -2383,22 +2399,29 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (holder.mine !== 'yes' || holder.waiters !== 0 || holder['yield-requested'] === 'yes') {
           fail('PREEMPTED', 'another holder is waiting; no tap sent', { stage: 'tap-pre-dispatch', tapped: false });
         }
-        return permitted = true;
+        permitted = true;
+        return point ?? true;
       });
-      const view = await backend('tap', { preparedForeground: true, bundle: app.bundle, readOnly, value }, undefined, permitDispatch);
+      const view = await backend('tap', { preparedForeground: true, bundle: app.bundle, readOnly,
+        ...(rawTarget ? { preparedRaw: true } : { value }) }, undefined, permitDispatch);
       tapped = view.tapped === true;
       completedWdaReads = view.foregroundReadbacks;
       if (view.status === 'PASS' && readOnly) {
         await readPreparedAppPid(app, reads, stage);
-        await readPreparedProfileClearance(app, reads, stage, nativeDisplay);
-        await readPreparedAppPid(app, reads, stage);
+        if (!rawTarget) {
+          await readPreparedProfileClearance(app, reads, stage, nativeDisplay);
+          await readPreparedAppPid(app, reads, stage);
+        }
       }
-      if (view.status === 'PASS' && tapped) await nativeProof('post-tap-readback');
-      return { ...view, readiness: { calibrationSource: 'dvt-display', nativePixels: nativeDisplay,
+      if (view.status === 'PASS' && tapped && !rawTarget) await nativeProof('post-tap-readback');
+      return { ...view, ...(tapped && rawTarget?.kind === 'ocr' && { resolution: 'passive-frame-ocr' }),
+        readiness: { calibrationSource: 'dvt-display', nativePixels: nativeDisplay,
         viewport: profile.wda.viewport, displayScale: nativeDisplayScale, rotation: 'upright-portrait',
         foregroundReadbacks: allReads(completedWdaReads), ...(view.tapDispatch && { tapDispatch: view.tapDispatch }) } };
     } catch (error) {
+      const dispatchUnknown = rawTarget && permitted && error.kind === 'TAP_UNVERIFIED' && error.details?.tapped === undefined;
       error.details = { ...error.details, foregroundReadbacks: allReads(error.details?.foregroundReadbacks ?? completedWdaReads),
+        ...(dispatchUnknown && { stage: 'tap-dispatch', endpoint: preparedTapEndpoint }),
         tapped: tapped || (error.details?.tapped ?? (permitted ? UNKNOWN : false)) };
       throw error;
     }
@@ -2417,7 +2440,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const app = await owned(pinnedDvt ? { ...opts, uiSelector } : opts, kind === 'type' ? 'text' : 'tap', undefined,
       decision => { grant = decision?.scope.alerts; });
     if (pinnedDvt) app.dvtAlertGrant = grant;
-    const preparedPoint = opts['require-prepared-runner'] && kind === 'point';
+    const rawTarget = opts[preparedRawTarget];
+    const preparedPoint = opts['require-prepared-runner'] && (kind === 'point' || !!rawTarget);
     const pids = preparedIdleFree ? [preparedIdleFree.pid] : preparedPoint ? [app.verifiedLaunchPid] : await wdaPids(app, !!opts['require-prepared-runner']);
     checkLaunchRegistration(app);
     if (pids.length !== 1 || app.verifiedLaunchPid && app.verifiedLaunchPid !== pids[0]) {
@@ -2446,7 +2470,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (ownedDialogAliases && JSON.stringify(ownPermissionClaim(app)) !== JSON.stringify(aliasClaim)) {
           fail('OWNER_UNVERIFIED', 'dialog app registration changed before input');
         }
-        const view = preparedPoint ? await preparedPointReadback(app, wda, { value, readOnly: false })
+        const view = preparedPoint ? await preparedPointReadback(app, wda, { value, rawTarget, readOnly: false })
           : await wda('tap', { bundle: app.bundle, name: app.name, pid: pids[0], kind, value,
             nativeDisplay, readOnly: tapped, ownedDialogAliases, allowSpringboardLag });
         tapped ||= view.tapped === true;
@@ -3510,6 +3534,52 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
 
   const permissionFrameLimit = 4 * 1024 * 1024;
 
+  async function preparedFrame(pixels) {
+    const frame = await device.screenshot(false, { directDvt: true, retry: false, timeout: 6500, outputLimit: permissionFrameLimit });
+    if (frame.timedOut) fail('TIMEOUT', 'passive DVT frame timed out');
+    if (frame.code !== 0) fail('IOS_TAP_UNAVAILABLE', 'passive DVT frame unavailable');
+    const capture = screenCapture(frame.stdout, true);
+    if (capture.image !== 'visible' || capture.width !== pixels[0] || capture.height !== pixels[1]) {
+      fail('IOS_TAP_UNAVAILABLE', 'passive DVT frame not proven visible at native dimensions');
+    }
+    return frame.stdout;
+  }
+
+  async function readPreparedRawPoint({ kind, value }, reads, pixels) {
+    const stage = 'tap-pre-dispatch', [width, height] = profile.wda.viewport;
+    if (kind === 'point') {
+      const [x, y] = value.split(',').map(Number);
+      if (x < width && y < height) return { x, y };
+      fail('UI_TARGET_UNRESOLVED', 'point is outside the verified viewport', {
+        stage, reasonCode: 'WDA_POINT_OUT_OF_BOUNDS', tapped: false,
+      });
+    }
+    const bytes = await preparedForegroundRead(reads, stage, 'Passive DVT target frame', 6500,
+      'DVT_TARGET_FRAME', 'UI_TARGET_UNRESOLVED', () => preparedFrame(pixels));
+    return preparedForegroundRead(reads, stage, 'Vision exact label', 6500, 'DVT_OCR', 'UI_TARGET_UNRESOLVED', async receipt => {
+      const request = JSON.stringify({ text: value, image: bytes.toString('base64') });
+      const visual = await invoke('xcrun', ['swift', path.join(here, 'res/device-ocr.swift')],
+        { timeout: 6500, outputLimit: 64_000, onInput: input => input.end(request) });
+      checkLease();
+      if (visual.timedOut) fail('TIMEOUT', 'passive frame OCR timed out');
+      if (visual.code !== 0) fail('UI_TARGET_UNRESOLVED', 'passive frame OCR unavailable');
+      const { matches } = JSON.parse(visual.stdout);
+      if (!Array.isArray(matches) || matches.length !== 1) {
+        fail('UI_TARGET_UNRESOLVED', 'expected one exact label in the passive frame', {
+          reasonCode: 'DVT_OCR_LABEL_NOT_UNIQUE',
+        });
+      }
+      const { x, y, width: w, height: h } = matches[0] ?? {};
+      const point = { x: Math.round((x + w / 2) * width), y: Math.round((y + h / 2) * height) };
+      if (![x, y, w, h].every(Number.isFinite) || x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 1 || y + h > 1
+        || point.x / width < x || point.x / width >= x + w || point.y / height < y || point.y / height >= y + h) {
+        fail('UI_TARGET_UNRESOLVED', 'OCR label does not have a valid device point', { reasonCode: 'DVT_OCR_INVALID_BOUNDS' });
+      }
+      receipt.point = point;
+      return point;
+    });
+  }
+
   function readIosAlertClearanceRows(bytes, mode = 'alert-clearance-lines') {
     const request = JSON.stringify({ mode, image: bytes.toString('base64') });
     return invoke('xcrun', ['swift', path.join(here, 'res/device-ocr.swift')],
@@ -3522,14 +3592,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         if (id !== 'iphone11' || app.bundle !== mStaffBundle) {
           fail('IOS_TAP_UNAVAILABLE', 'no calibrated visual guard for this app', { reasonCode: 'DVT_PROFILE_CLEARANCE_UNSUPPORTED' });
         }
-        const frame = await device.screenshot(false, { directDvt: true, retry: false, timeout: 6500, outputLimit: permissionFrameLimit });
-        if (frame.timedOut) fail('TIMEOUT', 'passive DVT frame timed out');
-        if (frame.code !== 0) fail('IOS_TAP_UNAVAILABLE', 'passive DVT frame unavailable');
-        const capture = screenCapture(frame.stdout, true);
-        if (capture.image !== 'visible' || capture.width !== pixels[0] || capture.height !== pixels[1]) {
-          fail('IOS_TAP_UNAVAILABLE', 'passive DVT frame not proven visible at native dimensions');
-        }
-        return frame.stdout;
+        return preparedFrame(pixels);
       });
     await preparedForegroundRead(reads, stage, 'DVT frame in-app modal and Profile target', 6500,
       'DVT_PROFILE_CLEARANCE', 'IOS_TAP_UNAVAILABLE', async receipt => {
@@ -4698,6 +4761,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     if (!bundlePattern.test(opts.bundle ?? '') || !bundlePattern.test(opts['wda-bundle'] ?? '') || opts['wda-bundle'] === opts.bundle) {
       fail('USAGE', 'specify the exact target --bundle and distinct --wda-bundle');
     }
+    const rawCandidate = opts['prepared-raw'] === true;
+    if (rawCandidate && opts['wda-bundle'] !== scopedRunnerBundle) {
+      fail('USAGE', '--prepared-raw requires the exact iPhone 11 candidate --wda-bundle');
+    }
     const row = readRegistryApp(opts.bundle);
     const targetRegistration = launchRegistration(row);
     if (!targetRegistration || row.project !== context.project) fail('OWNER_UNVERIFIED', 'runner preparation and cleanup require an ordinary project-owned target');
@@ -4712,7 +4779,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     };
     await requireStopped();
     if (prepare) cache.prepareRunner(opts['wda-bundle']);
-    const selected = await selectIosRunner(opts, target.bundle, undefined, { fresh: true });
+    const selected = await selectIosRunner(opts, target.bundle, undefined, { fresh: true, rawCandidate });
     const { wda, runner } = selected;
     if (!validXctest(wda)) fail('INFRA', 'runner lookup did not verify XCTest launch metadata', {
       phase: 'inventory', subject: 'runner', reasonCode: 'WDA_XCTEST_METADATA_UNVERIFIED',
@@ -4752,9 +4819,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           const reads = [];
           try {
             const pid = await readPreparedAppPid(app, reads);
-            const selection = await selectIosRunner(opts, app.bundle, undefined, { preparedTarget: app });
+            const rawTarget = opts[preparedRawTarget];
+            const selection = await selectIosRunner(opts, app.bundle, undefined, { preparedTarget: app, rawCandidate: !!rawTarget });
             const backend = await iosWda(opts, app.bundle, undefined, false, { deferCalibration: true, selection });
-            const view = await preparedPointReadback(app, backend, { readOnly: true }, reads);
+            const view = await preparedPointReadback(app, backend, { readOnly: true, rawTarget }, reads);
             if (view.status !== 'PASS') fail(view.status, 'foreground calibration refused; no input sent', {
               reasonCode: view.reasonCode, stage: view.stage, endpoint: view.endpoint,
               foregroundReadbacks: view.readiness.foregroundReadbacks, tapped: false,
@@ -5323,6 +5391,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       return { bundle: opts.bundle, out, foreground: true, ...(!approved && { hierarchyInfo: view.hierarchyInfo, screenReadiness: view.screenReadiness }) };
     },
     tap: async opts => {
+      if (opts[preparedRawTarget]) {
+        const { kind, value } = opts[preparedRawTarget];
+        return iosTap(opts, kind, value);
+      }
       if (opts.target !== undefined) {
         if (['x', 'y', 'element-text', 'element-desc', 'element-id'].some(key => opts[key] !== undefined)) {
           fail('USAGE', '--target cannot be combined with another tap selector');
@@ -6448,7 +6520,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     return result;
   }]));
-  return { ...guarded, finishIdleFreePlan };
+  return { ...guarded, finishIdleFreePlan, validatePreparedCapture: dvtOutput };
 }
 
 function stateValue(field, value) {
@@ -6692,19 +6764,26 @@ async function operate(verb, id, opts, profile, context, leased) {
     }
   }
   const preparedRun = plan?.some(([, params]) => params['require-prepared-runner']);
+  const rawRun = plan?.some(([action, params]) => action === 'tap' && params['prepared-raw']);
+  if (verb === 'tap' && opts['prepared-raw'] || rawRun && !preparedRun) {
+    fail('USAGE', '--prepared-raw tap requires a strict prepared WDA run plan');
+  }
   if (preparedRun) {
     const [[first, calibration], [next, tap] = [], [last, capture] = []] = plan;
     const flags = (opts, allowed) => Object.keys(opts).every(key => allowed.includes(key));
+    const raw = rawRun && rawTapTarget(tap?.target);
     if (idleFree || !profile.wda?.nativeDisplayScale || plan.length !== 3 || first !== 'wda-status'
       || !calibration.calibrate || !calibration['require-prepared-runner'] || !bundlePattern.test(calibration['wda-bundle'] ?? '')
       || !flags(calibration, ['bundle', 'calibrate', 'wda-bundle', 'require-prepared-runner'])
       || next !== 'tap' || tap.bundle !== calibration.bundle || !tap['no-auto-alerts']
-      || !/^(?:point:\d{1,5},\d{1,5}|(?:text|desc|id):.+)$/.test(tap.target ?? '')
-      || !flags(tap, ['bundle', 'name', 'target', 'no-auto-alerts'])
+      || (rawRun ? !raw || !tap['prepared-raw'] || id !== 'iphone11' || calibration['wda-bundle'] !== scopedRunnerBundle
+        : !pointTarget.test(tap.target ?? '') && !/^(?:text|desc|id):.+$/.test(tap.target ?? ''))
+      || !flags(tap, ['bundle', 'name', 'target', 'no-auto-alerts', 'prepared-raw'])
       || last !== 'screenshot' || capture.bundle !== calibration.bundle || !capture.dvt || !capture['no-input'] || !capture.out
       || !flags(capture, ['bundle', 'name', 'dvt', 'no-input', 'out', 'task-dir'])) {
-      fail('USAGE', 'a prepared WDA plan requires same-app strict calibration, one tap with no auto alerts, then a passive DVT screenshot');
+      fail('USAGE', 'a prepared WDA plan requires same-app strict calibration, one tap with no auto alerts, then a passive DVT screenshot; --prepared-raw requires the iPhone 11 candidate and point:X,Y or ocr:LABEL');
     }
+    if (raw) calibration[preparedRawTarget] = tap[preparedRawTarget] = raw;
     tap[foregroundCalibration] = true;
     tap['require-prepared-runner'] = true;
     capture[foregroundCalibration] = true;
@@ -6755,11 +6834,19 @@ async function operate(verb, id, opts, profile, context, leased) {
       if (holder.mine !== 'yes' || holder.waiters !== 0 || holder['yield-requested'] === 'yes') fail('PREEMPTED', message, details);
     };
     try {
+      if (rawRun) {
+        requireNoWaiters('another holder is waiting; no tap sent', { tapped: false });
+        actions.validatePreparedCapture(plan[2][1]);
+      }
       for (const [action, arguments_] of plan) {
         try {
           checkLease();
           setAction(action);
           if (preparedRun && action === 'tap') requireNoWaiters('another holder is waiting; no tap sent', { tapped: false });
+          if (rawRun && action === 'screenshot') {
+            requireNoWaiters('another holder is waiting; no post-dispatch frame captured');
+            arguments_[preparedCapturePid] = completed[0].result.pid;
+          }
           const result = await actions[action](arguments_, keepRunner);
           if (action === 'netroute' && arguments_.clear && (result.verdict !== 'CLEAN' || result.failed.length)) {
             fail('NETROUTE_CLEAR_UNVERIFIED', routeLine(result), result);
