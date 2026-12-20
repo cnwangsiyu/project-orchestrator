@@ -2974,7 +2974,7 @@ import datetime, fcntl, hashlib, json, math, os, re, shutil, signal, socket, sta
 from contextlib import contextmanager
 sys.path.insert(0, os.path.dirname(os.path.realpath(os.environ['RES_SELF_COMMAND'])))
 from host_records import decision as record_decision, evidence, completion
-from devbox_disk import employee_disk_reserve_gib
+from devbox_disk import employee_disk_reserve_gib, registered_inputs_mount, valid_inputs_disk
 from host_samples import shared, basis, small_file
 exec(os.environ['RES_DEVBOX_TOOLCHAIN_SOURCE'])
 from pathlib import Path
@@ -3222,12 +3222,22 @@ try:
             remote[id] = (policy, match.group(1).rstrip('.'), capabilities, set(prefs.group(1).split(',')) if prefs else set())
         return rows, remote
     rows, remote = read_registry(len(batch['critical']) if batch else 1)
+    def disk_layout(box):
+        host_id = host_rows.get(box)
+        if host_id is None: return None, None
+        description = rows[host_id][3]
+        match = re.search(r'(?:^|\s)root=(\S+)', description)
+        inputs_mount = registered_inputs_mount(description)
+        if inputs_mount and not match: raise ValueError('inputs-mount requires a registered root')
+        return match[1] if match else None, inputs_mount
     toolchains = read_toolchains(root) if action in ('slot-host', 'devbox-registry') else {}
     def lease_json(id):
         if id not in remote or id.startswith('devbox-host-'): raise ValueError('unknown devbox lease ' + id)
         description = rows[id][3]
         target = re.search(r'([A-Za-z_][A-Za-z0-9_.-]*)@([A-Za-z0-9][A-Za-z0-9.-]*)', description)
         runner_root = re.search(r'(?:^|\s)root=([^\s]+)', description)
+        layout_root, inputs_mount = disk_layout(remote[id][1])
+        registered_root = layout_root if inputs_mount else runner_root.group(1) if runner_root else None
         cached_root = None; fact = {}
         try:
             with open(os.path.join(root,'devbox-hosts.json')) as stream: facts=json.load(stream)
@@ -3238,8 +3248,9 @@ try:
         hold = info(os.path.join(locks, id + '.d'))
         toolchain = toolchain_facts(toolchains, target.group(0))
         return dict(slot=id, kind=rows[id][0], policy=rows[id][1], host=remote[id][1], user=target.group(1),
-                    target=target.group(0), root=runner_root.group(1) if runner_root else cached_root,
-                    registeredRoot=runner_root.group(1) if runner_root else None,
+                    target=target.group(0), root=registered_root or cached_root,
+                    registeredRoot=registered_root,
+                    **({'inputsMount': inputs_mount} if inputs_mount else {}),
                     cores=numeric_metric(fact.get('cores'),True), memGiB=numeric_metric(fact.get('memGiB'),True), factsAt=cached_timestamp(fact.get('probedAt')),
                     tools=toolchain.get('tools', {}), toolchainsAt=toolchain.get('probedAt'),
                     caps=sorted(remote[id][2]), dynamic=id in dynamic_ids, resolverOnly='leases-only' in description.split(),
@@ -3403,14 +3414,15 @@ try:
     def sample(box, current, cold=False):
         observed = shared(root, box, current)
         max_age = 90 if cold else 300
-        if not cold and observed: return observed
-        if observed and current - observed['at'] >= max_age: observed = {}
+        split = disk_layout(box)[1] is not None
+        if not cold and observed and not split: return observed
+        if observed and (cold or split) and current - observed['at'] >= max_age: observed = {}
         try:
             value = json.loads(regular_text(os.path.join(metrics_dir, box + '.json')))
             if (isinstance(value, dict) and all(number(value.get(key)) for key in ('at', 'cores', 'load5', 'memAvailableGiB', 'freeGiB'))
                     and 0 <= current - value['at'] < max_age and value['cores'] > 0 and value['cores'] == int(value['cores'])
                     and min(value['load5'], value['memAvailableGiB'], value['freeGiB']) >= 0):
-                if not cold or value['at'] > observed.get('at', 0): return value
+                if not (cold or split) or value['at'] > observed.get('at', 0): return value
         except (OSError, ValueError): pass
         return observed
     host_probes = None
@@ -3459,6 +3471,8 @@ try:
                 owner = value[4]
                 if not isinstance(owner, dict) or not all(owner.get(k) for k in ('slot', 'by', 'pid', 'host', 'start')):
                     raise ValueError('invalid devbox reservation owner')
+                if not number(owner.get('inputsDiskGiB', 0)) or owner.get('inputsDiskGiB', 0) < 0:
+                    raise ValueError('invalid devbox inputs reservation')
                 if owner['slot'] not in remote or remote[owner['slot']][1] != box: continue
                 hold = info(os.path.join(locks, owner['slot'] + '.d'))
                 if any(hold.get(k) != owner[k] for k in ('by', 'pid', 'host', 'start')): continue
@@ -3479,7 +3493,8 @@ try:
                 weights = [float(hold.get('claim_cores', settings[kind+'_CORES'])),
                            float(hold.get('claim_mem', settings[kind+'_GIB'])),
                            float(hold.get('claim_disk', settings[kind+'_DISK_GIB']))]
-                result.append([current, *weights, dict(slot=id, **{k:hold.get(k, '') for k in ('by','pid','host','start')})])
+                result.append([current, *weights, dict(slot=id, inputsDiskGiB=float(hold.get('claim_inputs_disk', 0)),
+                    **{k:hold.get(k, '') for k in ('by','pid','host','start')})])
         return result
     @contextmanager
     def host_guard(box):
@@ -3534,6 +3549,8 @@ try:
         if live_rss and numeric_metric(value.get('totalGiB'), True) is not None:
             available = min(available,value['totalGiB']-live_rss-mem)
         return cpu, mem, charged, available, window
+    def inputs_reserved(entries):
+        return sum(entry[4].get('inputsDiskGiB', 0) for entry in entries if len(entry) == 5)
     def reserve(box, entries, current, cost, id, hold):
         global reservation_written
         owner = dict(slot=id, **{key: hold[key] for key in ('by', 'pid', 'host', 'start')})
@@ -3547,7 +3564,8 @@ try:
             hold.update(memory_available_gib=str(value['memAvailableGiB']),
                         memory_grant_gib=str(max(0, available-settings['MIN_AVAIL_GIB'])))
             publish(os.path.join(locks, id+'.d'), hold)
-        write_reservations(box, entries + [[current, *cost, owner]])
+        if len(cost) == 4: owner['inputsDiskGiB'] = cost[3]
+        write_reservations(box, entries + [[current, *cost[:3], owner]])
         reservation_written = True
     def finish_claim(id, hold):
         if id not in remote or not slot_type(id): return
@@ -3591,6 +3609,9 @@ try:
                     or not all(number(value.get(key)) and 0 <= value[key] <= 1e9 for key in ('waitSec','rebuildSec','extraDiskGiB'))
                     or not isinstance(value.get('hardReasons'), list)):
                 raise ValueError('invalid input placement score')
+            inputs_disk = value.get('inputsDiskGiB', 0)
+            if not number(inputs_disk) or not 0 <= inputs_disk <= value['extraDiskGiB']:
+                raise ValueError('invalid input placement disk split')
             if (type(value.get('warm', False)) is not bool
                     or value.get('warm') and (not number(value.get('coldRebuildSec')) or value['coldRebuildSec'] < value['rebuildSec'])):
                 raise ValueError('invalid warm workspace placement score')
@@ -3620,10 +3641,14 @@ try:
                     settings['project_disk'][kind] or settings[kind + '_DISK_GIB'])) if settings else None
         if cost: cost=(float(claim_cores) if claim_cores else cost[0], float(claim_mem) if claim_mem else cost[1], cost[2]+float(extra_disk_gib))
         if cost and weights is not None: cost=weights
-        if cost and input_placement and weights is None:
-            extra = input_placement['slots'].get(id, {}).get('extraDiskGiB', 0)
-            cost = (*cost[:2], cost[2] + extra)
-        if cost and maintenance: cost = (*cost[:2], 0)
+        disk_root, inputs_mount = disk_layout(box)
+        if cost and weights is None:
+            score = input_placement['slots'].get(id, {}) if input_placement else {}
+            extra = score.get('extraDiskGiB', 0)
+            input_cost = score.get('inputsDiskGiB', 0) if inputs_mount else 0
+            cost = (*cost[:2], cost[2] + extra - input_cost)
+            if inputs_mount: cost = (*cost, input_cost)
+        if cost and maintenance: cost = (*cost[:2], 0, *((0,) if inputs_mount else ()))
         if observed is not None:
             observed.update(evidence(value,(cpu,mem,disk)))
         detail = 'host=%s load5=%s reserved_cores=%g reserved_gib=%g mem_available_gib=%s' % (
@@ -3654,6 +3679,21 @@ try:
         elif cold:
             return 'closed-browser-cold-host', detail, entries, cost
         free, employee_floor = employee_disk(box, value, current)
+        if inputs_mount:
+            if not valid_inputs_disk(value, disk_root, inputs_mount) or employee_floor is None:
+                if not maintenance: return 'closed-disk-layout-metrics', detail, entries, cost
+            else:
+                input_free = value['inputsFreeGiB']
+                input_floor = employee_disk_reserve_gib(value['inputsTotalGiB'])
+                input_reserved = inputs_reserved(entries)
+                input_cost = cost[3] if cost and len(cost) == 4 else 0
+                detail += ' inputs_mount=%s inputs_free_gib=%g inputs_reserved_gib=%g inputs_task_gib=%g inputs_employee_reserve_gib=%g' % (
+                    inputs_mount, input_free, input_reserved, input_cost, input_floor)
+                if observed is not None:
+                    observed['inputsDisk'] = dict(mount=inputs_mount, freeGiB=input_free,
+                        reserveGiB=input_floor, reservedGiB=input_reserved, costGiB=input_cost)
+                if not maintenance and input_free - input_reserved - input_cost <= input_floor:
+                    return 'employee-inputs-disk-reserve', detail, entries, cost
         if employee_floor is not None:
             detail += ' employee_disk_free_gib=%g employee_disk_reserve_gib=%g' % (free, employee_floor)
             if observed is not None: observed['employeeDiskReserveGiB'] = employee_floor
@@ -3672,7 +3712,7 @@ try:
                 return 'max-claims', detail + ' max_claims=' + str(ceiling), entries, cost
         limit = value['cores'] * settings['LOAD_PER_CORE']
         floor = settings['MIN_AVAIL_GIB']
-        detail += ' load_limit=%g mem_floor_gib=%g task_cores=%g task_gib=%g task_disk_gib=%g disk_floor_gib=53' % (limit, floor, *cost)
+        detail += ' load_limit=%g mem_floor_gib=%g task_cores=%g task_gib=%g task_disk_gib=%g disk_floor_gib=53' % (limit, floor, *cost[:3])
         if observed is not None: observed['limits']=[limit,floor,None if maintenance else 53]
         some_limit, full_limit = settings['IO_SOME_AVG60_MAX'], settings['IO_FULL_AVG10_MAX']
         if cold:
@@ -3692,7 +3732,7 @@ try:
         if (kind == 'HEAVY' or box in host_rows) and io_closed(box, value, settings): return 'io-pressure', detail, entries, cost
         if observed is not None: observed.update(window=window,chargedCores=charged,availableBeforeFloorGiB=available)
         reason = headroom(charged, available, value['freeGiB'],
-                          (0, 0, disk), cost, limit, floor, float('-inf') if maintenance else 53)
+                          (0, 0, disk), cost[:3], limit, floor, float('-inf') if maintenance else 53)
         if reason == 'load' and override and not cold: reason = 'load-override'
         return 'headroom' if reason == 'open' else reason, detail, entries, cost
     def record_resource_refusal(id, reason):
@@ -3712,8 +3752,11 @@ try:
     dynamic, light_reclaim, soft_minutes = devbox_settings()
     if action == 'reserved-disk':
         if request not in remote or not slot_type(request): raise ValueError('expected a registered devbox lease')
-        entries = reservations(remote[request][1], time.time())
-        print(json.dumps(dict(reservedGiB=sum(entry[3] for entry in entries if len(entry) >= 4))))
+        box = remote[request][1]
+        entries = reservations(box, time.time())
+        usage = dict(reservedGiB=sum(entry[3] for entry in entries if len(entry) >= 4))
+        if disk_layout(box)[1]: usage['inputsReservedGiB'] = inputs_reserved(entries)
+        print(json.dumps(usage))
         committed = True; sys.exit(0)
     if action == 'pool-capacity':
         if request not in ('devbox-cn', 'devbox-cn-light'): raise ValueError('unsupported capacity pool')
@@ -4394,7 +4437,7 @@ try:
             elif quarantined(id, state): reason = 'quarantined'
             else:
                 reason = evaluate(id, box, diagnostic=True)[0]
-                if reason != 'employee-disk-reserve':
+                if reason not in ('employee-disk-reserve', 'employee-inputs-disk-reserve', 'closed-disk-layout-metrics'):
                     if os.path.isdir(os.path.join(locks, id + '.d')): reason = 'held'
                     elif os.path.lexists(pending_file(id)): reason = 'cleanup-pending'
                     elif gate_open(reason): reason = 'open' if fifo_allows(id,state) else 'fifo'
@@ -4490,6 +4533,9 @@ try:
         own['warm_wait_slot'] = chosen if choice and (choice['warm'] or choice['cachedSeed']) and not choice['ready'] else ''
         refresh_waiter()
         return chosen, table
+    def batch_cost(sample_cost, width, costs):
+        return (sample_cost[0]*width, sample_cost[1]*width,
+                *(sum(cost[index] for cost in costs) for index in range(2, len(sample_cost))))
     def claim_batch():
         # The same guard covers both weighted pools. Read the registry, hosts,
         # reservations and FIFO inside it, and publish the whole layout there.
@@ -4537,8 +4583,7 @@ try:
                     for mode in ('packed', 'split'):
                         if mode == 'split' and count > len(ids): continue
                         chosen = ids[:1 if mode == 'packed' else count]
-                        cost = (costs[ids[0]][0]*count, costs[ids[0]][1]*count,
-                                sum(costs[id][2] for id in chosen))
+                        cost = batch_cost(costs[ids[0]], count, [costs[id] for id in chosen])
                         reason = gate(box, kind, settings, current, True, id=ids[0], weights=cost, claim_count=len(chosen))[0]
                         if not gate_open(reason):
                             denials.add(reason)
@@ -4566,7 +4611,7 @@ try:
                     settings = dynamic.get(box)
                     if not settings: continue
                     id = ids[0]
-                    cpu, mem, disk = gate(box, kind, settings, current, True, id=id)[3]
+                    single_cost = gate(box, kind, settings, current, True, id=id)[3]
                     ends = []
                     for slot, member in remote.items():
                         if member[1] != box: continue
@@ -4582,7 +4627,7 @@ try:
                         for width, critical_path in enumerate(batch['critical'], 1):
                             eta = elapsed+wait+preparation+critical_path
                             if eta > batch['target']: continue
-                            cost = (cpu*width, mem*width, disk)
+                            cost = batch_cost(single_cost, width, [single_cost])
                             reason = gate(box, kind, settings, current, True, id=id, weights=cost, released=released)[0]
                             if gate_open(reason) and fifo_allows(id, state, batch_weights=cost):
                                 forecasts.append((eta, wait, box, cost))
@@ -4611,9 +4656,8 @@ try:
             for box, count in ordinals.items():
                 entry = next(entry for entry, _ in assignments if entry['box'] == box)
                 id = entry['ids'][0]
-                cores, mem, _ = entry['costs'][id]
                 total = decision['workers'] if packed else count
-                cost = (cores*total, mem*total, sum(entry['costs'][slot][2] for slot in entry['ids'][:count]))
+                cost = batch_cost(entry['costs'][id], total, [entry['costs'][slot] for slot in entry['ids'][:count]])
                 reason = gate(box, kind, dynamic[box], time.time(), True, id=id, weights=cost, claim_count=count)[0]
                 if not gate_open(reason) or not fifo_allows(id, state, batch_weights=cost):
                     own['blocked'] = reason if not gate_open(reason) else 'fifo'
@@ -4627,13 +4671,14 @@ try:
                     box = entry['box']
                     index = used.get(box, 0); used[box] = index+1
                     id = entry['ids'][index]
-                    cpu, mem, disk = entry['costs'][id]
-                    cost = (cpu*count, mem*count, disk)
+                    single_cost = entry['costs'][id]
+                    cost = batch_cost(single_cost, count, [single_cost])
                     directory = os.path.join(locks, id+'.d')
                     hold = dict(by=by, project=project, task=task, **{'for': purpose}, pid=str(pid),
                                 host=host, start=str(int(current)), since=datetime.datetime.now().strftime('%Y-%m-%d %H:%M'),
                                 until=until, pool_controller=controller, admitted='1', claim_kind=kind,
                                 claim_cores=str(cost[0]), claim_mem=str(cost[1]), claim_disk=str(cost[2]))
+                    if len(cost) == 4: hold['claim_inputs_disk'] = str(cost[3])
                     if expected_seconds: hold['expected_sec'] = expected_seconds
                     previous = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
                     try:
@@ -4859,6 +4904,7 @@ try:
                         reserve(box, entries, current, cost, id, hold)
                         if id not in dynamic_ids:
                             hold.update(claim_kind=slot_type(id),claim_cores=str(cost[0]),claim_mem=str(cost[1]),claim_disk=str(cost[2]))
+                            if len(cost) == 4: hold['claim_inputs_disk'] = str(cost[3])
                             publish(os.path.join(locks,id+'.d'),hold)
                     if id in dynamic_ids:
                         hold['admitted']='1'; publish(os.path.join(locks,id+'.d'), hold)
@@ -5666,6 +5712,10 @@ case "${1:-}" in
   place|claim-any) exec python3 -B "$(dirname "$(realpath "$RES_SELF_COMMAND")")/placement.py" "$@" ;;
   place-devboxes)
     shift; request="$1"; POOL_NEED="$2"; shift 2
+    if [ "${1:-}" = --profile ]; then
+      [ "$request" = devbox-cn ] && [ "${2:-}" = browser-cold ] || die 'placement profile must be browser-cold on devbox-cn'
+      claim_profile=browser-cold; shift 2
+    fi
     ALLOW_PID=1 parse "$@"
     pool_controller place-devboxes "$request" 0 0 ;;
   capacity-report) shift; python3 -B "$(dirname "$(realpath "$RES_SELF_COMMAND")")/host_records.py" "$RES_DIR" "$@" ;;

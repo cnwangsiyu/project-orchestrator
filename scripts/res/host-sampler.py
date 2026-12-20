@@ -17,6 +17,7 @@ import time
 sys.dont_write_bytecode = True
 from mini2_control import atomic, read, root_dir, HOST
 from caps import show_diagnostics
+from devbox_disk import registered_inputs_mount, valid_inputs_disk
 from mini2_link import cable_ssh
 
 HERE = Path(__file__).resolve().parent
@@ -43,13 +44,17 @@ def targets(root):
         location = match[1] if match else ""
         if location and not re.fullmatch(r"/[A-Za-z0-9_./-]+", location):
             raise ValueError("invalid registered root")
-        result[host] = ("linux", target, location)
+        inputs_mount = registered_inputs_mount(description)
+        if inputs_mount and not location:
+            raise ValueError("inputs-mount requires a registered root")
+        result[host] = ("linux", target, location, inputs_mount) if inputs_mount else ("linux", target, location)
     return result
 
 
-def collect(mode, target, root):
+def collect(mode, target, root, inputs_mount=None):
     deadline = time.monotonic() + 8
     command = ["python3", "-B", "-", mode, root]
+    if inputs_mount: command.append(inputs_mount)
     if mode == "mini2":
         link = subprocess.run([sys.executable, "-B", str(HERE/"mini2_link.py"), "--resolve-usb"],
                               capture_output=True, timeout=8, check=True)
@@ -58,16 +63,24 @@ def collect(mode, target, root):
     elif mode == "linux":
         command = ["ssh", "-T", "-oBatchMode=yes", "-oConnectTimeout=5", "-oGSSAPIDelegateCredentials=no",
                    target, shlex.join(command)]
-    result = subprocess.run(command, input=(HERE/"host_probe.py").read_bytes(), capture_output=True,
+    payload = (HERE/"host_probe.py").read_bytes()
+    if inputs_mount: payload = (HERE/"devbox_disk.py").read_bytes() + b"\n" + payload
+    result = subprocess.run(command, input=payload, capture_output=True,
                             timeout=max(0,deadline-time.monotonic()), check=True)
     sample = json.loads(result.stdout)
     metrics = ("cores load1 load1WindowSeconds load5 load15 totalGiB memAvailableGiB freeGiB diskTotalGiB pressure compressorGiB "
                "compressedLogicalGiB freeInactiveGiB swapGiB io_some_avg10 io_some_avg60 io_full_avg10").split()
-    if not isinstance(sample, dict) or not set(sample) <= set(metrics+["arch"]) or any(
-            type(v) not in (float,int) or not 0 <= v < float("inf") for k,v in sample.items() if k != "arch"):
+    labels = ["arch"]
+    if inputs_mount:
+        labels += ["diskRoot", "inputsMount"]
+        metrics += ["inputsFreeGiB", "inputsTotalGiB"]
+    if not isinstance(sample, dict) or not set(sample) <= set(metrics+labels) or any(
+            type(v) not in (float,int) or not 0 <= v < float("inf") for k,v in sample.items() if k not in labels):
         raise ValueError("invalid probe result")
     if "arch" in sample and sample["arch"] not in ("arm64","x86_64"):
         raise ValueError("invalid architecture")
+    if inputs_mount and not valid_inputs_disk(sample, root, inputs_mount):
+        for name in ("inputsFreeGiB", "inputsTotalGiB"): sample.pop(name, None)
     return sample
 
 

@@ -11,6 +11,12 @@ import { commandOutcome, remoteScripts, withStateLock } from '../devbox-run.mjs'
 import { fingerprint, duration, manifest, inputKey, readIndex, indexFile, inputSettings, placement, observedCost, warmCost, warmInput, seedProgress, uniqueInputs, uploadSeconds, watchSeedUpload, preparationBudget } from '../lib/devbox-inputs.mjs';
 const root = fs.mkdtempSync(path.join(os.tmpdir(),'input-scenarios-'));
 try {
+  const absentMount = path.join(root, 'not-a-mount');
+  const layout = Buffer.from(JSON.stringify({ root, inputsMount: absentMount, inputs: [] })).toString('base64');
+  const guarded = spawnSync('python3', ['-c', remoteScripts.inputs, layout], { encoding: 'utf8' });
+  assert.equal(guarded.status, 72, guarded.stderr);
+  assert.match(guarded.stderr, /DEVBOX_INPUTS_MOUNT_UNAVAILABLE/);
+  assert.equal(fs.existsSync(path.join(root, 'inputs')), false, 'an absent mount must not create cache state on the runner disk');
   const progress={phase:'verify',bytesReceived:10240,readSec:0.1,extractSec:0.2,verifySec:0,publishSec:0};
   assert.deepEqual(seedProgress('DEVBOX_INPUT_SEED='+JSON.stringify({...progress,unexpected:'fixture'})),progress);
   for(const value of ['unrelated','DEVBOX_INPUT_SEED={bad}', 'DEVBOX_INPUT_SEED='+JSON.stringify({...progress,phase:'unknown'}),

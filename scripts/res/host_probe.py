@@ -49,7 +49,7 @@ def linux():
     return result
 
 
-def probe(mode, root):
+def probe(mode, root, inputs_mount=None):
     if mode == "linux":
         if not root:
             user = os.environ["USER"]
@@ -70,6 +70,8 @@ def probe(mode, root):
     result["freeGiB"] = disk.f_bavail * disk.f_frsize / 2**30
     if mode == "linux":
         result["diskTotalGiB"] = disk.f_blocks * disk.f_frsize / 2**30
+        if inputs_mount:
+            result.update(probe_inputs_disk(root, inputs_mount))
     return result
 
 

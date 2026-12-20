@@ -181,6 +181,21 @@ Versioned activation and rollback use complete kit worktrees. When staging or
 backing up controller files by hand, keep `devbox_disk.py` beside `res` with the
 other Python helpers.
 
+An enrolled host can add `inputs-mount=/data00` alongside its `root=` tag to
+register a second filesystem. `<root>/inputs` must be a real mount on that
+filesystem, not a symlink, and must be on a different device from `root`.
+The gate closes ordinary claims when either filesystem lacks a recent,
+layout-matching measurement. It preserves the employee reserve independently
+on both filesystems. The 53 GiB workspace floor and `--disk-gib` still apply to
+the runner filesystem only. Placement charges missing managed inputs to the
+input filesystem, including in a weighted batch; each claim holds its declared
+reservation until return. Unsplit hosts continue to charge both costs to one
+filesystem. Fleet reports list both paths and capacities, and show missing
+measurements as unavailable rather than combining free space across disks.
+
+See [split-input rollout](devbox-run.md#split-input-cache-filesystem) for the
+migration order. Do not enable the tag with old controllers or samplers active.
+
 ### Devbox I/O pressure admission (2026-11-19)
 
 The runner reads Linux `/proc/pressure/io` with each load/memory/disk sample and

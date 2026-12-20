@@ -99,6 +99,57 @@ for record in records:
   return result.status;
 }
 
+function splitDisk() {
+  const registry = path.join(root, 'resources.tsv');
+  const old = fs.readFileSync(registry, 'utf8');
+  const diskRoot = '/srv/devbox-run', inputsMount = '/data00';
+  const good = { diskRoot, inputsMount, diskTotalGiB: 1000, inputsTotalGiB: 300,
+    inputsFreeGiB: 60, load1: 0, io_some_avg10: 0, io_some_avg60: 0, io_full_avg10: 0 };
+  const id = 'devbox-cn-split-1';
+  const plan = path.join(root, 'input-disks.json');
+  const placement = (extra, inputs = extra) => fs.writeFileSync(plan, JSON.stringify({ version: 1,
+    at: Date.now()/1000, slots: { [id]: { eligible: true, extraDiskGiB: extra, inputsDiskGiB: inputs,
+      waitSec: 0, rebuildSec: 0, hardReasons: [] } } }));
+  const dry = (...extra) => JSON.parse(run('place-devboxes', heavy, 'node', ...extra, '--project', 'fixture',
+    '--disk-gib', '60').stdout);
+  fs.writeFileSync(registry, row('devbox-host-split', host, `caps=node root=${diskRoot} inputs-mount=${inputsMount}`));
+  fs.writeFileSync(path.join(root, 'devbox-hosts.json'), JSON.stringify({ [host]: {
+    user: 'runner', root: diskRoot, cores: 8, probedAt: new Date().toISOString() } }));
+  try {
+    config();
+    metrics(0, 100, 0, 180);
+    match(JSON.stringify(dry()), /closed-disk-layout-metrics/);
+    metrics(0, 100, 0, 180, { ...good, inputsMount: '/wrong' });
+    match(JSON.stringify(dry()), /closed-disk-layout-metrics/);
+    metrics(0, 100, 0, 180, good);
+    eq(JSON.parse(run('slot-host', id).stdout).inputsMount, inputsMount);
+    eq(wait('workspace', '--disk-gib', '60').status, 0, 'workspace cost stays on runner disk');
+    release(id, 'workspace');
+    placement(35);
+    match(JSON.stringify(dry('--placement-file', plan)), /employee-inputs-disk-reserve/);
+    eq(wait('cold-input', '--disk-gib', '60', '--placement-file', plan).status, 2);
+    placement(25);
+    const taken = wait('seed', '--disk-gib', '60', '--placement-file', plan);
+    eq(taken.status, 0, taken.stderr);
+    const slotId = taken.stdout.match(/slot=(\S+)/)[1];
+    assert.deepEqual(JSON.parse(run('reserved-disk', slotId).stdout), { reservedGiB: 60, inputsReservedGiB: 25 });
+    placement(5);
+    match(JSON.stringify(dry('--placement-file', plan)), /employee-inputs-disk-reserve/, 'existing claim keeps input reservation');
+    release(slotId, 'seed');
+    metrics(0, 100, 0, 160, { ...good, inputsFreeGiB: 200 });
+    match(JSON.stringify(dry()), /employee-disk-reserve/);
+    metrics(0, 100, 0, 180, { ...good, inputsFreeGiB: 30 });
+    match(JSON.stringify(dry('--profile', 'browser-cold')), /employee-inputs-disk-reserve/);
+    metrics(0, 100, 0, 180, good);
+    assert.doesNotMatch(JSON.stringify(dry('--profile', 'browser-cold')), /employee-inputs-disk-reserve|closed-disk-layout/);
+    placement(3, 4);
+    eq(run('place-devboxes', heavy, 'node', '--placement-file', plan).status, 1);
+  } finally {
+    fs.writeFileSync(registry, old);
+    fs.rmSync(path.join(root, 'devbox-hosts.json'), { force: true });
+  }
+}
+
 async function browserCold() {
   const a = 'devbox-cn-cold-a-', b = 'devbox-cn-cold-b-';
   const profile = ['--profile', 'browser-cold'];
@@ -193,6 +244,7 @@ try {
   config(); metrics(0, 100);
   const legacyRegistry = fs.readFileSync(path.join(root, 'resources.tsv'), 'utf8');
   await browserCold();
+  splitDisk();
   fs.writeFileSync(path.join(root, 'resources.tsv'), legacyRegistry);
   fs.unlinkSync(path.join(root, 'devbox-metrics', other + '.json'));
   config(); metrics(0, 100);

@@ -57,6 +57,17 @@ assert.ok(report.recommendations.some(s => s.includes('09:00–21:00 PST')));
 assert.ok(report.recommendations.some(s => s.includes('wait p90 30 min')));
 assert.match(formatFleet(report), /STALE/); assert.match(formatFleet(report), /Build durations: solo n=1.*concurrent n=1/);
 assert.equal(fleetBoxLines(report).length, 3);
+const splitHost = '192.0.2.1';
+const splitRegistry = `${registry}\ndevbox-host-split\tremote\topen\t-\trunner@${splitHost} root=/srv/devbox-run inputs-mount=/data00`;
+const reading = { diskRoot: '/srv/devbox-run', inputsMount: '/data00', at: (now-2000)/1000,
+  freeGiB: 419, diskTotalGiB: 1008, inputsFreeGiB: 140, inputsTotalGiB: 295 };
+const split = computeFleet({ log, registry: splitRegistry, since, now, probes, samples: { [splitHost]: reading } });
+assert.deepEqual(split.boxes[0].filesystems.map(d => [d.role, d.path, d.freeGiB, d.totalGiB]),
+  [['runner', '/srv/devbox-run', 419, 1008], ['inputs', '/data00', 140, 295]]);
+assert.match(formatFleet(split), /runner \/srv\/devbox-run: 419\/1008 GiB free.*inputs \/data00: 140\/295 GiB free/);
+const missing = computeFleet({ log, registry: splitRegistry, since, now, probes, samples: { [splitHost]: { ...reading, inputsMount: '/wrong' } } });
+assert.equal(missing.boxes[0].filesystems[1].freeGiB, null);
+
 
 // Split night/work occupancy: only the work-hour reservation enters the alert.
 const fullSince = since - 9 * 3600000, fullNow = fullSince + 24 * 3600000;

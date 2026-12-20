@@ -1680,6 +1680,51 @@ mkdir -p task-assets
 tar -xf "$archive" -C task-assets
 ```
 
+### Split input cache filesystem
+
+For a host registered with `root=/srv/devbox-run inputs-mount=/data00`, keep
+worktrees, Git stores, control directories and shared build caches on the runner
+root. Bind a runner-owned directory on `/data00` at `/srv/devbox-run/inputs`.
+The bind preserves existing input maps and content-addressed cache paths, while
+the explicit registry tag makes both filesystems part of admission. An absent,
+misdirected or symlinked mount closes admission and input-cache writes rather
+than silently filling the runner disk.
+
+Rollout order:
+
+1. Land and activate the runner, `res`, sampler and fleet report together. Verify
+   there are no old controllers that may accept a claim without the second disk
+   check. Keep the registry tag off until the mount is ready.
+2. Confirm space for the complete scoped cache **plus** the employee reserve on
+   the destination. Pre-copy into a fresh runner-owned directory on the other
+   filesystem, preserving permissions, links, sparse files and timestamps.
+   Verify the staged copy outside the drain; do not use space belonging to
+   another project. Leave the source intact.
+3. Pause new admission with `res cap set devbox-host-<host> policy=never`
+   (dated expiry and lift condition required). Wait for all existing leases and
+   remote cleanup to finish; do not stop another holder. Sync the final delta
+   and verify before changing the mountpoint. Rename the original cache to an
+   adjacent rollback directory, create the empty mountpoint, and bind the staged
+   copy. Record the exact original path and verify `findmnt` and `df -h` for both
+   the runner and input paths. Configure the bind to survive reboot if the host
+   uses persistent mounts.
+4. Add the registry tag, refresh both measurements, and verify fleet output.
+   Lift the cap, then run these non-acquiring placement checks and inspect the
+   target host's verdict (other hosts may also be listed):
+
+   ```sh
+   res place-devboxes devbox-cn node --project project-orchestrator --disk-gib 60
+   res place-devboxes devbox-cn chromium --profile browser-cold \
+     --project project-orchestrator --disk-gib 60
+   ```
+
+   Reapply the cap on a layout/identity failure and roll back before reopening.
+   Before admitting any writers, rollback is unmount, remove the new empty
+   mountpoint, restore the adjacent original, remove the tag and refresh probes.
+   If writers have already used the new mount, preserve those changes and verify
+   a reverse sync while drained before restoring the old layout. Retire the
+   rollback copy only after the new mount and data have been verified.
+
 ## Disk-floor eviction (standing rule, user 2026-11-19)
 
 When a devbox refuses admission with `reason=disk`, the rules owner may run

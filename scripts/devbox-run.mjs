@@ -579,7 +579,20 @@ def group_gone():
     except ProcessLookupError: return True
 `;
 
-const inputMapPython = `ctl=pathlib.Path(d['control']); ctl.mkdir(parents=True,exist_ok=True)
+const inputsDiskPython = devboxDiskPython + `
+def check_inputs_disk(required=0):
+    mount=d.get('inputsMount')
+    if not mount: return {}
+    disk=probe_inputs_disk(d['root'],mount)
+    if not valid_inputs_disk(disk,d['root'],mount):
+        print('DEVBOX_INPUTS_MOUNT_UNAVAILABLE',file=sys.stderr,flush=True); sys.exit(72)
+    if disk['inputsFreeGiB']-required<=employee_disk_reserve_gib(disk['inputsTotalGiB']):
+        print('${employeeDiskMarker}',file=sys.stderr,flush=True); sys.exit(${employeeDiskExit})
+    return disk
+`;
+
+const inputMapPython = `inputs_disk=check_inputs_disk()
+ctl=pathlib.Path(d['control']); ctl.mkdir(parents=True,exist_ok=True)
 disk=os.statvfs(d['root'])
 if disk.f_bavail*disk.f_frsize<53*1073741824: sys.exit(72)
 if 'records' in globals():
@@ -1020,12 +1033,12 @@ print(json.dumps(receipt))
   'retire-artifacts': pythonHeader + retentionPython + `ctl=artifact_control(d['root'],d['receipt'])\nprint(json.dumps({'receipt':d['receipt'],'retiredBytes':retire_payload(ctl),'remainingBytes':payload_bytes(ctl)}))\n`,
   'expire-artifacts': pythonHeader + retentionPython + `print(json.dumps({'reclaimedBytes':expire_payloads(d['root'])}))\n`,
   'retained-disk': pythonHeader + retentionPython + `totals={}\nfor r in retained_inventory(d['root']):\n    if r.get('slot'): totals[r['slot']]=totals.get(r['slot'],0)+r['bytes']\nprint(json.dumps(totals))\n`,
-  'input-map': pythonHeader + inputMapPython,
-  'inputs-ready': pythonHeader + inputPython.replace('print(json.dumps(records))', '') + inputMapPython + `print(json.dumps({'records':records,'free':disk.f_bavail*disk.f_frsize,'map':str(file)}))\n`,
-  inputs: pythonHeader + inputPython,
-  'input-exists': pythonHeader + inputPython.slice(0, inputPython.indexOf('records=[]')) + `print(json.dumps([{'name':item['name'],'path':item['path'],'exists':safe(item['path']).exists()} for item in d['inputs']]))\n`,
-  seed: pythonHeader + seedPython,
-  metrics: pythonHeader + `load1,load5=map(float,pathlib.Path('/proc/loadavg').read_text().split()[:2])
+  'input-map': pythonHeader + inputsDiskPython + inputMapPython,
+  'inputs-ready': pythonHeader + inputsDiskPython + inputPython.replace('print(json.dumps(records))', '') + inputMapPython + `print(json.dumps({'records':records,'free':disk.f_bavail*disk.f_frsize,'map':str(file),**inputs_disk}))\n`,
+  inputs: pythonHeader + inputsDiskPython + inputPython,
+  'input-exists': pythonHeader + inputsDiskPython + inputPython.slice(0, inputPython.indexOf('records=[]')) + `print(json.dumps([{'name':item['name'],'path':item['path'],'exists':safe(item['path']).exists()} for item in d['inputs']]))\n`,
+  seed: pythonHeader + inputsDiskPython + seedPython,
+  metrics: pythonHeader + devboxDiskPython + `load1,load5=map(float,pathlib.Path('/proc/loadavg').read_text().split()[:2])
 mem=next(int(line.split()[1])/1048576 for line in pathlib.Path('/proc/meminfo').read_text().splitlines() if line.startswith('MemAvailable:'))
 root=d.get('root')
 if root is None:
@@ -1047,9 +1060,9 @@ try:
                 reading=float(value)
                 if 0 <= reading <= 100: io[metric]=reading
 except (OSError,ValueError): pass
-print(json.dumps({'cores':os.cpu_count(),'load1':load1,'load5':load5,'memAvailableGiB':mem,'freeGiB':disk.f_bavail*disk.f_frsize/1073741824,'diskTotalGiB':disk.f_blocks*disk.f_frsize/1073741824,**io}))
+print(json.dumps({'cores':os.cpu_count(),'load1':load1,'load5':load5,'memAvailableGiB':mem,'freeGiB':disk.f_bavail*disk.f_frsize/1073741824,'diskTotalGiB':disk.f_blocks*disk.f_frsize/1073741824,**probe_inputs_disk(root,d.get('inputsMount')),**io}))
 `,
-  probe: pythonHeader + `import subprocess, datetime, tempfile
+  probe: pythonHeader + devboxDiskPython + `import subprocess, datetime, tempfile
 data=pathlib.Path('/data00'); home=pathlib.Path(os.path.expanduser('~'))
 candidates=[pathlib.Path(d['root'])] if d.get('root') else ([data/'home'/d['user']/'devbox-run',data/d['user']/'devbox-run'] if data.is_dir() else [])+[home/'devbox-run']
 root=None
@@ -1063,7 +1076,7 @@ if root is None: raise RuntimeError('no writable workspace root')
 v=os.statvfs(root)
 mount=subprocess.check_output(['df','-P',root],text=True).splitlines()[-1].split()[-1]
 mem=next(int(x.split()[1])/1048576 for x in pathlib.Path('/proc/meminfo').read_text().splitlines() if x.startswith('MemTotal:'))
-print(json.dumps({'root':root,'user':d['user'],'os':os.uname().sysname.lower(),'arch':os.uname().machine,'fs':mount,'freeGiB':v.f_bavail*v.f_frsize/1073741824,'totalGiB':v.f_blocks*v.f_frsize/1073741824,'cores':os.cpu_count(),'memGiB':mem,'probedAt':datetime.datetime.now(datetime.timezone.utc).isoformat()}))
+print(json.dumps({'root':root,'user':d['user'],'os':os.uname().sysname.lower(),'arch':os.uname().machine,'fs':mount,'freeGiB':v.f_bavail*v.f_frsize/1073741824,'totalGiB':v.f_blocks*v.f_frsize/1073741824,'cores':os.cpu_count(),'memGiB':mem,'probedAt':datetime.datetime.now(datetime.timezone.utc).isoformat(),**probe_inputs_disk(root,d.get('inputsMount'))}))
 `,
   store: pythonHeader + `import subprocess, fcntl, re
 root=pathlib.Path(d['root']); key=d['key']; parent=root/'repos'/d['project']
@@ -1343,8 +1356,9 @@ sys.exit(subprocess.run(['git','apply','--index','--binary','--whitespace=nowarn
 `,
   // The SSH-owned supervisor is a Linux subreaper OUTSIDE the command group.
   // It continuously reaps adopted children and owns cancellation/start arbitration.
-  run: unitWorkerCode + retentionPython + runDataCleanupPython + runTmpdirPython + vakInstallPython + devboxDiskPython + `import ctypes, resource, subprocess, shlex, shutil
+  run: unitWorkerCode + retentionPython + runDataCleanupPython + runTmpdirPython + vakInstallPython + inputsDiskPython + `import ctypes, resource, subprocess, shlex, shutil
 if d.get('root'):
+    if not d.get('cleanupOnly'): check_inputs_disk()
     disk=os.statvfs(d.get('workspace') or d['root'])
     free=disk.f_bavail*disk.f_frsize/GIB
     floor=employee_disk_reserve_gib(disk.f_blocks*disk.f_frsize/GIB)
@@ -1731,6 +1745,7 @@ async function ssh(row, operation, data, opts = {}) {
 }
 
 async function sshCall(row, operation, data, opts = {}) {
+  if (row.inputsMount) data = { ...data, inputsMount: validateRegisteredRoot(row.inputsMount) };
   if (data.root && !Object.hasOwn(data, 'treeConfig')) {
     const settings = opts.state ? opts.state.treeSettings ||= treeSettings(sharedDir()) : treeSettings(sharedDir());
     if (settings[row.host]) data = { ...data, treeConfig: settings[row.host] };
@@ -2603,7 +2618,8 @@ export async function refreshHostMetrics(rows, state, { force = false, timeout =
   await Promise.all([...hosts].map(async ([host, row]) => {
     const file = path.join(sharedDir(), 'devbox-metrics', `${host}.json`);
     const requestedAt = Date.now() / 1000;
-    const valid = value => Number.isInteger(value?.cores) && value.cores > 0
+    const layoutMatches = value => !row.inputsMount || (value?.diskRoot === row.registeredRoot && value?.inputsMount === row.inputsMount);
+    const valid = value => layoutMatches(value) && Number.isInteger(value?.cores) && value.cores > 0
       && [value.load5, value.memAvailableGiB, value.freeGiB].every(item => Number.isFinite(item) && item >= 0);
     const currentSample = () => {
       try {
@@ -2617,7 +2633,7 @@ export async function refreshHostMetrics(rows, state, { force = false, timeout =
         && (current?.at ?? -Infinity) >= requestedAt - (periodic ? 3600 : force ? 0 : 60);
     };
     try {
-      if ((!periodic && samples[host] && (!profile || requestedAt - samples[host].at < 60)) || fresh()) {
+      if ((!periodic && samples[host] && layoutMatches(samples[host]) && (!profile || requestedAt - samples[host].at < 60)) || fresh()) {
         // Fresh admission metrics don't renew the independent hardware probe.
         if (row.dynamic && !periodic) await hostRoot(row, state, { deadline: requestedAt * 1000 + timeout });
         return;
@@ -2635,6 +2651,12 @@ export async function refreshHostMetrics(rows, state, { force = false, timeout =
           const { cores, load1, load5, memAvailableGiB, freeGiB, diskTotalGiB, ...readings } = JSON.parse(checked(result, 'host sample'));
           const sample = { at, cores, load1, load5, memAvailableGiB, freeGiB };
           if (Number.isFinite(diskTotalGiB) && diskTotalGiB > 0) sample.diskTotalGiB = diskTotalGiB;
+          if (row.inputsMount) {
+            for (const name of ['diskRoot', 'inputsMount']) sample[name] = readings[name];
+            for (const name of ['inputsFreeGiB', 'inputsTotalGiB']) {
+              if (Number.isFinite(readings[name]) && readings[name] >= 0) sample[name] = readings[name];
+            }
+          }
           for (const name of ['io_some_avg10', 'io_some_avg60', 'io_full_avg10']) {
             const reading = readings[name];
             sample[name] = Number.isFinite(reading) && reading >= 0 && reading <= 100 ? reading : null;
@@ -2662,10 +2684,10 @@ export async function hostRoot(row, state, options = {}) {
   // A registered root pins the workspace and probe filesystem, not the facts.
   const registeredRoot = validateRegisteredRoot(row.registeredRoot);
   const cached = state?.hostRoots?.get(row.host);
-  if (cached?.user === row.user && cached.registeredRoot === registeredRoot && cached.until > Date.now()) return cached.root;
+  if (cached?.user === row.user && cached.registeredRoot === registeredRoot && cached.inputsMount === row.inputsMount && cached.until > Date.now()) return cached.root;
   const operation = () => resolveHostRoot(row, state, options);
   const root = await (state?.currentAttemptTiming?.measure('hostRoot', operation) || operation());
-  if (state) (state.hostRoots ||= new Map()).set(row.host, { root, user: row.user, registeredRoot, until: Date.now() + 60000 });
+  if (state) (state.hostRoots ||= new Map()).set(row.host, { root, user: row.user, registeredRoot, inputsMount: row.inputsMount, until: Date.now() + 60000 });
   return root;
 }
 
@@ -2681,7 +2703,8 @@ async function resolveHostRoot(row, state, { deadline, killGrace } = {}) {
   const usable = entry?.user === row.user && Number.isInteger(entry.cores) && entry.cores > 0
     && (row.registeredRoot != null || discoveredRoot(entry.root));
   const age = Date.now() - Date.parse(entry?.probedAt);
-  const fresh = Number.isFinite(age) && age >= 0 && age < 3600000 && (!row.registeredRoot || entry.root === row.registeredRoot);
+  const layoutMatches = !row.inputsMount || entry?.inputsMount === row.inputsMount && Number.isFinite(entry?.inputsFreeGiB);
+  const fresh = layoutMatches && Number.isFinite(age) && age >= 0 && age < 3600000 && (!row.registeredRoot || entry.root === row.registeredRoot);
   if (!usable || !fresh && !(entry.retryProbeAfter > Date.now())) {
     const timeout = Math.min(usable ? 10000 : 60000, deadline === undefined ? Infinity : deadline - Date.now());
     if (timeout <= 0) {
@@ -2769,6 +2792,9 @@ export async function prepareSeeds(opts, temp, state, runGit = execute) {
   }
 }
 
+function inputUsesCache(root, input) {
+  return !input.path || input.path.startsWith(`${root}/inputs/`);
+}
 function inputPath(root,input) { return input.path || (input.archiveHash ? `${root}/inputs/.archive-cache/${input.archiveHash}` : `${root}/inputs/${input.name}/${input.hash}`); }
 function uploadRates() { try {return JSON.parse(fs.readFileSync(path.join(cacheDir(),'devbox-upload-rates.json'),'utf8'));} catch(error) {if(error.code!=='ENOENT')throw error;return {};} }
 async function recordUploadRate(host, sample, state) {
@@ -2862,7 +2888,13 @@ async function inputPlan(opts,rows,state) {
     let first=true;
     for (const row of hostRows) {
       const wanted=first ? opts.placementInputs : opts.placementInputs.filter(input=>input.warm);
-      if (first || wanted.length) indices[row.host]=await verifyInputs(row,wanted,opts,state,{timeout:Math.min(15000,opts.deadline-Date.now())});
+      if (first || wanted.length) {
+        try { indices[row.host]=await verifyInputs(row,wanted,opts,state,{timeout:Math.min(15000,opts.deadline-Date.now())}); }
+        catch (error) {
+          if (!row.inputsMount || ![72, employeeDiskExit].includes(error.code)) throw error;
+          indices[row.host] = null; break; // Let res reject this mount; keep other hosts eligible.
+        }
+      }
       first=false;
     }
   }));
@@ -2874,7 +2906,18 @@ async function inputPlan(opts,rows,state) {
   const history=timings.commands?.[opts.commandKey]?.placement || {};
   for(const input of opts.placementInputs)if(input.warm) input.costSec=warmCost(history,opts.warmCost) ?? input.costSec;
   const table=placement(rows,opts.placementInputs,indices,history,{...settings,holds,durations,uploadRates:uploadRates(),deadlineSec:Math.max(0,(opts.deadline-Date.now())/1000)});
-  const slots=Object.fromEntries(table.map(value=>[value.slot,{...value,extraDiskGiB:uniqueInputs(opts.placementInputs.filter(input=>!input.warm && value.missing.includes(input.name))).reduce((sum,input)=>sum+input.sizeGiB,0)}]));
+  const bySlot = new Map(rows.map(row => [row.slot, row]));
+  const slots = Object.fromEntries(table.map(value => {
+    const row = bySlot.get(value.slot);
+    const missing = uniqueInputs(opts.placementInputs.filter(input => !input.warm && value.missing.includes(input.name)));
+    const extraDiskGiB = missing.reduce((sum, input) => sum + input.sizeGiB, 0);
+    const inputsDiskGiB = row.inputsMount ? missing.filter(input => inputUsesCache(row.registeredRoot, input))
+      .reduce((sum, input) => sum + input.sizeGiB, 0) : 0;
+    const unavailable = indices[row.host] === null;
+    return [value.slot, { ...value, extraDiskGiB, inputsDiskGiB, ...(unavailable ? {
+      eligible: false, hardReasons: [...value.hardReasons, 'registered input disk unavailable or below reserve'],
+    } : {}) }];
+  }));
   return {version:1,at:Date.now()/1000,waitCapSec:settings.maxWaitSec,
     workspaceWarmth:opts.placementInputs.some(input=>input.warm),slots};
 }
@@ -2886,9 +2929,14 @@ async function seedInputs(row,data,opts,attempt,state,emit,remaining,recordRun) 
   attempt.cachedSeeds=opts.inputs.filter(input=>input.archiveHash && index.inputs[inputKey(input)]).map(input=>({name:input.name,archiveHash:input.archiveHash,path:index.inputs[inputKey(input)].path}));
   attempt.unseededInputs=[];
   attempt.missingInputs=[...(attempt.missingInputs || []).filter(name=>name.startsWith('warm.')),...opts.inputs.filter(input=>!index.inputs[inputKey(input)]).map(input=>input.name)];
-  const missingGiB=uniqueInputs(opts.inputs.filter(input=>!index.inputs[inputKey(input)])).reduce((sum,input)=>sum+input.sizeGiB,0);
-  const disk=prepare.result;
-  if(disk.free/GiB-missingGiB<53) throw Object.assign(Error('input workspace disk guard'),{code:72});
+  const missing = uniqueInputs(opts.inputs.filter(input => !index.inputs[inputKey(input)]));
+  const missingGiB = missing.reduce((sum, input) => sum + input.sizeGiB, 0);
+  const cacheGiB = row.inputsMount ? missing.filter(input => inputUsesCache(data.root, input))
+    .reduce((sum, input) => sum + input.sizeGiB, 0) : 0;
+  const disk = prepare.result;
+  if (disk.free / GiB - (missingGiB - cacheGiB) < 53) throw Object.assign(Error('input workspace disk guard'), { code:72 });
+  if (row.inputsMount && !(disk.inputsFreeGiB - cacheGiB > Math.max(2, Math.ceil(disk.inputsTotalGiB * GiB / 10) / GiB)))
+    throw Object.assign(Error('input cache employee disk reserve'), { code: employeeDiskExit });
   for (const input of opts.inputs) {
     if (index.inputs[inputKey(input)]) continue;
     if (!input.rebuildable) throw Error(`missing non-rebuildable input ${input.name} after acquisition; ${missingInputRecovery}`);
@@ -3232,7 +3280,7 @@ async function collectGarbage({ rows, days = 7, host, state, emit = text => proc
         const prep = await ssh(row, 'inspect', { root, control, reuseAllowed: false, repository: item.repository || `${root}/repos/.gc-unused`, commit: '0'.repeat(40) }, { state });
         if (prep.code) { failed('GC preparation failed', prep.code); continue; }
         const op = item.maintenance ? 'maintenance' : 'gc';
-        const result = await ssh(row, 'run', { workspace: root, control, slot: member.slot, command: remoteCommand(op, treeScript(op, remoteScripts[op], pythonHeader, data), data), env: {}, seconds: 120 }, { state, timeout: 140000, onOutput: emit });
+        const result = await ssh(row, 'run', { workspace: root, control, slot: member.slot, cleanupOnly: true, command: remoteCommand(op, treeScript(op, remoteScripts[op], pythonHeader, data), data), env: {}, seconds: 120 }, { state, timeout: 140000, onOutput: emit });
         const cleanup = await ssh(row, 'cleanup', { control, started: true }, { state, cancellable: false, timeout: 35000 });
         clean = cleanup.code === 0 && cleanup.stdout.includes('group-gone');
         if (!clean) throw Error(`BLOCKED: GC cleanup unconfirmed; retaining ${member.slot}`);
@@ -3557,7 +3605,7 @@ async function shard(opts) {
               if (heldSlots(sharedDir(), candidate.host).length) { skipReason = 'host became busy'; break; }
               const inputScore=attempt.inputPlan?.slots[candidate.slot];
               if (inputScore && !inputScore.eligible) continue;
-              const prewarmArgs=[...diskArgs,...(inputScore ? ['--extra-disk-gib',String(inputScore.extraDiskGiB)] : [])];
+              const prewarmArgs=[...diskArgs,...(inputScore ? ['--placement-file',placementFile] : [])];
               const take = await runRes(['take', candidate.slot, ...weightArgs, ...common, ...prewarmArgs]);
               if (!take.code) { acquire = { ...take, stdout: `slot=${candidate.slot}\n` }; break; }
               if (take.code !== 2 && take.code !== 3) checked(take, 'prewarm slot acquisition');

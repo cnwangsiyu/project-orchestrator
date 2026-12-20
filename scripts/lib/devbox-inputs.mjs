@@ -240,6 +240,7 @@ ARCHIVE_MAX_BYTES=20*1073741824
 ARCHIVE_MAX_FILES=128
 ARCHIVE_EVICT_LIMIT=16
 def archive_store():
+    if d.get('inputsMount'): check_inputs_disk()
     cache=safe(root/'inputs'/'.archive-cache')
     cache.mkdir(parents=True,exist_ok=True)
     if cache.stat().st_uid!=os.getuid(): raise RuntimeError('archive cache owner mismatch')
@@ -400,6 +401,7 @@ class SeedReader:
         return chunk
 root=pathlib.Path(d['root']); target=safe(d['path'])
 if not target.is_relative_to(root/'inputs') or target.is_symlink(): raise RuntimeError('seed destination outside input store')
+if d.get('inputsMount'): check_inputs_disk(d['sizeGiB'])
 target.parent.mkdir(parents=True,exist_ok=True)
 if d.get('archiveHash') and target.exists() and (not target.is_file() or target.stat().st_uid!=os.getuid()): raise RuntimeError('archive cache file owner/type mismatch')
 with archive_lock() as cache:

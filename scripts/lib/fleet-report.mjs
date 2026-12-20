@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { sharedHostSamples } from './shared-host-samples.mjs';
 
 const HOUR = 3600000, DAY = 24 * HOUR;
 const round = n => Number.isFinite(n) ? +n.toFixed(2) : null;
@@ -23,7 +24,7 @@ function workHoursMs(start, end) {
   return result;
 }
 
-export function computeFleet({ log, registry, now = Date.now(), since = now - 24 * HOUR, holders = null, probes = null, health = null }) {
+export function computeFleet({ log, registry, now = Date.now(), since = now - 24 * HOUR, holders = null, probes = null, samples = null, health = null }) {
   if (!Number.isFinite(since) || !Number.isFinite(now) || since >= now) throw Error('report window must start before now');
   const warnings = [], resources = new Map(), active = new Map(), pending = new Map(), queues = new Map(), latestTake = new Map();
   const hostAliases = new Map(), hostPrefixes = new Map();
@@ -41,6 +42,8 @@ export function computeFleet({ log, registry, now = Date.now(), since = now - 24
     resources.set(id, row);
     if (host && id.startsWith('devbox-host-')) {
       row.intervals = [];
+      row.diskRoot = /(?:^|\s)root=(\S+)/.exec(details)?.[1];
+      row.inputsMount = /(?:^|\s)inputs-mount=(\S+)/.exec(details)?.[1];
       hostPrefixes.set('devbox-cn-' + id.slice('devbox-host-'.length), row);
       const aliases = /(?:^|\s)aliases=(\S+)/.exec(details)?.[1];
       for (const alias of aliases?.split(',') ?? []) hostAliases.set(alias, row);
@@ -153,6 +156,24 @@ export function computeFleet({ log, registry, now = Date.now(), since = now - 24
     box.diskProbedAt = probe?.probedAt ?? null;
     const probedAt = Date.parse(box.diskProbedAt);
     box.diskProbeStale = !Number.isFinite(probedAt) || now - probedAt > DAY || probedAt > now;
+    const layout = all.find(row => row.box === host && row.inputsMount);
+    if (layout) {
+      const matches = row => row?.diskRoot === layout.diskRoot && row?.inputsMount === layout.inputsMount;
+      const sample = samples?.[host];
+      const sampleAt = sample?.at * 1000;
+      const fromSample = matches(sample) && Number.isFinite(sampleAt) && sampleAt <= now
+        && (!matches(probe) || !Number.isFinite(probedAt) || sampleAt >= probedAt);
+      const reading = fromSample ? sample : matches(probe) ? probe : null;
+      const at = fromSample ? new Date(sampleAt).toISOString() : reading?.probedAt ?? null;
+      const stale = fromSample ? now - sampleAt > 300000 : box.diskProbeStale;
+      const gib = value => Number.isFinite(value) && value >= 0 ? value : null;
+      box.filesystems = [
+        { role: 'runner', path: layout.diskRoot, freeGiB: gib(reading?.freeGiB),
+          totalGiB: gib(reading?.diskTotalGiB ?? reading?.totalGiB), probedAt: at, stale },
+        { role: 'inputs', path: layout.inputsMount, freeGiB: gib(reading?.inputsFreeGiB),
+          totalGiB: gib(reading?.inputsTotalGiB), probedAt: at, stale },
+      ];
+    }
     box.quarantined = !!health?.[host]?.manual || (health?.[host]?.quarantinedUntil ?? 0) * 1000 > now;
     return box;
   });
@@ -189,9 +210,16 @@ export function readFleet({ directory = process.env.RES_DIR || process.env.RULES
       } catch (error) { if (error.code !== 'ENOENT') warnings.push(`Holder snapshot unavailable for ${name}.`); }
     }
   } catch (error) { holders = null; if (error.code !== 'ENOENT') warnings.push('Lock snapshot unavailable.'); }
+  const registry = fs.readFileSync(path.join(directory, 'resources.tsv'), 'utf8');
+  const splitHosts = registry.split('\n').filter(line => line.startsWith('devbox-host-') && /\sinputs-mount=/.test(line))
+    .map(remoteHost).filter(host => host && /^[A-Za-z0-9][A-Za-z0-9.-]*$/.test(host));
+  const samples = splitHosts.length ? sharedHostSamples(directory, 'linux', splitHosts) : {};
+  for (const host of splitHosts) {
+    const sample = readOptional(`devbox-metrics/${host}.json`);
+    if (Number.isFinite(sample?.at) && sample.at > (samples[host]?.at ?? 0)) samples[host] = sample;
+  }
   const report = computeFleet({ ...options, log: fs.readFileSync(path.join(directory, 'log.tsv'), 'utf8'),
-    registry: fs.readFileSync(path.join(directory, 'resources.tsv'), 'utf8'), holders,
-    probes: readOptional('devbox-hosts.json'), health: readOptional('box-health.json') });
+    registry, holders, probes: readOptional('devbox-hosts.json'), samples, health: readOptional('box-health.json') });
   const archiveSamples = [];
   try {
     for (const file of fs.readdirSync(path.join(directory, 'archive/metrics')).sort()) {
@@ -209,11 +237,13 @@ export function readFleet({ directory = process.env.RES_DIR || process.env.RULES
 }
 
 const number = value => value == null ? '?' : String(value);
+const disks = box => box.filesystems?.map(disk => `${disk.role} ${disk.path}: ${number(disk.freeGiB)}/${number(disk.totalGiB)} GiB free` +
+  (disk.probedAt ? ` (${disk.probedAt}${disk.stale ? ', STALE' : ''})` : ' (probe unavailable)')).join('; ');
 const coldArchiveLines = report => (report.coldArchives || []).map(a =>
   `Cold archive ${a.host} ${a.root}: ${round(a.coldBytes / 2 ** 30)} GiB awaiting archive; ${round(a.freeBytes / 2 ** 30)} GiB free (${a.sampledAt}${a.stale ? ', STALE' : ''})`);
 export function fleetBoxLines(report) {
   const boxes = [report.totals.mini, ...report.boxes].map(box => box.dynamic ? 'mini: weighted local compute; see res status local for claims and headroom' : `${box.id}: ${box.slots} slots, busy ${number(box.busyPct)}%, idle ${number(box.idlePct)}%, wait p90 ${number(box.waits.p90Minutes)} min, ${box.currentHolders.length} held` +
-    (box.id === 'mini' ? '' : `, disk free ${number(box.diskFreeGiB)} GiB${box.diskProbedAt ? ` (probe ${box.diskProbedAt}${box.diskProbeStale ? ', STALE' : ''})` : ' (probe unavailable)'}${box.quarantined ? ', QUARANTINED' : ''}`));
+    (box.id === 'mini' ? '' : disks(box) ? `, ${disks(box)}` : `, disk free ${number(box.diskFreeGiB)} GiB${box.diskProbedAt ? ` (probe ${box.diskProbedAt}${box.diskProbeStale ? ', STALE' : ''})` : ' (probe unavailable)'}${box.quarantined ? ', QUARANTINED' : ''}`));
   return [...boxes, ...coldArchiveLines(report)];
 }
 
@@ -223,7 +253,7 @@ export function formatFleet(report) {
   for (const r of report.resources) lines.push(`${r.id} | ${r.box} | ${r.busyHours} | ${number(r.busyPct)} | ${number(r.idlePct)} | ${r.takes} | ${[r.waits.p50Minutes, r.waits.p90Minutes, r.waits.maxMinutes].map(number).join('/')} | ${r.currentHolders.map(h => h.by).join(', ') || '-'}`);
   lines.push('', 'Box | slots | busy h | busy % | idle % | takes | waits p50/p90/max min | current holders | disk free GiB / probe');
   for (const box of [report.totals.mini, ...report.boxes]) {
-    const disk = box.id === 'mini' ? '-' : `${number(box.diskFreeGiB)} / ${box.diskProbedAt ?? 'unavailable'}${box.diskProbedAt && box.diskProbeStale ? ' STALE' : ''}`;
+    const disk = box.id === 'mini' ? '-' : disks(box) ?? `${number(box.diskFreeGiB)} / ${box.diskProbedAt ?? 'unavailable'}${box.diskProbedAt && box.diskProbeStale ? ' STALE' : ''}`;
     lines.push(`${box.id}${box.quarantined ? ' QUARANTINED' : ''} | ${box.slots ?? 'weighted'} | ${box.dynamic ? '-' : box.busyHours} | ${number(box.busyPct)} | ${number(box.idlePct)} | ${box.takes} | ${[box.waits.p50Minutes, box.waits.p90Minutes, box.waits.maxMinutes].map(number).join('/')} | ${box.currentHolders.map(h => `${h.id}: ${h.by}`).join(', ') || '-'} | ${disk}`);
   }
   for (const group of Object.values(report.totals).filter(group => !group.dynamic)) lines.push(`${group.id} total: ${group.busyHours}/${group.capacityHours} resource-hours busy (${number(group.busyPct)}%), ${group.takes} takes`);
