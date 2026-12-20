@@ -58,6 +58,10 @@ def active_refs(shared):
                 continue
             for match in UID.finditer(json.dumps(data).replace('"', '/')):
                 refs.add(match.group(1))
+            if isinstance(data, dict):
+                for key in ('run', 'runId', 'ownerRun'):
+                    if re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', str(data.get(key))):
+                        refs.add(data[key])
     return sorted(refs)
 
 
@@ -93,7 +97,7 @@ def safe_archive_members(archive, expected, *, screen=False, scratch=None, node=
                         raise RuntimeError('unexpected archive member')
                     seen.add(item.name)
                     with tar.extractfile(item) as stream:
-                        screening = screen and item.name.endswith(('.json', '.log', '.zlist'))
+                        screening = screen and (item.name.endswith(('.json', '.log', '.zlist')) or screen == 'browser' and item.name.startswith('evidence/') and Path(item.name).suffix.lower() not in {'.png', '.jpg', '.jpeg', '.webp', '.mp4', '.webm'})
                         if screening and item.size > 32 * 1024 ** 2:
                             held.add(item.name)
                         if screening and item.name not in held:
@@ -344,6 +348,71 @@ class Archive:
             safe_archive_members(local, required[name])
         return pointer
 
+    def execute_quarantine(self):
+        required, retire = {}, []
+        for key in self.ssh('quarantine-list', {}):
+            try:
+                plan = self.ssh('quarantine-describe', {'run': key})
+            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+                print(json.dumps({'quarantineHeld': key}), flush=True)
+                continue
+            if not plan or not plan['files']:
+                continue
+            path = f'{self.host}/{plan["month"]}/browser-quarantine/{key}.tar.zst'
+            manifest = [{'name': row['name'], 'member': 'evidence/'+row['name'], 'size': row['size'], 'sha256': row['sha256']}
+                        for row in plan['files']]
+            lines = ''.join(json.dumps(row, separators=(',', ':'))+'\n' for row in manifest)
+            if self.pointer(path):
+                lines = self.git('show', 'HEAD:'+path+'.ndjson').stdout.decode()
+                published = [json.loads(line) for line in lines.splitlines()]
+                if not all(row in published for row in manifest):
+                    print(json.dumps({'quarantineHeld': key, 'reason': 'source changed since publication'}), flush=True)
+                    continue
+            else:
+                published = manifest
+                try:
+                    self.ssh('quarantine-bundle', {'run': key, 'files': plan['files'], 'manifest': lines}, destination=self.repo/path)
+                except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+                    print(json.dumps({'quarantineHeld': key}), flush=True)
+                    continue
+            expected = {row['member']: row for row in published}
+            manifest_bytes = lines.encode()
+            expected['sha256.ndjson'] = {'size': len(manifest_bytes), 'sha256': hashlib.sha256(manifest_bytes).hexdigest()}
+            if not self.pointer(path):
+                if safe_archive_members(self.repo/path, expected, screen='browser', scratch=self.scratch, node=self.args.node):
+                    print(json.dumps({'quarantineHeld': key, 'reason': 'content requires review'}), flush=True)
+                    continue
+                (self.repo/(path+'.ndjson')).write_bytes(manifest_bytes)
+                self.git('add', '--', path, path+'.ndjson')
+            required[path] = expected
+            retire.append((path, key, plan, manifest))
+            if len(retire) >= self.args.max_runs or sum(row['size'] for _p, _k, item, _m in retire for row in item['files']) >= self.args.batch_gib * GIB:
+                break
+        if not required:
+            return
+        if self.git('diff', '--cached', '--quiet', check=False).returncode == 1:
+            self.git('commit', '--quiet', '-m', f'Archive browser evidence quarantined on {self.host}')
+            self.git('push', 'origin', f'HEAD:{REF}')
+        commit = self.git('rev-parse', 'HEAD').stdout.decode().strip()
+        if self.git('ls-remote', '--refs', 'origin', REF).stdout.decode().strip() != f'{commit}\t{REF}':
+            raise RuntimeError('quarantine archive branch verification failed')
+        pointers = self.verify_batch(required, commit)
+        for path, key, plan, manifest in retire:
+            sha, size = pointers[path]
+            local = Path(plan['workspace'])/'.data/vak-web-runs'
+            rows = [{**entry, 'path': str(local/entry['name']), 'host': self.host, 'run': key, 'root': str(self.root),
+                     'ownerProject': plan['ownerProject'], 'ownerRun': plan['ownerRun'], 'quarantineId': key,
+                     'destination': URL, 'ref': REF, 'commit': commit, 'runBundle': path, 'objectPath': path,
+                     'archiveSha256': sha, 'archiveSize': size, 'storage': 'git-lfs',
+                     'reason': 'quarantined-browser-evidence', 'verified_at': stamp()} for entry in manifest]
+            append(self.args.shared, rows)
+            removed = self.ssh('quarantine-retire', {'run': key, 'files': plan['files'], 'commit': commit, 'ref': REF, 'object': path}) or []
+            proof = {row['name']: row for row in rows}
+            append(self.args.shared, [{'event': 'retired', 'host': self.host, 'path': proof[row['name']]['path'],
+                                      'sha256': proof[row['name']]['sha256'], 'quarantineId': key,
+                                      'removedBytes': row['bytes'], 'readback_at': stamp()} for row in removed])
+            print(json.dumps({'quarantineArchived': key, 'commit': commit, 'removedBytes': sum(r['bytes'] for r in removed)}), flush=True)
+
     def metric(self, point):
         dir = self.args.shared/'archive'/'metrics'
         dir.mkdir(mode=0o700, exist_ok=True)
@@ -583,9 +652,12 @@ def main():
     parser.add_argument('--inventory', action='store_true')
     parser.add_argument('--cursor', action='store_true', help='resume after the previous page; revisit holdbacks on the next cycle')
     parser.add_argument('--payload-first', action='store_true', help='process oldest positive-size logs and edits first')
+    parser.add_argument('--quarantine', action='store_true', help='archive detached browser-evidence quarantine')
     args = parser.parse_args()
     if not 0 < args.batch_gib <= 20 or not 1 <= args.max_runs <= 256 or not args.scratch.is_dir():
         parser.error('invalid batch size, run cap or scratch')
+    if args.quarantine and (args.root or args.kit_mini or args.inventory or args.payload_first):
+        parser.error('--quarantine requires a live devbox root')
     if args.kit_mini:
         if args.root or args.by or args.payload_first or args.batch_gib > 0.25 or args.max_runs > 32:
             parser.error('use --kit-mini with --batch-gib <=0.25 and --max-runs <=32')
@@ -618,7 +690,7 @@ def main():
             with tempfile.TemporaryDirectory(prefix='cold-ssh-', dir='/tmp') as sock:
                 archive = Archive(args, slot, Path(scratch), Path(sock)/'mux')
                 try:
-                    archive.execute()
+                    archive.execute_quarantine() if args.quarantine else archive.execute()
                 finally:
                     command([*archive.connection, '-O', 'exit', archive.target], check=False, timeout=15)
 

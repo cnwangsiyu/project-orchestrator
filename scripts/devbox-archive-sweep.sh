@@ -38,6 +38,9 @@ sweep_one() {
   [[ -n "$slot" ]] || return 1
   python3 "$here/devbox-bulk-archive.py" --slot "$slot" --by "$holder" --scratch "$scratch" --batch-gib 10 --cursor "$@"
   local result=$?
+  if [[ $# -eq 0 ]]; then
+    python3 "$here/devbox-bulk-archive.py" --slot "$slot" --by "$holder" --scratch "$scratch" --batch-gib 1 --max-runs 32 --quarantine || result=1
+  fi
   return_slot || return 1
   return "$result"
 }

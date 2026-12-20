@@ -784,6 +784,42 @@ def docker_workspace_live(workspace):
 
 DATA_CLEANUP_REASONS=('live-workspace','private-state','special-entry','other')
 
+
+def quarantine_browser_data(d,root,tree_root,workspace,data_fd):
+    import uuid
+    original=os.stat('vak-web-runs',dir_fd=data_fd,follow_symlinks=False)
+    key=str(uuid.uuid4())
+    primary=root.resolve()/'archive-quarantine'
+    staging=tree_root/'archive-quarantine'
+    for parent in {primary,staging}:
+        parent.mkdir(mode=0o700,exist_ok=True)
+        parent_info=parent.lstat()
+        if not data_stat.S_ISDIR(parent_info.st_mode) or parent_info.st_uid!=os.getuid() or parent_info.st_mode&0o077:
+            raise RuntimeError('unsafe archive quarantine parent')
+    record=primary/key; target=staging/key
+    record.mkdir(mode=0o700)
+    if target!=record: target.mkdir(mode=0o700)
+    owner=d.get('previousOwner') or {}
+    project=workspace.parts[-3]
+    run=owner.get('runId')
+    if not isinstance(run,str) or not re.fullmatch(r'[0-9a-f-]{36}',run) or not str(owner.get('job') or '').startswith(project+'/'):
+        run=None
+    receipt={'version':1,'id':key,'ownerProject':project,'ownerRun':run,'slot':d['slot'],
+             'workspace':str(workspace.resolve()),'treeRoot':str(tree_root),'sourceDevice':original.st_dev,'sourceInode':original.st_ino}
+    def flush(directory):
+        fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try: os.fsync(fd)
+        finally: os.close(fd)
+    with (record/'source.json').open('x') as f:
+        json.dump(receipt,f)
+        f.flush(); os.fsync(f.fileno())
+    for parent in {primary,staging,record,target}: flush(parent)
+    if not os.path.samestat(original,os.stat('vak-web-runs',dir_fd=data_fd,follow_symlinks=False)):
+        raise RuntimeError('browser evidence changed before quarantine')
+    os.rename('vak-web-runs',target/'payload',src_dir_fd=data_fd)
+    os.fsync(data_fd); flush(target)
+    return {'id':key,'ownerProject':project,'ownerRun':run}
+
 class DataCleanupRefusal(RuntimeError):
     def __init__(self,reason,message):
         super().__init__(message)
@@ -893,9 +929,14 @@ def cleanup_run_data(d,proc_root=pathlib.Path('/proc')):
             if entry.name in protected: continue
             deleted={'name':entry.name,'bytes':0,'removed':0}
             try:
-                if inspect_entry(entry): continue
                 before=data.stat(); opened=os.fstat(data_fd)
                 if (before.st_dev,before.st_ino)!=(opened.st_dev,opened.st_ino): raise RuntimeError('data directory changed during cleanup')
+                # Keep unknown and partial browser evidence out of generic removal.
+                # Atomic staging does not wait for LFS and never crosses a filesystem.
+                if entry.name=='vak-web-runs':
+                    result.setdefault('quarantined',[]).append(quarantine_browser_data(d,root,canonical_root,workspace,data_fd))
+                    continue
+                if inspect_entry(entry): continue
                 remove_entry(data_fd,entry.name,deleted)
                 result['entries'].append(deleted); result['bytes']+=deleted['bytes']
             except Exception as error:

@@ -1402,6 +1402,16 @@ commit and every requested object's and member's SHA-256 and size. Git restores
 emit the original staged/working patch files; any code-bound LFS bytes are in
 `lfs-objects/<sha256>`. Restore never extracts over a checkout or a live run.
 
+Slot reuse treats `.data/vak-web-runs` as browser evidence, not disposable
+scratch. After the existing live-workspace and retained-input checks, it renames
+an abandoned tree into `archive-quarantine/<id>/payload` on the workspace's
+filesystem. The controller receipt under the primary runner root records the
+prior owner when known. The hourly sweep attempts publication and verifies
+LFS readback before removing quarantined files. Unrecognized, unsafe, or changed
+contents remain in quarantine without holding the slot. Restore a verified
+browser capture with `--run <quarantine-id>`; the journal records `ownerProject`
+and `ownerRun` separately from that restore selector.
+
 Each `stop` invocation emits a separate `stopId` in human and JSON output,
 and stores its result in `stop-STOP_ID.json` alongside the compatible
 `stop-result.json`, so later stop attempts do not hide earlier receipts.
