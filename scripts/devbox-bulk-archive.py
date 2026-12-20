@@ -589,6 +589,13 @@ class GroupedArchive(Archive):
         if group:
             yield list(group.values())
 
+    def describe_page(self, ids):
+        # Hash runner sources in bounded parallel batches instead of
+        # putting the whole host page under one SSH command's timeout.
+        chunks = [ids[index:index+128] for index in range(0, len(ids), 128)]
+        with ThreadPoolExecutor(max_workers=self.args.pipelines) as pool:
+            return [plan for batch in pool.map(lambda keys: self.ssh('describe-group', {'ids': keys}), chunks) for plan in batch]
+
     def stage_group(self, plans):
         def make_entries(text_only=False, excluded=()):
             return [{'run': p['run'], 'files': [f for f in p['files'] if f['member'] not in excluded
@@ -707,7 +714,7 @@ class GroupedArchive(Archive):
             ids[run] = [when, run]
             allocated += size
         last = next(reversed(ids.values()), None)
-        plans = self.phase('remotePlan', self.ssh, 'describe-group', {'ids': list(ids)}) if ids else []
+        plans = self.phase('remotePlan', self.describe_page, list(ids)) if ids else []
         code, patches, all_files = {}, {}, {}
         for plan in plans:
             run = plan['run']
