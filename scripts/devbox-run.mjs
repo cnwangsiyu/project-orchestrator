@@ -2845,7 +2845,10 @@ async function verifyInputs(row, inputs, opts, state, { force=false, timeout=600
     for (const input of inputs) {
       const key=inputKey(input)+(input.warm?'+'+row.slot:'');
       let entry=index.inputs[key];
-      if (!force && verifiedInput(entry,input,now,settings.ttlSec)) continue;
+      // Cache records prove freshness, not location. A host can switch its registered
+      // runner root while its index still contains paths through the old alias.
+      const target = input.warm ? undefined : inputPath(root, input);
+      if (!force && (!target || entry?.path === target) && verifiedInput(entry,input,now,settings.ttlSec)) continue;
       // Warm paths are only learned from successful slot receipts.
       if (input.warm && !entry) {
         let affinities={}; try { affinities=JSON.parse(fs.readFileSync(path.join(cacheDir(),'devbox-affinity.json'),'utf8')); } catch(error) {if(error.code!=='ENOENT')throw error;}
@@ -2855,12 +2858,12 @@ async function verifyInputs(row, inputs, opts, state, { force=false, timeout=600
         if(!legacyPath) continue;
         entry={path:legacyPath,legacyAffinityAt:Date.parse(previous.time)/1000};
       }
-      probes.push({...input,key,path:input.path || entry?.path || inputPath(root,input),...(entry?.legacyAffinityAt?{legacyAffinityAt:entry.legacyAffinityAt}:{})});
+      probes.push({...input,key,path:target ?? entry.path,...(entry?.legacyAffinityAt?{legacyAffinityAt:entry.legacyAffinityAt}:{})});
     }
     if (probes.length || prepare) {
-      const paths = prepare ? Object.fromEntries(prepare.inputs.map(input => [input.name, input.path || index.inputs[inputKey(input)]?.path || inputPath(root, input)])) : undefined;
+      const paths = prepare ? Object.fromEntries(prepare.inputs.map(input => [input.name, inputPath(root, input)])) : undefined;
       const result=await ssh(row,prepare ? 'inputs-ready' : 'inputs',{root,inputs:probes,affinity:opts.affinity,
-        ...(prepare ? { control: prepare.data.control, paths, defaultPaths: Object.fromEntries(prepare.inputs.map(input => [input.name, inputPath(root,input)])) } : {}),
+        ...(prepare ? { control: prepare.data.control, paths, defaultPaths: paths } : {}),
         ...(readOnly ? { readOnly:true } : {}),
         legacyAffinity:opts.warmCost !== undefined ? opts.legacyAffinity : undefined},sshOptions);
       const response=JSON.parse(checked(result,'input verification'));
@@ -3454,15 +3457,17 @@ async function shard(opts) {
         const callerAllows = item => softExclusionsDropped || eligibleSlot(opts, item);
         rows = rows.filter(eligible);
         if (!rows.length) throw Error('no open slot provides all required capabilities');
-        // Bad descriptions must not cause a lease or an implicit local-user SSH login.
-        if (rows.some(item => !item.target)) throw Error('open pool registry row lacks an unambiguous user@ip description');
         const legacyWorkers = opts.unitWorkers ? runRows(opts).filter(item => !item.dynamic).map(item => item.slot) : [];
         const retryHosts = new Set([...diskHosts, ...uploadBudgetRefusals.keys(), ...[...transferRefusals].filter(([,count])=>count>=2).map(([host])=>host)]);
         const mayRetry = item => !failedSlots.has(item.slot) && !retryHosts.has(item.host);
         if (avoid && rows.some(item => item.host !== avoid.host && callerAllows(item) && mayRetry(item))) retryHosts.add(avoid.host);
         const internalChoices = rows.filter(mayRetry);
         const choices = internalChoices.filter(callerAllows);
-        const possible = opts.splitExclusions && !opts.prewarm ? internalChoices : choices;
+        // Only unreasoned exclusions can be dropped by res while waiting.
+        const canDropExclusions = opts.splitExclusions && !opts.prewarm && !opts.excludeReason;
+        const possible = canDropExclusions ? internalChoices : choices;
+        // Bad descriptions must not cause a lease or an implicit local-user SSH login.
+        if (possible.some(item => !item.target)) throw Error('open pool registry row lacks an unambiguous user@ip description');
         if (!possible.length) {
           if (uploadBudgetRefusals.size) throw uploadBudgetError('upload estimate exceeds budget on all eligible hosts', uploadBudgetRefusals);
           throw Object.assign(Error(transferRefusals.size ? 'input transfer retry limit reached on all eligible hosts' : 'no open slot meets the requested placement constraints'),{code:transferRefusals.size ? 75 : 1});
@@ -3510,7 +3515,7 @@ async function shard(opts) {
           const preferred = avoid ? (possible.find(item => item.host !== avoid.host) || possible[0]).host : opts.preferHost || affinity?.host;
           const common = ['--by', by, '--project', opts.project, '--task', opts.task, '--for', opts.for ?? opts.task, '--pid', String(holdPid)];
           const placementFile=path.join(opts.out,`shard-${opts.shard}-placement.json`);
-          const inputRows=()=>runRows(opts).filter(eligible).filter(mayRetry).filter(item=>(opts.splitExclusions && !opts.prewarm || callerAllows(item)) && !quarantinedHosts(sharedDir()).has(item.host));
+          const inputRows=()=>runRows(opts).filter(eligible).filter(mayRetry).filter(item=>(canDropExclusions || callerAllows(item)) && !quarantinedHosts(sharedDir()).has(item.host));
           const refresh = async () => {
             try { opts.inputSettings=inputSettings(sharedDir()); attempt.inputConfigWarned=false; }
             catch(error) {

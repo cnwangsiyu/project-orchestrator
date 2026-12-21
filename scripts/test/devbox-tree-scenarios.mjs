@@ -16,15 +16,20 @@ import { retentionPython } from '../lib/devbox-retention.mjs';
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'devbox-trees-')));
 const root = path.join(temp, 'primary'), secondary = path.join(temp, 'secondary');
 fs.mkdirSync(root); fs.mkdirSync(secondary);
+const emptyProc = path.join(temp, 'empty-proc'); fs.mkdirSync(emptyProc);
+const procDefault = "pathlib.Path('/proc')";
+const fixtureProc = `pathlib.Path(${JSON.stringify(emptyProc)})`;
+const withFixtureProc = code => code.replace('def tree_process_live(ws,proc_root=' + procDefault,
+  'def tree_process_live(ws,proc_root=' + fixtureProc);
 const config = { extraRoots: [secondary], primaryFloorGiB: 53, secondaryFloorGiB: 20, reserveGiB: 20, coldDays: 3 };
 const base = { root, treeConfig: config, project: 'fixture', store: 'id-fixture', slot: 'devbox-cn-1' };
 function python(code, data = base) {
-  const result = spawnSync('python3', ['-c', 'import os,sys,json,pathlib,time\nd=json.loads(sys.stdin.read())\n' + treePython + 'fixture_filesystem=tree_filesystem\ntree_filesystem=lambda root:str(root)\n' + code], { input: JSON.stringify(data), encoding: 'utf8' });
+  const result = spawnSync('python3', ['-c', 'import os,sys,json,pathlib,time\nd=json.loads(sys.stdin.read())\n' + withFixtureProc(treePython) + 'fixture_filesystem=tree_filesystem\ntree_filesystem=lambda root:str(root)\n' + code], { input: JSON.stringify(data), encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout);
 }
 function refused(data) {
-  const result = spawnSync('python3', ['-c', 'import os,sys,json,pathlib,time\nd=json.loads(sys.stdin.read())\n' + treePython + 'print(json.dumps(tree_evict(d)))'], { input: JSON.stringify(data), encoding: 'utf8' });
+  const result = spawnSync('python3', ['-c', 'import os,sys,json,pathlib,time\nd=json.loads(sys.stdin.read())\n' + withFixtureProc(treePython) + 'print(json.dumps(tree_evict(d)))'], { input: JSON.stringify(data), encoding: 'utf8' });
   assert.notEqual(result.status, 0, 'unsafe eviction refused');
 }
 function score(free, busy) {
@@ -251,7 +256,7 @@ try {
   fs.writeFileSync(path.join(hashedWs, '.devbox-run.json'), JSON.stringify({
     slot: hashed.slot, repository: hashedRepo, lastUsed: Date.now() / 1000 - 4 * 86400,
   }));
-  const gc = treeScript('gc', remoteScripts.gc, h, hashed);
+  const gc = withFixtureProc(treeScript('gc', remoteScripts.gc, h, hashed));
   const invokeGc = () => {
     const result = spawnSync('python3', ['-c', gc], { input: JSON.stringify(hashed), encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
@@ -286,35 +291,39 @@ d['coldOnly']=True
   assert.equal(fs.existsSync(hashedWs), false);
   const removed = coldTree('devbox-cn-4');
   const proc = path.join(temp, 'fixture-proc');
-  const pid = path.join(proc, '1234');
-  fs.mkdirSync(pid, { recursive: true });
-  fs.symlinkSync(path.join(removed.workspace, 'build'), path.join(pid, 'cwd'));
-  const evictWithProc = error => python(String.raw`
-import errno
+  const evictWithProc = (uid, reference, name = 'sshd', ppid = 1, via = 'cwd') => python(String.raw`
 from unittest.mock import patch
 proc=pathlib.Path(d['proc'])
 live=tree_process_live
 tree_process_live=lambda ws:live(ws,proc)
-original=pathlib.Path.resolve
-def resolve(self,*args,**kwargs):
-    if self==proc/'1234'/'cwd' and d['error']:
-        code=getattr(errno,d['error'])
-        raise OSError(code,os.strerror(code))
-    return original(self,*args,**kwargs)
-with patch.object(pathlib.Path,'resolve',resolve):
+pid=proc/'1234'; pid.mkdir(parents=True, exist_ok=True)
+owner=os.geteuid() if d['uid']=='own' else os.geteuid()+1
+(pid/'status').write_text('Name: '+d['name']+'\nUid: '+(' '+str(owner))*4+'\nPPid: '+str(d['ppid'])+'\nState: S\n')
+if d['ppid']>1:
+    parent=proc/str(d['ppid']); parent.mkdir(exist_ok=True)
+    (parent/'status').write_text('Name: sshd\nUid: 0 0 0 0\nPPid: 1\nState: Z\n')
+original=pathlib.Path.iterdir
+original_readlink=os.readlink
+def iterdir(self):
+    if self==pid/'fd': raise PermissionError('fixture inaccessible descriptors')
+    return original(self)
+def readlink(link,*args,**kwargs):
+    if link==pid/'cwd' and d['reference'] and d['via']=='cwd': return d['workspace']+'/build'
+    return original_readlink(link,*args,**kwargs)
+(pid/'maps').write_text('1-2 r--p 0 00:01 42 '+d['workspace']+'/build/mapped (deleted)\n'
+                        if d['reference'] and d['via']=='maps' else '')
+with patch.object(pathlib.Path,'iterdir',iterdir), patch.object(os,'readlink',readlink):
     print(json.dumps(tree_evict(d)))
-`, { ...removed, proc, error });
-  assert.equal(evictWithProc('EIO').skipped, 'live or unknown process');
-  assert.equal(evictWithProc(null).skipped, 'live or unknown process');
-  for (const error of ['EACCES', 'EPERM']) {
-    // A denied cwd must not hide another process with a real cwd in the tree.
-    const otherPid = path.join(proc, '1235');
-    fs.mkdirSync(otherPid);
-    fs.symlinkSync(removed.workspace, path.join(otherPid, 'cwd'));
-    assert.equal(evictWithProc(error).skipped, 'live or unknown process');
-    fs.rmSync(otherPid, { recursive: true });
-  }
-  const deletion = evictWithProc('EACCES');
+`, { ...removed, proc, uid, reference, name, ppid, via });
+  assert.equal(evictWithProc('own', false, 'worker').skipped, 'live or unknown process');
+  assert.equal(evictWithProc('own', false).skipped, 'live or unknown process', 'an unproven sshd is not exempt');
+  assert.equal(evictWithProc('own', true).skipped, 'live or unknown process');
+  assert.equal(evictWithProc('own', true, 'sshd', 1200).skipped, 'live or unknown process');
+  assert.equal(evictWithProc('foreign', true, 'sshd', 1, 'maps').skipped, 'live or unknown process');
+  const plumbing = evictWithProc('own', false, 'sshd', 1200);
+  assert.equal(plumbing.path, removed.workspace); assert.ok(plumbing.bytes > 0);
+  Object.assign(removed, coldTree('devbox-cn-4'));
+  const deletion = evictWithProc('foreign', false);
   assert.equal(deletion.path, removed.workspace); assert.ok(deletion.bytes > 0); assert.equal(deletion.reason, 'cold');
   assert.ok(!fs.existsSync(removed.workspace)); assert.ok(fs.existsSync(kept.workspace));
   const fresh = coldTree('devbox-cn-5');
@@ -437,7 +446,7 @@ os.statvfs=fixture_statvfs
   fs.writeFileSync(path.join(shared, 'resources.tsv'), [6, 7].map(i => `devbox-cn-${i}\tremote\topen\t-\tfixture alice@192.0.2.1 caps=node`).join('\n') + '\n');
   fs.writeFileSync(path.join(shared, 'machine.conf'), `DEVBOX_TREE_PLACEMENT.192.0.2.1=1\nDEVBOX_EXTRA_ROOTS.192.0.2.1=${secondary}\n`);
   fs.writeFileSync(path.join(shared, 'devbox-hosts.json'), JSON.stringify({ '192.0.2.1': { user: 'alice', root } }));
-  fs.writeFileSync(path.join(bin, 'ssh'), `#!${process.execPath}\nconst cp=require('node:child_process');\nconst a=process.argv.slice(2); if(!a.includes('BatchMode=yes'))process.exit(9); if(process.env.FIXTURE_EVICT_DROP&&a.at(-1).startsWith('# devbox-evict:evict'))process.exit(255);\nconst r=cp.spawnSync('/bin/bash',['-c',a.at(-1)],{encoding:'utf8'}); process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.status);\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'ssh'), `#!${process.execPath}\nconst cp=require('node:child_process');\nconst a=process.argv.slice(2); if(!a.includes('BatchMode=yes'))process.exit(9); if(process.env.FIXTURE_EVICT_DROP&&a.at(-1).startsWith('# devbox-evict:evict'))process.exit(255);\nconst source=a.at(-1).replace(${JSON.stringify(procDefault.replaceAll("'", "'\\''"))}, ${JSON.stringify(fixtureProc)});\nconst r=cp.spawnSync('/bin/bash',['-c',source],{encoding:'utf8'}); process.stdout.write(r.stdout); process.stderr.write(r.stderr); process.exit(r.status);\n`, { mode: 0o755 });
   fs.writeFileSync(path.join(bin, 'res'), `#!${process.execPath}\nconst fs=require('node:fs'),path=require('node:path'); const a=process.argv.slice(2),flag=n=>a[a.indexOf(n)+1],dir=path.join(process.env.RES_DIR,'locks',a[1]+'.d');\nif(a[0]==='take'){if(!a.includes('--maintenance'))process.exit(9);try{fs.mkdirSync(dir)}catch{process.exit(2)};if(process.env.FIXTURE_EVICT_RACE===a[1]){fs.writeFileSync(path.join(dir,'info'),'by\\tconcurrent-runner\\npid\\t1\\n');process.exit(2);};fs.writeFileSync(path.join(dir,'info'),'by\\t'+flag('--by')+'\\npid\\t'+flag('--pid')+'\\n');}\nelse if(a[0]==='retain-remote'){fs.appendFileSync(path.join(dir,'info'),'remote_cleanup_required\\t1\\n');}\nelse if(a[0]==='return'){if(!fs.readFileSync(path.join(dir,'info'),'utf8').includes('by\\t'+flag('--by')+'\\n'))process.exit(9);fs.rmSync(dir,{recursive:true});} else process.exit(9);\n`, { mode: 0o755 });
   const result = spawnSync(process.execPath, [path.join(scripts, 'devbox-evict.mjs'), 'alice@192.0.2.1', root], { env: { ...process.env, RES_DIR: shared, DEVBOX_CACHE_DIR: shared, RES_COMMAND: path.join(bin, 'res'), PATH: bin + ':' + process.env.PATH }, encoding: 'utf8', timeout: 120000 });
   assert.equal(result.status, 0, result.stderr);

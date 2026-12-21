@@ -125,7 +125,9 @@ def tree_gc_receipt(d, result):
 `;
 
 // Shared by opt-in runner operations and the owner-only eviction entry point.
+const pathInUsePython = fs.readFileSync(new URL('./devbox_path_in_use.py', import.meta.url), 'utf8');
 export const treePython = String.raw`
+${pathInUsePython}
 import fcntl, re, subprocess, tempfile, math
 ${treeGitRetentionPython}
 TREE_GIB=1073741824
@@ -311,16 +313,7 @@ def tree_guard(d):
             print('DEVBOX_LAUNCH_DISK_GUARD',file=sys.stderr); sys.exit(72)
 
 def tree_process_live(ws,proc_root=pathlib.Path('/proc')):
-    # Unknown process evidence preserves the tree. Do not read argv/environment.
-    for process in proc_root.glob('[0-9]*'):
-        try:
-            if process.stat().st_uid!=os.getuid(): continue
-            try: cwd=(process/'cwd').resolve(strict=True)
-            except PermissionError: continue # cwd hidden from us (LSM denial or exec race); slot leases still protect leased trees.
-            if cwd==ws or cwd.is_relative_to(ws): return True
-        except (FileNotFoundError,ProcessLookupError): continue
-        except OSError: return True
-    return False
+    return path_in_use([ws], proc_root)
 
 def tree_protected_state(ws,index):
     protected=re.compile(r'^(?:\.env(?:\..*)?|\.ssh|\.netrc|\.npmrc|login|cookies?|sessions?)$|\.(?:pem|p12|pfx|key|keystore)$',re.I)

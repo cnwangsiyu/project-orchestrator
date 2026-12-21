@@ -261,6 +261,11 @@ the hash. Symlinks and special files are refused. `size` is a GiB budget, not an
 exact-byte assertion; positive sizes bound the verified content. `seed=` requires
 `rebuildable=yes`, a SHA-256 hash (not `none`), and a positive size.
 
+The registered runner root may be a symlink or bind mount. Default input paths
+are built from the current root; a cache record from an older root is
+reverified rather than followed. Symlinks below the root are still refused.
+Reasoned host and slot exclusions also apply to pre-admission input probes.
+
 A local seed path is scanned before any SSH or lease using the existing
 credential transfer gate, then staged as a task-owned archive. Private paths,
 symlinks and special files are refused before copying. Hash and size must match
@@ -1806,6 +1811,14 @@ of risking stale reclaim over a still-running deletion. Return failure is fatal.
 Disabled config retains the original
 `.data`-only SSH command exactly. Normal leased GC also covers secondary roots,
 but keeps its explicit age rule. Whole-tree eviction excludes legacy stores.
+
+For separately approved cache-only maintenance, `scripts/lib/devbox_path_in_use.py`
+provides `path_in_use(paths)` for the in-use check under the exclusive host lease
+and the cache producer's lock. It blocks on a readable reference or an unreadable
+owned process, except identifiable SSH/PAM session helpers with no readable
+reference. Unreadable foreign processes alone do not block. The caller still owns
+path, age, fingerprint and cache-rebuild eligibility checks and must recheck just
+before removal.
 
 Dynamic hosts allocate `devbox-cn-<label>-<n>` IDs as needed, reusing the lowest
 free ordinal while retaining held IDs, pending cleanup receipts and cataloged
