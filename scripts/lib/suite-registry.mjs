@@ -8,7 +8,6 @@ const sorted = (dir, include) => fs.readdirSync(dir).filter(include).sort();
 // These fixtures exercise Darwin-only device tooling even though the phones
 // themselves are simulated. Keep their native tool contract on macOS.
 export const suitePlacements = Object.freeze({
-  'devbox-offroot-lfs-scenarios.mjs': { place: 'mini2', reason: 'mini-side Git LFS relay and independent restore' },
   'worker-process-scenarios.mjs': { place: 'mini2', reason: 'Darwin original parent generation and native cwd inspection' },
   'mini2-scenarios.mjs': { place: 'mini2', reason: 'sandbox-exec and nested Darwin sandboxes' },
   'device-kit-ios-borrower-replacement-scenarios.mjs': { place: 'mini2', reason: 'fresh-launch WDA retry verifies the native Darwin lsof listener ownership' },
@@ -28,6 +27,8 @@ export function suiteRegistry(root, resTimeouts = {}) {
   const resDir = 'scripts/res/test';
   const suites = sorted(path.join(root, 'scripts/test'), f => f.endsWith('-scenarios.mjs') || f === 'pipeline-invariants.mjs')
     .map(f => node(f, `scripts/test/${f}`, { ...suitePlacements[f],
+      // The relay fixture needs the mini's Git LFS and zstd, not native Mini2 tools.
+      ...(f === 'devbox-offroot-lfs-scenarios.mjs' ? { targeted: true } : {}),
       // Hundreds of serial CLI/approval probes finish in 272-273 seconds
       // alone but hit the 360-second deadline in a loaded landing shard.
       // Keep every probe and use the same workload budget as the tier matrix.
