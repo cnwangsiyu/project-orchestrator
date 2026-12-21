@@ -2803,6 +2803,13 @@ function inputUsesCache(root, input) {
   return !input.path || input.path.startsWith(`${root}/inputs/`);
 }
 function inputPath(root,input) { return input.path || (input.archiveHash ? `${root}/inputs/.archive-cache/${input.archiveHash}` : `${root}/inputs/${input.name}/${input.hash}`); }
+function indexedArchiveHash(input, entry) {
+  if (input.archiveHash) return input.archiveHash;
+  // A seedless take can reuse a file put in the archive store by an earlier
+  // seeded call. Use the receipt as a layout hint, never as a filesystem root.
+  if (!input.path && input.hash !== 'none' && typeof entry?.path === 'string'
+      && entry.path.endsWith(`/inputs/.archive-cache/${input.hash}`)) return input.hash;
+}
 function uploadRates() { try {return JSON.parse(fs.readFileSync(path.join(cacheDir(),'devbox-upload-rates.json'),'utf8'));} catch(error) {if(error.code!=='ENOENT')throw error;return {};} }
 async function recordUploadRate(host, sample, state) {
   const file=path.join(cacheDir(),'devbox-upload-rates.json');
@@ -2854,7 +2861,8 @@ async function verifyInputs(row, inputs, opts, state, { force=false, timeout=600
       let entry=index.inputs[key];
       // Cache records prove freshness, not location. A host can switch its registered
       // runner root while its index still contains paths through the old alias.
-      const target = input.warm ? undefined : inputPath(root, input);
+      const archiveHash = indexedArchiveHash(input, entry);
+      const target = input.warm ? undefined : inputPath(root, { ...input, archiveHash });
       if (!force && (!target || entry?.path === target) && verifiedInput(entry,input,now,settings.ttlSec)) continue;
       // Warm paths are only learned from successful slot receipts.
       if (input.warm && !entry) {
@@ -2865,12 +2873,13 @@ async function verifyInputs(row, inputs, opts, state, { force=false, timeout=600
         if(!legacyPath) continue;
         entry={path:legacyPath,legacyAffinityAt:Date.parse(previous.time)/1000};
       }
-      probes.push({...input,key,path:target ?? entry.path,...(entry?.legacyAffinityAt?{legacyAffinityAt:entry.legacyAffinityAt}:{})});
+      probes.push({...input,archiveHash,key,path:target ?? entry.path,...(entry?.legacyAffinityAt?{legacyAffinityAt:entry.legacyAffinityAt}:{})});
     }
     if (probes.length || prepare) {
-      const paths = prepare ? Object.fromEntries(prepare.inputs.map(input => [input.name, inputPath(root, input)])) : undefined;
+      const paths = prepare ? Object.fromEntries(prepare.inputs.map(input => [input.name,
+        inputPath(root, { ...input, archiveHash: indexedArchiveHash(input, index.inputs[inputKey(input)]) })])) : undefined;
       const result=await ssh(row,prepare ? 'inputs-ready' : 'inputs',{root,inputs:probes,affinity:opts.affinity,
-        ...(prepare ? { control: prepare.data.control, paths, defaultPaths: paths } : {}),
+        ...(prepare ? { control: prepare.data.control, paths, defaultPaths: Object.fromEntries(prepare.inputs.map(input => [input.name, inputPath(root, input)])) } : {}),
         ...(readOnly ? { readOnly:true } : {}),
         legacyAffinity:opts.warmCost !== undefined ? opts.legacyAffinity : undefined},sshOptions);
       const response=JSON.parse(checked(result,'input verification'));

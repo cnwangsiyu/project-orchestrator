@@ -1490,7 +1490,9 @@ async function inputRootAliasScenario() {
       register(registered);
       const expected = path.join(registered, asset);
       const command = `node -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync(process.env.DEVBOX_INPUTS_FILE))[${JSON.stringify(name)}];if(p!==${JSON.stringify(expected)}||fs.readFileSync(p,"utf8")!=="first\\n")process.exit(9)'`;
-      const result = await run(f, flags, command); ok(result);
+      // Switch once as a seedless, non-rebuildable consumer of the archive.
+      const args = registered === alias ? [...flags.slice(0, -1), `name=${name},hash=${hash},rebuildable=no,cost=0s,size=0.01`] : flags;
+      const result = await run(f, args, command); ok(result);
       assert.equal(JSON.parse(fs.readFileSync(file)).inputs[key].path, expected, 'refresh a fresh index on root change');
       const ws = f.events().filter(event => event.op === 'run').at(-1).workspace;
       const receipt = JSON.parse(fs.readFileSync(path.join(ws, '.devbox-run.json')));
