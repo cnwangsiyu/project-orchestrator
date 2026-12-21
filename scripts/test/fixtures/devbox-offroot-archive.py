@@ -73,7 +73,8 @@ def core(scratch):
                 assert engine.boundary(dict(source='~/project-ci', roots=[str(runner)]))[0] == source
         finally:
             home_alias.unlink()
-        with patch.object(engine, 'mount_table', return_value=[(source.parent, '1:1', Path('/disk')), (runner, '1:1', Path('/disk/project-ci')), (Path('/'), '1:2', Path('/'))]):
+        mounts = [(runner, '1:1', Path('/disk/project-ci')), (source.parent, '1:1', Path('/disk')), (Path('/'), '1:2', Path('/'))]
+        with patch.object(engine, 'mount_table', return_value=mounts):
             with refuses('aliases runner'):
                 engine.boundary(request)
         with subprocess.Popen([sys.executable, '-c', 'import sys,time; f=open(sys.argv[1]); print("ready",flush=True); time.sleep(20)', str(target)], stdout=subprocess.PIPE) as active:
