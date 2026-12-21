@@ -1210,8 +1210,15 @@ with open(str(repo)+'.lock','a') as lock:
     if meta.is_symlink() or (ws/'.git').is_symlink(): raise ValueError('unsafe slot receipt or gitfile: '+str(ws))
     if (ws/'.git').exists():
         gd=slot_gitdir(ws,repo); old=json.loads(meta.read_text()) if meta.is_file() else {}
-        if old and (old.get('slot')!=d['slot'] or old.get('repository')!=d['repository']):
-            raise ValueError('foreign checkout receipt: '+str(ws))
+        if old:
+            # The gitdir was verified above. An earlier registered root can
+            # still name that same store through a mount or symlink.
+            previous=old.get('repository')
+            same_store=False
+            if old.get('slot')==d['slot'] and isinstance(previous,str) and pathlib.Path(previous).is_absolute():
+                try: same_store=pathlib.Path(previous).samefile(repo)
+                except (OSError,ValueError): pass
+            if not same_store: raise ValueError('foreign checkout receipt: '+str(ws))
         # Capture both layouts before reset. A previously flattened engine may
         # still have its own gitfile even though the old index has no gitlink.
         trees={ws:gd}; saved=[]; untracked=[]; retire=[]
@@ -2796,6 +2803,13 @@ function inputUsesCache(root, input) {
   return !input.path || input.path.startsWith(`${root}/inputs/`);
 }
 function inputPath(root,input) { return input.path || (input.archiveHash ? `${root}/inputs/.archive-cache/${input.archiveHash}` : `${root}/inputs/${input.name}/${input.hash}`); }
+function indexedArchiveHash(input, entry) {
+  if (input.archiveHash) return input.archiveHash;
+  // A seedless take can reuse a file put in the archive store by an earlier
+  // seeded call. Use the receipt as a layout hint, never as a filesystem root.
+  if (!input.path && input.hash !== 'none' && typeof entry?.path === 'string'
+      && entry.path.endsWith(`/inputs/.archive-cache/${input.hash}`)) return input.hash;
+}
 function uploadRates() { try {return JSON.parse(fs.readFileSync(path.join(cacheDir(),'devbox-upload-rates.json'),'utf8'));} catch(error) {if(error.code!=='ENOENT')throw error;return {};} }
 async function recordUploadRate(host, sample, state) {
   const file=path.join(cacheDir(),'devbox-upload-rates.json');
@@ -2845,7 +2859,11 @@ async function verifyInputs(row, inputs, opts, state, { force=false, timeout=600
     for (const input of inputs) {
       const key=inputKey(input)+(input.warm?'+'+row.slot:'');
       let entry=index.inputs[key];
-      if (!force && verifiedInput(entry,input,now,settings.ttlSec)) continue;
+      // Cache records prove freshness, not location. A host can switch its registered
+      // runner root while its index still contains paths through the old alias.
+      const archiveHash = indexedArchiveHash(input, entry);
+      const target = input.warm ? undefined : inputPath(root, { ...input, archiveHash });
+      if (!force && (!target || entry?.path === target) && verifiedInput(entry,input,now,settings.ttlSec)) continue;
       // Warm paths are only learned from successful slot receipts.
       if (input.warm && !entry) {
         let affinities={}; try { affinities=JSON.parse(fs.readFileSync(path.join(cacheDir(),'devbox-affinity.json'),'utf8')); } catch(error) {if(error.code!=='ENOENT')throw error;}
@@ -2855,12 +2873,13 @@ async function verifyInputs(row, inputs, opts, state, { force=false, timeout=600
         if(!legacyPath) continue;
         entry={path:legacyPath,legacyAffinityAt:Date.parse(previous.time)/1000};
       }
-      probes.push({...input,key,path:input.path || entry?.path || inputPath(root,input),...(entry?.legacyAffinityAt?{legacyAffinityAt:entry.legacyAffinityAt}:{})});
+      probes.push({...input,archiveHash,key,path:target ?? entry.path,...(entry?.legacyAffinityAt?{legacyAffinityAt:entry.legacyAffinityAt}:{})});
     }
     if (probes.length || prepare) {
-      const paths = prepare ? Object.fromEntries(prepare.inputs.map(input => [input.name, input.path || index.inputs[inputKey(input)]?.path || inputPath(root, input)])) : undefined;
+      const paths = prepare ? Object.fromEntries(prepare.inputs.map(input => [input.name,
+        inputPath(root, { ...input, archiveHash: indexedArchiveHash(input, index.inputs[inputKey(input)]) })])) : undefined;
       const result=await ssh(row,prepare ? 'inputs-ready' : 'inputs',{root,inputs:probes,affinity:opts.affinity,
-        ...(prepare ? { control: prepare.data.control, paths, defaultPaths: Object.fromEntries(prepare.inputs.map(input => [input.name, inputPath(root,input)])) } : {}),
+        ...(prepare ? { control: prepare.data.control, paths, defaultPaths: Object.fromEntries(prepare.inputs.map(input => [input.name, inputPath(root, input)])) } : {}),
         ...(readOnly ? { readOnly:true } : {}),
         legacyAffinity:opts.warmCost !== undefined ? opts.legacyAffinity : undefined},sshOptions);
       const response=JSON.parse(checked(result,'input verification'));
@@ -3454,15 +3473,17 @@ async function shard(opts) {
         const callerAllows = item => softExclusionsDropped || eligibleSlot(opts, item);
         rows = rows.filter(eligible);
         if (!rows.length) throw Error('no open slot provides all required capabilities');
-        // Bad descriptions must not cause a lease or an implicit local-user SSH login.
-        if (rows.some(item => !item.target)) throw Error('open pool registry row lacks an unambiguous user@ip description');
         const legacyWorkers = opts.unitWorkers ? runRows(opts).filter(item => !item.dynamic).map(item => item.slot) : [];
         const retryHosts = new Set([...diskHosts, ...uploadBudgetRefusals.keys(), ...[...transferRefusals].filter(([,count])=>count>=2).map(([host])=>host)]);
         const mayRetry = item => !failedSlots.has(item.slot) && !retryHosts.has(item.host);
         if (avoid && rows.some(item => item.host !== avoid.host && callerAllows(item) && mayRetry(item))) retryHosts.add(avoid.host);
         const internalChoices = rows.filter(mayRetry);
         const choices = internalChoices.filter(callerAllows);
-        const possible = opts.splitExclusions && !opts.prewarm ? internalChoices : choices;
+        // Only unreasoned exclusions can be dropped by res while waiting.
+        const canDropExclusions = opts.splitExclusions && !opts.prewarm && !opts.excludeReason;
+        const possible = canDropExclusions ? internalChoices : choices;
+        // Bad descriptions must not cause a lease or an implicit local-user SSH login.
+        if (possible.some(item => !item.target)) throw Error('open pool registry row lacks an unambiguous user@ip description');
         if (!possible.length) {
           if (uploadBudgetRefusals.size) throw uploadBudgetError('upload estimate exceeds budget on all eligible hosts', uploadBudgetRefusals);
           throw Object.assign(Error(transferRefusals.size ? 'input transfer retry limit reached on all eligible hosts' : 'no open slot meets the requested placement constraints'),{code:transferRefusals.size ? 75 : 1});
@@ -3510,7 +3531,7 @@ async function shard(opts) {
           const preferred = avoid ? (possible.find(item => item.host !== avoid.host) || possible[0]).host : opts.preferHost || affinity?.host;
           const common = ['--by', by, '--project', opts.project, '--task', opts.task, '--for', opts.for ?? opts.task, '--pid', String(holdPid)];
           const placementFile=path.join(opts.out,`shard-${opts.shard}-placement.json`);
-          const inputRows=()=>runRows(opts).filter(eligible).filter(mayRetry).filter(item=>(opts.splitExclusions && !opts.prewarm || callerAllows(item)) && !quarantinedHosts(sharedDir()).has(item.host));
+          const inputRows=()=>runRows(opts).filter(eligible).filter(mayRetry).filter(item=>(canDropExclusions || callerAllows(item)) && !quarantinedHosts(sharedDir()).has(item.host));
           const refresh = async () => {
             try { opts.inputSettings=inputSettings(sharedDir()); attempt.inputConfigWarned=false; }
             catch(error) {

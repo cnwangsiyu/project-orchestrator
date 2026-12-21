@@ -1458,6 +1458,54 @@ async function affinityScopeScenarios() {
   console.log('PASS affinity keys are project/repository/ref scoped and remembered worktrees are receipt verified');
 }
 
+async function inputRootAliasScenario() {
+  for (const registerAlias of [false, true]) {
+    const f = fixture({ dynamic: true, canonical: true });
+    const host = '192.0.2.1', excluded = '192.0.2.2';
+    const root = path.join(f.dir, 'srv', 'devbox-run');
+    const alias = path.join(f.dir, 'home', 'devbox-run');
+    const excludedRoot = path.join(f.dir, 'excluded', 'devbox-run');
+    const source = path.join(f.repo, 'source.txt');
+    const { hash, bytes } = await fingerprint(source);
+    const asset = path.join('inputs', '.archive-cache', hash), name = 'web-regression-tooling';
+    const key = inputKey({ name, hash });
+    fs.mkdirSync(path.dirname(path.join(root, asset)), { recursive: true });
+    fs.copyFileSync(source, path.join(root, asset));
+    fs.symlinkSync(root, alias);
+    fs.mkdirSync(path.join(f.shared, 'devbox-metrics'));
+    for (const box of [host, excluded]) fs.writeFileSync(path.join(f.shared, 'devbox-metrics', box + '.json'),
+      JSON.stringify({ at: Date.now() / 1000, cores: 8, load5: 1, memAvailableGiB: 24, freeGiB: 100 }));
+    const file = indexFile(f.shared, host);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ version: 1, inputs: { [key]: {
+      path: path.join(registerAlias ? root : alias, asset), bytes, verifiedAt: Date.now() / 1000,
+    } } }));
+    const registry = path.join(f.shared, 'resources.tsv');
+    const flags = ['--pool', 'devbox-cn-light', '--exclude-host', excluded, '--exclude-reason', 'fixture maintenance',
+      '--input', `name=${name},hash=${hash},rebuildable=yes,cost=1s,size=0.01,seed=${source}`];
+    const register = registered => fs.writeFileSync(registry,
+      `devbox-host-first\tremote\topen\t-\talice@${host} caps=node root=${registered}\n` +
+      `devbox-host-second\tremote\topen\t-\tbob@${excluded} caps=node root=${excludedRoot}\n`);
+    for (const registered of registerAlias ? [alias, root] : [root, alias]) {
+      register(registered);
+      const expected = path.join(registered, asset);
+      const command = `node -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync(process.env.DEVBOX_INPUTS_FILE))[${JSON.stringify(name)}];if(p!==${JSON.stringify(expected)}||fs.readFileSync(p,"utf8")!=="first\\n")process.exit(9)'`;
+      // Switch once as a seedless, non-rebuildable consumer of the archive.
+      const args = registered === alias ? [...flags.slice(0, -1), `name=${name},hash=${hash},rebuildable=no,cost=0s,size=0.01`] : flags;
+      const result = await run(f, args, command); ok(result);
+      assert.equal(JSON.parse(fs.readFileSync(file)).inputs[key].path, expected, 'refresh a fresh index on root change');
+      const ws = f.events().filter(event => event.op === 'run').at(-1).workspace;
+      const receipt = JSON.parse(fs.readFileSync(path.join(ws, '.devbox-run.json')));
+      assert.ok(receipt.repository.startsWith(registered + '/repos/'), 'rewrite old alias receipt after checking the owned gitdir');
+    }
+    assert.ok(f.events().some(event => event.op === 'inputs' && event.host === host));
+    assert.ok(f.events().every(event => event.host !== excluded), 'do not probe an excluded host');
+    assert.ok(!f.events().some(event => event.op === 'seed'), 'reuse the original bytes without seeding');
+    returned(f);
+  }
+  console.log('PASS stale input index across registered root and symlink, and no probes on the excluded host');
+}
+
 async function inputScenarios() {
   const f=fixture(); f.env.RES_COMMAND=fileURLToPath(new URL('../res/res',import.meta.url));
   const actual=await fingerprint(path.join(f.repo,'source.txt'));
@@ -2740,6 +2788,7 @@ async function scenarios() {
   if (!only || only === 'cli-entry') { await cliEntryScenarios(); if (only) return; }
   if (!only || only === 'workers') { await workerScenarios(); if (only) return; }
   if (!only || only === 'dynamic-review') { await reviewRegressions(); if (only) return; }
+  if (!only || only === 'input-root-alias') { await inputRootAliasScenario(); if (only) return; }
   if (!only || only === 'dynamic-probe') { await dynamicProbeScenarios(); if (only) return; }
   if (!only || only === 'registry-scope') { await registryScopeScenarios(); if (only) return; }
   if (!only || only === 'dynamic') { await dynamicScenarios(); if (only) return; }
