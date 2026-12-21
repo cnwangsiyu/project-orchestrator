@@ -120,7 +120,7 @@ export function inspectLockInterval(a, b, { span, record, loadGate = 12, loadGat
     if (gate.dynamic.state === 'CLOSED') {
       result.overloadedMinutes = span / 60000;
       record('admission_gate_closed', `host/${gate.dynamic.reason}`, a, b.t,
-        `weighted local admission closed: ${gate.dynamic.reason}; controller=${gate.controllerPolicy ?? 'UNKNOWN'}, claims=${gate.dynamic.claims ?? 'UNKNOWN'}, reserved=${JSON.stringify(gate.reserved ?? null)}, cpu=${JSON.stringify(gate.cpu ?? null)}; 5-min load=${gate.load5 ?? 'UNKNOWN'} (context only; weighted admission uses short-idle headroom and declared reservations), available=${gate.availableBytes == null ? 'UNKNOWN' : (gate.availableBytes / GIB).toFixed(2)} GiB; transitions may occur between probes`, [...new Set((a.heavyRoots ?? []).map((p) => who(p.owner)))]);
+        `weighted local admission closed: ${gate.dynamic.reason}; controller=${gate.controllerPolicy ?? 'UNKNOWN'}, claims=${gate.dynamic.claims ?? 'UNKNOWN'}, reserved=${JSON.stringify(gate.reserved ?? null)}, cpu=${JSON.stringify(gate.cpu ?? null)}; kern.memorystatus_vm_pressure_level=${gate.kernelPressureLevel ?? 'UNKNOWN'} (normal=1 required); 5-min load=${gate.load5 ?? 'UNKNOWN'} (context only; weighted admission uses short-idle headroom and declared reservations), available=${gate.availableBytes == null ? 'UNKNOWN' : (gate.availableBytes / GIB).toFixed(2)} GiB; transitions may occur between probes`, [...new Set((a.heavyRoots ?? []).map((p) => who(p.owner)))]);
     }
   } else if (authoritative && !gate.dynamic && !nextGate.dynamic) {
     result.gateMinutes = span / 60000;

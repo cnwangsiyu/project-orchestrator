@@ -90,15 +90,17 @@ export function parseHeavyCheck(text, exitCode = 0) {
     return value != null && finite(Number(value)) ? [[name, Number(value)]] : [];
   }));
   source = source.replace(cpuSummary, '');
-  const weighted = source.match(/^dynamic_gate=(OPEN|CLOSED) dynamic_reason=([a-z0-9-]+) dynamic_claims=(\d+) dynamic_reserved=(\S+) dynamic_memory_floor_gib=(\S+) dynamic_load5=(\S+) dynamic_available_gib=(\S+)$/);
+  const weighted = source.match(/^dynamic_gate=(OPEN|CLOSED) dynamic_reason=([a-z0-9-]+) dynamic_claims=(\d+) dynamic_reserved=(\S+) dynamic_memory_floor_gib=(\S+) dynamic_load5=(\S+) dynamic_available_gib=(\S+)(?: dynamic_pressure_level=(\S+))?$/);
   if (weighted) {
-    const [, verdict, reason, claims, reservedText, floor, load, avail] = weighted;
+    const [, verdict, reason, claims, reservedText, floor, load, avail, pressure] = weighted;
     let reserved = null;
     try { const parsed = JSON.parse(reservedText); if (Array.isArray(parsed) && parsed.length === 3 && parsed.every(n => finite(n) && n >= 0)) reserved = parsed; } catch {}
     const metric = (v) => v !== 'None' && finite(Number(v)) && Number(v) >= 0 ? Number(v) : null;
     const dynamic = { state: verdict, reason, claims: Number(claims) };
+    const level = metric(pressure);
+    const kernelPressureLevel = [1, 2, 4].includes(level) ? level : null;
     if ((verdict === 'OPEN' ? 0 : 5) !== exitCode) return unknown('heavy-check exit/state mismatch');
-    return { ...unknown(), state: verdict === 'OPEN' ? 'OK' : 'OVERLOADED', authoritative: true, dynamic,
+    return { ...unknown(), state: verdict === 'OPEN' ? 'OK' : 'OVERLOADED', authoritative: true, dynamic, kernelPressureLevel,
       load5: metric(load), availableBytes: metric(avail) === null ? null : metric(avail) * GIB,
       reserved, cpu, memoryGateGiB: metric(floor), availableBasis: 'weighted local headroom', controllerPolicy: 'dynamic-local' };
   }

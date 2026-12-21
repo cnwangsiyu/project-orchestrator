@@ -40,6 +40,7 @@ export function quotaUtilisation(records, { since = -Infinity, now = Date.now(),
 export function resourceUtilisation(samples, { now = Date.now(), since = now - 24 * 3600000, maxGapMs = 600000, quotaRecords = [] } = {}) {
   let cpuH = 0, idleH = 0, idleReadyH = 0, readyCpuH = 0, gateH = 0, overH = 0;
   let memoryH = 0, memoryGiBHours = 0, memoryMin = Infinity, memoryMax = 0, pressureH = 0, pressureObservedH = 0;
+  let kernelPressureH = 0, kernelPressureObservedH = 0;
   let queueH = 0, taskQueueH = 0, readyTaskH = 0, taskH = 0, idleCauseH = 0;
   const causes = new Map(), lanes = new Map();
   let claimHours = 0, claimObservedHours = 0;
@@ -65,6 +66,11 @@ export function resourceUtilisation(samples, { now = Date.now(), since = now - 2
     }
     if (['normal', 'warning', 'critical'].includes(a.memory?.pressure) && ['normal', 'warning', 'critical'].includes(b.memory?.pressure)) {
       pressureObservedH += h; if (['warning', 'critical'].includes(a.memory.pressure)) pressureH += h;
+    }
+    const level = a.heavyGate?.kernelPressureLevel, nextLevel = b.heavyGate?.kernelPressureLevel;
+    // Never turn a legacy/free-percentage reading or a missing native probe into kernel-normal time.
+    if (gateKnown && [1, 2, 4].includes(level) && [1, 2, 4].includes(nextLevel)) {
+      kernelPressureObservedH += h; if (level !== 1) kernelPressureH += h;
     }
     if (tasksKnown) {
       taskH += h;
@@ -106,7 +112,10 @@ export function resourceUtilisation(samples, { now = Date.now(), since = now - 2
     gateObservedHours: round(gateH), hoursOverGate: gateH ? round(overH) : null },
     memory: { observedHours: round(memoryH), meanAvailableGiB: memoryH ? round(memoryGiBHours / memoryH) : null,
       minAvailableGiB: memoryH ? round(memoryMin) : null, maxAvailableGiB: memoryH ? round(memoryMax) : null,
-      pressureObservedHours: round(pressureObservedH), pressureHours: pressureObservedH ? round(pressureH) : null },
+      pressureObservedHours: round(pressureObservedH), pressureHours: pressureObservedH ? round(pressureH) : null,
+      pressureBasis: 'memory_pressure -Q free-percentage heuristic (<20% warning or critical)',
+      kernelPressureObservedHours: round(kernelPressureObservedH), kernelPressureHours: kernelPressureObservedH ? round(kernelPressureH) : null,
+      kernelPressureBasis: 'weighted local heavy-check: kern.memorystatus_vm_pressure_level (2=warning, 4=critical)' },
     heavyLanes: { occupancyPct: laneH ? round(occupiedH / laneH * 100) : null, observedLaneHours: round(laneH), occupiedLaneHours: round(occupiedH), lanes: laneRows },
     localClaims: { observedHours: round(claimObservedHours), claimHours: claimObservedHours ? round(claimHours) : null },
     queue: { observedHours: round(taskH), hours: taskH ? round(queueH) : null, taskHours: taskH ? round(taskQueueH) : null, readyTaskHours: taskH ? round(readyTaskH) : null },
@@ -119,7 +128,8 @@ export function utilisationLines(u) {
   const compute = u?.localClaims?.claimHours == null ? 'local claim-hours=UNKNOWN' : `local claim-hours=${u.localClaims.claimHours} (${u.localClaims.observedHours}h observed)`;
   const perModel = u?.quota?.trae?.highPriorityUnitsUnusedAtResetByModel;
   return [
-    `Utilisation: CPU idle >50% with ready tasks=${u?.cpu?.hoursIdleAbove50WithReadyTasks ?? 'UNKNOWN'}h; over admission gate=${u?.cpu?.hoursOverGate ?? 'UNKNOWN'}h; memory available mean/min=${u?.memory?.meanAvailableGiB ?? 'UNKNOWN'}/${u?.memory?.minAvailableGiB ?? 'UNKNOWN'} GiB, pressure=${u?.memory?.pressureHours ?? 'UNKNOWN'}h; ${compute}; queue=${u?.queue?.hours ?? 'UNKNOWN'}h (${u?.queue?.taskHours ?? 'UNKNOWN'} task-hours).`,
+    `Utilisation: CPU idle >50% with ready tasks=${u?.cpu?.hoursIdleAbove50WithReadyTasks ?? 'UNKNOWN'}h; over admission gate=${u?.cpu?.hoursOverGate ?? 'UNKNOWN'}h; memory available mean/min=${u?.memory?.meanAvailableGiB ?? 'UNKNOWN'}/${u?.memory?.minAvailableGiB ?? 'UNKNOWN'} GiB; ${compute}; queue=${u?.queue?.hours ?? 'UNKNOWN'}h (${u?.queue?.taskHours ?? 'UNKNOWN'} task-hours).`,
+    `Memory pressure: free-percentage heuristic=${u?.memory?.pressureHours ?? 'UNKNOWN'}h (${u?.memory?.pressureObservedHours ?? 0}h observed); kernel warning/critical used by weighted admission=${u?.memory?.kernelPressureHours ?? 'UNKNOWN'}h (${u?.memory?.kernelPressureObservedHours ?? 0}h observed).`,
     `Quota unused at reset (sample estimates): TTADK=${u?.quota?.ttadk?.tokensUnusedAtReset ?? 'UNKNOWN'} tokens; TRAE high-priority units by model=${perModel && Object.keys(perModel).length ? JSON.stringify(perModel) : 'UNKNOWN'}.`,
     `Top idleness causes: ${u?.topIdlenessCauses?.map((c) => `${c.cause} ${c.hours}h`).join('; ') || 'UNKNOWN / none established'}; missing coverage stays UNKNOWN; hints never dispatch or change admission.`,
   ];

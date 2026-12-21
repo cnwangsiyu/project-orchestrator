@@ -703,7 +703,8 @@ def main():
             print("dynamic_gate="+("OPEN" if opened else "CLOSED")+" dynamic_reason="+detail["gate"]+
                   " dynamic_claims="+str(detail["claims"])+" dynamic_reserved="+json.dumps(json_safe(detail.get("reserved")),separators=(",",":"))+
                   " dynamic_memory_floor_gib="+str(detail.get("memoryFloorGiB"))+
-                  " dynamic_load5="+str(detail.get("load5"))+" dynamic_available_gib="+str(detail.get("availableGiB"))+cpu_summary(detail))
+                  " dynamic_load5="+str(detail.get("load5"))+" dynamic_available_gib="+str(detail.get("availableGiB"))+
+                  " dynamic_pressure_level="+str(detail.get("pressure"))+cpu_summary(detail))
             if "reason" in detail: print("res local: "+detail["gate"]+": "+detail["reason"],file=sys.stderr)
             sys.exit(0 if opened else 5)
         if args.action=="status" and not args.json:

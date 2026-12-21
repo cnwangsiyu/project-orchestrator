@@ -115,6 +115,25 @@ try {
   assert.ok(timing.holdTimes.some((hold) => hold.resource === 'heavy-lane-3'));
   console.log('PASS optional third lane status, registry, capacity and gate compatibility');
 
+  const verdict = (level, reason = 'pressure') => {
+    const headroom = reason === 'headroom';
+    return parseHeavyCheck(`dynamic_gate=${headroom ? 'OPEN' : 'CLOSED'} dynamic_reason=${reason} dynamic_claims=${headroom ? 1 : 0} dynamic_reserved=[0,0,0] dynamic_memory_floor_gib=7.68 dynamic_load5=4 dynamic_available_gib=32${level == null ? '' : ` dynamic_pressure_level=${level}`}`, headroom ? 0 : 5);
+  };
+  const pressureRows = [verdict(2), verdict(4, 'memory-guard-high'), verdict(1, 'headroom'), verdict(1, 'headroom'), verdict(null)]
+    .map((heavyGate, i) => sample(now - (4 - i) * 5 * min, { heavyGate }));
+  const pressureReview = review(pressureRows, { now });
+  const pressureMemory = pressureReview.utilisation.memory;
+  assert.equal(pressureMemory.pressureHours, 0); // Free percentage remained normal throughout.
+  assert.equal(pressureMemory.kernelPressureHours, .1667); // Includes a warning masked by a higher-priority guard.
+  assert.equal(pressureMemory.kernelPressureObservedHours, .25); // Missing endpoint isn't a normal interval.
+  assert.equal(pressureReview.utilisation.cpu.hoursOverGate, .1667);
+  assert.match(pressureReview.heavyGate.overloadPeriods.find(p => p.caseKey === 'host/pressure').evidence,
+    /kern\.memorystatus_vm_pressure_level=2 \(normal=1 required\)/);
+  assert.match(formatReview(pressureReview), /free-percentage heuristic=0h.*kernel warning\/critical used by weighted admission=0\.1667h/);
+  assert.equal(review(rows, { now }).utilisation.memory.kernelPressureHours, null);
+  assert.equal(review(pressureRows.slice(2, 4), { now }).utilisation.memory.kernelPressureHours, 0);
+  console.log('PASS independent free-percentage and native admission pressure hours, missing coverage and closure evidence');
+
   const policy = JSON.parse(fs.readFileSync(path.join(root, 'resource-policy.json'), 'utf8'));
   assert.equal(policy.lane3Gate, undefined);
   assert.equal(policy.heavyTaskLaneRange, undefined);

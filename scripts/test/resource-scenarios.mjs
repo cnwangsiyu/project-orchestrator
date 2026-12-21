@@ -175,7 +175,14 @@ try {
     const suffix = ' (idle_cores=9.115 requested_cores=4 margin_cores=1 available_cores=8.115 reserved_cores=0 starting_cores=0 admitted_builds=0 holders=[])';
     const gate = parseHeavyCheck(line + suffix, 0);
     assert.equal(gate.state, 'OK'); assert.equal(gate.load5, 5.29); assert.equal(gate.memoryGateGiB, 7.68);
-    assert.equal(parseHeavyCheck(line + suffix, 5).state, 'UNKNOWN');
+    assert.equal(gate.kernelPressureLevel, null); // Older dynamic output is still authoritative.
+    assert.equal(parseHeavyCheck(line + ' dynamic_pressure_level=1' + suffix, 0).kernelPressureLevel, 1);
+    for (const pressure of ['None', '3', 'broken']) {
+      const unknownPressure = parseHeavyCheck(line + ` dynamic_pressure_level=${pressure}` + suffix, 0);
+      assert.equal(unknownPressure.kernelPressureLevel, null);
+      assert.equal(unknownPressure.authoritative, true);
+    }
+    assert.equal(parseHeavyCheck(line + ' dynamic_pressure_level=1' + suffix, 5).state, 'UNKNOWN');
     assert.equal(parseHeavyCheck(line + ' unexpected=diagnostic', 0).state, 'UNKNOWN');
     assert.equal(parseHeavyCheck(line + suffix.replace('idle_cores=9.115', 'idle_cores=bad'), 0).state, 'UNKNOWN');
   });
