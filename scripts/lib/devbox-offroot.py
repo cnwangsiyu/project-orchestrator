@@ -41,6 +41,11 @@ def safe_name(name):
     return isinstance(name, str) and 0 < len(name) <= 4096 and all(x not in ('', '.', '..') for x in name.split('/')) and not any(ord(c) < 32 or 0x7f <= ord(c) < 0xa0 or 0xd800 <= ord(c) <= 0xdfff or c == '\\' for c in name)
 
 
+def protected_name(name):
+    return (PRIVATE.search(name) or MARKERS.search(os.fsencode(name)) or
+            re.search(r'(?:^|/)(?:\.chromium|\.cache/google-chrome|storage[-_]?state\.json|chrome-user-data[^/]*)(?:/|$)', name, re.I))
+
+
 def overlap(a, b):
     return a == b or a in b.parents or b in a.parents
 
@@ -67,9 +72,11 @@ def boundary(request):
     require(Path('/proc/self/fd').is_dir() and os.getuid() != 0, 'off-root ingest requires an unprivileged Linux SSH user')
     literal = request['source']
     require(literal.startswith(('/', '~/')) and safe_name(literal.removeprefix('~/').lstrip('/')), 'use an explicit canonical absolute or ~/ path')
-    source = Path(literal).expanduser()
-    require(source.is_dir() and source == source.resolve() and not PRIVATE.search(str(source)), 'source is missing, noncanonical, or protected')
-    home = Path.home().resolve()
+    home = Path.home().resolve(strict=True)
+    # Some devboxes expose an alias as $HOME. Resolve that trusted prefix
+    # only; never follow a symlink in the caller's remaining source path.
+    source = home / literal[2:] if literal.startswith('~/') else Path(literal)
+    require(source.is_dir() and source == source.resolve() and not protected_name(str(source)), 'source is missing, noncanonical, or protected')
     require(source not in {home, home / '.cache', Path('/')} and not any(under(source, Path(p)) for p in ('/proc', '/sys', '/dev')), 'broad or system source is not allowed')
     st = source.lstat()
     require(st.st_uid == os.getuid(), 'source is not owned by SSH user')
@@ -213,7 +220,7 @@ class Screen:
 
     def container(self, name, src, zipped, gz, depth, budget):
         def member(label, f, size):
-            if not safe_name(label) or PRIVATE.search(label):
+            if not safe_name(label) or protected_name(label):
                 raise Hold('protected-container-path')
             budget[0] -= size
             if budget[0] < 0:
@@ -240,7 +247,7 @@ class Screen:
                     if z.comment and (MARKERS.search(z.comment) or self.text('archive-comment.txt', z.comment)):
                         raise Hold('protected-content')
                     for item in z.infolist():
-                        if not safe_name(item.filename.rstrip('/')) or PRIVATE.search(item.filename) or item.flag_bits & 1 or stat.S_ISLNK(item.external_attr >> 16):
+                        if not safe_name(item.filename.rstrip('/')) or protected_name(item.filename) or item.flag_bits & 1 or stat.S_ISLNK(item.external_attr >> 16):
                             raise Hold('protected-container-path')
                         if not item.is_dir():
                             with z.open(item) as f:
@@ -262,7 +269,7 @@ class Screen:
                     for i, item in enumerate(archive):
                         if i >= 100000:
                             raise Hold('container-budget')
-                        if not safe_name(item.name) or PRIVATE.search(item.name) or not (item.isdir() or item.isreg()) or item.sparse:
+                        if not safe_name(item.name) or protected_name(item.name) or not (item.isdir() or item.isreg()) or item.sparse:
                             raise Hold('protected-container-path')
                         if item.isreg():
                             with archive.extractfile(item) as f:
@@ -288,7 +295,7 @@ def snapshot(request, scratch):
                         name = '/'.join([*prefixes, leaf])
                         st = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
                         require(st.st_uid == os.getuid() and st.st_dev == root.st_dev, 'non-owned or separate-filesystem member')
-                        if not safe_name(name) or PRIVATE.search(name):
+                        if not safe_name(name) or protected_name(name):
                             held.append({'path': name, 'reason': 'protected-path'}); continue
                         if stat.S_ISDIR(st.st_mode):
                             child = os.open(leaf, DIR, dir_fd=fd)
@@ -392,7 +399,7 @@ def retire(request, scratch):
             try:
                 for i, (row, expected) in enumerate(zip(plan['members'], plan['pins'], strict=True)):
                     name = row['path']
-                    require(safe_name(name) and not PRIVATE.search(name), 'invalid deletion member')
+                    require(safe_name(name) and not protected_name(name), 'invalid deletion member')
                     leaf = name.rsplit('/', 1)[-1]
                     pfd = parent_fd(root_fd, name)
                     try:
@@ -433,7 +440,7 @@ def retire(request, scratch):
 
 def verify_tar(parts, members, destination=None):
     expected = {r['path']: r for r in members}
-    require(len(expected) == len(members) and all(safe_name(n) and not PRIVATE.search(n) for n in expected), 'unsafe or duplicate member manifest')
+    require(len(expected) == len(members) and all(safe_name(n) and not protected_name(n) for n in expected), 'unsafe or duplicate member manifest')
     errors = []
     with subprocess.Popen(['zstd', '-q', '-d', '-c'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as zstd:
         def feed():

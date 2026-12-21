@@ -24,7 +24,7 @@ for await (const chunk of fs.createReadStream(null, { fd: 0 })) {
     pending = pending.subarray(request.size);
     let text;
     try { text = decoder.decode(body); } catch { /* Caller also checks opaque bytes. */ }
-    const hit = text !== undefined && (transferFindings(text, { lineKeys: true }).length || configContentFindings(request.name, body).length);
+    const hit = text !== undefined && (transferFindings(text).length || configContentFindings(request.name, body).length);
     fs.writeSync(1, hit ? 'hold\n' : 'ok\n');
     request = undefined;
   }

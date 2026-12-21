@@ -61,8 +61,18 @@ def core(scratch):
     if sys.platform == 'linux' and os.getuid() != 0:
         with refuses('overlaps a runner'):
             engine.boundary(dict(source=str(live), roots=[str(runner)]))
+        with patch.object(engine.os, 'getuid', return_value=os.getuid() + 1):
+            with refuses('not owned by SSH user'):
+                engine.boundary(request)
         with refuses('noncanonical'):
             engine.boundary(dict(source=str(alias), roots=[str(runner)]))
+        home_alias = scratch.parent / f'{scratch.name}-home'
+        home_alias.symlink_to(scratch, target_is_directory=True)
+        try:
+            with patch.dict(os.environ, HOME=str(home_alias)):
+                assert engine.boundary(dict(source='~/project-ci', roots=[str(runner)]))[0] == source
+        finally:
+            home_alias.unlink()
         with patch.object(engine, 'mount_table', return_value=[(source.parent, '1:1', Path('/disk')), (runner, '1:1', Path('/disk/project-ci')), (Path('/'), '1:2', Path('/'))]):
             with refuses('aliases runner'):
                 engine.boundary(request)

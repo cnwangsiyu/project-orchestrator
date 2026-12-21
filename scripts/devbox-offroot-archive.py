@@ -284,7 +284,7 @@ def read_capture(raw):
     for row in plan['held']:
         require(set(row) == {'path', 'reason'} and isinstance(row['path'], str) and re.fullmatch(r'[a-z-]+', row['reason']), 'invalid held receipt')
     for row in plan['members']:
-        require(set(row) == {'path', 'size', 'mode', 'mtime', 'sha256'} and engine.safe_name(row['path']) and not engine.PRIVATE.search(row['path']) and SHA.fullmatch(row['sha256'])
+        require(set(row) == {'path', 'size', 'mode', 'mtime', 'sha256'} and engine.safe_name(row['path']) and not engine.protected_name(row['path']) and SHA.fullmatch(row['sha256'])
                 and type(row['size']) is int and row['size'] >= 0 and type(row['mode']) is int and 0 <= row['mode'] <= 0o777 and type(row['mtime']) is int, 'invalid archive member receipt')
     return plan
 
@@ -402,6 +402,9 @@ def main():
     require(1 <= args.timeout_min <= 720, 'timeout must be between 1 and 720 minutes')
     args.out = args.out.absolute()
     require(args.out.parent.resolve() == args.out.parent, 'output parent must be canonical')
+    if args.scratch is not None:
+        args.scratch = args.scratch.resolve(strict=True)
+        require(args.scratch.is_dir(), 'scratch must be a directory')
     os.umask(0o077)
     shared = Path(os.environ.get('RES_DIR') or os.environ.get('RULES_SHARED') or Path.home() / '.claude/orchestrator/_shared').resolve()
     os.environ['RES_DIR'] = str(shared)
