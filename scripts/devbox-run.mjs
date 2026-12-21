@@ -2847,6 +2847,15 @@ function uploadBudgetError(reason, refusals) {
 const verifiedInput = (entry, input, now, ttlSec) => entry && (!input.path || entry.path === input.path)
   && Number.isFinite(entry.verifiedAt) && 0 <= now - entry.verifiedAt && now - entry.verifiedAt < ttlSec;
 
+function scopedWarmPath(workspace, roots, project, slot) {
+  return typeof workspace === 'string' && roots.some(root => {
+    const prefix = `${root}/wt/${project}/`;
+    if (!workspace.startsWith(prefix)) return false;
+    const [store, id, ...rest] = workspace.slice(prefix.length).split('/');
+    return store && store !== '.' && store !== '..' && id === slot && !rest.length;
+  });
+}
+
 async function verifyInputs(row, inputs, opts, state, { force=false, timeout=60000, prepare, readOnly=false, deadline, killGrace=1000 }={}) {
   const settings = opts.inputSettings || inputSettings(sharedDir());
   const file = indexFile(cacheDir(),row.host); fs.mkdirSync(path.dirname(file),{recursive:true});
@@ -2855,25 +2864,36 @@ async function verifyInputs(row, inputs, opts, state, { force=false, timeout=600
     const index = readIndex(cacheDir(),row.host), now=Date.now()/1000;
     const sshOptions = deadline === undefined ? {state,timeout} : {state,deadline,noRetry:true,killGrace};
     const root = prepare?.data.root || await hostRoot(row,state,{deadline:deadline ?? Date.now()+timeout,killGrace:sshOptions.killGrace});
+    const warmRoots = [root, ...(state.treeSettings?.[row.host]?.extraRoots || [])];
     const probes=[];
+    let droppedWarmPath = false;
     for (const input of inputs) {
       const key=inputKey(input)+(input.warm?'+'+row.slot:'');
       let entry=index.inputs[key];
       // Cache records prove freshness, not location. A host can switch its registered
       // runner root while its index still contains paths through the old alias.
       const archiveHash = indexedArchiveHash(input, entry);
-      const target = input.warm ? undefined : inputPath(root, { ...input, archiveHash });
-      if (!force && (!target || entry?.path === target) && verifiedInput(entry,input,now,settings.ttlSec)) continue;
-      // Warm paths are only learned from successful slot receipts.
-      if (input.warm && !entry) {
-        let affinities={}; try { affinities=JSON.parse(fs.readFileSync(path.join(cacheDir(),'devbox-affinity.json'),'utf8')); } catch(error) {if(error.code!=='ENOENT')throw error;}
-        const previous=affinities[opts.affinity] || (opts.warmCost !== undefined ? affinities[opts.legacyAffinity] : undefined);
-        if(previous?.host!==row.host || previous?.slot!==row.slot || !Number.isFinite(Date.parse(previous.time)) || Date.parse(previous.time)>Date.now()+1000) continue;
-        const legacyPath=JSON.parse(checked(await ssh(row,'warm-path',{root,project:opts.project,key:opts.snapshot.storeKey,slot:row.slot},sshOptions),'warm workspace verification'));
-        if(!legacyPath) continue;
-        entry={path:legacyPath,legacyAffinityAt:Date.parse(previous.time)/1000};
+      const target = input.warm ? entry?.path : inputPath(root, { ...input, archiveHash });
+      const currentPath = input.warm ? scopedWarmPath(target, warmRoots, opts.project, row.slot) : entry?.path === target;
+      if (!force && currentPath && verifiedInput(entry,input,now,settings.ttlSec)) continue;
+      if (input.warm && !currentPath) {
+        if (!entry) {
+          let affinities={}; try { affinities=JSON.parse(fs.readFileSync(path.join(cacheDir(),'devbox-affinity.json'),'utf8')); } catch(error) {if(error.code!=='ENOENT')throw error;}
+          const previous=affinities[opts.affinity] || (opts.warmCost !== undefined ? affinities[opts.legacyAffinity] : undefined);
+          if(previous?.host!==row.host || previous?.slot!==row.slot || !Number.isFinite(Date.parse(previous.time)) || Date.parse(previous.time)>Date.now()+1000) continue;
+          entry={legacyAffinityAt:Date.parse(previous.time)/1000};
+        }
+        // Discover the slot's workspace under its current roots, not through the old
+        // index path. Without a workspace this optional input is simply cold.
+        const workspace=JSON.parse(checked(await ssh(row,'warm-path',{root,project:opts.project,key:opts.snapshot.storeKey,slot:row.slot},sshOptions),'warm workspace verification'));
+        if (!workspace) {
+          droppedWarmPath ||= Object.hasOwn(index.inputs, key);
+          delete index.inputs[key];
+          continue;
+        }
+        entry={...entry,path:workspace};
       }
-      probes.push({...input,archiveHash,key,path:target ?? entry.path,...(entry?.legacyAffinityAt?{legacyAffinityAt:entry.legacyAffinityAt}:{})});
+      probes.push({...input,archiveHash,key,path:input.warm ? entry.path : target,...(entry?.legacyAffinityAt?{legacyAffinityAt:entry.legacyAffinityAt}:{})});
     }
     if (probes.length || prepare) {
       const paths = prepare ? Object.fromEntries(prepare.inputs.map(input => [input.name,
@@ -2892,8 +2912,8 @@ async function verifyInputs(row, inputs, opts, state, { force=false, timeout=600
         if (record.present) index.inputs[record.key]={path:record.path,bytes:record.bytes,verifiedAt:Date.now()/1000,...(probes.find(input=>input.key===record.key).legacyAffinityAt?{legacyAffinityAt:probes.find(input=>input.key===record.key).legacyAffinityAt}:{})};
         else delete index.inputs[record.key];
       }
-      writeJSON(file,index);
     }
+    if (probes.length || prepare || droppedWarmPath) writeJSON(file,index);
     return index;
   }, 24000, state, deadline);
 }
