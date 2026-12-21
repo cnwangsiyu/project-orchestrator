@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Publish oldest closed devbox run evidence to the private Codebase LFS archive."""
 import argparse
+import base64
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-import itertools
+import importlib.util
 import datetime
 import fcntl
 import hashlib
@@ -14,6 +15,7 @@ from pathlib import Path
 import re
 import select
 import shlex
+import signal
 import shutil
 import stat
 import subprocess
@@ -26,6 +28,9 @@ import uuid
 from io import BytesIO
 
 HERE = Path(__file__).resolve().parent
+_relay_spec = importlib.util.spec_from_file_location('devbox_archive_relay', HERE/'lib/devbox_archive_relay.py')
+relay = importlib.util.module_from_spec(_relay_spec)
+_relay_spec.loader.exec_module(relay)
 REMOTE = (HERE/'lib/devbox-archive-remote.py').read_text()
 REF = 'refs/heads/runs'
 ORIGIN = 'git@code.byted.org:wangsiyu.chris/devbox-archive.git'
@@ -92,38 +97,27 @@ def append(shared, rows):
         os.close(fd)
 
 
-def screen_paths(node, paths):
+def screen_members(node, members):
     module = HERE/'lib/devbox-archive-screen.mjs'
+    payload = [{'log': name.endswith('.log'), 'data': base64.b64encode(data).decode()} for name, data in members]
     try:
-        result = command([node, str(module)], payload=json.dumps(paths).encode(), timeout=120)
+        result = command([node, str(module)], payload=json.dumps(payload).encode(), timeout=120)
     except (RuntimeError, subprocess.TimeoutExpired):
-        if len(paths) == 1:
-            return paths  # A failed or unbounded scan never licenses archival.
-        split = len(paths)//2
-        return screen_paths(node, paths[:split])+screen_paths(node, paths[split:])
+        if len(members) == 1:
+            return {members[0][0]}  # A failed scan never licenses archival.
+        split = len(members)//2
+        return screen_members(node, members[:split]) | screen_members(node, members[split:])
     held = json.loads(result.stdout)
-    if not isinstance(held, list) or not all(path in paths for path in held):
+    if not isinstance(held, list) or not all(type(i) is int and 0 <= i < len(members) for i in held):
         raise RuntimeError('invalid screening result')
-    return held
+    return {members[i][0] for i in held}
 
 
-def screen_batches(paths):
-    batch, size = [], 0
-    for path in paths:
-        added = Path(path).stat().st_size
-        if batch and (len(batch) >= 128 or size+added > 16*1024**2):
-            yield batch
-            batch, size = [], 0
-        batch.append(path)
-        size += added
-    if batch:
-        yield batch
-
-
-def safe_archive_members(archive, expected, *, screen=False, scratch=None, node='node', allow_extra=False):
+def safe_archive_members(archive, expected, *, screen=False, node='node', allow_extra=False):
     with subprocess.Popen(['zstd', '-q', '-d', '-c', str(archive)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
         try:
-            seen, held, pending = set(), set(), {}
+            seen, held, batch = set(), set(), []
+            batch_bytes = 0
             with tarfile.open(fileobj=proc.stdout, mode='r|') as tar:
                 for item in tar:
                     if allow_extra and item.name not in expected:
@@ -134,37 +128,30 @@ def safe_archive_members(archive, expected, *, screen=False, scratch=None, node=
                     seen.add(item.name)
                     with tar.extractfile(item) as stream:
                         screening = screen and (item.name.endswith(('.json', '.log', '.zlist')) or screen == 'browser' and item.name.startswith('evidence/') and Path(item.name).suffix.lower() not in {'.png', '.jpg', '.jpeg', '.webp', '.mp4', '.webm'})
-                        if screening and item.size > 32 * 1024 ** 2:
-                            held.add(item.name)
-                        if screening and item.name not in held:
+                        if screening and item.size <= 32 * 1024 ** 2:
+                            # Bound the batch before reading the next member. A single large member gets its own scan.
+                            if batch and (len(batch) >= 128 or batch_bytes + item.size > 16 * 1024 ** 2):
+                                held.update(screen_members(node, batch))
+                                batch, batch_bytes = [], 0
                             payload = stream.read()
                             digest = hashlib.sha256(payload).hexdigest()
-                            path = scratch/(f'check-{digest}' + ('.log' if item.name.endswith('.log') else '.txt'))
-                            path.write_bytes(payload)
-                            if screen == 'group':
-                                pending.setdefault(str(path), []).append(item.name)
-                            else:
-                                try:
-                                    held.update({item.name} if screen_paths(node, [str(path)]) else set())
-                                finally:
-                                    path.unlink()
+                            batch.append((item.name, payload))
+                            batch_bytes += len(payload)
                         else:
+                            if screening:
+                                held.add(item.name)
                             sha = hashlib.sha256()
                             for block in iter(lambda: stream.read(1024 * 1024), b''):
                                 sha.update(block)
                             digest = sha.hexdigest()
                     if digest != expected[item.name]['sha256']:
                         raise RuntimeError('source/member digest mismatch')
+            while proc.stdout.read(1024 * 1024):
+                pass  # tar stops at end markers; drain zstd before checking its exit.
             if seen != expected.keys() or proc.wait(timeout=5):
                 raise RuntimeError('incomplete zstd archive')
-            if pending:
-                try:
-                    for batch in screen_batches(pending):
-                        for path in screen_paths(node, batch):
-                            held.update(pending[path])
-                finally:
-                    for path in pending:
-                        Path(path).unlink()
+            if batch:
+                held.update(screen_members(node, batch))
             return held
         except BaseException:
             if proc.poll() is None:
@@ -203,7 +190,12 @@ class Archive:
         for name in ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES'):
             self.env.pop(name, None)
         self.base = {'root': self.root, 'cutoff': time.time()-86400, 'retired': bool(args.root)}
-        self.git('clone', '--quiet', '--depth=1', '--branch=runs', ORIGIN, str(self.repo), outside=True)
+        self.git('clone', '--quiet', '--no-checkout', '--depth=1', '--branch=runs', ORIGIN, str(self.repo), outside=True)
+        # Do not materialize the history of archive pointers and manifests on the controller.
+        self.git('sparse-checkout', 'set', '--no-cone', '/.gitattributes')
+        self.git('read-tree', '-mu', 'HEAD')
+        self.git('config', '--local', 'lfs.storage', str(self.repo/'.git/lfs'))
+        self.git('config', '--local', 'lfs.concurrenttransfers', '1')
         for option in ((), ('--push',)):
             if self.git('remote', 'get-url', *option, 'origin').stdout.decode().strip() != ORIGIN:
                 raise RuntimeError('archive origin was rewritten')
@@ -231,6 +223,52 @@ class Archive:
             return
         result = command([*self.connection, self.target, script], payload=data, timeout=bound+30)
         return json.loads(result.stdout)
+
+    @contextmanager
+    def compressed_group(self, details):
+        data = json.dumps({**self.base, 'blocked': active_refs(self.args.shared), **details}).encode()
+        script = 'set -o pipefail; nice -n 10 timeout 1800 python3 -c ' + shlex.quote(REMOTE) + ' bundle-group | nice -n 10 zstd -q -T1 -1 -c'
+        # The request is metadata only. Keep SSH stdin independent of the streamed payload.
+        with tempfile.TemporaryFile(dir=self.scratch) as request:
+            request.write(data)
+            request.seek(0)
+            with subprocess.Popen([*self.connection, self.target, 'bash -c ' + shlex.quote(script)],
+                                  stdin=request, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                timer = threading.Timer(1830, proc.kill)
+                timer.start()
+                try:
+                    yield proc.stdout
+                    if proc.wait(timeout=30):
+                        raise RuntimeError('compressed group transfer failed or timed out')
+                finally:
+                    timer.cancel()
+                    timer.join()
+                    if proc.poll() is None:
+                        proc.kill()
+
+    def stage_group_payload(self, path, details, expected):
+        sha, size = hashlib.sha256(), 0
+        if self.git('check-attr', '--cached', 'filter', '--', path).stdout.decode().strip() != f'{path}: filter: lfs':
+            raise RuntimeError('grouped archive path lacks configured LFS attributes')
+        with self.compressed_group(details) as source:
+            def blocks():
+                nonlocal size
+                for block in iter(lambda: source.read(1024**2), b''):
+                    sha.update(block)
+                    size += len(block)
+                    yield block
+            pointer = relay.lfs_clean(['git', '-C', str(self.repo), '-c', 'maintenance.auto=false', '-c', 'gc.auto=0',
+                                       'lfs', 'clean', '--', path], blocks(), env=self.env, timeout=1890)
+        claimed = LFS.fullmatch(pointer.decode())
+        digest = sha.hexdigest()
+        if not size or not claimed or (claimed[1], int(claimed[2])) != (digest, size):
+            raise RuntimeError('LFS clean disagreed with grouped relay hash')
+        obj = self.repo/'.git/lfs/objects'/digest[:2]/digest[2:4]/digest
+        self.phase('localMemberProof', safe_archive_members, obj, expected)
+        # Git stages the precomputed pointer (not the compressed bytes).
+        target = self.repo/path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(pointer)
 
     def pointer(self, path):
         result = self.git('show', f'HEAD:{path}', check=False)
@@ -361,7 +399,7 @@ class Archive:
             return lines
 
         lines = pack()
-        held = safe_archive_members(self.repo/bundle_path, members, screen=True, scratch=self.scratch, node=self.args.node)
+        held = safe_archive_members(self.repo/bundle_path, members, screen=True, node=self.args.node)
         if held:
             (self.repo/bundle_path).unlink()
             bundle_files = [f for f in bundle_files if f['name'] not in held]
@@ -372,7 +410,7 @@ class Archive:
             if not manifest:
                 return None
             lines = pack()
-            if safe_archive_members(self.repo/bundle_path, members, screen=True, scratch=self.scratch, node=self.args.node):
+            if safe_archive_members(self.repo/bundle_path, members, screen=True, node=self.args.node):
                 raise RuntimeError('evidence screening changed during repack')
         (self.repo/(bundle_path + '.ndjson')).write_text(lines)
         objects[bundle_path] = members
@@ -383,17 +421,39 @@ class Archive:
         pointer = {name: self.pointer(name) for name in required}
         if not all(pointer.values()):
             raise RuntimeError('missing committed LFS pointer')
-        self.proofs.mkdir(exist_ok=False)
-        iterator = iter(pointer)
-        while part := list(itertools.islice(iterator, 24)):
-            self.git('-c', f'lfs.storage={self.proofs}', 'lfs', 'fetch', '--refetch', '--include=' + ','.join(part), '--exclude=', 'origin', commit)
-        for name, (sha, size) in pointer.items():
-            local = self.proofs/'objects'/sha[:2]/sha[2:4]/sha
-            with local.open('rb') as f:
-                if local.stat().st_size != size or hashlib.file_digest(f, 'sha256').hexdigest() != sha:
-                    raise RuntimeError('fresh LFS digest/size mismatch')
-            safe_archive_members(local, required[name])
+        self.verify_objects(pointer, required, commit)
         return pointer
+
+    def verify_objects(self, pointers, required, commit, exact=None):
+        self.proofs.mkdir(mode=0o700)
+        self.git('init', '--bare', '--quiet', '--template=', str(self.proofs))
+        reader = ('-C', str(self.proofs))
+        self.git(*reader, 'config', '--local', 'lfs.storage', str(self.proofs/'lfs'))
+        self.git(*reader, 'config', '--local', 'lfs.concurrenttransfers', '1')
+        self.git(*reader, 'remote', 'add', 'origin', ORIGIN)
+        if self.git(*reader, 'remote', 'get-url', 'origin').stdout.decode().strip() != ORIGIN:
+            raise RuntimeError('readback origin was rewritten')
+        self.git(*reader, 'fetch', '--no-tags', '--depth=1', 'origin', commit)
+        if self.git(*reader, 'rev-parse', 'FETCH_HEAD').stdout.decode().strip() != commit:
+            raise RuntimeError('readback commit mismatch')
+        objects = {}
+        for name, (sha, size) in pointers.items():
+            objects.setdefault(sha, []).append((name, size))
+        for sha, paths in objects.items():
+            self.git(*reader, 'lfs', 'fetch', '--include', paths[0][0], '--exclude=', 'origin', commit, timeout=1200)
+            local = self.proofs/'lfs/objects'/sha[:2]/sha[2:4]/sha
+            with local.open('rb') as f:
+                size = os.fstat(f.fileno()).st_size
+                if not all(size == wanted for _name, wanted in paths) or hashlib.file_digest(f, 'sha256').hexdigest() != sha:
+                    raise RuntimeError('fresh LFS digest/size mismatch')
+            for name, _size in paths:
+                safe_archive_members(local, required[name], allow_extra=exact is not None and name not in exact)
+            local.unlink()  # The next fetch never shares the preceding object's cache space.
+        # The writer is this invocation's private clone, not a shared or source repo.
+        try:
+            self.git('lfs', 'prune', '--verify-remote', timeout=120)
+        except (RuntimeError, subprocess.TimeoutExpired):
+            print('archive writer cache prune deferred to private scratch cleanup', file=sys.stderr)
 
     def execute_quarantine(self):
         required, retire = {}, []
@@ -426,11 +486,11 @@ class Archive:
             manifest_bytes = lines.encode()
             expected['sha256.ndjson'] = {'size': len(manifest_bytes), 'sha256': hashlib.sha256(manifest_bytes).hexdigest()}
             if not self.pointer(path):
-                if safe_archive_members(self.repo/path, expected, screen='browser', scratch=self.scratch, node=self.args.node):
+                if safe_archive_members(self.repo/path, expected, screen='browser', node=self.args.node):
                     print(json.dumps({'quarantineHeld': key, 'reason': 'content requires review'}), flush=True)
                     continue
                 (self.repo/(path+'.ndjson')).write_bytes(manifest_bytes)
-                self.git('add', '--', path, path+'.ndjson')
+                self.git('add', '--sparse', '--', path, path+'.ndjson')
             required[path] = expected
             retire.append((path, key, plan, manifest))
             if len(retire) >= self.args.max_runs or sum(row['size'] for _p, _k, item, _m in retire for row in item['files']) >= self.args.batch_gib * GIB:
@@ -526,9 +586,9 @@ class Archive:
             for obj, proof in objects.items():
                 required[obj] = proof
                 if (self.repo/obj).is_file() and not self.pointer(obj):
-                    self.git('add', '--', obj)
+                    self.git('add', '--sparse', '--', obj)
             if (self.repo/bundle_path).is_file() and not self.pointer(bundle_path):
-                self.git('add', '--', bundle_path + '.ndjson')
+                self.git('add', '--sparse', '--', bundle_path + '.ndjson')
         changed = self.git('diff', '--cached', '--quiet', check=False).returncode
         if changed not in (0, 1):
             raise RuntimeError('archive index inspection failed')
@@ -643,7 +703,7 @@ class GroupedArchive(Archive):
             expected = {f['member']: f for _run, f in flattened(text)}
             if expected:
                 self.phase('screenTransfer', self.ssh, 'bundle-group', {'entries': text}, destination=screen)
-                held = self.phase('screenMembers', safe_archive_members, screen, expected, screen='group', scratch=temp, node=self.args.node)
+                held = self.phase('screenMembers', safe_archive_members, screen, expected, screen='group', node=self.args.node)
             entries = make_entries(excluded=held)
             rows = [{'run': run, **{k: f[k] for k in ('name', 'member', 'size', 'sha256')}} for run, f in flattened(entries)]
             if not rows:
@@ -654,18 +714,16 @@ class GroupedArchive(Archive):
             expected = {row['member']: row for row in rows}
             expected['sha256.ndjson'] = {'size': len(manifest.encode()), 'sha256': digest}
             if not self.pointer(path):
-                self.phase('payloadTransfer', self.ssh, 'bundle-group', {'entries': entries, 'manifest': manifest}, destination=self.repo/path)
-                self.phase('localMemberProof', safe_archive_members, self.repo/path, expected)
+                self.phase('payloadTransfer', self.stage_group_payload, path, {'entries': entries, 'manifest': manifest}, expected)
                 (self.repo/(path+'.ndjson')).write_text(manifest)
             return path, expected, rows, held
 
     def publish(self, add):
         if add:
-            self.phase('gitStage', self.git, 'add', '--', *add)
+            self.phase('gitStage', self.git, 'add', '--sparse', '--', *add)
             self.git('commit', '--quiet', '-m', f'Archive grouped cold run evidence from {self.host}')
             oids = [self.pointer(path)[0] for path in add if path.endswith('.tar.zst')]
-            # Let hosts upload disjoint LFS objects concurrently. Only publication
-            # of the git ref is serialized; the hook still checks the final tree.
+            # Push objects first. Publish the ref only after its content is available.
             self.phase('gitLfsUpload', self.git, 'lfs', 'push', '--object-id', 'origin', *oids, timeout=1200)
         archive_dir = self.args.shared/'archive'
         with os.fdopen(os.open(archive_dir/'push.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'w') as lock:
@@ -827,7 +885,7 @@ class GroupedArchive(Archive):
                 plan['files'] = retained
             groups = list(self.group([plan for plan in plans if plan['files']]))
             with ThreadPoolExecutor(max_workers=self.args.pipelines) as pool:
-                staged = [result for result in pool.map(self.stage_group, groups) if result]
+                staged = [result for group in groups if (result := self.stage_group(group))]
                 new_paths = [name for path, _expected, _rows, _held in staged if not self.pointer(path) for name in (path, path+'.ndjson')]
                 commit = self.publish(new_paths) if new_paths or previous or staged else self.git('rev-parse', 'HEAD').stdout.decode().strip()
                 expected = {path: proof for path, proof, _rows, _held in staged}
@@ -856,7 +914,7 @@ class GroupedArchive(Archive):
         self.metric(point)
         self.save_cursor(last)
         print(json.dumps({'verifiedCommit': commit, 'runs': len(plans), 'groups': len(staged),
-                          'effectivePipelines': min(len(groups), self.args.pipelines), 'heldEvidence': sum(len(v[3]) for v in staged),
+                          'effectivePipelines': min(len(lanes), self.args.pipelines), 'relayPipelines': min(1, len(groups)), 'heldEvidence': sum(len(v[3]) for v in staged),
                           'retiredFiles': sum(n for _b, n in finished), 'removedBytes': sum(b for b, _n in finished),
                           'free': point['free'], 'coldBytes': point['coldBytes'], 'endOfPageCycle': not point['runs'],
                           'timingSeconds': {k: round(v, 3) for k, v in self.times.items()},
@@ -866,16 +924,7 @@ class GroupedArchive(Archive):
         pins = {name: self.pointer(name) for name in required}
         if not all(pins.values()):
             raise RuntimeError('missing grouped or reused LFS pointer')
-        self.proofs.mkdir(exist_ok=False)
-        iterator = iter(pins)
-        while part := list(itertools.islice(iterator, 6)):
-            self.git('-c', f'lfs.storage={self.proofs}', 'lfs', 'fetch', '--refetch', '--include=' + ','.join(part), '--exclude=', 'origin', commit, timeout=1200)
-        for name, (sha, size) in pins.items():
-            local = self.proofs/'objects'/sha[:2]/sha[2:4]/sha
-            with local.open('rb') as f:
-                if os.fstat(f.fileno()).st_size != size or hashlib.file_digest(f, 'sha256').hexdigest() != sha:
-                    raise RuntimeError('fresh grouped LFS digest/size mismatch')
-            safe_archive_members(local, required[name], allow_extra=name not in exact)
+        self.verify_objects(pins, required, commit, exact)
         return pins
 
 
@@ -1047,7 +1096,7 @@ def main():
     archive_dir.mkdir(mode=0o700, exist_ok=True)
     if archive_dir.is_symlink():
         raise RuntimeError('unsafe archive directory')
-    with os.fdopen(os.open(archive_dir/'bulk.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'w') as f:
+    with relay.relay_slot(args.shared), os.fdopen(os.open(archive_dir/'bulk.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'w') as f:
         mode = fcntl.LOCK_SH if args.grouped else fcntl.LOCK_EX
         fcntl.flock(f.fileno(), mode | fcntl.LOCK_NB)
         with ExitStack() as locks:
@@ -1068,8 +1117,14 @@ def main():
 
 
 if __name__ == '__main__':
+    def stop(_sig, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
     try:
         main()
+    except KeyboardInterrupt:
+        sys.exit(130)
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         # Do not emit subprocess stderr or source values.
         print(f'bulk archive stopped: {type(error).__name__}: {error if isinstance(error, RuntimeError) else "operation refused"}', file=sys.stderr)

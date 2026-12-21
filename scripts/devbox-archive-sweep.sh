@@ -11,7 +11,7 @@ res="$here/res/res"
 umask 077
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/devbox-archive-sweep.XXXXXX") || exit 1
 slot=''; holder=''; rc=0; owner_pid=$$
-children=''
+child=''
 return_slot() {
   if [[ -n "$slot" ]]; then
     "$res" return "$slot" --by "$holder" || return 1
@@ -26,11 +26,22 @@ finish() {
 trap finish EXIT
 stop_children() {
   rc=143
-  for pid in $children; do kill -TERM "$pid" 2>/dev/null || :; done
-  for pid in $children; do wait "$pid" || :; done
+  if [[ -n "$child" ]]; then
+    kill -TERM "$child" 2>/dev/null || :
+    wait "$child" || :
+  fi
   exit 143
 }
 trap stop_children TERM INT HUP
+
+run_bulk() {
+  python3 "$here/devbox-bulk-archive.py" "$@" &
+  child=$!
+  local result=0
+  wait "$child" || result=$?
+  child=''
+  return "$result"
+}
 
 sweep_one() {
   local host=$1 excluded=$2; shift 2
@@ -43,7 +54,7 @@ sweep_one() {
   fi
   slot=$(printf '%s\n' "$acquired" | grep -o 'slot=[^ ]*' | cut -d= -f2)
   [[ -n "$slot" ]] || return 1
-  python3 "$here/devbox-bulk-archive.py" --slot "$slot" --by "$holder" --scratch "$scratch" "$@"
+  run_bulk --slot "$slot" --by "$holder" --scratch "$scratch" "$@"
   local result=$?
   return_slot || return 1
   return "$result"
@@ -51,11 +62,10 @@ sweep_one() {
 
 sweep_live() {
   local host=$1 excluded=$2
-  sweep_one "$host" "$excluded" --batch-gib 10 --max-runs 512 --cursor --grouped --group-gib 1 --pipelines 3
+  sweep_one "$host" "$excluded" --batch-gib 10 --max-runs 512 --cursor --grouped --group-gib 1 --pipelines 1
 }
 
-# Child shells own their own lease PIDs and temporary directories. The parent
-# waits for all live phases before running legacy-exclusive quarantine intake.
+# Drain each host before claiming the next lease: controller relays share one slot.
 if [[ $# -eq 2 && $1 == --live-host ]]; then
   case "$2" in
     219) sweep_live 10.37.251.219 10.37.121.175,10.199.23.51 || rc=1;;
@@ -66,17 +76,14 @@ if [[ $# -eq 2 && $1 == --live-host ]]; then
   exit "$rc"
 fi
 if [[ $# -ne 0 ]]; then rc=2; exit "$rc"; fi
-for host in 219 199 175; do
-  /bin/bash "$0" --live-host "$host" &
-  children="$children $!"
-done
-for pid in $children; do wait "$pid" || rc=1; done
-children=''
+sweep_live 10.37.251.219 10.37.121.175,10.199.23.51 || rc=1
+sweep_live 10.199.23.51 10.37.121.175,10.37.251.219 || rc=1
+sweep_live 10.37.121.175 10.199.23.51,10.37.251.219 || rc=1
 
 sweep_one 10.37.251.219 10.37.121.175,10.199.23.51 --quarantine --batch-gib 1 --max-runs 32 || rc=1
 sweep_one 10.199.23.51 10.37.121.175,10.37.251.219 --quarantine --batch-gib 1 --max-runs 32 || rc=1
 sweep_one 10.37.121.175 10.199.23.51,10.37.251.219 --quarantine --batch-gib 1 --max-runs 32 || rc=1
 sweep_one 10.37.251.219 10.37.121.175,10.199.23.51 --root /data00/home/wangsiyu.chris/devbox-run.old-20261118 \
   --cursor --grouped --batch-gib 10 --max-runs 512 || rc=1
-python3 "$here/devbox-bulk-archive.py" --kit-mini --scratch "$scratch" --batch-gib 0.25 --max-runs 32 --cursor || rc=1
+run_bulk --kit-mini --scratch "$scratch" --batch-gib 0.25 --max-runs 32 --cursor || rc=1
 exit "$rc"

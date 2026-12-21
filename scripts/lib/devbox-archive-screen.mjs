@@ -1,14 +1,16 @@
 import fs from 'node:fs';
-import { checkedLogStat, inspectLogMask } from './log-redaction.mjs';
+import { logTextNeedsMask } from './log-redaction.mjs';
 import { transferFindings } from './devbox-transfer-check.mjs';
 
-const paths = JSON.parse(fs.readFileSync(0, 'utf8'));
-const held = paths.filter(file => {
+// The controller passes bounded batches of member bytes via stdin, never paths to extracted copies.
+const members = JSON.parse(fs.readFileSync(0, 'utf8'));
+const held = [];
+for (const [index, { log, data }] of members.entries()) {
   try {
-    if (file.endsWith('.log') && inspectLogMask(file, checkedLogStat(file)).masked) return true;
-    return transferFindings(fs.readFileSync(file, 'utf8'), { lineKeys: true }).length > 0;
+    const text = Buffer.from(data, 'base64').toString('utf8');
+    if (log && logTextNeedsMask(text) || transferFindings(text, { lineKeys: true }).length) held.push(index);
   } catch {
-    return true;
+    held.push(index);
   }
-});
+}
 process.stdout.write(JSON.stringify(held));

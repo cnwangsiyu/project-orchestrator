@@ -1497,15 +1497,21 @@ commit and every requested object's and member's SHA-256 and size. Git restores
 emit the original staged/working patch files; any code-bound LFS bytes are in
 `lfs-objects/<sha256>`. Restore never extracts over a checkout or a live run.
 
-For volume work, `devbox-bulk-archive.py --grouped --group-gib 1 --pipelines 3`
-uses bounded multi-run objects and per-host pipelines under separate host locks.
-The shared `runs` ref is updated without force under a short publication lock.
-The hourly sweeper runs the three live hosts concurrently and waits before
-processing quarantine, the retired root, and Mini evidence.
-Patch digests are claimed across concurrent hosts and reuse the original archive
-member when already verified. Each batch prints elapsed seconds for planning,
-transport, screening, LFS upload, fresh readback and retirement. Readback stays
-full unless an authenticated server interface can verify exact object SHA and size.
+For volume work, `devbox-bulk-archive.py --grouped --group-gib 1` writes bounded
+multi-run objects. Screening reads tar members in bounded batches without
+creating per-member files on the mini. Grouped payloads stream into a private
+LFS cache, and the sparse archive clone avoids checking out old archives.
+The writer cache is pruned with remote verification after independent readback;
+the private scratch is removed at batch exit. The shared `runs` ref is updated
+without force under a short publication lock and existing patch proofs can be reused.
+
+Bulk sweeps and off-root relay commands share one controller slot. If it is busy,
+retry after the other relay finishes. The hourly sweep drains `.219`, tiger and
+`.175` in order before quarantine, the retired root, and Mini evidence. Payload
+staging and LFS transfers within a relay are serial. `--pipelines` only affects
+remote metadata and retirement fanout, not controller payload staging. The
+separate run-end fast path still has its 32 MiB transfer cap. Each batch reports
+planning, transport, screening, LFS upload, fresh readback and retirement times.
 
 Slot reuse treats `.data/vak-web-runs` as browser evidence, not disposable
 scratch. After the existing live-workspace and retained-input checks, it renames

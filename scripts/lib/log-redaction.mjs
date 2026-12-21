@@ -93,6 +93,10 @@ function streamFixedMask(file, stat, write) {
   } finally { fs.closeSync(input); }
 }
 
+export function logTextNeedsMask(text) {
+  return boundedTextMask(text, false).masked > 0;
+}
+
 export function inspectLogMask(file, stat) {
   const result = stat.size > FULL_MASK_BYTES ? streamFixedMask(file, stat, () => {})
     : boundedTextMask(readLogText(file, stat), file.endsWith('.jsonl'));

@@ -102,6 +102,7 @@ class Git:
         folder.mkdir(mode=0o700)
         self('init', '-q', '--template=')
         self('config', '--local', 'lfs.storage', str(folder / '.git/lfs'))
+        self('config', '--local', 'lfs.concurrenttransfers', '1')
         self('remote', 'add', 'origin', archive.ORIGIN)
         for args in [(), ('--push',)]:
             require(self('remote', 'get-url', *args, 'origin').decode().strip() == archive.ORIGIN, 'archive origin rewritten')
@@ -109,10 +110,12 @@ class Git:
             require(self.result('config', '--get', key, check=False).returncode == 1, 'LFS endpoint override refused')
         require(any(x.startswith(ENDPOINT) for x in self('lfs', 'env').decode().splitlines()), 'private LFS endpoint was not verified')
 
+    def argv(self, *args):
+        return ['git', '-C', str(self.folder), '-c', 'maintenance.auto=false', '-c', 'gc.auto=0',
+                '-c', 'core.hooksPath=/dev/null', *args]
+
     def result(self, *args, **kwargs):
-        return command(['git', '-C', str(self.folder), '-c', 'maintenance.auto=false', '-c', 'gc.auto=0',
-                        '-c', 'core.hooksPath=/dev/null', *args],
-                       timeout=self.timeout, env=self.env, **kwargs)
+        return command(self.argv(*args), timeout=self.timeout, env=self.env, **kwargs)
 
     def __call__(self, *args, **kwargs):
         return self.result(*args, **kwargs).stdout
@@ -156,22 +159,28 @@ def split(git, stream, prefix, part_size=engine.PART):
     parts = []
     while len(parts) < 10000:
         name = f'part-{len(parts):04d}'
-        with tempfile.TemporaryFile(dir=git.folder) as f:
-            h, size = hashlib.sha256(), 0
-            while size < part_size:
-                chunk = stream.read(min(part_size - size, engine.MIB))
-                if not chunk:
-                    break
-                f.write(chunk)
-                h.update(chunk)
-                size += len(chunk)
-            if not size:
-                return parts
-            row = {'name': name, 'size': size, 'sha256': h.hexdigest()}
-            f.seek(0)
-            require(git('lfs', 'clean', '--', f'{prefix}/{name}', src=f) == pointer(row), 'LFS clean disagreed with relay hash')
-            git.blob(f'{prefix}/{name}', pointer(row))
-            parts.append(row)
+        first = stream.read(min(part_size, engine.MIB))
+        if not first:
+            return parts
+        h, size = hashlib.sha256(), 0
+
+        def blocks():
+            nonlocal size
+            block = first
+            while block:
+                h.update(block)
+                size += len(block)
+                yield block
+                if size == part_size:
+                    return
+                block = stream.read(min(part_size - size, engine.MIB))
+
+        staged = archive.relay.lfs_clean(git.argv('lfs', 'clean', '--', f'{prefix}/{name}'),
+                                         blocks(), env=git.env, timeout=git.timeout)
+        row = {'name': name, 'size': size, 'sha256': h.hexdigest()}
+        require(staged == pointer(row), 'LFS clean disagreed with relay hash')
+        git.blob(f'{prefix}/{name}', staged)
+        parts.append(row)
         if size < part_size:
             return parts
     require(not stream.read(1), 'archive exceeds maximum part count')
@@ -213,10 +222,24 @@ def readback(git, prefix, commit, expected=None, destination=None, fetched=None)
     for row in parts:
         require(git('show', f'{commit}:{prefix}/{row["name"]}') == pointer(row), 'remote LFS pointer mismatch')
     require(not any(git.object(r).exists() for r in parts), 'readback must use independent LFS storage')
-    git('lfs', 'fetch', '--include', f'{prefix}/part-*', '--exclude', '', 'origin', commit)
-    for row in parts:
-        checksummed(row, git.object(row))
-    engine.verify_tar([git.object(row) for row in parts], manifest['members'], destination)
+
+    def verified_parts():
+        for row in parts:
+            git('lfs', 'fetch', '--include', f'{prefix}/{row["name"]}', '--exclude', '', 'origin', commit)
+            local = git.object(row)
+            try:
+                checksummed(row, local)
+                yield local
+            finally:
+                local.unlink(missing_ok=True)
+
+    # The verifier feeds zstd from this iterator. At most one independent LFS
+    # object remains on disk, even when the compressed chunk has many parts.
+    stream = verified_parts()
+    try:
+        engine.verify_tar(stream, manifest['members'], destination)
+    finally:
+        stream.close()
     return manifest
 
 
@@ -483,10 +506,15 @@ def ingest_chunk(ssh, request, root_plan, rows, prefix, state, scratch, log):
             if capture['members']:
                 diagnostic(log, f'publishing chunk={request["chunk"]} parts={len(parts)}')
                 tip = publish(writer, prefix, manifest)
-            shutil.rmtree(writer.folder)
         if tip is not None:
             diagnostic(log, f'independent readback chunk={request["chunk"]}')
             readback(Git(area / 'readback', ssh.timeout), prefix, tip, manifest)
+            # This clone is private to one chunk. The verified remote copy is independent.
+            try:
+                writer('lfs', 'prune', '--verify-remote')
+            except (engine.Refused, subprocess.TimeoutExpired):
+                diagnostic(log, 'writer cache prune deferred to private scratch cleanup')
+        shutil.rmtree(writer.folder)
         checkpoint = dict(saved, commit=tip)
         replace_receipt(done, json_bytes(checkpoint))
         diagnostic(log, f'checkpoint complete chunk={request["chunk"]} files={len(capture["members"])}')
@@ -594,7 +622,7 @@ def ingest(args, shared):
     prefix = stamp(args)
     binding = dict(schema=2, host=args.host, ownerProject=args.project, label=args.label, source=args.path,
                    approval=args.approval, chunkGiB=args.chunk_gib, deleteAfterVerify=args.delete_after_verify)
-    with locked_output(args, binding), tempfile.TemporaryDirectory(prefix='offroot-relay-', dir=args.scratch) as temp, lease(shared, args) as (row, roots):
+    with archive.relay.relay_slot(shared), locked_output(args, binding), tempfile.TemporaryDirectory(prefix='offroot-relay-', dir=args.scratch) as temp, lease(shared, args) as (row, roots):
         scratch = Path(temp)
         ssh = SSH(row['target'], args.timeout_min * 60)
         git = Git(scratch / 'final', ssh.timeout)
@@ -655,35 +683,45 @@ def ingest(args, shared):
                 ssh.cleanup()
 
 
-def restore(args):
-    require(OID.fullmatch(args.commit), 'restore requires the indexed 40-digit archive commit')
-    require(not os.path.lexists(args.out), 'restore output already exists')
+def verify_snapshot(args, scratch, destination=None):
+    require(OID.fullmatch(args.commit), 'readback requires the indexed 40-digit archive commit')
     prefix = stamp(args)
+    timeout = args.timeout_min * 60
+    reader = Git(scratch / 'fetch', timeout)
+    manifest = fetch_manifest(reader, prefix, args.commit)
+    if manifest.get('schema') != 2:
+        readback(reader, prefix, args.commit, destination=destination, fetched=manifest)
+        return len(manifest['members'])
+    require(manifest['prefix'] == prefix and SHA.fullmatch(manifest['inventorySha256']), 'invalid final archive manifest')
+    count, previous = 0, -1
+    for chunk in manifest['chunks']:
+        index = chunk['index']
+        require(type(index) is int and previous < index < 100000 and OID.fullmatch(chunk['commit']), 'invalid chunk identity')
+        previous = index
+        with tempfile.TemporaryDirectory(prefix='chunk-', dir=scratch) as chunk_tmp:
+            child = chunk_prefix(prefix, index)
+            git = Git(Path(chunk_tmp) / 'fetch', timeout)
+            part = fetch_manifest(git, child, chunk['commit'])
+            require(part['inventorySha256'] == manifest['inventorySha256'] and len(part['members']) == chunk['count'] and
+                    sum(r['size'] for r in part['members']) == chunk['bytes'], 'chunk does not match final archive manifest')
+            readback(git, child, chunk['commit'], destination=destination, fetched=part)
+        count += chunk['count']
+    require(count > 0, 'empty final archive manifest')
+    return count
+
+
+def verify(args):
+    with tempfile.TemporaryDirectory(prefix='offroot-verify-', dir=args.scratch) as temp:
+        count = verify_snapshot(args, Path(temp))
+    print(f'verified {count} files at {args.commit} without extracting members')
+
+
+def restore(args):
+    require(not os.path.lexists(args.out), 'restore output already exists')
     with tempfile.TemporaryDirectory(prefix='offroot-readback-', dir=args.scratch) as temp, tempfile.TemporaryDirectory(prefix='.offroot-restore-', dir=args.out.parent) as staged:
         extracted = Path(staged) / 'files'
         extracted.mkdir(mode=0o700)
-        timeout = args.timeout_min * 60
-        reader = Git(Path(temp) / 'fetch', timeout)
-        manifest = fetch_manifest(reader, prefix, args.commit)
-        if manifest.get('schema') == 2:
-            require(manifest['prefix'] == prefix and SHA.fullmatch(manifest['inventorySha256']), 'invalid final archive manifest')
-            count, previous = 0, -1
-            for chunk in manifest['chunks']:
-                index = chunk['index']
-                require(type(index) is int and previous < index < 100000 and OID.fullmatch(chunk['commit']), 'invalid chunk identity')
-                previous = index
-                with tempfile.TemporaryDirectory(prefix='chunk-', dir=temp) as chunk_tmp:
-                    child = chunk_prefix(prefix, index)
-                    git = Git(Path(chunk_tmp) / 'fetch', timeout)
-                    part = fetch_manifest(git, child, chunk['commit'])
-                    require(part['inventorySha256'] == manifest['inventorySha256'] and len(part['members']) == chunk['count'] and
-                            sum(r['size'] for r in part['members']) == chunk['bytes'], 'chunk does not match final archive manifest')
-                    readback(git, child, chunk['commit'], destination=extracted, fetched=part)
-                count += chunk['count']
-            require(count > 0, 'empty final archive manifest')
-        else:
-            readback(reader, prefix, args.commit, destination=extracted, fetched=manifest)
-            count = len(manifest['members'])
+        count = verify_snapshot(args, Path(temp), extracted)
         require(not os.path.lexists(args.out), 'restore output appeared during verification')
         # mkdir is exclusive; it is only published after all files are verified.
         args.out.mkdir(mode=0o700)
@@ -695,11 +733,12 @@ def restore(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='action', required=True)
-    for action in ('ingest', 'restore'):
+    for action in ('ingest', 'verify', 'restore'):
         p = commands.add_parser(action)
         for name in ('host', 'project', 'label'):
             p.add_argument(f'--{name}', required=True)
-        p.add_argument('--out', required=True, type=Path, help='private receipt directory (same directory on --resume) or fresh restore destination')
+        if action != 'verify':
+            p.add_argument('--out', required=True, type=Path, help='private receipt directory (same directory on --resume) or fresh restore destination')
         p.add_argument('--scratch', type=Path, help='mini scratch filesystem for one compressed chunk')
         p.add_argument('--timeout-min', type=int, default=60, help='wall limit per host capture chunk and Git operation (default: 60)')
         if action == 'ingest':
@@ -714,15 +753,20 @@ def main():
     args = parser.parse_args()
     valid(args)
     require(1 <= args.timeout_min <= 720, 'timeout must be between 1 and 720 minutes')
-    args.out = args.out.absolute()
-    require(args.out.parent.resolve() == args.out.parent, 'output parent must be canonical')
+    if args.action != 'verify':
+        args.out = args.out.absolute()
+        require(args.out.parent.resolve() == args.out.parent, 'output parent must be canonical')
     if args.scratch is not None:
         args.scratch = args.scratch.resolve(strict=True)
         require(args.scratch.is_dir(), 'scratch must be a directory')
     os.umask(0o077)
     shared = Path(os.environ.get('RES_DIR') or os.environ.get('RULES_SHARED') or Path.home() / '.claude/orchestrator/_shared').resolve()
     os.environ['RES_DIR'] = str(shared)
-    ingest(args, shared) if args.action == 'ingest' else restore(args)
+    if args.action == 'ingest':
+        ingest(args, shared)
+    else:
+        with archive.relay.relay_slot(shared):
+            (verify if args.action == 'verify' else restore)(args)
 
 
 if __name__ == '__main__':
@@ -732,6 +776,6 @@ if __name__ == '__main__':
     signal.signal(signal.SIGTERM, stop)
     try:
         main()
-    except (ValueError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
-        print(f'off-root archive stopped: {error if isinstance(error, engine.Refused) else type(error).__name__}', file=sys.stderr)
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        print(f'off-root archive stopped: {error if isinstance(error, (engine.Refused, archive.relay.RelayBusy)) else type(error).__name__}', file=sys.stderr)
         sys.exit(1)

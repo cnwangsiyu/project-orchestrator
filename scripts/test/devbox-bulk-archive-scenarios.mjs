@@ -130,5 +130,44 @@ assert archive.ssh('retire', proof) and not report.exists()
 assert receipt.exists() and (run/'cold-archive.json').exists()
 `, path.join(tools, 'devbox-bulk-archive.py'), dir], { encoding: 'utf8' });
   assert.equal(mini.status, 0, mini.stderr);
+  const streaming = spawnSync('python3', ['-B', '-c', `
+import hashlib, io, os, runpy, subprocess, sys, tarfile
+from pathlib import Path
+api = runpy.run_path(sys.argv[1]); wd = Path(sys.argv[2]); shared = wd/'stream-shared'
+shared.mkdir()
+lock = api['relay'].relay_slot
+with lock(shared):
+    contender = subprocess.run([sys.executable, '-B', '-c',
+       'import runpy,sys; from pathlib import Path; lock=runpy.run_path(sys.argv[1])["relay"].relay_slot; lock(Path(sys.argv[2])).__enter__()',
+       sys.argv[1], str(shared)], capture_output=True)
+    assert contender.returncode and b'another archive relay' in contender.stderr
+with lock(shared):
+    pass
+
+stream = io.BytesIO(); expected = {}
+with tarfile.open(fileobj=stream, mode='w') as tar:
+    for i in range(130):
+        name = f'run{i}/output.log'
+        raw = b'normal fixture output' if i not in (16, 129) else b'pass' + b'word: fixture-only-value\\n'
+        info = tarfile.TarInfo(name); info.size = len(raw)
+        tar.addfile(info, io.BytesIO(raw))
+        expected[name] = {'size': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
+bundle = wd/'screen.tar.zst'
+with bundle.open('wb') as out:
+    subprocess.run(['zstd', '-q', '-c'], input=stream.getvalue(), stdout=out, check=True)
+before = set(wd.iterdir())
+verify = api['safe_archive_members']
+assert verify(bundle, expected, screen='group') == {'run16/output.log', 'run129/output.log'}
+assert set(wd.iterdir()) == before
+assert not verify(bundle, expected)
+expected['run0/output.log']['sha256'] = '0'*64
+try:
+    verify(bundle, expected)
+except RuntimeError as err:
+    assert 'digest mismatch' in str(err)
+else:
+    raise AssertionError('accepted wrong member hash')
+`, path.join(tools, 'devbox-bulk-archive.py'), dir], { encoding: 'utf8', timeout: 20000 });
+  assert.equal(streaming.status, 0, streaming.stderr || String(streaming.error));
   console.log('opaque cold-archive, mini evidence, pending references and changed-byte guards passed');
 } finally { fs.rmSync(dir, { recursive: true, force: true }); }

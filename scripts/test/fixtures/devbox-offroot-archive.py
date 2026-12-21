@@ -166,21 +166,79 @@ def lfs(scratch, data, members):
             relay.publish(writer, prefix, metadata)
         reader = relay.Git(scratch / 'reader', 20)
         assert not any(reader.object(r).exists() for r in parts)
-        def diagnostic(git, *args, **kwargs):
-            result = original(git, *args, **kwargs, check=False)
-            if result.returncode and kwargs.get('check', True):
-                raise AssertionError(result.stderr.decode())
-            return result
         original = relay.Git.result
-        with patch.object(relay.Git, 'result', diagnostic):
+        fetched = []
+
+        def track_fetch(git, *args, **kwargs):
+            if git is reader and args[:2] == ('lfs', 'fetch'):
+                assert not any(reader.object(r).exists() for r in parts)
+                fetched.append(args[3])
+            return original(git, *args, **kwargs)
+
+        with patch.object(relay.Git, 'result', track_fetch):
             assert relay.readback(reader, prefix, commit, expected=metadata) == metadata
+        assert fetched == [f'{prefix}/{row["name"]}' for row in parts]
+        assert not any(reader.object(r).exists() for r in parts)
         with refuses('independent LFS storage'):
-            relay.readback(reader, prefix, commit, expected=metadata)
+            relay.readback(writer, prefix, commit, expected=metadata)
         with refuses('pinned commit'):
             relay.readback(relay.Git(scratch / 'wrong', 20), prefix, '0' * 40)
-        local = reader.object(parts[0]); local.chmod(0o600); local.write_bytes(b'!' * parts[0]['size'])
+        local = reader.object(parts[0]); local.write_bytes(b'!' * parts[0]['size'])
         with refuses('part SHA-256 mismatch'):
             relay.checksummed(parts[0], local)
+
+
+
+def grouped_lfs(scratch, data, members):
+    origin = scratch / 'grouped.git'
+    source = scratch / 'grouped-source'
+    url = origin.as_uri()
+    relay.command(['git', 'init', '-q', '--bare', str(origin)])
+    relay.command(['git', 'init', '-q', '-b', 'runs', str(source)])
+    def git(*args):
+        return relay.command(['git', '-C', str(source), '-c', 'user.name=fixture', '-c', 'user.email=fixture@invalid', *args])
+    (source / '.gitattributes').write_text('*.tar.zst filter=lfs diff=lfs merge=lfs -text\n')
+    (source / 'old-receipt').write_text('never check out\n')
+    git('add', '.'); git('commit', '-qm', 'seed'); git('push', '-q', url, 'runs')
+
+    archive = relay.archive
+    shared = scratch / 'grouped-shared'; (shared / 'archive').mkdir(parents=True)
+    area = scratch / 'grouped-relay'; area.mkdir()
+    # Match the local file transport rather than the production endpoint suffix.
+    class Grouped(archive.GroupedArchive):
+        def phase(self, _name, fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        def git(self, *args, **kwargs):
+            if args == ('lfs', 'env'):
+                assert f'Endpoint={url}' in super().git(*args, **kwargs).stdout.decode()
+                return SimpleNamespace(stdout=f'Endpoint={archive.URL}.git/info/lfs (fixture)\n'.encode())
+            check = kwargs.pop('check', True)
+            result = super().git('-c', 'user.name=fixture', '-c', 'user.email=fixture@invalid', *args, check=False, **kwargs)
+            assert not check or result.returncode == 0, result.stderr.decode()
+            return result
+        @contextmanager
+        def compressed_group(self, _details):
+            with data.open('rb') as stream:
+                yield stream
+
+    with patch.object(archive, 'ORIGIN', url):
+        instance = Grouped(SimpleNamespace(root=None, shared=shared), {'host': 'fixture', 'target': 'unused', 'root': '/unused'}, area, scratch/'socket')
+        assert not (instance.repo/'old-receipt').exists()
+        path = 'fixture/groups/data.tar.zst'
+        expected = {r['path']: r for r in members}
+        instance.stage_group_payload(path, {}, expected)
+        pointer = (instance.repo/path).read_bytes()
+        assert len(pointer) < 200 and archive.LFS.fullmatch(pointer.decode())
+        # Move the remote tip independently; the sparse rebase must not hydrate it.
+        (source / 'new-receipt').write_text('never check out either\n')
+        git('add', 'new-receipt'); git('commit', '-qm', 'advance'); git('push', '-q', url, 'runs')
+        commit = instance.publish([path])
+        assert instance.git('show', f'{commit}:{path}').stdout == pointer
+        assert not (instance.repo/'new-receipt').exists() and not (instance.repo/'old-receipt').exists()
+        pins = instance.verify_grouped({path: expected}, commit, {path})
+        assert pins[path][0] == hashlib.sha256(data.read_bytes()).hexdigest()
+        assert not any(p.is_file() for p in (instance.proofs/'lfs/objects').glob('*/*/*'))
 
 
 def bounded_capture(scratch):
@@ -285,6 +343,9 @@ getattr(w,sys.argv[2])(req,pathlib.Path(sys.argv[3]))
         assert len((shared / 'archive/index.ndjson').read_text().splitlines()) == 1
         restore = SimpleNamespace(**vars(args))
         restore.out, restore.commit = scratch / 'restored-chunks', verified['archiveCommit']
+        prior = set(scratch.iterdir())
+        relay.verify(restore)
+        assert set(scratch.iterdir()) == prior and not restore.out.exists()
         relay.restore(restore)
         for name in 'abc':
             assert (restore.out / f'{name}.txt').read_bytes() == (source / f'{name}.txt').read_bytes()
@@ -301,6 +362,7 @@ with tempfile.TemporaryDirectory(prefix='offroot-fixture-') as directory:
     bounded_capture(scratch)
     if sys.argv[1:] == ['--lfs']:
         lfs(scratch, compressed, members)
+        grouped_lfs(scratch, compressed, members)
         resume(scratch)
         print('off-root LFS transport and independent readback passed')
 print('off-root archive: scope, credential holds, independent LFS multipart readback, restore, and Linux journal checks')
