@@ -6,9 +6,11 @@ import io
 import json
 from pathlib import Path
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 import zipfile
 
@@ -181,10 +183,124 @@ def lfs(scratch, data, members):
             relay.checksummed(parts[0], local)
 
 
+def bounded_capture(scratch):
+    rows = [{'path': name, 'pin': [0, 0, 0, 0, size]} for name, size in
+            [('a/a', 5), ('a/b', 5), ('a/c', 5), ('b/a', 25), ('b/b', 0), ('b/c', 1), ('c/a', 1)]]
+    assert list(relay.chunk_ranges(rows, 10, max_files=2)) == [(0, 2), (2, 3), (3, 4), (4, 6), (6, 7)]
+
+    class TimeOut:
+        timeout = 1
+        def args(self, action, request):
+            return [sys.executable, '-c', 'import sys; print("remote stderr", file=sys.stderr, flush=True); print("stream"); sys.exit(124)']
+
+    path = scratch / 'timeout.log'
+    with path.open('ab', buffering=0) as log, refuses('capture chunk=2 timed out after 1s (exit 124)'):
+        def consume(stream):
+            assert stream.readline() == b'stream\n'
+            assert b'remote stderr' in path.read_bytes()
+            return stream.read()
+        relay.capture_stream(TimeOut(), {'chunk': 2}, log, consume)
+    assert b'relay start chunk=2' in path.read_bytes() and b'timed out after 1s (exit 124)' in path.read_bytes()
+
+
+def resume(scratch):
+    source = scratch / 'chunked-source'
+    source.mkdir()
+    runner = scratch / 'chunked-runner'
+    runner.mkdir()
+    for name in 'abc':
+        (source / f'{name}.txt').write_text(name * 15 + '\n')
+    (source / 'd.txt').write_text('pass' + 'word: fixture-only\n')
+    origin = scratch / 'chunks.git'
+    relay.command(['git', 'init', '-q', '--bare', str(origin)])
+    url = origin.as_uri()
+    shared = scratch / 'shared'
+    out = scratch / 'private-receipts'
+    captures, uploads = [], []
+    helper = """import importlib.util,json,pathlib,sys
+spec=importlib.util.spec_from_file_location('worker',sys.argv[1]); w=importlib.util.module_from_spec(spec); spec.loader.exec_module(w)
+req=json.loads(sys.argv[4]); p=pathlib.Path(req['source']); w.boundary=lambda _:(p,p.stat()); w.process_entries=lambda: ()
+getattr(w,sys.argv[2])(req,pathlib.Path(sys.argv[3]))
+"""
+
+    class Host:
+        def __init__(self, target, timeout):
+            self.stage = scratch / 'stage'
+            self.timeout = timeout
+        def deploy(self):
+            self.stage.mkdir(mode=0o700)
+        def args(self, action, request):
+            if action == 'snapshot':
+                captures.append(request['chunk'])
+            return [sys.executable, '-B', '-c', helper, str(SCRIPTS / 'lib/devbox-offroot.py'), action,
+                    str(self.stage), json.dumps(request)]
+        def read(self, name):
+            return SimpleNamespace(stdout=(self.stage / name).read_bytes())
+        def cleanup(self):
+            shutil.rmtree(self.stage)
+
+    @contextmanager
+    def lease(_shared, _args):
+        yield {'target': 'fixture'}, [str(runner)]
+
+    publish, readback = relay.publish, relay.readback
+    def watch_publish(git, prefix, manifest):
+        uploads.append(prefix)
+        return publish(git, prefix, manifest)
+    def interrupt_after_push(git, prefix, commit, expected):
+        if prefix.endswith('/00001'):
+            raise engine.Refused('fixture interruption after push')
+        return readback(git, prefix, commit, expected)
+
+    shared.mkdir()
+    args = SimpleNamespace(host='10.37.121.175', project='video-agent', label='resume-fixture',
+                           path=str(source), approval='fixture', out=out, scratch=scratch, timeout_min=1,
+                           delete_after_verify=False, resume=False, chunk_gib=1)
+    prefix = relay.stamp(args)
+    with patch.object(relay.archive, 'ORIGIN', url), patch.object(relay, 'ENDPOINT', 'Endpoint=' + url), \
+         patch.object(relay, 'lease', lease), patch.object(relay, 'SSH', Host), patch.object(relay, 'GIB', 18), \
+         patch.object(relay, 'publish', watch_publish):
+        with patch.object(relay, 'readback', interrupt_after_push), refuses('fixture interruption after push'):
+            relay.ingest(args, shared)
+        assert captures == [0, 1] and uploads == [relay.chunk_prefix(prefix, n) for n in [0, 1]]
+        assert (out / 'chunks/00000/checkpoint.json').exists() and not (out / 'chunks/00001/checkpoint.json').exists()
+        assert not (out / 'verified.json').exists() and not (shared / 'archive/index.ndjson').exists()
+        args.resume = True
+        args.chunk_gib = 2
+        with refuses('resume request differs'):
+            relay.ingest(args, shared)
+        args.chunk_gib = 1
+        relay.ingest(args, shared)
+        (out / 'verified.json').unlink()  # Interrupted after ledger sync, before local readback.
+        relay.ingest(args, shared)
+        assert captures == [0, 1, 2, 3] and uploads == [relay.chunk_prefix(prefix, n) for n in range(3)]
+        progress = (out / 'host-snapshot.log').read_text()
+        assert 'resumed verified chunk=0' in progress and 'recovering published chunk=1' in progress
+        assert 'capturedBytes=16 capturedFiles=1' in progress and 'captureMiBPerSec=' in progress
+        verified = json.loads((out / 'verified.json').read_bytes())
+        assert verified['memberCount'] == 3 and len(verified['snapshotChunks']) == 3
+        assert verified['heldCount'] == 1
+        parts = verified['snapshotParts']
+        assert [p['name'] for p in parts] == [f'part-{i:04d}' for i in range(3)]
+        assert len((shared / 'archive/index.ndjson').read_text().splitlines()) == 1
+        restore = SimpleNamespace(**vars(args))
+        restore.out, restore.commit = scratch / 'restored-chunks', verified['archiveCommit']
+        relay.restore(restore)
+        for name in 'abc':
+            assert (restore.out / f'{name}.txt').read_bytes() == (source / f'{name}.txt').read_bytes()
+        assert not (restore.out / 'd.txt').exists() and (source / 'd.txt').exists()
+        (source / 'c.txt').write_text('source changed')
+        with refuses('source inventory changed'):
+            relay.ingest(args, shared)
+        assert captures == [0, 1, 2, 3]
+
+
 with tempfile.TemporaryDirectory(prefix='offroot-fixture-') as directory:
     scratch = Path(directory).resolve()
     compressed, members = core(scratch)
+    bounded_capture(scratch)
     if sys.argv[1:] == ['--lfs']:
         lfs(scratch, compressed, members)
+        resume(scratch)
         print('off-root LFS transport and independent readback passed')
 print('off-root archive: scope, credential holds, independent LFS multipart readback, restore, and Linux journal checks')
