@@ -1370,10 +1370,12 @@ interrupted deletion must be inspected, not blindly retried with the same label.
 - The source and each selected item must belong to the registered SSH user.
   The tool refuses the home directory itself, ambiguous paths, mountpoints,
   the primary and extra runner roots, and aliases into their mounted storage.
-  It checks visible processes for a cwd or open descriptor in scope and fails
-  closed if it cannot inspect a same-user process. It never stops a process;
-  writers not visible in `/proc` (for example in another namespace) still
-  need to be stopped by the project owner.
+  It refuses a live cwd or open descriptor in scope wherever Linux allows
+  inspection, and records uncheckable SSH-user PIDs in `liveness.json` and
+  the deletion journal. The check is not proof of quiescence across process
+  permissions or namespaces. The owner must stop project writers before
+  starting and keep them stopped until the command returns; it never stops a
+  process itself.
 - Credential-looking names and contents, browser profiles, Git stores, links,
   special files and contents the bounded screen cannot classify stay in place.
   `held.ndjson` lists paths and reasons only. The tool does not follow links,

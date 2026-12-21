@@ -8,6 +8,7 @@ const sorted = (dir, include) => fs.readdirSync(dir).filter(include).sort();
 // These fixtures exercise Darwin-only device tooling even though the phones
 // themselves are simulated. Keep their native tool contract on macOS.
 export const suitePlacements = Object.freeze({
+  'devbox-offroot-lfs-scenarios.mjs': { place: 'mini2', reason: 'mini-side Git LFS relay and independent restore' },
   'worker-process-scenarios.mjs': { place: 'mini2', reason: 'Darwin original parent generation and native cwd inspection' },
   'mini2-scenarios.mjs': { place: 'mini2', reason: 'sandbox-exec and nested Darwin sandboxes' },
   'device-kit-ios-borrower-replacement-scenarios.mjs': { place: 'mini2', reason: 'fresh-launch WDA retry verifies the native Darwin lsof listener ownership' },

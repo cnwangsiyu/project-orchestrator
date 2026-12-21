@@ -98,7 +98,9 @@ def process_entries():
 
 
 def idle(source):
-    # Check all visible processes without reading command lines or environments.
+    # Check all accessible references without reading command lines or environments.
+    # SSH session helpers can be nondumpable even to the SSH user.
+    uncheckable = set()
     for proc in process_entries():
         if not proc.name.isdigit() or int(proc.name) == os.getpid():
             continue
@@ -107,7 +109,8 @@ def idle(source):
             try:
                 fd_paths = list((proc / 'fd').iterdir())
             except PermissionError:
-                require(not same_user, 'cannot check SSH user process descriptors')
+                if same_user:
+                    uncheckable.add(int(proc.name))
                 fd_paths = []
             for fd in [proc / 'cwd', *fd_paths]:
                 try:
@@ -115,12 +118,14 @@ def idle(source):
                 except (FileNotFoundError, ProcessLookupError):
                     continue
                 except PermissionError:
-                    require(not same_user, 'cannot check SSH user process usage')
+                    if same_user:
+                        uncheckable.add(int(proc.name))
                     continue
                 if dest.startswith('/'):
                     require(not under(Path(dest), source), f'source in use by PID {proc.name}')
         except (FileNotFoundError, ProcessLookupError):
             continue
+    return uncheckable
 
 
 def pin(st):
@@ -284,7 +289,7 @@ class Screen:
 
 def snapshot(request, scratch):
     source, root = boundary(request)
-    idle(source)
+    unchecked = idle(source)
     scanner = Screen(scratch, request['roots'])
     members, pins, held = [], [], []
     with subprocess.Popen(['zstd', '-q', '-1', '-T2', '-c'], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL) as zstd:
@@ -340,8 +345,9 @@ def snapshot(request, scratch):
                 zstd.terminate()
     current, st = boundary(request)
     require(current == source and identity(st) == identity(root), 'source root changed')
-    idle(source)
-    plan = dict(source=str(source), members=members, pins=pins, root=identity(root), held=held)
+    unchecked.update(idle(source))
+    plan = dict(source=str(source), members=members, pins=pins, root=identity(root), held=held,
+                uncheckablePids=sorted(unchecked))
     with (scratch / 'capture.json').open('x') as f:
         json.dump(plan, f, ensure_ascii=True, separators=(',', ':'))
 
@@ -389,15 +395,16 @@ def retire(request, scratch):
         plan = json.load(f)
     source, st = boundary(request)
     require(str(source) == plan['source'] and identity(st) == plan['root'], 'deletion root changed')
-    idle(source)
+    unchecked = idle(source)
     root_fd = os.open(source, DIR)
-    require(identity(os.fstat(root_fd)) == plan['root'], 'deletion root changed')
     # The staging directory for rename is private and on the source filesystem.
     # Verify the moved inode before unlinking, never an unproved replacement.
     quarantine = None
     try:
+        require(identity(os.fstat(root_fd)) == plan['root'], 'deletion root changed')
         with (scratch / 'delete.ndjson').open('x') as log:
-            journal(log, state='start', commit=request['commit'], captureSha256=request['captureSha256'])
+            journal(log, state='start', commit=request['commit'], captureSha256=request['captureSha256'],
+                    uncheckablePids=sorted(unchecked))
             quarantine = Path(tempfile.mkdtemp(prefix='.offroot-delete-', dir=source))
             qfd = os.open(quarantine, DIR)
             try:

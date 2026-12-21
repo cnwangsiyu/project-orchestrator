@@ -281,6 +281,8 @@ class SSH:
 def read_capture(raw):
     plan = json.loads(raw)
     require(isinstance(plan['members'], list) and isinstance(plan['held'], list), 'invalid host snapshot receipt')
+    require(isinstance(plan['uncheckablePids'], list) and all(type(pid) is int and pid > 0 for pid in plan['uncheckablePids']),
+            'invalid host liveness receipt')
     for row in plan['held']:
         require(set(row) == {'path', 'reason'} and isinstance(row['path'], str) and re.fullmatch(r'[a-z-]+', row['reason']), 'invalid held receipt')
     for row in plan['members']:
@@ -317,6 +319,9 @@ def ingest(args, shared):
                         proc.wait(timeout=20)
             raw = ssh.read('capture.json').stdout
             capture = read_capture(raw)
+            receipt(args.out / 'liveness.json', json_bytes(dict(uncheckablePids=capture['uncheckablePids'])))
+            if capture['uncheckablePids']:
+                print('some SSH-user processes were not checkable; see liveness.json', file=sys.stderr)
             receipt(args.out / 'held.ndjson', b''.join(json_bytes(r) for r in capture['held']))
             require(capture['members'], 'no screened members to archive; see held.ndjson')
             manifest = dict(schema=1, prefix=prefix, host=args.host, ownerProject=args.project, label=args.label,
@@ -346,6 +351,8 @@ def ingest(args, shared):
                 keep_stage = True
                 try:
                     result = command(ssh.args('retire', {**request, 'commit': commit, 'captureSha256': capture_sha}), timeout=ssh.timeout + 20, check=False)
+                    if result.stderr:
+                        receipt(args.out / 'delete-host.log', result.stderr)
                 finally:
                     log = ssh.read('delete.ndjson', check=False)
                     if log.returncode == 0:

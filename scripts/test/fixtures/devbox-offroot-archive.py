@@ -105,12 +105,13 @@ def core(scratch):
             if path == proc / 'fd':
                 raise PermissionError
             return deny_fd(path)
-        with patch.object(engine.os, 'getpid', return_value=0), patch.object(engine, 'process_entries', return_value=[proc]), patch.object(Path, 'iterdir', denied), refuses('cannot check SSH user process descriptors'):
-            engine.idle(source)
+        with patch.object(engine.os, 'getpid', return_value=0), patch.object(engine, 'process_entries', return_value=[proc]), patch.object(Path, 'iterdir', denied):
+            assert engine.idle(source) == {int(proc.name)}
     result = capture(source, runner, stage, compressed)
     assert result.returncode == 0, result.stderr.decode()
     contents = (stage / 'capture.json').read_bytes()
     plan = relay.read_capture(contents)
+    assert plan['uncheckablePids'] == []
     assert {x['path'] for x in plan['members']} == {'nested/report.txt', 'safe.zip'}
     holds = {r['path']: r['reason'] for r in plan['held']}
     assert holds == {'.env': 'protected-path', 'capsule.zip': 'protected-container-path', 'log.txt': 'protected-content', 'outside': 'unsupported-link-or-special-file'}
@@ -131,6 +132,7 @@ def core(scratch):
             engine.retire(deletion, stage)
         journal = [json.loads(l) for l in (stage / 'delete.ndjson').read_text().splitlines()]
         assert [row.get('path') for row in journal if row['state'] == 'absent'] == ['nested/report.txt', 'safe.zip']
+        assert journal[0]['uncheckablePids'] == []
         assert journal[-1] == {'count': 2, 'state': 'complete'}
         assert not target.exists() and not (source / 'safe.zip').exists() and secret.is_file() and hold.is_file() and link.is_symlink()
         target.write_text('second capture\n')
@@ -182,5 +184,7 @@ def lfs(scratch, data, members):
 with tempfile.TemporaryDirectory(prefix='offroot-fixture-') as directory:
     scratch = Path(directory).resolve()
     compressed, members = core(scratch)
-    lfs(scratch, compressed, members)
+    if sys.argv[1:] == ['--lfs']:
+        lfs(scratch, compressed, members)
+        print('off-root LFS transport and independent readback passed')
 print('off-root archive: scope, credential holds, independent LFS multipart readback, restore, and Linux journal checks')
