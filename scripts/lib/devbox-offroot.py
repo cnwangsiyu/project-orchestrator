@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Off-root snapshot host worker and streaming tar verifier."""
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import gzip
 import hashlib
-import io
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import select
 import shutil
 import stat
 import subprocess
@@ -23,10 +23,66 @@ MIB = 2 ** 20
 PART = 512 * MIB
 DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-PRIVATE = re.compile(r'(?:^|/)(?:\.git|\.ssh|\.gnupg|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.docker|\.aws|\.kube|\.android|\.config|\.bytedcli|\.remoteX|\.claude|\.env(?:\.[^/]*)?|local\.properties|gradle\.properties|settings\.xml|credentials?[^/]*|id_(?:rsa|ed25519|ecdsa)[^/]*|cookies?[^/]*|login[ _-]?data[^/]*|session(?:s|store)?\.(?:json|sqlite)|(?:browser|chrome|chromium)[_-]?(?:profile|user[_-]?data)[^/]*|User Data|Local State|Web Data|Profiles?|keyrings?|auth\.json)(?:/|$)|\.(?:key|pem|p12|pfx|jks|keystore|keychain(?:-db)?|keytab|kdbx|cred|mobileprovision)$', re.I)
-MARKERS = re.compile(rb'-----BEGIN[^\r\n]{0,120}(?:PRIVATE KEY|PGP MESSAGE)|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b(?:eyJ[A-Za-z0-9_-]{4,2048}\.){2}[A-Za-z0-9_-]{8,}|(?:https?|ssh)://[^\s/@:]{1,300}:[^\s/@]{1,300}@|(?:["\']?(?:authorization|cookie|password|passwd|(?:access|refresh|session|api|auth|id|sso)[_. -]?(?:key|token)|client[_. -]?secret)["\']?\s{0,100}[:=]\s{0,100}["\']?[^\s\x00"\',;{}\[\]])', re.I)
-CONTAINER = re.compile(r'\.(?:bz2|zst|xz|7z|rar|iso|dmg|db|sqlite3?|tar|gz|tgz|zip|apk|ipa|aab|jar|aar|whl|pack|idx)$', re.I)
-REGULAR_BINARY = (b'\x7fELF', b'!<arch>\n', b'\x00asm', b'\xca\xfe\xba\xbe', b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff', b'GIF8', b'\xfe\xed\xfa\xcf', b'\xcf\xfa\xed\xfe')
+SCREEN_VERSION = '2026-12-21.1'
+PRIVATE = re.compile(r'(?:^|/)(?:\.git|\.ssh|\.gnupg|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.docker|\.aws|\.kube|\.android|\.config|\.bytedcli|\.remoteX|\.claude|\.env(?:[._-][^/]*)?|\.envrc|local\.properties|gradle\.properties|settings\.xml|credentials?(?:[._-][^/]*)?|id_(?:rsa|ed25519|ecdsa|dsa)(?:[._-][^/]*)?|cookies?(?:[._-][^/]*)?|login[ _-]?data[^/]*|session(?:s|store)?\.(?:json|sqlite)|(?:browser|chrome|chromium)[_-]?(?:profile|user[_-]?data)[^/]*|User Data|Local State|Web Data|Profiles?|keyrings?|auth\.json)(?:/|$)|\.(?:key|pem|p12|pfx|jks|keystore|keychain(?:-db)?|keytab|kdbx|cred|mobileprovision)$', re.I)
+SIGNATURE = re.compile(rb'(?P<private_key>-----BEGIN (?:[A-Z0-9 ]{0,48} )?PRIVATE KEY-----|-----BEGIN PGP (?:PRIVATE KEY BLOCK|MESSAGE)-----)'
+                       rb'|(?P<cloud_key>\b(?:AKIA|ASIA)[A-Z0-9]{16}\b)'
+                       rb'|(?P<provider_token>\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{40,255}|xox[baprs]-[A-Za-z0-9-]{24,255})\b)'
+                       rb'|(?P<jwt>\beyJ[A-Za-z0-9_-]{4,2048}\.eyJ[A-Za-z0-9_-]{4,2048}\.[A-Za-z0-9_-]{12,512}\b)'
+                       rb'|(?P<auth_header>(?i:\bauthorization)["\']?[\t ]{0,32}[:=][\t ]{0,32}["\']?(?:Bearer|Basic)[\t ]{1,16}[A-Za-z0-9+_./=~-]{16,512}(?![\w.-]))'
+                       rb'|(?P<credential_url>\b[a-z][a-z0-9+.-]{1,15}://[^\s/:@$}{]{1,128}:[^\s/@$}{]{1,256}@(?P<url_host>[A-Za-z0-9.-]+))')
+SIGNATURE_HINTS = (b'PRIVATE KEY', b'BEGIN PGP', b'AKIA', b'ASIA', b'ghp_', b'gho_', b'ghu_', b'ghs_', b'ghr_',
+                   b'github_pat_', b'xox', b'eyJ', b'Bearer', b'Basic', b'://')
+KEY = rb'(?:password|passwd|_authToken|(?:api|access|secret|private)[_-]?key|(?:access|refresh|session|auth|id|sso)[_-]?token|client[_-]?secret|token)'
+QUOTED = re.compile(rb'(?<![\w.-])["\']?(?P<key>' + KEY + rb')["\']?[\t ]{0,32}[:=][\t ]{0,32}(?P<q>["\'])(?P<value>[^"\'\r\n]{1,512})(?P=q)', re.I)
+CONFIG = re.compile(rb'(?m)^[\t ]{0,80}(?:export[\t ]{1,16})?(?P<key>' + KEY + rb')[\t ]{0,32}[:=][\t ]{0,32}(?P<value>[^\s"\'#,;{}\[\]<>]{1,512})(?=[\t \r\n,;#]|$)', re.I)
+CONFIG_SUFFIX = {'.json', '.yaml', '.yml', '.ini', '.cfg', '.conf', '.toml', '.properties', '.log', '.txt'}
+EXAMPLE_URL = re.compile(rb'(?:^|\.)(?:example\.(?:com|org|net)|localhost|invalid|test)$', re.I)
+PLACEHOLDER = re.compile(rb'(?:<[^>]*>|\$[^\s]*|\{\{.*\}\}|(?:process\.env\.|os\.getenv|os\.environ|env\.)[^\s]*|(?:your|example|dummy|fake|placeholder|mock|redacted|replace[-_]?me)[-_].*|(?:unset|null|none|true|false|nil|string|number|object|boolean|unknown|undefined|password|passwd|changeme|redacted|xxxx+|\d+))', re.I)
+BUILD_DIRS = {'build', 'dist', 'dist-web', '.gradle', 'DerivedData', 'CMakeFiles', 'target'}
+PACKAGE_CACHE = {('.cache', manager) for manager in ('pip', 'uv', 'npm', 'pnpm', 'yarn', 'pypoetry', 'go-build')}
+PACKAGE_CACHE.update({('.npm', '_cacache'), ('.yarn', 'cache'), ('.m2', 'repository'), ('.cargo', 'registry')})
+
+
+def regenerable(name):
+    dirs = name.split('/')[:-1]
+    if 'site-packages' in dirs:
+        return 'python-site-packages'
+    if '__pycache__' in dirs and name.endswith('.pyc'):
+        return 'python-bytecode'
+    if any(d in ('.venv', 'venv') for d in dirs):
+        return 'python-venv'
+    if 'node_modules' in dirs:
+        return 'node-modules'
+    if any(d in BUILD_DIRS for d in dirs):
+        return 'build-output'
+    if '.pnpm-store' in dirs or any(pair in PACKAGE_CACHE for pair in zip(dirs, dirs[1:])):
+        return 'package-cache'
+    return None
+
+
+def content_rule(name, data):
+    if any(word in data for word in SIGNATURE_HINTS):
+        for hit in SIGNATURE.finditer(data):
+            if hit.lastgroup == 'credential_url' and EXAMPLE_URL.search(hit['url_host']):
+                continue
+            return hit.lastgroup.replace('_', '-')
+    lower = data.lower()
+    if not any(word in lower for word in (b'key', b'token', b'password', b'passwd', b'secret')):
+        return None
+    patterns = (QUOTED, CONFIG) if PurePosixPath(name).suffix.lower() in CONFIG_SUFFIX else (QUOTED,)
+    for pattern in patterns:
+        for hit in pattern.finditer(data):
+            value, key = hit['value'].strip(), hit['key'].lower()
+            if not value or PLACEHOLDER.fullmatch(value) or b'${' in value or b'://' in value:
+                continue
+            if key in (b'password', b'passwd'):
+                return 'password-literal'
+            # Generic key names also occur in schemas, prose, tests and web
+            # access-key labels. Require a token-shaped literal, not just a value.
+            if len(value) >= 16 and re.search(rb'[A-Za-z]', value) and re.search(rb'[0-9]', value) and re.fullmatch(rb'[A-Za-z0-9._~+/=-]+', value):
+                return 'key-or-token-literal'
+    return None
 
 
 class Refused(ValueError):
@@ -43,7 +99,7 @@ def safe_name(name):
 
 
 def protected_name(name):
-    return (PRIVATE.search(name) or MARKERS.search(os.fsencode(name)) or
+    return (PRIVATE.search(name) or
             re.search(r'(?:^|/)(?:\.chromium|\.cache/google-chrome|storage[-_]?state\.json|chrome-user-data[^/]*)(?:/|$)', name, re.I))
 
 
@@ -145,49 +201,23 @@ def digest(f):
 
 
 class Hold(Exception):
+    def __init__(self, reason, rule=None):
+        super().__init__(reason)
+        self.rule = rule
+
+
+class ContainerLimit(Exception):
     pass
 
 
 class Screen:
-    def __init__(self, scratch, roots, progress):
+    def __init__(self, scratch, progress):
         self.scratch = scratch
         self.progress = progress
-        self.proc = None
-        existing = [Path(r) / 'shared/toolchains/node/bin/node' for r in roots]
-        self.node = next((str(p) for p in existing if p.is_file() and os.access(p, os.X_OK)), None) or shutil.which('node')
-        require(self.node, 'no existing Node runtime for credential screen')
-
-    def close(self):
-        if self.proc is not None:
-            self.proc.stdin.close()
-            if self.proc.poll() is None:
-                self.proc.terminate()
-            self.proc.wait(timeout=10)
-            self.proc.stdout.close()
-            self.proc = None
-
-    def text(self, name, data):
-        if self.proc is None:
-            self.proc = subprocess.Popen([self.node, str(Path(__file__).with_name('devbox-offroot-screen.mjs'))],
-                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        try:
-            self.proc.stdin.write(json.dumps({'name': name, 'size': len(data)}).encode() + b'\n' + data)
-            self.proc.stdin.flush()
-            if not select.select([self.proc.stdout], [], [], 10)[0]:
-                raise Hold('screen-timeout')
-            result = self.proc.stdout.readline(10)
-            if result == b'hold\n':
-                raise Hold('protected-content')
-            if result != b'ok\n':
-                raise Hold('screen-unavailable')
-        except (BrokenPipeError, Hold) as err:
-            self.close()
-            raise Hold(str(err) if isinstance(err, Hold) else 'screen-unavailable') from None
 
     def room(self, size):
         disk = os.statvfs(self.scratch)
-        if size + 2 * 2**30 > disk.f_bavail * disk.f_frsize:
-            raise Hold('spool-space')
+        require(size + 2 * 2**30 <= disk.f_bavail * disk.f_frsize, 'insufficient host scratch for screened file')
 
     def screened(self, name, src, size, spool, depth=0, budget=None):
         if spool is not None and size > 8 * MIB:
@@ -197,33 +227,27 @@ class Screen:
         first = src.read(512)
         src.seek(0)
         zipped = first.startswith((b'PK\x03\x04', b'PK\x05\x06'))
-        gz = first.startswith(b'\x1f\x8b')
+        gz = first.startswith(b'\x1f\x8b\x08')
         tarred = first[257:262] == b'ustar'
-        if first.startswith((b'SQLite', b'\x28\xb5\x2f\xfd', b'7z\xbc\xaf', b'Rar!', b'BZh', b'\xfd7zXZ', b'PACK')) or CONTAINER.search(name) and not (zipped or gz or tarred):
-            raise Hold('opaque-container')
         if zipped or gz or tarred:
-            if depth >= 2:
-                raise Hold('container-depth')
+            if depth == 2:
+                raise Hold('container-screen-incomplete', 'nesting-limit')
             self.container(name, src, zipped, gz, depth, budget)
             src.seek(0)
-        opaque = b'\0' in first
-        if opaque and not (zipped or gz or tarred or first.startswith(REGULAR_BINARY)):
-            raise Hold('opaque-binary')
+        # Opaque is not sensitive by itself. Inspect signatures directly in
+        # binary bytes too, and keep windows bounded/overlapped across reads.
         prev = b''
         sha = hashlib.sha256()
         remaining = size
         while remaining:
-            data = src.read(min(240 * 1024, remaining))
+            data = src.read(min(MIB, remaining))
             require(data, 'source truncated during capture')
             remaining -= len(data)
-            self.progress.scanned += len(data)
-            self.progress.log()
+            self.progress.scan(len(data))
             window = prev + data
-            if MARKERS.search(window):
-                raise Hold('protected-content')
-            if not (opaque or zipped or gz or tarred):
-                self.text(name, window)
-            prev = window[-16384:]
+            if rule := content_rule(name, window):
+                raise Hold('protected-content', rule)
+            prev = window[-8192:]
             sha.update(data)
             if spool is not None:
                 spool.write(data)
@@ -233,35 +257,32 @@ class Screen:
 
     def container(self, name, src, zipped, gz, depth, budget):
         def member(label, f, size):
-            if not safe_name(label) or protected_name(label):
-                raise Hold('protected-container-path')
             budget[0] -= size
             if budget[0] < 0:
-                raise Hold('container-budget')
-            # Compressed entries may not be seekable; use one bounded spool.
+                raise ContainerLimit
             self.room(size)
             with tempfile.TemporaryFile(dir=self.scratch) as data:
                 remaining = size
                 while remaining:
                     chunk = f.read(min(MIB, remaining))
                     if not chunk:
-                        raise Hold('invalid-container')
+                        raise ContainerLimit
                     remaining -= len(chunk)
                     data.write(chunk)
                 if f.read(1):
-                    raise Hold('invalid-container')
+                    raise ContainerLimit
                 data.seek(0)
                 self.screened(label, data, size, None, depth + 1, budget)
         try:
             if zipped:
                 with zipfile.ZipFile(src) as z:
-                    if len(z.infolist()) > 100000:
-                        raise Hold('container-budget')
-                    if z.comment and (MARKERS.search(z.comment) or self.text('archive-comment.txt', z.comment)):
-                        raise Hold('protected-content')
+                    if any(protected_name(item.filename.replace('\\', '/')) for item in z.infolist()):
+                        raise Hold('protected-container-path', 'credential-path')
+                    if rule := content_rule('archive-comment.txt', z.comment):
+                        raise Hold('protected-content', rule)
                     for item in z.infolist():
-                        if not safe_name(item.filename.rstrip('/')) or protected_name(item.filename) or item.flag_bits & 1 or stat.S_ISLNK(item.external_attr >> 16):
-                            raise Hold('protected-container-path')
+                        if item.flag_bits & 1:
+                            raise Hold('container-screen-incomplete', 'encrypted-member')
                         if not item.is_dir():
                             with z.open(item) as f:
                                 member(item.filename, f, item.file_size)
@@ -272,23 +293,26 @@ class Screen:
                         size += len(chunk)
                         budget[0] -= len(chunk)
                         if budget[0] < 0:
-                            raise Hold('container-budget')
+                            raise ContainerLimit
+                        self.room(len(chunk))
                         data.write(chunk)
                     data.seek(0)
                     inner = name[:-4] + '.tar' if name.endswith('.tgz') else str(PurePosixPath(name).with_suffix(''))
+                    if protected_name(inner):
+                        raise Hold('protected-container-path', 'credential-path')
                     self.screened(inner, data, size, None, depth + 1, budget)
             else:
                 with tarfile.open(fileobj=src, mode='r|') as archive:
-                    for i, item in enumerate(archive):
-                        if i >= 100000:
-                            raise Hold('container-budget')
-                        if not safe_name(item.name) or protected_name(item.name) or not (item.isdir() or item.isreg()) or item.sparse:
-                            raise Hold('protected-container-path')
+                    for item in archive:
+                        if protected_name(item.name.replace('\\', '/')) or (item.linkname and protected_name(item.linkname.replace('\\', '/'))):
+                            raise Hold('protected-container-path', 'credential-path')
                         if item.isreg():
                             with archive.extractfile(item) as f:
                                 member(item.name, f, item.size)
+        except ContainerLimit:
+            raise Hold('container-screen-incomplete', 'expanded-size-limit') from None
         except (OSError, EOFError, RuntimeError, tarfile.TarError, zipfile.BadZipFile, NotImplementedError):
-            raise Hold('invalid-or-unreadable-container') from None
+            raise Hold('container-screen-incomplete', 'unreadable-container') from None
 
 
 def profile(fd):
@@ -300,7 +324,13 @@ class Progress:
     def __init__(self, chunk):
         self.chunk = chunk
         self.start = self.last = time.monotonic()
-        self.scanned = self.captured = self.files = self.held = 0
+        self.scanned = self.captured = self.files = self.held = self.regen = 0
+        self.lock = threading.Lock()
+
+    def scan(self, size):
+        with self.lock:
+            self.scanned += size
+            self.log()
 
     def log(self, state='running'):
         now = time.monotonic()
@@ -308,7 +338,7 @@ class Progress:
             return
         elapsed = max(0.001, now - self.start)
         print(f'capture chunk={self.chunk} state={state} scannedBytes={self.scanned} '
-              f'capturedBytes={self.captured} capturedFiles={self.files} heldFiles={self.held} '
+              f'capturedBytes={self.captured} capturedFiles={self.files} heldFiles={self.held} regenerableFiles={self.regen} '
               f'elapsedSeconds={elapsed:.3f} captureMiBPerSec={self.captured / MIB / elapsed:.2f}',
               file=sys.stderr, flush=True)
         self.last = now
@@ -377,56 +407,102 @@ def snapshot(request, scratch):
         rows, held = plan['candidates'], plan['held']
     progress = Progress(request.get('chunk', 'all'))
     progress.log('start')
-    scanner = Screen(scratch, request['roots'], progress)
-    members, pins = [], []
+    scanner = Screen(scratch, progress)
+    members, pins, rebuildable = [], [], []
     fd = os.open(source, DIR)
+
+    def screen(row):
+        name, expected = row['path'], row['pin']
+        require(safe_name(name) and not protected_name(name), 'invalid capture member')
+        pfd = parent_fd(fd, name, screen_profiles=True)
+        rule = regenerable(name)
+        copy = None
+        try:
+            leaf = name.rsplit('/', 1)[-1]
+            with os.fdopen(os.open(leaf, FILE, dir_fd=pfd), 'rb') as f:
+                st = os.fstat(f.fileno())
+                require(pin(st) == expected and stat.S_ISREG(st.st_mode) and st.st_nlink == 1, 'source member changed')
+                # The tar reads the screened copy, not a second read of the live inode.
+                if rule is None:
+                    copy = tempfile.SpooledTemporaryFile(max_size=8 * MIB, dir=scratch)
+                sha = scanner.screened(name, f, st.st_size, copy)
+                require(pin(os.fstat(f.fileno())) == expected, 'source member changed')
+            item = dict(path=name, size=st.st_size, sha256=sha)
+            if rule is not None:
+                return 'regenerable', dict(item, rule=rule, pin=expected), None
+            return 'archive', dict(item, mode=stat.S_IMODE(st.st_mode) & 0o777, mtime=st.st_mtime_ns // 10**9), copy
+        except Hold as error:
+            if copy is not None:
+                copy.close()
+            return 'held', dict(path=name, reason=str(error), **({'rule': error.rule} if error.rule else {})), None
+        except BaseException:
+            if copy is not None:
+                copy.close()
+            raise
+        finally:
+            os.close(pfd)
+
+    def write(tar, row, result):
+        kind, item, copy = result
+        if kind == 'archive':
+            with copy:
+                info = tarfile.TarInfo(item['path'])
+                info.size, info.mode, info.mtime = item['size'], item['mode'], item['mtime']
+                copy.seek(0)
+                tar.addfile(info, copy)
+            members.append(item)
+            pins.append(row['pin'])
+        elif kind == 'regenerable':
+            rebuildable.append(item)
+        else:
+            held.append(item)
+        with progress.lock:
+            progress.files += kind == 'archive'
+            progress.captured += item['size'] if kind == 'archive' else 0
+            progress.held += kind == 'held'
+            progress.regen += kind == 'regenerable'
+            progress.log()
+
     try:
         require(identity(os.fstat(fd)) == identity(root), 'source root changed')
-        with subprocess.Popen(['zstd', '-q', '-1', '-T2', '-c'], stdin=subprocess.PIPE) as zstd:
+        # Bound both workers and queued copies. A large file is screened alone
+        # to avoid two large spools competing for space. The chunk watchdog is
+        # the only time limit; no successful chunk silently loses a slow file.
+        with subprocess.Popen(['zstd', '-q', '-1', '-T1', '-c'], stdin=subprocess.PIPE) as zstd, ThreadPoolExecutor(max_workers=2) as pool:
+            pending = deque()
             try:
                 with tarfile.open(fileobj=zstd.stdin, mode='w|', format=tarfile.PAX_FORMAT) as tar:
+                    def flush_one():
+                        item, future = pending.popleft()
+                        write(tar, item, future.result())
+
                     for row in rows:
-                        name, expected = row['path'], row['pin']
-                        require(safe_name(name) and not protected_name(name), 'invalid capture member')
-                        pfd = parent_fd(fd, name, screen_profiles=True)
-                        try:
-                            leaf = name.rsplit('/', 1)[-1]
-                            # The tar reads the screened copy, never the live inode a second time.
-                            with os.fdopen(os.open(leaf, FILE, dir_fd=pfd), 'rb') as f, tempfile.SpooledTemporaryFile(max_size=8 * MIB, dir=scratch) as copy:
-                                st = os.fstat(f.fileno())
-                                require(pin(st) == expected and stat.S_ISREG(st.st_mode) and st.st_nlink == 1, 'source member changed')
-                                sha = scanner.screened(name, f, st.st_size, copy)
-                                require(pin(os.fstat(f.fileno())) == expected, 'source member changed')
-                                info = tarfile.TarInfo(name)
-                                info.mode, info.size = stat.S_IMODE(st.st_mode) & 0o777, st.st_size
-                                info.mtime = st.st_mtime_ns // 10**9
-                                copy.seek(0)
-                                tar.addfile(info, copy)
-                        except Hold as err:
-                            held.append({'path': name, 'reason': str(err)})
-                            progress.held += 1
-                            progress.log()
-                            continue
-                        finally:
-                            os.close(pfd)
-                        members.append(dict(path=name, size=info.size, mode=info.mode, mtime=info.mtime, sha256=sha))
-                        pins.append(expected)
-                        progress.files += 1
-                        progress.captured += info.size
-                        progress.log()
+                        if row['pin'][4] > 8 * MIB:
+                            while pending:
+                                flush_one()
+                            write(tar, row, screen(row))
+                        else:
+                            pending.append((row, pool.submit(screen, row)))
+                            if len(pending) == 4:
+                                flush_one()
+                    while pending:
+                        flush_one()
                 zstd.stdin.close()
                 require(zstd.wait() == 0, 'zstd compressor failed')
             finally:
                 if zstd.poll() is None:
                     zstd.terminate()
+                pool.shutdown(wait=True, cancel_futures=True)
+                for _, future in pending:
+                    if not future.cancelled() and future.exception() is None and (copy := future.result()[2]) is not None:
+                        copy.close()
     finally:
-        scanner.close()
         os.close(fd)
     current, st = boundary(request)
     require(current == source and identity(st) == identity(root), 'source root changed')
     unchecked.update(idle(source))
     plan = dict(source=str(source), members=members, pins=pins, root=identity(root), held=held,
-                uncheckablePids=sorted(unchecked))
+                regenerable=rebuildable, screenVersion=SCREEN_VERSION, uncheckablePids=sorted(unchecked))
     with (scratch / 'capture.json').open('w') as f:
         json.dump(plan, f, ensure_ascii=True, separators=(',', ':'))
     progress.log('complete')
@@ -492,22 +568,29 @@ def retire(request, scratch):
             quarantine = Path(tempfile.mkdtemp(prefix='.offroot-delete-', dir=source))
             qfd = os.open(quarantine, DIR)
             try:
-                for i, (row, expected) in enumerate(zip(plan['members'], plan['pins'], strict=True)):
+                rebuildable = plan.get('regenerable', [])
+                require(not rebuildable or (request.get('deleteAfterVerify') is True and plan.get('screenVersion') == SCREEN_VERSION),
+                        'regenerable deletion requires a current approved manifest')
+                rows = [(row, expected, 'archive') for row, expected in zip(plan['members'], plan['pins'], strict=True)]
+                for row in rebuildable:
+                    require(regenerable(row['path']) == row['rule'] and row['size'] == row['pin'][4], 'regenerable deletion rule mismatch')
+                    rows.append((row, row['pin'], 'regenerable'))
+                for i, (row, expected, kind) in enumerate(rows):
                     name = row['path']
                     require(safe_name(name) and not protected_name(name), 'invalid deletion member')
                     leaf = name.rsplit('/', 1)[-1]
-                    pfd = parent_fd(root_fd, name)
+                    pfd = parent_fd(root_fd, name, screen_profiles=True)
                     try:
                         current = os.stat(leaf, dir_fd=pfd, follow_symlinks=False)
                         require(pin(current) == expected and stat.S_ISREG(current.st_mode), 'deletion member changed')
                         saved = str(i)
-                        journal(log, state='intent', path=name, quarantine=str(quarantine / saved))
+                        journal(log, state='intent', path=name, kind=kind, quarantine=str(quarantine / saved))
                         rename_noreplace(pfd, leaf, qfd, saved)
                         try:
                             with os.fdopen(os.open(saved, FILE, dir_fd=qfd), 'rb') as f:
                                 moved = os.fstat(f.fileno())
                                 actual = pin(moved)
-                                require(actual[:6] == expected[:6] and actual[7:] == expected[7:] and digest(f) == row['sha256'] and pin(os.fstat(f.fileno())) == actual, 'moved member differs from archive')
+                                require(actual[:6] == expected[:6] and actual[7:] == expected[7:] and digest(f) == row['sha256'] and pin(os.fstat(f.fileno())) == actual, 'moved member differs from screened capture')
                             require(absent(leaf, pfd), 'source path reappeared')
                         except BaseException:
                             rename_noreplace(qfd, saved, pfd, leaf)
@@ -517,10 +600,10 @@ def retire(request, scratch):
                         os.fsync(qfd)
                         os.fsync(pfd)
                         require(absent(leaf, pfd) and absent(saved, qfd), 'deletion absence not verified')
-                        journal(log, state='absent', path=name)
+                        journal(log, state='absent', path=name, kind=kind)
                     finally:
                         os.close(pfd)
-                journal(log, state='complete', count=len(plan['members']))
+                journal(log, state='complete', count=len(rows))
             finally:
                 os.close(qfd)
     finally:

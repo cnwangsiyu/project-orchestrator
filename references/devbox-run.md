@@ -1378,8 +1378,13 @@ On a failed capture, rerun the same command with `--resume` and the original
 refuses source drift instead of mixing two tree versions under one label. If
 it reports drift, keep the partial label and use a new label and receipt
 directory. If `delete-intent.json` exists, inspect the journals rather than
-resuming. For a failed pre-chunk kit version with no published ref, use a fresh
-`--out` and first run without `--resume`; the failed label can be reused.
+resuming. The current screen can replay legacy empty checkpoints with the same
+`--resume` command, but only if the original request matches, no final/chunk ref
+exists, and neither publication nor deletion is recorded locally. It preserves
+those receipts under `prior-screen/` before taking a fresh inventory. If an
+older screen published any data or has a nonempty preparation receipt, keep the
+old receipts/refs and use a new label for the new screen. For a failed pre-chunk
+kit version with no published ref, use a fresh `--out` without `--resume`.
 
 - The source and each selected item must belong to the registered SSH user.
   The tool refuses the home directory itself, ambiguous paths, mountpoints,
@@ -1391,19 +1396,38 @@ resuming. For a failed pre-chunk kit version with no published ref, use a fresh
   starting and keep them stopped until the command returns; it never stops a
   process itself.
 - Credential-looking names and contents, browser profiles, Git stores, links,
-  special files and contents the bounded screen cannot classify stay in place.
-  `held.ndjson` lists paths and reasons only. The tool does not follow links,
-  open known credential files or upload that list with the snapshot. Restore
-  reproduces screened regular files with modes and timestamps, not ownership,
-  empty directories, links, or special permission bits.
+  and special files stay in place. The content screen looks for private-key
+  blocks, known token shapes, literal secret assignments, and literal auth
+  headers or password-bearing URLs. A source-code variable named `token` or
+  `authorization`, a placeholder, or opaque binary bytes alone are not a hold.
+  Media, native libraries, models and SQLite in ordinary data paths are archived.
+  Recognized ZIP, TAR and gzip containers get an additional bounded member
+  screen; credentials and recognized containers that cannot be fully inspected
+  (e.g. encrypted or over the expansion limit) stay in place. `held.ndjson`
+  lists only the paths and reason/rule IDs. The tool does not follow links,
+  open known credential files or upload the hold list.
+- Credential checks outrank the regenerable rules. The tool classifies regular
+  files under `venv`/`.venv`, `site-packages`, `node_modules`, `build`, `dist`,
+  `dist-web`, `.gradle`, `DerivedData`, `CMakeFiles`, `target`, and named package
+  caches, plus `.pyc` under `__pycache__`, as regenerable. Directory rules are
+  relative to the requested source; do not approve retirement for a tree that
+  stores unique data under those output/cache names. No bytes from regenerable
+  files are uploaded. The final ref holds `regenerable/NNNNN.ndjson` manifests
+  (relative path, size, rule), independently fetched and SHA-256 checked. The
+  `verified-offroot-lfs` row indexes those paths, hashes and counts separately
+  from archive members. A label can contain only manifests. Without the flag,
+  regenerable files stay in place; with it, only the independently verified
+  lists of exact, unchanged archive and regenerable members can be deleted.
 - The metadata inventory groups paths by top-level subtree and bounds each
   capture by `--chunk-gib` (default 2 GiB) and at most 8,192 candidate files.
   Smaller subtrees can share a chunk. A file larger than the byte budget gets
   a chunk of its own. `--timeout-min` defaults to 60 **per chunk**, not per
-  tree; it also bounds each Git/LFS operation. `host-snapshot.log` streams
-  remote stderr, captured bytes and files, scan bytes, throughput, phase
-  transitions and explicit timeouts. Large, small-file-heavy trees can take
-  hours in total even when each chunk fits its time budget.
+  tree; it also bounds each Git/LFS operation. Screening uses a bounded pair
+  of workers for small files and screens large files one at a time. A screen
+  timeout fails the chunk for retry rather than dropping individual files.
+  `host-snapshot.log` streams remote stderr, captured bytes and files, scan
+  bytes, regenerable counts, throughput, phase transitions and explicit
+  timeouts. Large, small-file-heavy trees can still take hours in total.
 - The mini relays only screened tar data using its own private `devbox-archive`
   Git/LFS access. Each chunk is a separate zstd tar stream with consecutive
   `part-NNNN` objects of at most 512 MiB, saved under
@@ -1414,11 +1438,11 @@ resuming. For a failed pre-chunk kit version with no published ref, use a fresh
   independent readback. Keep those chunk refs: the immutable completed label
   at `offroot/<host>/<project>/<label>` pins them. Only the completed label is
   indexed as `verified-offroot-lfs`, with `ownerProject`.
-- The host needs Python 3.10+, `zstd`, and an existing Node runtime. The mini
-  needs Python 3.10+, `zstd`, Git, Git LFS, and scratch for one compressed chunk
-  plus one part. `--scratch` selects a mini filesystem. The host needs `/tmp`
-  space for the currently screened file. The mini receipt directory contains
-  metadata and must stay private. Restore also accepts pre-chunk labels.
+- The host needs Python 3.10+, `zstd`, and `/tmp` scratch for a screened file
+  and bounded container expansion. The mini needs Python 3.10+, `zstd`, Git,
+  Git LFS, and scratch for one compressed chunk plus one part. `--scratch`
+  selects a mini filesystem. The mini receipt directory contains metadata and
+  must stay private. Restore also accepts pre-chunk labels.
 - Deletion rechecks scope, activity, ownership, file identity and content. It
   journals intent before moving a member into private same-filesystem staging,
   checks the staged SHA-256 before unlink, and records absence from both paths.
@@ -1427,7 +1451,9 @@ resuming. For a failed pre-chunk kit version with no published ref, use a fresh
   `delete-intent.json` and `delete.ndjson` before acting on that source again.
 
 Restore to a new local directory with the commit from `verified.json` or the
-index. This checks the ref, parts and members again before publishing files:
+index. This checks the ref, parts, members and any regenerable manifests before
+publishing regular files with modes and timestamps. It does not restore
+regenerable files, links, empty source directories, or ownership:
 
 ```sh
 python3 scripts/devbox-offroot-archive.py restore \

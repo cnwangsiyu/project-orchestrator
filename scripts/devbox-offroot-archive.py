@@ -41,9 +41,6 @@ OID = re.compile(r'[a-f0-9]{40}')
 SHA = re.compile(r'[a-f0-9]{64}')
 GIB = 2 ** 30
 CHUNK_FILES = 8192
-TOOLS = ('devbox-offroot.py', 'devbox-offroot-screen.mjs', 'devbox-transfer-check.mjs', 'build-log-findings.mjs',
-         'credential-labels.mjs', 'devbox-inputs.mjs', 'is-main.mjs', 'nightly-audit.mjs', 'private-key-blocks.mjs',
-         'properties-log-findings.mjs', 'xml-log-findings.mjs')
 ENDPOINT = 'Endpoint=https://code.byted.org/wangsiyu.chris/devbox-archive.git/info/lfs ('
 
 
@@ -298,8 +295,7 @@ class SSH:
     def deploy(self):
         payload = io.BytesIO()
         with tarfile.open(fileobj=payload, mode='w') as t:
-            for file in TOOLS:
-                t.add(HERE / 'lib' / file, arcname=file, recursive=False)
+            t.add(HERE / 'lib/devbox-offroot.py', arcname='devbox-offroot.py', recursive=False)
         self(f'umask 077; mkdir {self.stage} && tar -xf - -C {self.stage}', data=payload.getvalue())
 
     def args(self, action, request):
@@ -319,15 +315,27 @@ class SSH:
 
 def read_capture(raw):
     plan = json.loads(raw)
-    require(isinstance(plan['members'], list) and isinstance(plan['held'], list), 'invalid host snapshot receipt')
+    require(plan.get('screenVersion') == engine.SCREEN_VERSION and all(isinstance(plan.get(key), list) for key in
+            ('members', 'pins', 'held', 'regenerable')), 'invalid host snapshot receipt')
     require(isinstance(plan['uncheckablePids'], list) and all(type(pid) is int and pid > 0 for pid in plan['uncheckablePids']),
             'invalid host liveness receipt')
     for row in plan['held']:
-        require(set(row) == {'path', 'reason'} and isinstance(row['path'], str) and re.fullmatch(r'[a-z-]+', row['reason']), 'invalid held receipt')
+        require(set(row) in ({'path', 'reason'}, {'path', 'reason', 'rule'}) and isinstance(row['path'], str) and
+                re.fullmatch(r'[a-z-]+', row['reason']) and re.fullmatch(r'[a-z-]+', row.get('rule', 'none')), 'invalid held receipt')
     for row in plan['members']:
         require(set(row) == {'path', 'size', 'mode', 'mtime', 'sha256'} and engine.safe_name(row['path']) and not engine.protected_name(row['path']) and SHA.fullmatch(row['sha256'])
                 and type(row['size']) is int and row['size'] >= 0 and type(row['mode']) is int and 0 <= row['mode'] <= 0o777 and type(row['mtime']) is int, 'invalid archive member receipt')
+    for row in plan['regenerable']:
+        require(set(row) == {'path', 'size', 'rule', 'sha256', 'pin'} and SHA.fullmatch(row['sha256']), 'invalid regenerable capture')
+        regenerable_row(row)
     return plan
+
+
+def regenerable_row(row):
+    name, size, rule = row['path'], row['size'], row['rule']
+    require(engine.safe_name(name) and not engine.protected_name(name) and rule and engine.regenerable(name) == rule and
+            type(size) is int and size >= 0, 'invalid regenerable manifest member')
+    return dict(path=name, size=size, rule=rule)
 
 
 def replace_receipt(path, value):
@@ -360,13 +368,56 @@ def locked_output(args, request):
             raise engine.Refused('this label receipt directory is already in use') from None
         path = args.out / 'request.json'
         if args.resume:
-            require(path.read_bytes() == json_bytes(request), 'resume request differs from the original label, source, approval, budget or deletion flag')
+            saved = path.read_bytes()
+            legacy = {k: v for k, v in request.items() if k != 'screenVersion'}
+            require(saved in (json_bytes(request), json_bytes(legacy)), 'resume request differs from the original label, source, approval, budget or deletion flag')
             require(not (args.out / 'delete-intent.json').exists(), 'deletion may have started; inspect its journal before any retry')
         else:
-            receipt(path, json_bytes(request))
-        yield
+            saved = json_bytes(request)
+            receipt(path, saved)
+        yield saved != json_bytes(request)
     finally:
         os.close(fd)
+
+
+def upgrade_empty_receipts(out, binding, git, prefix):
+    # The previous screen may have checkpointed chunks containing only holds.
+    # Replay those only if no data was published and deletion never started.
+    error = 'legacy receipt has archive or deletion evidence; keep it and use a new label'
+    require(not any((out / name).exists() for name in ('verified.json', 'delete-intent.json', 'delete.ndjson')), error)
+    children = chunk_prefix(prefix, 0).rsplit('/', 1)[0]
+    require(not git('ls-remote', '--refs', 'origin', f'refs/heads/{prefix}', f'refs/heads/{children}/*').strip(), error)
+    legacy = out / 'prior-screen'
+    legacy.mkdir(mode=0o700, exist_ok=True)
+    require(legacy.is_dir() and not legacy.is_symlink(), 'unsafe previous screen receipt directory')
+    for root in (out / 'chunks', legacy / 'chunks'):
+        if root.exists():
+            require(root.is_dir() and not root.is_symlink(), error)
+            for state in root.iterdir():
+                require(state.is_dir() and not state.is_symlink() and re.fullmatch(r'\d{5}', state.name), error)
+                require(not any(p.is_symlink() or p.name not in ('capture.json', 'prepared.json', 'checkpoint.json') for p in state.iterdir()), error)
+                for name in ('prepared.json', 'checkpoint.json'):
+                    path = state / name
+                    if path.exists():
+                        saved = json.loads(path.read_bytes())
+                        require(saved.get('commit') is None and saved['manifest']['members'] == [] and saved['manifest']['parts'] == [], error)
+                if (state / 'capture.json').exists():
+                    require(json.loads((state / 'capture.json').read_bytes())['members'] == [], error)
+    old_request = (out / 'request.json').read_bytes()
+    if (legacy / 'request.json').exists():
+        require((legacy / 'request.json').read_bytes() == old_request, error)
+    else:
+        receipt(legacy / 'request.json', old_request)
+    for name in ('chunks', 'inventory.json', 'held.ndjson', 'liveness.json'):
+        if (out / name).exists():
+            require(not os.path.lexists(legacy / name), error)
+            (out / name).rename(legacy / name)
+    fd = os.open(legacy, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    replace_receipt(out / 'request.json', json_bytes(binding))
 
 
 def chunk_ranges(rows, budget, max_files=CHUNK_FILES):
@@ -458,6 +509,9 @@ def validate_chunk(capture, plan, rows):
     wanted = {r['path']: r['pin'] for r in rows}
     for member, pin in zip(capture['members'], capture['pins'], strict=True):
         require(wanted.pop(member['path'], None) == pin and member['size'] == pin[4], 'chunk member identity mismatch')
+    for row in capture['regenerable']:
+        expected = wanted.pop(row['path'], None)
+        require(expected is not None and expected == row['pin'] and row['size'] == expected[4], 'chunk regenerable identity mismatch')
     for held in capture['held']:
         require(wanted.pop(held['path'], None) is not None, 'unexpected held chunk member')
     require(not wanted, 'chunk omitted a planned path')
@@ -521,37 +575,79 @@ def ingest_chunk(ssh, request, root_plan, rows, prefix, state, scratch, log):
         return checkpoint, capture
 
 
-def publish_final(git, prefix, manifest):
+def regenerable_bytes(capture):
+    return b''.join(json_bytes(regenerable_row(row)) for row in capture['regenerable'])
+
+
+def regenerable_path(prefix, index):
+    return f'{prefix}/regenerable/{index:05d}.ndjson'
+
+
+def read_regenerable(git, prefix, tip, catalog):
+    seen = set()
+    previous = -1
+    for entry in catalog:
+        index = entry['index']
+        require(type(index) is int and previous < index < 100000 and SHA.fullmatch(entry['sha256']), 'invalid regenerable receipt')
+        previous = index
+        raw = git('show', f'{tip}:{regenerable_path(prefix, index)}')
+        require(hashlib.sha256(raw).hexdigest() == entry['sha256'], 'regenerable manifest SHA-256 mismatch')
+        rows = [regenerable_row(json.loads(line)) for line in raw.splitlines()]
+        require(rows and raw == b''.join(map(json_bytes, rows)) and len(rows) == entry['count'] and
+                sum(row['size'] for row in rows) == entry['bytes'], 'regenerable manifest differs from index')
+        for row in rows:
+            require(row['path'] not in seen, 'duplicate regenerable path')
+            seen.add(row['path'])
+        yield index, raw
+
+
+def publish_final(git, reader, prefix, manifest, chunks):
     ref = f'refs/heads/{prefix}'
     tip = git.remote_tip(ref)
+    states = {index: state for index, state, _ in chunks}
     if tip is None:
         git.blob(f'{prefix}/snapshot.json', json_bytes(manifest))
+        for entry in manifest['regenerable']:
+            index = entry['index']
+            raw = (states[index] / 'regenerable.ndjson').read_bytes()
+            require(hashlib.sha256(raw).hexdigest() == entry['sha256'], 'local regenerable manifest changed')
+            git.blob(regenerable_path(prefix, index), raw)
         tree = git('write-tree').decode().strip()
         tip = git('commit-tree', tree, '-m', f'Complete {prefix}').decode().strip()
         require(OID.fullmatch(tip), 'unexpected archive commit ID')
         push_ref(git, ref, tip)
-    require(fetch_manifest(git, prefix, tip) == manifest, 'final archive label differs from this inventory')
+    require(fetch_manifest(reader, prefix, tip) == manifest, 'final archive label differs from this inventory')
+    for index, raw in read_regenerable(reader, prefix, tip, manifest['regenerable']):
+        require((states[index] / 'regenerable.ndjson').read_bytes() == raw, 'independent regenerable readback differs from capture')
     return tip
 
 
-def delete_chunks(args, shared, roots, request, ssh, prefix, commit, target, chunks):
-    require(registered(shared, args)[1] == roots, 'runner boundary changed before deletion')
-    receipt(args.out / 'delete-intent.json', json_bytes(dict(commit=commit, host=args.host, scratch=ssh.stage)))
-    count = 0
+def delete_chunks(args, shared, roots, request, ssh, prefix, commit, target, chunks, regenerable_catalog):
+    require(args.delete_after_verify and registered(shared, args)[1] == roots, 'deletion not approved or runner boundary changed')
+    receipt(args.out / 'delete-intent.json', json_bytes(dict(commit=commit, host=args.host, scratch=str(ssh.stage))))
+    regen_by_chunk = {entry['index']: entry for entry in regenerable_catalog}
+    archived, rebuildable = 0, 0
     combined = args.out / 'delete.ndjson'
     with combined.open('x') as summary:
         engine.journal(summary, state='start', commit=commit)
         for index, state, checkpoint in chunks:
-            if checkpoint['commit'] is None:
+            regen = regen_by_chunk.get(index)
+            if checkpoint['commit'] is None and regen is None:
                 continue
             capture_sha = checkpoint['captureSha256']
             raw = (state / 'capture.json').read_bytes()
             require(hashlib.sha256(raw).hexdigest() == capture_sha, 'deletion receipt changed')
+            capture = read_capture(raw)
+            require(capture['members'] == checkpoint['manifest']['members'] and
+                    bool(capture['members']) == (checkpoint['commit'] is not None), 'archive deletion scope changed')
+            require((not capture['regenerable'] and regen is None) or
+                    (regen is not None and hashlib.sha256(regenerable_bytes(capture)).hexdigest() == regen['sha256']),
+                    'regenerable deletion scope differs from independently verified manifest')
             ssh.write_capture(raw)
             journal = f'delete-{index:05d}.ndjson'
             try:
                 result = command(ssh.args('retire', {**request, 'commit': commit, 'captureSha256': capture_sha,
-                                                    'deleteJournal': journal}), timeout=ssh.timeout + 30, check=False)
+                                                    'deleteAfterVerify': True, 'deleteJournal': journal}), timeout=ssh.timeout + 30, check=False)
                 if result.stderr:
                     receipt(state / 'delete-host.log', result.stderr)
             finally:
@@ -565,16 +661,17 @@ def delete_chunks(args, shared, roots, request, ssh, prefix, commit, target, chu
                     summary.flush()
                     os.fsync(summary.fileno())
             require(result.returncode == 0 and log.returncode == 0, 'deletion refused or incomplete; see journal and delete-intent.json')
-            expected = len(checkpoint['manifest']['members'])
-            require(events and events[0].get('commit') == commit and events[-1] == {'state': 'complete', 'count': expected} and
-                    sorted(event['path'] for event in events if event['state'] == 'absent') ==
-                    sorted(row['path'] for row in checkpoint['manifest']['members']), 'deletion readback incomplete')
-            count += expected
-        engine.journal(summary, state='complete', count=count)
+            expected = sorted((r['path'], kind) for key, kind in [('members', 'archive'), ('regenerable', 'regenerable')] for r in capture[key])
+            actual = sorted((e['path'], e['kind']) for e in events if e['state'] == 'absent')
+            require(events and events[0].get('commit') == commit and events[0].get('captureSha256') == capture_sha and
+                    events[-1] == {'state': 'complete', 'count': len(expected)} and actual == expected, 'deletion readback incomplete')
+            archived += len(capture['members'])
+            rebuildable += len(capture['regenerable'])
+        engine.journal(summary, state='complete', count=archived + rebuildable)
     archive.append(shared, [dict(kind='offroot-deleted', host=args.host, ownerProject=args.project, project=args.project,
-                                 archiveCommit=commit, archiveRef=f'refs/heads/{prefix}', target=target,
-                                 memberCount=count, journal=str(combined), at=now())])
-    print(f'deleted and verified absent: {count} files')
+                                 archiveCommit=commit, archiveRef=f'refs/heads/{prefix}', target=target, memberCount=archived,
+                                 regenerableCount=rebuildable, journal=str(combined), at=now())])
+    print(f'deleted and verified absent: {archived} archived + {rebuildable} regenerable files')
 
 
 def indexed_parts(prefix, chunks):
@@ -621,12 +718,15 @@ def ingest(args, shared):
     require(args.path.startswith(('/', '~/')), 'use an explicit source path, not a glob')
     prefix = stamp(args)
     binding = dict(schema=2, host=args.host, ownerProject=args.project, label=args.label, source=args.path,
-                   approval=args.approval, chunkGiB=args.chunk_gib, deleteAfterVerify=args.delete_after_verify)
-    with archive.relay.relay_slot(shared), locked_output(args, binding), tempfile.TemporaryDirectory(prefix='offroot-relay-', dir=args.scratch) as temp, lease(shared, args) as (row, roots):
+                   approval=args.approval, chunkGiB=args.chunk_gib, deleteAfterVerify=args.delete_after_verify,
+                   screenVersion=engine.SCREEN_VERSION)
+    with archive.relay.relay_slot(shared), locked_output(args, binding) as legacy, tempfile.TemporaryDirectory(prefix='offroot-relay-', dir=args.scratch) as temp, lease(shared, args) as (row, roots):
         scratch = Path(temp)
         ssh = SSH(row['target'], args.timeout_min * 60)
         git = Git(scratch / 'final', ssh.timeout)
         require(args.resume or git.remote_tip(f'refs/heads/{prefix}') is None, 'archive label already exists; use its original resume directory or choose a new label')
+        if legacy:
+            upgrade_empty_receipts(args.out, binding, git, prefix)
         request = {'source': args.path, 'roots': roots}
         keep_stage = False
         ssh.deploy()
@@ -642,7 +742,7 @@ def ingest(args, shared):
                 inventory_sha = hashlib.sha256(raw).hexdigest()
                 rows = plan['candidates']
                 holds = list(plan['held'])
-                unchecked, chunks, catalog = set(), [], []
+                unchecked, chunks, catalog, rebuildable = set(), [], [], []
                 root = args.out / 'chunks'
                 root.mkdir(mode=0o700, exist_ok=True)
                 for index, (lo, hi) in enumerate(chunk_ranges(rows, args.chunk_gib * GIB)):
@@ -657,25 +757,34 @@ def ingest(args, shared):
                     if checkpoint['commit'] is not None:
                         catalog.append(dict(index=index, commit=checkpoint['commit'], count=len(capture['members']),
                                             bytes=sum(r['size'] for r in capture['members'])))
+                    if capture['regenerable']:
+                        manifest_bytes = regenerable_bytes(capture)
+                        replace_receipt(state / 'regenerable.ndjson', manifest_bytes)
+                        rebuildable.append(dict(index=index, count=len(capture['regenerable']),
+                                                bytes=sum(r['size'] for r in capture['regenerable']),
+                                                sha256=hashlib.sha256(manifest_bytes).hexdigest()))
                 replace_receipt(args.out / 'held.ndjson', b''.join(json_bytes(r) for r in holds))
                 replace_receipt(args.out / 'liveness.json', json_bytes(dict(uncheckablePids=sorted(unchecked))))
-                require(catalog, 'no screened members to archive; see held.ndjson')
+                require(catalog or rebuildable, 'no screened archive or regenerable members; see held.ndjson')
                 require(inventory_remote(ssh, request, log) == raw, 'source inventory changed during capture; no final archive was sealed')
             manifest = dict(schema=2, prefix=prefix, host=args.host, ownerProject=args.project, label=args.label,
-                            inventorySha256=inventory_sha, chunks=catalog)
-            commit = publish_final(git, prefix, manifest)
+                            inventorySha256=inventory_sha, chunks=catalog, regenerable=rebuildable,
+                            screenVersion=engine.SCREEN_VERSION)
+            commit = publish_final(git, Git(scratch / 'final-readback', ssh.timeout), prefix, manifest, chunks)
             record = dict(kind='verified-offroot-lfs', host=args.host, project=args.project, ownerProject=args.project,
                           approval=args.approval, target=plan['source'], archiveRef=f'refs/heads/{prefix}', archiveCommit=commit,
                           repositoryPath=prefix, origin=archive.ORIGIN, snapshotChunks=catalog, snapshotParts=indexed_parts(prefix, chunks),
                           memberCount=sum(r['count'] for r in catalog), heldCount=len(holds), inventorySha256=inventory_sha,
-                          verification='independent ref, LFS part and tar member SHA-256 per chunk', at=now())
+                          regenerableCount=sum(r['count'] for r in rebuildable), regenerableBytes=sum(r['bytes'] for r in rebuildable),
+                          regenerableManifests=[dict(r, repositoryPath=regenerable_path(prefix, r['index'])) for r in rebuildable],
+                          verification='independent ref and SHA-256 of LFS parts, tar members and regenerable manifests', at=now())
             index_verified(shared, args.out / 'verified.json', record)
-            print(f'verified {commit} {prefix} files={record["memberCount"]} held={record["heldCount"]}', flush=True)
+            print(f'verified {commit} {prefix} files={record["memberCount"]} regenerable={record["regenerableCount"]} held={record["heldCount"]}', flush=True)
             if unchecked:
                 print('some SSH-user processes were not checkable; see liveness.json', file=sys.stderr)
             if args.delete_after_verify:
                 keep_stage = True
-                delete_chunks(args, shared, roots, request, ssh, prefix, commit, plan['source'], chunks)
+                delete_chunks(args, shared, roots, request, ssh, prefix, commit, plan['source'], chunks, rebuildable)
                 keep_stage = False
             print(f'held paths: {args.out / "held.ndjson"}')
         finally:
@@ -693,6 +802,9 @@ def verify_snapshot(args, scratch, destination=None):
         readback(reader, prefix, args.commit, destination=destination, fetched=manifest)
         return len(manifest['members'])
     require(manifest['prefix'] == prefix and SHA.fullmatch(manifest['inventorySha256']), 'invalid final archive manifest')
+    rebuildable = manifest.get('regenerable', [])
+    for _ in read_regenerable(reader, prefix, args.commit, rebuildable):
+        pass
     count, previous = 0, -1
     for chunk in manifest['chunks']:
         index = chunk['index']
@@ -706,7 +818,7 @@ def verify_snapshot(args, scratch, destination=None):
                     sum(r['size'] for r in part['members']) == chunk['bytes'], 'chunk does not match final archive manifest')
             readback(git, child, chunk['commit'], destination=destination, fetched=part)
         count += chunk['count']
-    require(count > 0, 'empty final archive manifest')
+    require(count > 0 or rebuildable, 'empty final archive manifest')
     return count
 
 
