@@ -639,6 +639,16 @@ class DynamicFixTests(unittest.TestCase):
                 self.assertIn("dynamic_load5=0",result.stdout)
                 self.assertIn(f"dynamic_gate={gate}",result.stdout)
                 self.assertIn(f"dynamic_reason={reason}",result.stdout)
+                self.assertIn("dynamic_pressure_level=1",result.stdout)
+        sample_file=Path(self.env["RES_TEST_LOCAL_SAMPLE"])
+        sample=json.loads(sample_file.read_text())
+        for level in (2,4):
+            with self.subTest(pressure=level):
+                sample_file.write_text(json.dumps({**sample,"pressure":level}))
+                result=self.cli(*args)
+                self.assertEqual(result.returncode,5,result.stderr+result.stdout)
+                self.assertIn("dynamic_reason=pressure",result.stdout)
+                self.assertIn(f"dynamic_pressure_level={level}",result.stdout)
 
     def test_rollbacks_retry_at_every_write_boundary_and_preserve_other_rows(self):
         for kind,present in (("mini2",True),("local",True),("local",False)):
