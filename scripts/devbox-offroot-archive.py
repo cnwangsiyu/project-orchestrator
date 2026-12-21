@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import importlib.util
 import io
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import uuid
 
 HERE = Path(__file__).resolve().parent
@@ -37,6 +39,8 @@ require = engine.require
 SLUG = re.compile(r'[a-z][a-z0-9-]{0,62}[a-z0-9]|[a-z]')
 OID = re.compile(r'[a-f0-9]{40}')
 SHA = re.compile(r'[a-f0-9]{64}')
+GIB = 2 ** 30
+CHUNK_FILES = 8192
 TOOLS = ('devbox-offroot.py', 'devbox-offroot-screen.mjs', 'devbox-transfer-check.mjs', 'build-log-findings.mjs',
          'credential-labels.mjs', 'devbox-inputs.mjs', 'is-main.mjs', 'nightly-audit.mjs', 'private-key-blocks.mjs',
          'properties-log-findings.mjs', 'xml-log-findings.mjs')
@@ -186,16 +190,24 @@ def publish(git, prefix, manifest):
     for i in range(0, len(parts), 32):
         git('lfs', 'push', '--object-id', 'origin', *(p['sha256'] for p in parts[i:i + 32]))
     # A concurrent different immutable snapshot has no common parent and push refuses it.
+    return push_ref(git, ref, tip)
+
+
+def push_ref(git, ref, tip):
     git('push', 'origin', f'{tip}:{ref}')
     require(git.remote_tip(ref) == tip, 'archive ref did not read back at published commit')
     return tip
 
 
-def readback(git, prefix, commit, expected=None, destination=None):
+def fetch_manifest(git, prefix, commit):
     ref = f'refs/heads/{prefix}'
     git('fetch', '--no-tags', '--depth=1', 'origin', ref)
     require(git('rev-parse', 'FETCH_HEAD').decode().strip() == commit, 'fetch did not return the pinned commit')
-    manifest = json.loads(git('show', f'{commit}:{prefix}/snapshot.json'))
+    return json.loads(git('show', f'{commit}:{prefix}/snapshot.json'))
+
+
+def readback(git, prefix, commit, expected=None, destination=None, fetched=None):
+    manifest = fetch_manifest(git, prefix, commit) if fetched is None else fetched
     require(expected is None or manifest == expected, 'remote manifest differs from screened relay')
     parts = part_plan(manifest, prefix)
     for row in parts:
@@ -268,11 +280,15 @@ class SSH:
         self(f'umask 077; mkdir {self.stage} && tar -xf - -C {self.stage}', data=payload.getvalue())
 
     def args(self, action, request):
-        return self.argv(shlex.join(['timeout', '-k', '10', str(self.timeout), 'python3', '-B', self.stage + '/devbox-offroot.py', action, self.stage, json_bytes(request).decode().rstrip('\n')]))
+        return self.argv(shlex.join(['timeout', '--verbose', '-k', '10', str(self.timeout), 'python3', '-B',
+                                     self.stage + '/devbox-offroot.py', action, self.stage, json_bytes(request).decode().rstrip('\n')]))
 
-    def read(self, name, out=None, check=True):
-        require(name in ('capture.json', 'delete.ndjson'), 'invalid remote receipt')
-        return self(shlex.join(['cat', '--', f'{self.stage}/{name}']), out=out, check=check)
+    def read(self, name, check=True):
+        require(name in ('inventory.json', 'capture.json', 'delete.ndjson') or re.fullmatch(r'delete-\d{5}\.ndjson', name), 'invalid remote receipt')
+        return self(shlex.join(['cat', '--', f'{self.stage}/{name}']), check=check)
+
+    def write_capture(self, raw):
+        self('cat > ' + shlex.quote(self.stage + '/capture.json'), data=raw)
 
     def cleanup(self):
         self(shlex.join(['rm', '-rf', '--', self.stage]))
@@ -291,83 +307,351 @@ def read_capture(raw):
     return plan
 
 
+def replace_receipt(path, value):
+    # Checkpoint replacement must survive an interruption, including after push.
+    tmp = path.with_name('.' + path.name + '-' + uuid.uuid4().hex)
+    try:
+        receipt(tmp, value)
+        os.replace(tmp, path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+@contextmanager
+def locked_output(args, request):
+    if not args.resume:
+        args.out.mkdir(mode=0o700)
+    st = args.out.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077,
+            'resume requires the original private receipt directory')
+    fd = os.open(args.out / '.ingest.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise engine.Refused('this label receipt directory is already in use') from None
+        path = args.out / 'request.json'
+        if args.resume:
+            require(path.read_bytes() == json_bytes(request), 'resume request differs from the original label, source, approval, budget or deletion flag')
+            require(not (args.out / 'delete-intent.json').exists(), 'deletion may have started; inspect its journal before any retry')
+        else:
+            receipt(path, json_bytes(request))
+        yield
+    finally:
+        os.close(fd)
+
+
+def chunk_ranges(rows, budget, max_files=CHUNK_FILES):
+    start, size, subtree = 0, 0, None
+    for i, row in enumerate(rows):
+        group, _, rest = row['path'].partition('/')
+        group = group if rest else None
+        item = row['pin'][4]
+        if i != start and (size + item > budget or i - start == max_files or
+                           group != subtree and (size >= budget // 2 or i - start >= max_files // 2)):
+            yield start, i
+            start, size = i, 0
+        size += item
+        subtree = group
+    if len(rows) > start:
+        yield start, len(rows)
+
+
+def diagnostic(file, message):
+    # The SSH subprocess holds this same append-mode descriptor for remote stderr.
+    file.write((message + '\n').encode())
+    file.flush()
+
+
+def check_host_exit(rc, timeout, operation, log):
+    if rc:
+        description = (f'{operation} timed out after {timeout}s (exit {rc})' if rc == 124 else
+                       f'{operation} stopped (exit {rc})')
+        diagnostic(log, description)
+        raise engine.Refused(description + '; see host-snapshot.log')
+
+
+def inventory_remote(ssh, request, log):
+    diagnostic(log, f'inventory start timeoutSeconds={ssh.timeout}')
+    try:
+        with subprocess.Popen(ssh.args('scan', request), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log) as proc:
+            try:
+                rc = proc.wait(timeout=ssh.timeout + 30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise
+    except subprocess.TimeoutExpired:
+        diagnostic(log, f'inventory SSH watchdog timed out after {ssh.timeout + 30}s')
+        raise engine.Refused('inventory timed out; see host-snapshot.log') from None
+    check_host_exit(rc, ssh.timeout, 'inventory', log)
+    raw = ssh.read('inventory.json').stdout
+    diagnostic(log, f'inventory complete candidateFiles={len(json.loads(raw)["candidates"])}')
+    return raw
+
+
+def capture_stream(ssh, request, log, consume):
+    chunk = request.get('chunk', 'all')
+    diagnostic(log, f'relay start chunk={chunk} timeoutSeconds={ssh.timeout}')
+    proc = subprocess.Popen(ssh.args('snapshot', request), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log)
+    expired = threading.Event()
+
+    def stop():
+        if proc.poll() is None:
+            expired.set()
+            diagnostic(log, f'capture chunk={chunk} SSH watchdog timed out after {ssh.timeout + 30}s')
+            proc.kill()
+
+    timer = threading.Timer(ssh.timeout + 30, stop)
+    timer.start()
+    try:
+        output = consume(proc.stdout)
+        try:
+            rc = proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            diagnostic(log, f'capture chunk={chunk} timed out waiting for SSH exit after EOF')
+            raise engine.Refused(f'capture chunk={chunk} timed out; see host-snapshot.log') from None
+        require(not expired.is_set(), f'capture chunk={chunk} SSH watchdog timed out; see host-snapshot.log')
+        check_host_exit(rc, ssh.timeout, f'capture chunk={chunk}', log)
+        return output, ssh.read('capture.json').stdout
+    except BaseException:
+        diagnostic(log, f'relay failed chunk={chunk}')
+        raise
+    finally:
+        timer.cancel()
+        timer.join()
+        proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=20)
+
+
+def validate_chunk(capture, plan, rows):
+    require(capture['source'] == plan['source'] and capture['root'] == plan['root'], 'chunk source identity mismatch')
+    wanted = {r['path']: r['pin'] for r in rows}
+    for member, pin in zip(capture['members'], capture['pins'], strict=True):
+        require(wanted.pop(member['path'], None) == pin and member['size'] == pin[4], 'chunk member identity mismatch')
+    for held in capture['held']:
+        require(wanted.pop(held['path'], None) is not None, 'unexpected held chunk member')
+    require(not wanted, 'chunk omitted a planned path')
+
+
+def chunk_prefix(prefix, number):
+    return prefix.replace('offroot/', 'offroot-chunks/', 1) + f'/{number:05d}'
+
+
+def ingest_chunk(ssh, request, root_plan, rows, prefix, state, scratch, log):
+    state.mkdir(mode=0o700, exist_ok=True)
+    raw_path, pending, done = (state / name for name in ('capture.json', 'prepared.json', 'checkpoint.json'))
+    # Each writer/readback cache only lives for one chunk; completed chunks are never pushed again.
+    with tempfile.TemporaryDirectory(prefix='chunk-', dir=scratch) as temp:
+        area = Path(temp)
+        writer = Git(area / 'relay', ssh.timeout)
+        tip = writer.remote_tip(f'refs/heads/{prefix}')
+        if tip is not None or done.exists():
+            require(pending.exists() and raw_path.exists(), 'existing chunk has no matching local preparation receipt')
+            saved, raw = json.loads(pending.read_bytes()), raw_path.read_bytes()
+            require(saved['captureSha256'] == hashlib.sha256(raw).hexdigest(), 'chunk capture receipt changed')
+            capture = read_capture(raw)
+            validate_chunk(capture, root_plan, rows)
+            manifest = saved['manifest']
+            require(manifest['members'] == capture['members'] and manifest['inventorySha256'] == request['inventorySha256'] and
+                    manifest['range'] == request['range'] and manifest['prefix'] == prefix, 'chunk preparation receipt changed')
+            if done.exists():
+                checkpoint = json.loads(done.read_bytes())
+                require(checkpoint == dict(saved, commit=tip), 'verified chunk ref or receipt changed')
+                diagnostic(log, f'resumed verified chunk={request["chunk"]}; no capture or upload')
+                return checkpoint, capture
+            require(tip is not None and manifest['members'], 'missing published chunk')
+            diagnostic(log, f'recovering published chunk={request["chunk"]} by independent readback; no upload')
+        else:
+            parts, raw = capture_stream(ssh, request, log, lambda stream: split(writer, stream, prefix))
+            capture = read_capture(raw)
+            validate_chunk(capture, root_plan, rows)
+            manifest = dict(schema=1, prefix=prefix, parts=parts if capture['members'] else [], members=capture['members'],
+                            inventorySha256=request['inventorySha256'], range=request['range'])
+            saved = dict(manifest=manifest, captureSha256=hashlib.sha256(raw).hexdigest())
+            for part in parts:
+                checksummed(part, writer.object(part))
+            engine.verify_tar([writer.object(part) for part in parts], capture['members'])
+            replace_receipt(raw_path, raw)
+            replace_receipt(pending, json_bytes(saved))
+            if capture['members']:
+                diagnostic(log, f'publishing chunk={request["chunk"]} parts={len(parts)}')
+                tip = publish(writer, prefix, manifest)
+            shutil.rmtree(writer.folder)
+        if tip is not None:
+            diagnostic(log, f'independent readback chunk={request["chunk"]}')
+            readback(Git(area / 'readback', ssh.timeout), prefix, tip, manifest)
+        checkpoint = dict(saved, commit=tip)
+        replace_receipt(done, json_bytes(checkpoint))
+        diagnostic(log, f'checkpoint complete chunk={request["chunk"]} files={len(capture["members"])}')
+        return checkpoint, capture
+
+
+def publish_final(git, prefix, manifest):
+    ref = f'refs/heads/{prefix}'
+    tip = git.remote_tip(ref)
+    if tip is None:
+        git.blob(f'{prefix}/snapshot.json', json_bytes(manifest))
+        tree = git('write-tree').decode().strip()
+        tip = git('commit-tree', tree, '-m', f'Complete {prefix}').decode().strip()
+        require(OID.fullmatch(tip), 'unexpected archive commit ID')
+        push_ref(git, ref, tip)
+    require(fetch_manifest(git, prefix, tip) == manifest, 'final archive label differs from this inventory')
+    return tip
+
+
+def delete_chunks(args, shared, roots, request, ssh, prefix, commit, target, chunks):
+    require(registered(shared, args)[1] == roots, 'runner boundary changed before deletion')
+    receipt(args.out / 'delete-intent.json', json_bytes(dict(commit=commit, host=args.host, scratch=ssh.stage)))
+    count = 0
+    combined = args.out / 'delete.ndjson'
+    with combined.open('x') as summary:
+        engine.journal(summary, state='start', commit=commit)
+        for index, state, checkpoint in chunks:
+            if checkpoint['commit'] is None:
+                continue
+            capture_sha = checkpoint['captureSha256']
+            raw = (state / 'capture.json').read_bytes()
+            require(hashlib.sha256(raw).hexdigest() == capture_sha, 'deletion receipt changed')
+            ssh.write_capture(raw)
+            journal = f'delete-{index:05d}.ndjson'
+            try:
+                result = command(ssh.args('retire', {**request, 'commit': commit, 'captureSha256': capture_sha,
+                                                    'deleteJournal': journal}), timeout=ssh.timeout + 30, check=False)
+                if result.stderr:
+                    receipt(state / 'delete-host.log', result.stderr)
+            finally:
+                log = ssh.read(journal, check=False)
+                if log.returncode == 0:
+                    receipt(state / 'delete.ndjson', log.stdout)
+                    events = [json.loads(line) for line in log.stdout.splitlines()]
+                    for event in events:
+                        if event['state'] not in ('start', 'complete'):
+                            summary.write(json_bytes(event).decode())
+                    summary.flush()
+                    os.fsync(summary.fileno())
+            require(result.returncode == 0 and log.returncode == 0, 'deletion refused or incomplete; see journal and delete-intent.json')
+            expected = len(checkpoint['manifest']['members'])
+            require(events and events[0].get('commit') == commit and events[-1] == {'state': 'complete', 'count': expected} and
+                    sorted(event['path'] for event in events if event['state'] == 'absent') ==
+                    sorted(row['path'] for row in checkpoint['manifest']['members']), 'deletion readback incomplete')
+            count += expected
+        engine.journal(summary, state='complete', count=count)
+    archive.append(shared, [dict(kind='offroot-deleted', host=args.host, ownerProject=args.project, project=args.project,
+                                 archiveCommit=commit, archiveRef=f'refs/heads/{prefix}', target=target,
+                                 memberCount=count, journal=str(combined), at=now())])
+    print(f'deleted and verified absent: {count} files')
+
+
+def indexed_parts(prefix, chunks):
+    parts = []
+    for index, _, checkpoint in chunks:
+        for part in checkpoint['manifest']['parts']:
+            child = chunk_prefix(prefix, index)
+            parts.append(dict(part, name=f'part-{len(parts):04d}', repositoryPath=f'{child}/{part["name"]}',
+                              archiveRef=f'refs/heads/{child}', archiveCommit=checkpoint['commit']))
+    return parts
+
+
+def index_verified(shared, destination, record):
+    directory = shared / 'archive'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    require(not directory.is_symlink(), 'unsafe archive ledger directory')
+    lock = os.open(directory / '.offroot-index.lock', os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        path = directory / 'index.ndjson'
+        old = []
+        if path.exists():
+            ref = json_bytes(record['archiveRef']).strip()
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as index:
+                for line in index:
+                    if ref in line:
+                        row = json.loads(line)
+                        if row.get('kind') == record['kind'] and row.get('archiveRef') == record['archiveRef']:
+                            old.append(row)
+        require(not old or old == [dict(record, at=old[0]['at'])], 'archive label conflicts with the verified index')
+        indexed = old[0] if old else record
+        if destination.exists():
+            require(old and destination.read_bytes() == json_bytes(indexed), 'final verification receipt changed')
+        else:
+            if not old:
+                archive.append(shared, [indexed])
+            replace_receipt(destination, json_bytes(indexed))
+    finally:
+        os.close(lock)
+
+
 def ingest(args, shared):
-    require(args.approval and all(c.isprintable() for c in args.approval) and len(args.approval) <= 200, 'provide the scoped owner decision reference')
+    require(args.approval.strip() and all(c.isprintable() for c in args.approval) and len(args.approval) <= 200, 'provide the scoped owner decision reference')
     require(args.path.startswith(('/', '~/')), 'use an explicit source path, not a glob')
     prefix = stamp(args)
-    args.out.mkdir(mode=0o700)
-    receipt(args.out / 'request.json', json_bytes(dict(host=args.host, ownerProject=args.project, label=args.label, source=args.path, approval=args.approval)))
-    with tempfile.TemporaryDirectory(prefix='offroot-relay-', dir=args.scratch) as temp, lease(shared, args) as (row, roots):
+    binding = dict(schema=2, host=args.host, ownerProject=args.project, label=args.label, source=args.path,
+                   approval=args.approval, chunkGiB=args.chunk_gib, deleteAfterVerify=args.delete_after_verify)
+    with locked_output(args, binding), tempfile.TemporaryDirectory(prefix='offroot-relay-', dir=args.scratch) as temp, lease(shared, args) as (row, roots):
         scratch = Path(temp)
         ssh = SSH(row['target'], args.timeout_min * 60)
-        git = Git(scratch / 'relay', ssh.timeout)
-        require(git.remote_tip(f'refs/heads/{prefix}') is None, 'archive label already exists; choose a new label')
+        git = Git(scratch / 'final', ssh.timeout)
+        require(args.resume or git.remote_tip(f'refs/heads/{prefix}') is None, 'archive label already exists; use its original resume directory or choose a new label')
         request = {'source': args.path, 'roots': roots}
         keep_stage = False
         ssh.deploy()
         try:
-            # Only compressed, screened tar bytes are relayed; no Git/LFS login on the devbox.
-            with (args.out / 'host-snapshot.log').open('xb') as diagnostic:
-                proc = subprocess.Popen(ssh.args('snapshot', request), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=diagnostic)
-                try:
-                    parts = split(git, proc.stdout, prefix)
-                    require(proc.wait(timeout=20) == 0, 'source capture failed; see host-snapshot.log')
-                finally:
-                    proc.stdout.close()
-                    if proc.poll() is None:
-                        proc.terminate()
-                        proc.wait(timeout=20)
-            raw = ssh.read('capture.json').stdout
-            capture = read_capture(raw)
-            receipt(args.out / 'liveness.json', json_bytes(dict(uncheckablePids=capture['uncheckablePids'])))
-            if capture['uncheckablePids']:
-                print('some SSH-user processes were not checkable; see liveness.json', file=sys.stderr)
-            receipt(args.out / 'held.ndjson', b''.join(json_bytes(r) for r in capture['held']))
-            require(capture['members'], 'no screened members to archive; see held.ndjson')
-            manifest = dict(schema=1, prefix=prefix, host=args.host, ownerProject=args.project, label=args.label,
-                            members=capture['members'], parts=parts)
-            for p in parts:
-                checksummed(p, git.object(p))
-            engine.verify_tar([git.object(p) for p in parts], manifest['members'])
-            commit = publish(git, prefix, manifest)
-            shutil.rmtree(git.folder)
-            reader = Git(scratch / 'readback', ssh.timeout)
-            readback(reader, prefix, commit, manifest)
-            capture_sha = hashlib.sha256(raw).hexdigest()
+            with (args.out / 'host-snapshot.log').open('ab', buffering=0) as log:
+                raw = inventory_remote(ssh, request, log)
+                plan_path = args.out / 'inventory.json'
+                if plan_path.exists():
+                    require(plan_path.read_bytes() == raw, 'source inventory changed; keep the partial label and start a new label')
+                else:
+                    replace_receipt(plan_path, raw)
+                plan = json.loads(raw)
+                inventory_sha = hashlib.sha256(raw).hexdigest()
+                rows = plan['candidates']
+                holds = list(plan['held'])
+                unchecked, chunks, catalog = set(), [], []
+                root = args.out / 'chunks'
+                root.mkdir(mode=0o700, exist_ok=True)
+                for index, (lo, hi) in enumerate(chunk_ranges(rows, args.chunk_gib * GIB)):
+                    require(index < 100000, 'too many chunks in archive')
+                    state = root / f'{index:05d}'
+                    child = chunk_prefix(prefix, index)
+                    checkpoint, capture = ingest_chunk(ssh, {**request, 'chunk': index, 'range': [lo, hi], 'inventorySha256': inventory_sha},
+                                                        plan, rows[lo:hi], child, state, scratch, log)
+                    chunks.append((index, state, checkpoint))
+                    holds.extend(capture['held'])
+                    unchecked.update(capture['uncheckablePids'])
+                    if checkpoint['commit'] is not None:
+                        catalog.append(dict(index=index, commit=checkpoint['commit'], count=len(capture['members']),
+                                            bytes=sum(r['size'] for r in capture['members'])))
+                replace_receipt(args.out / 'held.ndjson', b''.join(json_bytes(r) for r in holds))
+                replace_receipt(args.out / 'liveness.json', json_bytes(dict(uncheckablePids=sorted(unchecked))))
+                require(catalog, 'no screened members to archive; see held.ndjson')
+                require(inventory_remote(ssh, request, log) == raw, 'source inventory changed during capture; no final archive was sealed')
+            manifest = dict(schema=2, prefix=prefix, host=args.host, ownerProject=args.project, label=args.label,
+                            inventorySha256=inventory_sha, chunks=catalog)
+            commit = publish_final(git, prefix, manifest)
             record = dict(kind='verified-offroot-lfs', host=args.host, project=args.project, ownerProject=args.project,
-                          approval=args.approval, target=capture['source'], archiveRef=f'refs/heads/{prefix}',
-                          archiveCommit=commit, repositoryPath=prefix, origin=archive.ORIGIN, snapshotParts=parts,
-                          memberCount=len(manifest['members']), heldCount=len(capture['held']), captureSha256=capture_sha,
-                          verification='independent ref fetch, LFS fetch, part and tar member SHA-256', at=now())
-            receipt(args.out / 'verified.json', json_bytes(record))
-            (shared / 'archive').mkdir(mode=0o700, exist_ok=True)
-            require(not (shared / 'archive').is_symlink(), 'unsafe archive ledger directory')
-            archive.append(shared, [record])
+                          approval=args.approval, target=plan['source'], archiveRef=f'refs/heads/{prefix}', archiveCommit=commit,
+                          repositoryPath=prefix, origin=archive.ORIGIN, snapshotChunks=catalog, snapshotParts=indexed_parts(prefix, chunks),
+                          memberCount=sum(r['count'] for r in catalog), heldCount=len(holds), inventorySha256=inventory_sha,
+                          verification='independent ref, LFS part and tar member SHA-256 per chunk', at=now())
+            index_verified(shared, args.out / 'verified.json', record)
             print(f'verified {commit} {prefix} files={record["memberCount"]} held={record["heldCount"]}', flush=True)
+            if unchecked:
+                print('some SSH-user processes were not checkable; see liveness.json', file=sys.stderr)
             if args.delete_after_verify:
-                # Never delete without a durable local intent and indexed LFS proof.
-                require(registered(shared, args)[1] == roots, 'runner boundary changed before deletion')
-                receipt(args.out / 'delete-intent.json', json_bytes(dict(commit=commit, host=args.host, scratch=ssh.stage, captureSha256=capture_sha)))
                 keep_stage = True
-                try:
-                    result = command(ssh.args('retire', {**request, 'commit': commit, 'captureSha256': capture_sha}), timeout=ssh.timeout + 20, check=False)
-                    if result.stderr:
-                        receipt(args.out / 'delete-host.log', result.stderr)
-                finally:
-                    log = ssh.read('delete.ndjson', check=False)
-                    if log.returncode == 0:
-                        receipt(args.out / 'delete.ndjson', log.stdout)
-                require(result.returncode == 0 and log.returncode == 0, 'deletion refused or incomplete; see journal and delete-intent.json')
-                last = json.loads(log.stdout.splitlines()[-1])
-                require(last == {'state': 'complete', 'count': len(manifest['members'])}, 'deletion readback incomplete')
-                archive.append(shared, [dict(kind='offroot-deleted', host=args.host, ownerProject=args.project, project=args.project,
-                                             archiveCommit=commit, archiveRef=record['archiveRef'], target=capture['source'],
-                                             memberCount=last['count'], journal=str(args.out / 'delete.ndjson'), at=now())])
+                delete_chunks(args, shared, roots, request, ssh, prefix, commit, plan['source'], chunks)
                 keep_stage = False
-                print(f'deleted and verified absent: {last["count"]} files')
             print(f'held paths: {args.out / "held.ndjson"}')
         finally:
-            if not keep_stage:
+            if not keep_stage or not (args.out / 'delete-intent.json').exists():
                 ssh.cleanup()
 
 
@@ -378,13 +662,34 @@ def restore(args):
     with tempfile.TemporaryDirectory(prefix='offroot-readback-', dir=args.scratch) as temp, tempfile.TemporaryDirectory(prefix='.offroot-restore-', dir=args.out.parent) as staged:
         extracted = Path(staged) / 'files'
         extracted.mkdir(mode=0o700)
-        manifest = readback(Git(Path(temp) / 'fetch', args.timeout_min * 60), prefix, args.commit, destination=extracted)
+        timeout = args.timeout_min * 60
+        reader = Git(Path(temp) / 'fetch', timeout)
+        manifest = fetch_manifest(reader, prefix, args.commit)
+        if manifest.get('schema') == 2:
+            require(manifest['prefix'] == prefix and SHA.fullmatch(manifest['inventorySha256']), 'invalid final archive manifest')
+            count, previous = 0, -1
+            for chunk in manifest['chunks']:
+                index = chunk['index']
+                require(type(index) is int and previous < index < 100000 and OID.fullmatch(chunk['commit']), 'invalid chunk identity')
+                previous = index
+                with tempfile.TemporaryDirectory(prefix='chunk-', dir=temp) as chunk_tmp:
+                    child = chunk_prefix(prefix, index)
+                    git = Git(Path(chunk_tmp) / 'fetch', timeout)
+                    part = fetch_manifest(git, child, chunk['commit'])
+                    require(part['inventorySha256'] == manifest['inventorySha256'] and len(part['members']) == chunk['count'] and
+                            sum(r['size'] for r in part['members']) == chunk['bytes'], 'chunk does not match final archive manifest')
+                    readback(git, child, chunk['commit'], destination=extracted, fetched=part)
+                count += chunk['count']
+            require(count > 0, 'empty final archive manifest')
+        else:
+            readback(reader, prefix, args.commit, destination=extracted, fetched=manifest)
+            count = len(manifest['members'])
         require(not os.path.lexists(args.out), 'restore output appeared during verification')
         # mkdir is exclusive; it is only published after all files are verified.
         args.out.mkdir(mode=0o700)
         for entry in extracted.iterdir():
             os.rename(entry, args.out / entry.name)
-        print(f'restored and verified {len(manifest["members"])} files at {args.out}')
+        print(f'restored and verified {count} files at {args.out}')
 
 
 def main():
@@ -394,14 +699,16 @@ def main():
         p = commands.add_parser(action)
         for name in ('host', 'project', 'label'):
             p.add_argument(f'--{name}', required=True)
-        p.add_argument('--out', required=True, type=Path, help='fresh directory for local receipts or restored files')
-        p.add_argument('--scratch', type=Path, help='mini scratch filesystem for one compressed snapshot')
-        p.add_argument('--timeout-min', type=int, default=360)
+        p.add_argument('--out', required=True, type=Path, help='private receipt directory (same directory on --resume) or fresh restore destination')
+        p.add_argument('--scratch', type=Path, help='mini scratch filesystem for one compressed chunk')
+        p.add_argument('--timeout-min', type=int, default=60, help='wall limit per host capture chunk and Git operation (default: 60)')
         if action == 'ingest':
             p.add_argument('--slot', required=True)
             p.add_argument('--path', required=True)
             p.add_argument('--approval', required=True, help='owner decision reference covering the exact host/path and any deletion')
             p.add_argument('--delete-after-verify', action='store_true')
+            p.add_argument('--resume', action='store_true', help='continue this label using its original --out directory')
+            p.add_argument('--chunk-gib', type=int, default=2, choices=range(1, 17), metavar='1..16', help='target input GiB per chunk (default: 2; individual files stay whole)')
         else:
             p.add_argument('--commit', required=True)
     args = parser.parse_args()

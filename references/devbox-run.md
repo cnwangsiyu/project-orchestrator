@@ -1369,8 +1369,17 @@ approved `~/.cache/vak-*` directory. Do not pass the glob or archive all of
 `~/.cache`. The command holds the registered host-bound slot, so choose an open
 slot on the stated host (`res devbox-registry`). For an approved retirement,
 add `--delete-after-verify` to the **initial** command. No writes to project
-files occur without that flag. Labels are immutable; a completed publish with
-interrupted deletion must be inspected, not blindly retried with the same label.
+files occur without that flag.
+
+On a failed capture, rerun the same command with `--resume` and the original
+`--out`, label, path, approval, chunk size, and deletion flag. You can increase
+`--timeout-min` without changing the chunk plan. Keep the originals of
+`inventory.json` and `chunks/` in that private receipt directory. The tool
+refuses source drift instead of mixing two tree versions under one label. If
+it reports drift, keep the partial label and use a new label and receipt
+directory. If `delete-intent.json` exists, inspect the journals rather than
+resuming. For a failed pre-chunk kit version with no published ref, use a fresh
+`--out` and first run without `--resume`; the failed label can be reused.
 
 - The source and each selected item must belong to the registered SSH user.
   The tool refuses the home directory itself, ambiguous paths, mountpoints,
@@ -1387,16 +1396,29 @@ interrupted deletion must be inspected, not blindly retried with the same label.
   open known credential files or upload that list with the snapshot. Restore
   reproduces screened regular files with modes and timestamps, not ownership,
   empty directories, links, or special permission bits.
-- Only screened tar bytes leave the host. The mini uses its existing Git/LFS
-  access to private `devbox-archive`, both ref and path `offroot/<host>/<project>/<label>`.
-  The `part-NNNN` objects are consecutive slices of one zstd tar stream (each
-  ≤512 MiB). A fresh fetch of the exact ref/commit and LFS objects checks every
-  part and tar member by SHA-256 before the `verified-offroot-lfs` row is synced
-  to `archive/index.ndjson` with `ownerProject`. Host Git credentials are not
-  required. Have `zstd`, Python 3.10+ and an existing Node runtime on the host;
-  the mini needs Python 3.10+, `zstd`, Git, Git LFS and enough scratch space for
-  one compressed snapshot plus a part. `--scratch` selects a mini filesystem.
-  The host uses bounded working space in `/tmp` for the currently screened file.
+- The metadata inventory groups paths by top-level subtree and bounds each
+  capture by `--chunk-gib` (default 2 GiB) and at most 8,192 candidate files.
+  Smaller subtrees can share a chunk. A file larger than the byte budget gets
+  a chunk of its own. `--timeout-min` defaults to 60 **per chunk**, not per
+  tree; it also bounds each Git/LFS operation. `host-snapshot.log` streams
+  remote stderr, captured bytes and files, scan bytes, throughput, phase
+  transitions and explicit timeouts. Large, small-file-heavy trees can take
+  hours in total even when each chunk fits its time budget.
+- The mini relays only screened tar data using its own private `devbox-archive`
+  Git/LFS access. Each chunk is a separate zstd tar stream with consecutive
+  `part-NNNN` objects of at most 512 MiB, saved under
+  `offroot-chunks/<host>/<project>/<label>/<chunk>`. After independent
+  ref/LFS fetch and SHA-256 checks of parts and members, the mini saves a
+  durable checkpoint. Resume skips that chunk without capturing or uploading
+  it again; if interrupted after push but before checkpoint, it recovers via
+  independent readback. Keep those chunk refs: the immutable completed label
+  at `offroot/<host>/<project>/<label>` pins them. Only the completed label is
+  indexed as `verified-offroot-lfs`, with `ownerProject`.
+- The host needs Python 3.10+, `zstd`, and an existing Node runtime. The mini
+  needs Python 3.10+, `zstd`, Git, Git LFS, and scratch for one compressed chunk
+  plus one part. `--scratch` selects a mini filesystem. The host needs `/tmp`
+  space for the currently screened file. The mini receipt directory contains
+  metadata and must stay private. Restore also accepts pre-chunk labels.
 - Deletion rechecks scope, activity, ownership, file identity and content. It
   journals intent before moving a member into private same-filesystem staging,
   checks the staged SHA-256 before unlink, and records absence from both paths.

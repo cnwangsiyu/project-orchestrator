@@ -1459,7 +1459,7 @@ async function affinityScopeScenarios() {
 }
 
 async function inputRootAliasScenario() {
-  for (const registerAlias of [false, true]) {
+  for (const registerAlias of [true, false]) {
     const f = fixture({ dynamic: true, canonical: true });
     const host = '192.0.2.1', excluded = '192.0.2.2';
     const root = path.join(f.dir, 'srv', 'devbox-run');
@@ -1486,18 +1486,47 @@ async function inputRootAliasScenario() {
     const register = registered => fs.writeFileSync(registry,
       `devbox-host-first\tremote\topen\t-\talice@${host} caps=node root=${registered}\n` +
       `devbox-host-second\tremote\topen\t-\tbob@${excluded} caps=node root=${excludedRoot}\n`);
-    for (const registered of registerAlias ? [alias, root] : [root, alias]) {
-      register(registered);
-      const expected = path.join(registered, asset);
-      const command = `node -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync(process.env.DEVBOX_INPUTS_FILE))[${JSON.stringify(name)}];if(p!==${JSON.stringify(expected)}||fs.readFileSync(p,"utf8")!=="first\\n")process.exit(9)'`;
-      // Switch once as a seedless, non-rebuildable consumer of the archive.
-      const args = registered === alias ? [...flags.slice(0, -1), `name=${name},hash=${hash},rebuildable=no,cost=0s,size=0.01`] : flags;
-      const result = await run(f, args, command); ok(result);
-      assert.equal(JSON.parse(fs.readFileSync(file)).inputs[key].path, expected, 'refresh a fresh index on root change');
-      const ws = f.events().filter(event => event.op === 'run').at(-1).workspace;
-      const receipt = JSON.parse(fs.readFileSync(path.join(ws, '.devbox-run.json')));
-      assert.ok(receipt.repository.startsWith(registered + '/repos/'), 'rewrite old alias receipt after checking the owned gitdir');
-    }
+    const roots = registerAlias ? [alias, root] : [root, alias];
+    const command = `node -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync(process.env.DEVBOX_INPUTS_FILE))[${JSON.stringify(name)}];if(fs.readFileSync(p,"utf8")!=="first\\n")process.exit(9)'`;
+    const argsFor = registered => registered === alias
+      ? [...flags.slice(0, -1), `name=${name},hash=${hash},rebuildable=no,cost=0s,size=0.01`]
+      : flags;
+    register(roots[0]);
+    const initial = await run(f, argsFor(roots[0]), command); ok(initial);
+    const timingsDir = path.join(f.shared, 'timings');
+    const timingsFile = path.join(timingsDir, fs.readdirSync(timingsDir)[0]);
+    const timings = JSON.parse(fs.readFileSync(timingsFile));
+    // Nightly has timing history but does not declare --warm-cost.
+    const commandTimings = Object.values(timings.commands);
+    assert.equal(commandTimings.length, 1);
+    commandTimings[0].placement = { cold: [500], warm: [10], inputs: {} };
+    fs.writeFileSync(timingsFile, JSON.stringify(timings));
+    const previous = JSON.parse(fs.readFileSync(file));
+    const warmKey = Object.keys(previous.inputs).find(key => key.startsWith('warm.'));
+    assert.ok(previous.inputs[warmKey].path.startsWith(roots[0] + '/wt/'));
+    if (registerAlias) previous.inputs[warmKey].verifiedAt -= 3600;
+    fs.writeFileSync(file, JSON.stringify(previous));
+
+    const registered = roots[1];
+    register(registered);
+    const switched = await run(f, argsFor(registered), command); ok(switched);
+    const attempt = switched.summary.shards[0].attempts[0];
+    assert.equal(attempt.inputPlan.slots[attempt.slot].warm, true, 'old warm receipt is reverified under the registered root');
+    const updated = JSON.parse(fs.readFileSync(file));
+    assert.equal(updated.inputs[key].path, path.join(registered, asset), 'refresh a fresh archive index on root change');
+    const ws = f.events().filter(event => event.op === 'run').at(-1).workspace;
+    assert.equal(updated.inputs[warmKey].path, ws);
+    assert.ok(ws.startsWith(registered + '/wt/'));
+    const receipt = JSON.parse(fs.readFileSync(path.join(ws, '.devbox-run.json')));
+    assert.ok(receipt.repository.startsWith(registered + '/repos/'), 'rewrite old alias receipt after checking the owned gitdir');
+
+    // An off-root warm receipt without a current workspace is not a hard input requirement.
+    updated.inputs[warmKey].path = previous.inputs[warmKey].path;
+    fs.writeFileSync(file, JSON.stringify(updated));
+    fs.unlinkSync(path.join(ws, '.devbox-run.json'));
+    const cold = await run(f, argsFor(registered), command); ok(cold);
+    const coldAttempt = cold.summary.shards[0].attempts[0];
+    assert.ok(coldAttempt.inputPlan.slots[coldAttempt.slot].missing.includes(warmKey.split('+')[0]));
     assert.ok(f.events().some(event => event.op === 'inputs' && event.host === host));
     assert.ok(f.events().every(event => event.host !== excluded), 'do not probe an excluded host');
     assert.ok(!f.events().some(event => event.op === 'seed'), 'reuse the original bytes without seeding');
@@ -2338,7 +2367,7 @@ async function readbackAdmissionScenarios() {
 }
 
 async function treePlacementScenarios() {
-  const f = fixture({ canonical: true, preferSlot: true, diskCosts: true, treeFree: { primary: 80, secondary: 160 } });
+  const f = fixture({ canonical: true, preferSlot: true, diskCosts: true, inputPlacement: true, treeFree: { primary: 80, secondary: 160 } });
   fs.appendFileSync(path.join(f.shared, 'resources.tsv'), 'devbox-cn-5\tremote\topen\t-\tfirst alice@192.0.2.1 caps=node\n');
   const secondary = path.join(f.dir, 'secondary');
   fs.writeFileSync(path.join(f.shared, 'machine.conf'), `DEVBOX_TREE_PLACEMENT.192.0.2.1=1\nDEVBOX_EXTRA_ROOTS.192.0.2.1=${secondary}\n`);
@@ -2351,9 +2380,10 @@ async function treePlacementScenarios() {
   fs.mkdirSync(path.join(cold.workspace, 'build'), { recursive: true });
   fs.writeFileSync(path.join(cold.workspace, 'build', 'warm-cache'), 'keep');
   f.config.treeFree = { primary: 400, secondary: 60 }; fs.writeFileSync(path.join(f.dir, 'config.json'), JSON.stringify(f.config));
-  const reused = await run(f, ['--prefer-host', '192.0.2.1']); ok(reused); returned(f);
+  const reused = await run(f, ['--prefer-host', '192.0.2.1', '--warm-cost', '300s']); ok(reused); returned(f);
   const warm = reused.summary.shards[0].attempts[0];
   assert.equal(warm.treeRoot, secondary); assert.equal(warm.treeState, 'warm'); assert.deepEqual(warm.placementScores, []);
+  assert.equal(warm.inputPlan.slots[cold.slot].warm, true, 'a registered secondary workspace is still a warm input');
   assert.equal(warm.diskCosts[cold.slot], 0); assert.equal(warm.treeAffinity.slot, cold.slot);
   assert.equal(fs.readFileSync(path.join(warm.workspace, 'build/warm-cache'), 'utf8'), 'keep');
   const explicit = await run(f, ['--prefer-slot', 'devbox-cn-5', '--prefer-host', '192.0.2.1']); ok(explicit); returned(f);
