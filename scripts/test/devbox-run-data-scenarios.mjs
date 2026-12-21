@@ -110,10 +110,16 @@ def git(*args, **kw):
         if filename.suffix=='.ndjson': return SimpleNamespace(returncode=0,stdout=filename.read_bytes())
         with filename.open('rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
         return SimpleNamespace(returncode=0,stdout=f'version https://git-lfs.github.com/spec/v1\noid sha256:{digest}\nsize {filename.stat().st_size}\n'.encode())
-    elif args[:3]==('-c', f'lfs.storage={a.proofs}', 'lfs'):
-        for filename in args[5].split('=',1)[1].split(','):
+    elif args[:2]==('-C', str(a.proofs)):
+        if args[2:]==('remote','get-url','origin'):
+            return SimpleNamespace(stdout=(loader['ORIGIN']+'\n').encode())
+        if args[2:]==('rev-parse','FETCH_HEAD'):
+            return SimpleNamespace(stdout=(commit+'\n').encode())
+        if args[2:5]==('lfs','fetch','--include'):
+            filename=args[5]
             digest,_size=a.pointer(filename)
-            dest=a.proofs/'objects'/digest[:2]/digest[2:4]/digest
+            dest=a.proofs/'lfs/objects'/digest[:2]/digest[2:4]/digest
+            assert not dest.exists()
             dest.parent.mkdir(parents=True,exist_ok=True); shutil.copyfile(a.repo/filename,dest)
     elif args[0]=='rev-parse': return SimpleNamespace(stdout=(commit+'\n').encode())
     elif args[0]=='ls-remote': return SimpleNamespace(stdout=(commit+'\trefs/heads/runs\n').encode() if a.refs['remote'] else b'')
