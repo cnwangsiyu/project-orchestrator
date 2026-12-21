@@ -16,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import zipfile
 
 MIB = 2 ** 20
@@ -148,8 +149,9 @@ class Hold(Exception):
 
 
 class Screen:
-    def __init__(self, scratch, roots):
+    def __init__(self, scratch, roots, progress):
         self.scratch = scratch
+        self.progress = progress
         self.proc = None
         existing = [Path(r) / 'shared/toolchains/node/bin/node' for r in roots]
         self.node = next((str(p) for p in existing if p.is_file() and os.access(p, os.X_OK)), None) or shutil.which('node')
@@ -214,6 +216,8 @@ class Screen:
             data = src.read(min(240 * 1024, remaining))
             require(data, 'source truncated during capture')
             remaining -= len(data)
+            self.progress.scanned += len(data)
+            self.progress.log()
             window = prev + data
             if MARKERS.search(window):
                 raise Hold('protected-content')
@@ -287,69 +291,145 @@ class Screen:
             raise Hold('invalid-or-unreadable-container') from None
 
 
+def profile(fd):
+    return not absent('Local State', fd) or (not absent('Preferences', fd) and
+            (not absent('Network', fd) or not absent('Cookies', fd)))
+
+
+class Progress:
+    def __init__(self, chunk):
+        self.chunk = chunk
+        self.start = self.last = time.monotonic()
+        self.scanned = self.captured = self.files = self.held = 0
+
+    def log(self, state='running'):
+        now = time.monotonic()
+        if state == 'running' and now - self.last < 5:
+            return
+        elapsed = max(0.001, now - self.start)
+        print(f'capture chunk={self.chunk} state={state} scannedBytes={self.scanned} '
+              f'capturedBytes={self.captured} capturedFiles={self.files} heldFiles={self.held} '
+              f'elapsedSeconds={elapsed:.3f} captureMiBPerSec={self.captured / MIB / elapsed:.2f}',
+              file=sys.stderr, flush=True)
+        self.last = now
+
+
+def inventory(source, root):
+    # Metadata only: never enumerate protected subtrees or open their files.
+    candidates, held = [], []
+
+    def walk(fd, prefix):
+        if profile(fd):
+            held.append({'path': prefix or '.', 'reason': 'protected-profile'})
+            return
+        directory = pin(os.fstat(fd))
+        for leaf in sorted(os.listdir(fd)):
+            name = f'{prefix}/{leaf}' if prefix else leaf
+            st = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+            require(st.st_uid == os.getuid() and st.st_dev == root.st_dev, 'non-owned or separate-filesystem member')
+            if not safe_name(name) or protected_name(name):
+                held.append({'path': name, 'reason': 'protected-path'})
+            elif stat.S_ISDIR(st.st_mode):
+                child = os.open(leaf, DIR, dir_fd=fd)
+                try:
+                    require(pin(os.fstat(child)) == pin(st), 'source directory changed')
+                    walk(child, name)
+                finally:
+                    os.close(child)
+            elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                candidates.append({'path': name, 'pin': pin(st)})
+            else:
+                held.append({'path': name, 'reason': 'unsupported-link-or-special-file'})
+        require(pin(os.fstat(fd)) == directory, 'source directory changed during inventory')
+
+    fd = os.open(source, DIR)
+    try:
+        require(pin(os.fstat(fd)) == pin(root), 'source root changed')
+        walk(fd, '')
+    finally:
+        os.close(fd)
+    return dict(source=str(source), root=identity(root), candidates=candidates, held=held)
+
+
+def scan(request, scratch):
+    source, root = boundary(request)
+    idle(source)
+    plan = inventory(source, root)
+    idle(source)
+    with (scratch / 'inventory.json').open('w') as f:
+        json.dump(plan, f, ensure_ascii=True, separators=(',', ':'))
+
+
 def snapshot(request, scratch):
     source, root = boundary(request)
     unchecked = idle(source)
-    scanner = Screen(scratch, request['roots'])
-    members, pins, held = [], [], []
-    with subprocess.Popen(['zstd', '-q', '-1', '-T2', '-c'], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL) as zstd:
-        try:
-            with tarfile.open(fileobj=zstd.stdin, mode='w|', format=tarfile.PAX_FORMAT) as tar:
-                def walk(fd, prefixes):
-                    children = sorted(os.listdir(fd))
-                    if 'Local State' in children or 'Preferences' in children and ('Network' in children or 'Cookies' in children):
-                        held.append({'path': '/'.join(prefixes) or '.', 'reason': 'protected-profile'})
-                        return
-                    for leaf in children:
-                        name = '/'.join([*prefixes, leaf])
-                        st = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
-                        require(st.st_uid == os.getuid() and st.st_dev == root.st_dev, 'non-owned or separate-filesystem member')
-                        if not safe_name(name) or protected_name(name):
-                            held.append({'path': name, 'reason': 'protected-path'}); continue
-                        if stat.S_ISDIR(st.st_mode):
-                            child = os.open(leaf, DIR, dir_fd=fd)
-                            try:
-                                require(pin(os.fstat(child)) == pin(st), 'source directory changed')
-                                walk(child, [*prefixes, leaf])
-                            finally:
-                                os.close(child)
-                        elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
-                            try:
-                                # The tar reads the screened copy, not a second read of the live inode.
-                                with os.fdopen(os.open(leaf, FILE, dir_fd=fd), 'rb') as f, tempfile.SpooledTemporaryFile(max_size=8 * MIB, dir=scratch) as copy:
-                                    require(pin(os.fstat(f.fileno())) == pin(st), 'source member changed')
-                                    sha = scanner.screened(name, f, st.st_size, copy)
-                                    require(pin(os.fstat(f.fileno())) == pin(st), 'source member changed')
-                                    info = tarfile.TarInfo(name)
-                                    info.mode, info.size = stat.S_IMODE(st.st_mode) & 0o777, st.st_size
-                                    info.mtime = st.st_mtime_ns // 10**9
-                                    copy.seek(0)
-                                    tar.addfile(info, copy)
-                            except Hold as err:
-                                held.append({'path': name, 'reason': str(err)}); continue
-                            members.append(dict(path=name, size=info.size, mode=info.mode, mtime=info.mtime, sha256=sha))
-                            pins.append(pin(st))
-                        else:
-                            held.append({'path': name, 'reason': 'unsupported-link-or-special-file'})
-                fd = os.open(source, DIR)
-                try:
-                    require(pin(os.fstat(fd)) == pin(root), 'source root changed')
-                    walk(fd, [])
-                finally:
-                    os.close(fd)
-            zstd.stdin.close()
-            require(zstd.wait() == 0, 'zstd compressor failed')
-        finally:
-            scanner.close()
-            if zstd.poll() is None:
-                zstd.terminate()
+    if 'inventorySha256' in request:
+        with (scratch / 'inventory.json').open('rb') as f:
+            require(digest(f) == request['inventorySha256'], 'capture inventory changed')
+            f.seek(0)
+            plan = json.load(f)
+        require(plan['source'] == str(source) and plan['root'] == identity(root), 'source root changed')
+        lo, hi = request['range']
+        require(0 <= lo < hi <= len(plan['candidates']), 'invalid capture range')
+        rows, held = plan['candidates'][lo:hi], []
+    else:
+        plan = inventory(source, root)
+        rows, held = plan['candidates'], plan['held']
+    progress = Progress(request.get('chunk', 'all'))
+    progress.log('start')
+    scanner = Screen(scratch, request['roots'], progress)
+    members, pins = [], []
+    fd = os.open(source, DIR)
+    try:
+        require(identity(os.fstat(fd)) == identity(root), 'source root changed')
+        with subprocess.Popen(['zstd', '-q', '-1', '-T2', '-c'], stdin=subprocess.PIPE) as zstd:
+            try:
+                with tarfile.open(fileobj=zstd.stdin, mode='w|', format=tarfile.PAX_FORMAT) as tar:
+                    for row in rows:
+                        name, expected = row['path'], row['pin']
+                        require(safe_name(name) and not protected_name(name), 'invalid capture member')
+                        pfd = parent_fd(fd, name, screen_profiles=True)
+                        try:
+                            leaf = name.rsplit('/', 1)[-1]
+                            # The tar reads the screened copy, never the live inode a second time.
+                            with os.fdopen(os.open(leaf, FILE, dir_fd=pfd), 'rb') as f, tempfile.SpooledTemporaryFile(max_size=8 * MIB, dir=scratch) as copy:
+                                st = os.fstat(f.fileno())
+                                require(pin(st) == expected and stat.S_ISREG(st.st_mode) and st.st_nlink == 1, 'source member changed')
+                                sha = scanner.screened(name, f, st.st_size, copy)
+                                require(pin(os.fstat(f.fileno())) == expected, 'source member changed')
+                                info = tarfile.TarInfo(name)
+                                info.mode, info.size = stat.S_IMODE(st.st_mode) & 0o777, st.st_size
+                                info.mtime = st.st_mtime_ns // 10**9
+                                copy.seek(0)
+                                tar.addfile(info, copy)
+                        except Hold as err:
+                            held.append({'path': name, 'reason': str(err)})
+                            progress.held += 1
+                            progress.log()
+                            continue
+                        finally:
+                            os.close(pfd)
+                        members.append(dict(path=name, size=info.size, mode=info.mode, mtime=info.mtime, sha256=sha))
+                        pins.append(expected)
+                        progress.files += 1
+                        progress.captured += info.size
+                        progress.log()
+                zstd.stdin.close()
+                require(zstd.wait() == 0, 'zstd compressor failed')
+            finally:
+                if zstd.poll() is None:
+                    zstd.terminate()
+    finally:
+        scanner.close()
+        os.close(fd)
     current, st = boundary(request)
     require(current == source and identity(st) == identity(root), 'source root changed')
     unchecked.update(idle(source))
     plan = dict(source=str(source), members=members, pins=pins, root=identity(root), held=held,
                 uncheckablePids=sorted(unchecked))
-    with (scratch / 'capture.json').open('x') as f:
+    with (scratch / 'capture.json').open('w') as f:
         json.dump(plan, f, ensure_ascii=True, separators=(',', ':'))
+    progress.log('complete')
 
 
 def journal(f, **row):
@@ -358,15 +438,17 @@ def journal(f, **row):
     os.fsync(f.fileno())
 
 
-def parent_fd(root_fd, path):
+def parent_fd(root_fd, path, screen_profiles=False):
     parent = os.dup(root_fd)
     try:
+        require(not screen_profiles or not profile(parent), 'source profile changed')
         for component in path.split('/')[:-1]:
             child = os.open(component, DIR, dir_fd=parent)
             os.close(parent)
             parent = child
             st = os.fstat(parent)
             require(st.st_uid == os.getuid() and st.st_dev == os.fstat(root_fd).st_dev, 'non-owned or separate-filesystem parent')
+            require(not screen_profiles or not profile(parent), 'source profile changed')
         return parent
     except BaseException:
         os.close(parent)
@@ -402,7 +484,9 @@ def retire(request, scratch):
     quarantine = None
     try:
         require(identity(os.fstat(root_fd)) == plan['root'], 'deletion root changed')
-        with (scratch / 'delete.ndjson').open('x') as log:
+        journal_name = request.get('deleteJournal', 'delete.ndjson')
+        require(re.fullmatch(r'delete(?:-\d{5})?\.ndjson', journal_name), 'invalid deletion journal name')
+        with (scratch / journal_name).open('x') as log:
             journal(log, state='start', commit=request['commit'], captureSha256=request['captureSha256'],
                     uncheckablePids=sorted(unchecked))
             quarantine = Path(tempfile.mkdtemp(prefix='.offroot-delete-', dir=source))
@@ -501,7 +585,7 @@ if __name__ == '__main__':
         action, directory, request = sys.argv[1:]
         scratch = Path(directory)
         require(scratch == scratch.resolve() and scratch.stat().st_uid == os.getuid() and scratch.stat().st_mode & 0o077 == 0, 'unsafe host scratch')
-        {'snapshot': snapshot, 'retire': retire}[action](json.loads(request), scratch)
+        {'scan': scan, 'snapshot': snapshot, 'retire': retire}[action](json.loads(request), scratch)
     except Exception as error:
         # Never print an exception that can quote payload bytes or a filename.
         print(str(error) if isinstance(error, Refused) else f'off-root {type(error).__name__}', file=sys.stderr)
