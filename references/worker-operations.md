@@ -279,7 +279,9 @@ Kit-launched Claude workers get launch-scoped `Stop` and `SessionEnd` hooks; no 
 
 Cursor records its fresh CLI session and the shell sessions admitted during each one-shot turn. The follower reaps them when the CLI exits, before declaring cleanup verified. For an existing Cursor installation, the owner must refresh only its wrapper from the landed kit (`install -m 700 scripts/run-cursor-worker.sh "$RULES_SHARED/cursor-worker/bin/run-cursor"`, using the default shared path if unset). Do not reinstall the payload or change `state-path`. The updated wrapper carries the scoped shell bootstrap through the isolated environment; the old wrapper drops it and only the CLI session can be recorded.
 
-Both lanes signal only PIDs with matching recorded session or lineage evidence. Live `res` claims and other workers are protected. A cwd-only match is diagnostic and remains the unclaimed-load watchdog's responsibility.
+TRAE can start a task-notification turn before the preceding turn's follower exits. Its shell scope stays open and is reused on resume for the same thread and task. A terminal turn only sweeps tool sessions born before its reported completion second. A tool attached to the boundary second is left for a later sweep rather than risk stopping the notification turn. If an existing thread still has a closed legacy scope, wait for its active turn to end and submit a fresh turn; probe with `/usr/bin/true` and `/bin/pwd -P` on macOS before resuming work.
+
+Process cleanup signals only PIDs with matching recorded session or lineage evidence. Live `res` claims and other workers are protected. A cwd-only match is diagnostic and remains the unclaimed-load watchdog's responsibility.
 
 ### Worker context and compaction
 

@@ -282,13 +282,15 @@ def in_scope(row, started):
 def other_turns(res_root, state):
     """Read only the public turn registry, never other processes' argv/env."""
     records = []
+    seen = {str(state)}
     for file in (Path(res_root) / 'worker-process-turns').glob('*/*/*.json'):
         record = load(file)
-        if not isinstance(record, dict) or record.get('reapedAt') or record.get('state') == str(state):
+        if not isinstance(record, dict) or record.get('reapedAt'):
             continue
         raw = record.get('state')
-        if not isinstance(raw, str):
+        if not isinstance(raw, str) or raw in seen:
             continue
+        seen.add(raw)
         directory = Path(raw)
         try:
             info = directory.lstat()
@@ -303,9 +305,9 @@ def other_turns(res_root, state):
     return records
 
 
-def reap(state, res_root, started, roots, grace, registry_root, node, task_owner, close=True):
-    # Stop and SessionEnd may arrive independently. Only SessionEnd closes
-    # admission: a later turn in the same Claude background session can work.
+def reap(state, res_root, started, roots, grace, registry_root, node, task_owner, close=True, before=None):
+    # Claude Stop and TRAE's terminal turns sweep a reusable shell scope.
+    # A later turn may already be admitting tools when the sweep begins.
     try:
         lock = os.open(state / 'reap.lock', os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     except FileNotFoundError:
@@ -320,20 +322,26 @@ def reap(state, res_root, started, roots, grace, registry_root, node, task_owner
             # A bootstrap publishes before releasing its child and rechecks
             # this fence, so a late tool cannot escape a terminal census.
             (state / 'closed').touch(mode=0o600, exist_ok=True)
-        reap_owned(state, res_root, started, roots, grace, registry_root, node, task_owner)
+        reap_owned(state, res_root, started, roots, grace, registry_root, node, task_owner, before)
         if not close:
-            # A long-lived Claude session can span many turns. Do not leave
-            # empty session seeds around for a much later SID reuse.
+            # Do not leave empty session seeds around for a much later SID reuse.
             receipts = [(file, load(file)) for file in state.glob('root-*.json')]
             rows = snapshot()
             for file, seed in receipts:
-                if isinstance(seed, dict) and in_scope(seed, started) and not lineage(rows, [seed], sessions=True):
+                if eligible_seed(seed, started, before) and not lineage(rows, [seed], sessions=True):
                     file.unlink(missing_ok=True)
     finally:
         os.close(lock)
 
 
-def reap_owned(state, res_root, started, roots, grace, registry_root, node, task_owner):
+def eligible_seed(row, started, before):
+    # Linux rounds process births down to the kernel tick. Do not admit a
+    # possible successor root even when its birth falls just below the bound.
+    precision = 1 / TICKS if sys.platform.startswith('linux') else 0
+    return isinstance(row, dict) and in_scope(row, started) and (before is None or row['born'] + precision < before)
+
+
+def reap_owned(state, res_root, started, roots, grace, registry_root, node, task_owner, before):
     paths = [Path(root) for root in roots if root]
     task_boundaries = {task_boundary(root) for root in paths} - {None}
     seen = set()
@@ -342,14 +350,16 @@ def reap_owned(state, res_root, started, roots, grace, registry_root, node, task
     reported = set()
     for sig in (signal.SIGTERM, signal.SIGKILL):
         rows = snapshot()
-        seeds = [load(file) for file in state.glob('root-*.json')]
-        seeds = [s for s in seeds if isinstance(s, dict) and in_scope(s, started)]
+        recorded = [load(file) for file in state.glob('root-*.json')]
+        seeds = [s for s in recorded if eligible_seed(s, started, before)]
+        newer = [s for s in recorded if before is not None and eligible_seed(s, started, None)
+                 and not eligible_seed(s, started, before)]
         family = lineage(rows, seeds, sessions=True, seen=seen)
         # Cwd is diagnostic context, never evidence of turn ownership. Orphans
         # enter the signal family only through recorded sessions or lineage.
         cwds = cwd_paths([pid for pid, row in rows.items() if row['born'] >= started])
         peers = other_turns(registry_root or res_root, state)
-        peer_seeds = [seed for _, seeds in peers for seed in seeds]
+        peer_seeds = [seed for _, seeds in peers for seed in seeds] + newer
         peer_family = lineage(rows, peer_seeds, sessions=True)
         protect_bootstraps(rows, peer_seeds, peer_family)
         seen.update(row['gen'] for row in family.values())
@@ -486,9 +496,11 @@ if __name__ == '__main__':
             sys.exit(launch(state, args))
         if mode == 'exec-session':
             sys.exit(exec_session(state, args))
-        if mode in ('reap', 'sweep'):
+        if mode in ('reap', 'sweep', 'sweep-until'):
             res_root, started, grace, registry_root, node, task_owner, *roots = args
-            reap(state, res_root, float(started), roots, float(grace), registry_root, node, json.loads(task_owner), close=mode == 'reap')
+            before = int(roots.pop(0)) if mode == 'sweep-until' else None
+            reap(state, res_root, float(started), roots, float(grace), registry_root, node, json.loads(task_owner),
+                 close=mode == 'reap', before=before)
         elif mode == 'record-device':
             record_device(state, int(args[0]), json.loads(args[1]))
         elif mode == 'detach':

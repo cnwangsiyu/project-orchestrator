@@ -1116,19 +1116,22 @@ if (!opts['needs-res'] && account !== 'cursor' && opts['task-dir']) {
 }
 const turnSandbox = () => !resSandboxConfig && opts.sandbox ? sandboxPolicy(opts.sandbox) : undefined;
 let toolProcessScope;
-const workerConfig = (config, env) => {
+const workerConfig = (config, env, thread = opts.thread) => {
   const base = { ...env, ...resSandboxConfig?.shell_environment_policy?.set };
   if (!toolProcessScope && ['start', 'turn'].includes(cmd)) {
-    const prior = opts.thread ? workerContext(account ?? 'main', opts.thread, true) : null;
-    toolProcessScope = processScope({ cwd: opts.cwd ?? prior?.cwd, taskDir: opts['task-dir'] ?? prior?.taskDir,
+    const prior = thread ? workerContext(account ?? 'main', thread, true) : null;
+    const taskDir = opts['task-dir'] ?? prior?.taskDir;
+    toolProcessScope = processScope({ cwd: opts.cwd ?? prior?.cwd, taskDir,
       project: opts.project ?? prior?.project, task: opts.task ?? prior?.task ?? opts.name,
-      env: processWorkerEnv({ ...base, ...sharedCliEnv }), temp: base.RES_QUERY_SCRATCH ?? opts['task-dir'] });
+      env: processWorkerEnv({ ...base, ...sharedCliEnv }), temp: base.RES_QUERY_SCRATCH ?? taskDir,
+      session: PROF?.kind === 'trae' ? { account: account ?? 'main', thread } : undefined });
   }
   return { ...config, ...workerShellConfig(), ...contextPolicy, ...resSandboxConfig,
     ...(toolProcessScope && { allow_login_shell: false }),
     shell_environment_policy: { set: { ...base, ...toolProcessScope?.env } } };
 };
-const reapTurnTools = (thread, turn) => reapProcessTurn(account ?? 'main', thread, turn);
+const reapTurnTools = (thread, turn) => reapProcessTurn(account ?? 'main', thread, turn.id, undefined,
+  { completedAt: turn.completedAt });
 
 const callWithWorkerSandbox = async (method, params, { allowMissingRollout = false } = {}) => {
   if(method==='turn/start'&&['start','turn'].includes(cmd))ensureTaskDispatch();
@@ -2175,7 +2178,7 @@ const recordPolicyBlock = (model, error) => {
 };
 // Prints the outcome and exits: status, usage, the final message's first line (whole message to --out).
 const report = async (threadId, turn, final, usage, observation = {}) => {
-  if (!observation.unconfirmed && terminalHubTurn(turn.status)) await reapTurnTools(threadId, turn.id);
+  if (!observation.unconfirmed && terminalHubTurn(turn.status)) await reapTurnTools(threadId, turn);
   if (awaitingQueueCutover && turn.status==='failed') {
     process.send?.({kind:'reroute-successor-failed',thread:threadId,turn:turn.id},()=>{});
     queueCutoverAborted=true;outcomeSkip=true;releaseQueueCutover?.();
@@ -2457,7 +2460,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
           toolProcessScope = null;
           const continuation = talkbackContext(threadId);
           await boundedTransportRead(() => callWithWorkerSandbox('thread/resume', { threadId,
-            config: workerConfig(TRAE_MCP_CONFIG, continuation.config.shell_environment_policy.set) }));
+            config: workerConfig(TRAE_MCP_CONFIG, continuation.config.shell_environment_policy.set, threadId) }));
           const started = await boundedTransportRead(() => call('turn/start',{threadId,input:textInput(TRANSPORT_CONTINUE_MESSAGE),model,effort:opts.effort,
             sandboxPolicy:turnSandbox(),approvalPolicy:CU_APPS.length || BU_ORIGINS.length ? APPROVAL_POLICY : undefined}));
           nextTurn = started.turn?.id ?? started.turnId;
@@ -2620,7 +2623,7 @@ const follow = (threadId, turnId, items = [], submittedAt = null) => {
     do {
       after=await readSourceTurn().catch(()=>null);
       const ended=deferredCompletion?.turn ?? after;
-      if (terminalHubTurn(ended?.status)) await reapTurnTools(threadId, turnId);
+      if (terminalHubTurn(ended?.status)) await reapTurnTools(threadId, ended);
       if (ended?.status==='interrupted' || ended?.status==='cancelled') {
         recordTerminalAttempt({account:account??'main',thread:threadId,turn:turnId},ended.status);
         return {turn:ended,result:midTurn?'confirmed-interrupted':Array.isArray(ended.items)&&!turnHasWork(ended)&&!started()?'confirmed-interrupted-no-work':'interrupted-work-unconfirmed'};
@@ -3344,7 +3347,7 @@ try {
       die(`interrupt sent for turn ${turnId}; terminal readback unconfirmed; attempt remains live`,3);
     recordTerminalAttempt({account:account??'main',thread:opts.thread,turn:turnId},stopped.status);
 
-    await reapTurnTools(opts.thread, turnId);
+    await reapTurnTools(opts.thread, stopped);
     settleKitTurn(workerScript, opts.thread, turnId);
     const context = workerContext(account ?? 'main', opts.thread, true);
     // A newer turn may already own this task's leases. Never clean it up

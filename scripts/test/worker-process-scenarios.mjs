@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { heavyCommandAllowed, gitSupportsNoLazyFetch, processScope, processTurnReaped, processWorkerEnv, reapProcessScope, recordProcessTurn, reapProcessTurn, recordedSessionCommand } from '../lib/worker-process.mjs';
 import { deviceLeaseStamp } from '../res/device-lease.mjs';
 import { runCursor } from '../lib/cursor-worker.mjs';
+import { toolShell } from './fixtures/worker-process-shell.mjs';
 
 const temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'kit-turn-test-'));
 const shared = path.join(temp, 'res'), cwd = path.join(temp, 'tasks/job/worktree');
@@ -42,6 +43,9 @@ try {
   assert.equal(env.GIT_NO_LAZY_FETCH, '1');
   assert.equal(processWorkerEnv({ PATH: '/bin' }, { probe: () => false, note: line => note.push(line) }).GIT_NO_LAZY_FETCH, undefined);
   assert.match(note.pop(), /skipping GIT_NO_LAZY_FETCH/);
+  const noTaskDirectory = processScope({ cwd, shared, env, temp: null });
+  assert.equal(path.dirname(noTaskDirectory.state), fs.realpathSync(os.tmpdir()));
+  fs.rmdirSync(noTaskDirectory.state);
   assert.equal(gitSupportsNoLazyFetch(env, (_, args) => args.length === 1 ? 'git version 2.54.0' : 'git version 2.54.0'), true);
   assert.equal(gitSupportsNoLazyFetch(env, () => 'git version 2.42.0'), false);
   assert.equal(heavyCommandAllowed('bazel', { ...physical, env: {} }), false);
@@ -124,7 +128,7 @@ try {
       assert.ok(alive(pid), `${label} pid ${pid} survived: ${JSON.stringify(records.filter(record => record.pid === pid))}`);
       assert.ok(records.every(record => record.pid !== pid));
     }
-    assert.equal(spawnSync(shell, ['-c', 'exit 0'], { cwd, env: scope.env, timeout: 5000 }).status, 143);
+    assert.equal((await toolShell(shell, 'exit 0', { cwd, env: scope.env })).status, 143, shell);
     fs.rmSync(claim, { recursive: true });
     assert.equal(await reapProcessScope(scope, { note: line => records.push(JSON.parse(line)) }), true);
     await waitFor(() => !alive(claimedPid));
@@ -244,6 +248,42 @@ try {
   await reapProcessTurn('trae', 'thread-test', 'turn-1', shared);
   assert.ok(!fs.existsSync(scope.state));
   assert.match(fs.readFileSync(path.join(shared, 'worker-process-turns/trae/thread-test/turn-1.json'), 'utf8'), /reapedAt/);
+  for (const shell of shells) {
+    const session = { account: 'trae', thread: `notify-${path.basename(shell)}` };
+    const options = { cwd, shared, env, temp, session };
+    const loaded = processScope(options);
+    const { account, thread } = session;
+    recordProcessTurn(loaded, account, thread, 'prompt');
+    const tool = command => toolShell(shell, command, { cwd, env: loaded.env });
+    const startOrphan = async () => {
+      const result = await tool('(exec /bin/sleep 90) </dev/null >/dev/null 2>&1 & printf %s "$!"');
+      assert.equal(result.status, 0, result.stderr);
+      const pid = Number(result.stdout);
+      assert.ok(pid > 1 && alive(pid));
+      processes.add(pid);
+      return pid;
+    };
+    const oldPid = await startOrphan();
+    const completedAt = Math.floor(Date.now() / 1000) + 1;
+    await sleep(completedAt * 1000 - Date.now() + 60);
+    // The runtime has started a task-notification turn on the same shell
+    // environment, without first asking the launcher for a new scope.
+    const nextPid = await startOrphan();
+    assert.equal(await reapProcessTurn(account, thread, 'prompt', shared, { completedAt }), true);
+    await waitFor(() => !alive(oldPid));
+    assert.ok(alive(nextPid), 'a late terminal sweep must not signal the notification turn');
+    assert.equal((await tool('exit 0')).status, 0, 'notification turn can still start tools after predecessor cleanup');
+    const resumed = processScope(options);
+    assert.equal(resumed.state, loaded.state, 'a prompt joining the notification turn retains runtime ownership');
+    assert.notEqual(processScope({ ...options, session: { ...session, thread: 'different-thread' } }).state, loaded.state);
+    recordProcessTurn(resumed, account, thread, 'notification');
+    const nextEnd = Math.floor(Date.now() / 1000) + 1;
+    await sleep(nextEnd * 1000 - Date.now() + 60);
+    assert.equal(await reapProcessTurn(account, thread, 'notification', shared, { completedAt: nextEnd }), true);
+    await waitFor(() => !alive(nextPid));
+    assert.equal((await tool('exit 0')).status, 0, 'a later notification can reuse the still-loaded shell');
+  }
+  console.log('PASS TRAE notification turns retain shell admission and process ownership across terminal sweeps');
   const fixture = name => fileURLToPath(new URL(`./fixtures/worker-process-${name}.mjs`, import.meta.url));
   const claude = spawnSync(process.execPath, [path.join(source, 'scripts/launch-claude-worker.mjs'),
     JSON.stringify({ name: 'claude-reaper-fixture' }), process.execPath, fixture('claude'), '--bg', 'fixture'],
@@ -270,8 +310,7 @@ try {
   assert.ok(alive(otherHook.pid), 'parallel hook shell is not a Bash tool');
   assert.ok(!fs.readdirSync(settings.env.KIT_WORKER_PROCESS_SCOPE).some(name => name.startsWith('root-')),
     'a completed Bash session does not leave a seed for later SID reuse');
-  const next = spawnSync('/bin/bash', ['-c', '(exec /bin/sleep 60) </dev/null >/dev/null 2>&1 & printf %s "$!"'],
-    { cwd, env: toolEnv, encoding: 'utf8', timeout: 5000 });
+  const next = await toolShell('/bin/bash', '(exec /bin/sleep 60) </dev/null >/dev/null 2>&1 & printf %s "$!"', { cwd, env: toolEnv });
   assert.equal(next.status, 0, next.stderr);
   const nextPid = Number(next.stdout);
   processes.add(nextPid);
@@ -281,7 +320,7 @@ try {
   assert.ok(!fs.existsSync(settings.env.KIT_WORKER_PROCESS_SCOPE));
   assert.ok(alive(otherHook.pid));
   hook('SessionEnd');
-  assert.equal(spawnSync('/bin/bash', ['-c', 'exit 0'], { cwd, env: toolEnv, timeout: 5000 }).status, 143);
+  assert.equal((await toolShell('/bin/bash', 'exit 0', { cwd, env: toolEnv })).status, 143);
   console.log('PASS Claude worker-scoped Stop/SessionEnd reap background Bash without touching other hooks or closing later turns');
 
   process.env.RULES_SHARED = shared;

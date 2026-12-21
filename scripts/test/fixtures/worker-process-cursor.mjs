@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { toolShell } from './worker-process-shell.mjs';
 
 const pidFile = path.join(process.cwd(), 'cursor-pids.json');
 const shared = path.dirname(process.env.TMPDIR.replace(/\/$/, ''));
@@ -9,7 +10,7 @@ const lock = path.join(shared, '../locks/heavy-build-4.d');
 const emit = row => fs.writeSync(1, JSON.stringify({ session_id: 'cursor-fixture', ...row }) + '\n');
 const pids = {};
 try {
-  const shell = spawnSync('/bin/bash', ['-c', '(exec /bin/sleep 60) </dev/null >/dev/null 2>&1 & printf %s "$!"'], { encoding: 'utf8' });
+  const shell = await toolShell('/bin/bash', '(exec /bin/sleep 60) </dev/null >/dev/null 2>&1 & printf %s "$!"');
   if (shell.status !== 0) throw Error('Bash fixture process failed');
   pids.shell = Number(shell.stdout);
   pids.recordedRoots = fs.readdirSync(process.env.KIT_WORKER_PROCESS_SCOPE).filter(name => name.startsWith('root-')).length;

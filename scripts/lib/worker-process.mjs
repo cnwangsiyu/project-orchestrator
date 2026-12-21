@@ -46,14 +46,19 @@ export function processWorkerEnv(base, { note = console.error, probe = gitSuppor
   };
 }
 
-export function processScope({ cwd, taskDir, project, task, shared = rulesShared(), env, temp = os.tmpdir() }) {
-  const state = fs.mkdtempSync(path.join(fs.realpathSync(temp), 'kit-worker-process-'));
+export function processScope({ cwd, taskDir, project, task, shared = rulesShared(), env, temp, session }) {
+  temp = fs.realpathSync(temp ?? os.tmpdir());
   const roots = [...new Set([cwd, taskDir].flatMap(dir => {
     try { return [canonical(dir)].filter(Boolean); } catch { return []; }
   }))];
-  const started = Date.now() / 1000;
   const taskOwner = typeof project === 'string' && project && typeof task === 'string' && task ? { project, task } : null;
-  return { state, started, roots, shared, resRoot: env?.RES_DIR ?? shared, taskOwner,
+  const resRoot = env?.RES_DIR ?? shared;
+  const reusable = !!session;
+  // TRAE can apply a prompt to an already-running notification turn without
+  // replacing its shell environment. Keep the same scope on an explicit resume.
+  const prior = session?.thread && sessionScope(shared, session, { temp, roots, taskOwner, resRoot });
+  const state = prior?.state ?? fs.mkdtempSync(path.join(temp, 'kit-worker-process-'));
+  return { state, started: prior?.started ?? Date.now() / 1000, roots, shared, resRoot, taskOwner, reusable,
     env: { ...env, KIT_WORKER_PROCESS_SCOPE: state } };
 }
 
@@ -62,12 +67,39 @@ function turnFile(account, thread, turn, shared) {
   return path.join(shared, 'worker-process-turns', account, thread, `${turn}.json`);
 }
 
+function scopeDirectory(state) {
+  if (typeof state !== 'string' || !path.isAbsolute(state) || !path.basename(state).startsWith('kit-worker-process-')) return false;
+  const info = fs.lstatSync(state);
+  return info.isDirectory() && info.uid === process.getuid() && !(info.mode & 0o077);
+}
+
+function sessionScope(shared, { account, thread }, { temp, roots, taskOwner, resRoot }) {
+  const file = turnFile(account, thread, 'lookup', shared);
+  if (!file) return null;
+  const dir = path.dirname(file);
+  let entries;
+  try { entries = fs.readdirSync(dir); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  let newest;
+  for (const entry of entries) {
+    if (!entry.endsWith('.json')) continue;
+    try {
+      const row = JSON.parse(fs.readFileSync(path.join(dir, entry), 'utf8'));
+      if (row?.reusable !== true || !Number.isFinite(row.started) || row.started <= (newest?.started ?? 0) ||
+          row.resRoot !== resRoot || JSON.stringify(row.taskOwner) !== JSON.stringify(taskOwner) ||
+          JSON.stringify(row.roots) !== JSON.stringify(roots) || !scopeDirectory(row.state) ||
+          path.dirname(row.state) !== temp || fs.existsSync(path.join(row.state, 'closed'))) continue;
+      newest = row;
+    } catch { /* Old or unreadable receipts cannot supply a reusable scope. */ }
+  }
+  return newest;
+}
+
 export function recordProcessTurn(scope, account, thread, turn) {
   const file = scope && turnFile(account, thread, turn, scope.shared);
   if (!file) return;
-  const { state, started, roots, resRoot, taskOwner } = scope;
+  const { state, started, roots, resRoot, taskOwner, reusable } = scope;
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  writeJson(file, { state, started, roots, resRoot, taskOwner });
+  writeJson(file, { state, started, roots, resRoot, taskOwner, ...(reusable && { reusable }) });
   return true;
 }
 
@@ -95,16 +127,16 @@ export function processTurnReaped(account, thread, turn, shared = rulesShared())
   catch (error) { return error.code === 'ENOENT' ? null : false; }
 }
 
-export async function reapProcessScope(scope, { note = console.error, close = true } = {}) {
+export async function reapProcessScope(scope, { note = console.error, close = true, before } = {}) {
   if (!scope) return false;
   const { state, started, roots, shared } = scope;
-  if (!path.basename(state).startsWith('kit-worker-process-') || !Number.isFinite(started) || !Array.isArray(roots)) return false;
-  let info;
-  try { info = fs.lstatSync(state); } catch (error) { return error.code === 'ENOENT'; }
-  if (!info.isDirectory() || info.uid !== process.getuid() || info.mode & 0o077) return false;
+  if (!Number.isFinite(started) || !Array.isArray(roots)) return false;
+  try { if (!scopeDirectory(state)) return false; } catch (error) { return error.code === 'ENOENT'; }
+  const mode = close ? 'reap' : before === undefined ? 'sweep' : 'sweep-until';
   try {
-    const { stdout } = await run('python3', ['-B', helper, close ? 'reap' : 'sweep', state, scope.resRoot ?? shared,
-      String(started), '1', shared, process.execPath, JSON.stringify(scope.taskOwner ?? null), ...roots],
+    const { stdout } = await run('python3', ['-B', helper, mode, state, scope.resRoot ?? shared,
+      String(started), '1', shared, process.execPath, JSON.stringify(scope.taskOwner ?? null),
+      ...(mode === 'sweep-until' ? [String(before)] : []), ...roots],
     { encoding: 'utf8', timeout: 16000, maxBuffer: 1024 * 1024 });
     for (const line of stdout.trim().split('\n').filter(Boolean)) note(line);
     return true;
@@ -115,7 +147,7 @@ export async function reapProcessScope(scope, { note = console.error, close = tr
   }
 }
 
-export function reapProcessTurn(account, thread, turn, shared = rulesShared(), { close = true } = {}) {
+export function reapProcessTurn(account, thread, turn, shared = rulesShared(), { close = true, completedAt } = {}) {
   const file = turnFile(account, thread, turn, shared);
   if (!file) return Promise.resolve(false);
   const attempt = `${file}:${close}`;
@@ -125,6 +157,18 @@ export function reapProcessTurn(account, thread, turn, shared = rulesShared(), {
     catch (error) {
       if (error.code !== 'ENOENT') console.error('worker-process: turn receipt unreadable');
       return false;
+    }
+    if (record.reusable) {
+      if (record.sweptThrough) return true;
+      // The hub reports Unix seconds. Retain the ambiguous boundary second,
+      // including a successor that started before this notification arrived.
+      if (!Number.isSafeInteger(completedAt) || completedAt <= 0 || completedAt > Math.floor(Date.now() / 1000)) {
+        console.error('worker-process: reusable scope sweep skipped; terminal time unverified');
+        return false;
+      }
+      if (!await reapProcessScope({ ...record, shared }, { close: false, before: completedAt })) return false;
+      writeJson(file, { ...record, sweptThrough: completedAt });
+      return true;
     }
     if (record.reapedAt) return true;
     if (!await reapProcessScope({ ...record, shared }, { close })) return false;
