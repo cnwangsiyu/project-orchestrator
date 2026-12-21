@@ -1341,6 +1341,71 @@ Explicit retirement takes a same-host light lease and returns it on every exit.
 Only retire your task's exact receipt after all consumers finish. Do not retire
 another task's artifacts. Fetching itself does not consume/delete a receipt.
 
+### Owner-approved off-root archive
+
+Use `devbox-offroot-archive.py` on the main mini for cold, **project-owned**
+paths outside the runner. Record the project owner's approval for the exact
+host and directory, including removal if requested. Stop the project's CI,
+watchers and other writers first and keep them stopped through readback. This
+is not a runner-root sweeper or a live filesystem snapshot. `--approval` records
+the decision reference; it does not grant permission on its own.
+
+For example, to archive the VAK CI directory on `.175` without deleting it:
+
+```sh
+python3 scripts/devbox-offroot-archive.py ingest \
+  --host 10.37.121.175 --slot devbox-cn-light-1 --project video-agent \
+  --label vak-ci-20261220 --path '~/vak-ci' --approval '<owner decision ref>' \
+  --out /absolute/fresh/vak-ci-receipts
+```
+
+Repeat with a **unique label and fresh receipt directory** for each explicitly
+approved `~/.cache/vak-*` directory. Do not pass the glob or archive all of
+`~/.cache`. The command holds the registered host-bound slot, so choose an open
+slot on the stated host (`res devbox-registry`). For an approved retirement,
+add `--delete-after-verify` to the **initial** command. No writes to project
+files occur without that flag. Labels are immutable; a completed publish with
+interrupted deletion must be inspected, not blindly retried with the same label.
+
+- The source and each selected item must belong to the registered SSH user.
+  The tool refuses the home directory itself, ambiguous paths, mountpoints,
+  the primary and extra runner roots, and aliases into their mounted storage.
+  It checks visible processes for a cwd or open descriptor in scope and fails
+  closed if it cannot inspect a same-user process. It never stops a process;
+  writers not visible in `/proc` (for example in another namespace) still
+  need to be stopped by the project owner.
+- Credential-looking names and contents, browser profiles, Git stores, links,
+  special files and contents the bounded screen cannot classify stay in place.
+  `held.ndjson` lists paths and reasons only. The tool does not follow links,
+  open known credential files or upload that list with the snapshot. Restore
+  reproduces screened regular files with modes and timestamps, not ownership,
+  empty directories, links, or special permission bits.
+- Only screened tar bytes leave the host. The mini uses its existing Git/LFS
+  access to private `devbox-archive`, both ref and path `offroot/<host>/<project>/<label>`.
+  The `part-NNNN` objects are consecutive slices of one zstd tar stream (each
+  ≤512 MiB). A fresh fetch of the exact ref/commit and LFS objects checks every
+  part and tar member by SHA-256 before the `verified-offroot-lfs` row is synced
+  to `archive/index.ndjson` with `ownerProject`. Host Git credentials are not
+  required. Have `zstd`, Python 3.10+ and an existing Node runtime on the host;
+  the mini needs Python 3.10+, `zstd`, Git, Git LFS and enough scratch space for
+  one compressed snapshot plus a part. `--scratch` selects a mini filesystem.
+  The host uses bounded working space in `/tmp` for the currently screened file.
+- Deletion rechecks scope, activity, ownership, file identity and content. It
+  journals intent before moving a member into private same-filesystem staging,
+  checks the staged SHA-256 before unlink, and records absence from both paths.
+  It never recursively deletes the source directory. A failed/partial delete
+  preserves the archive, the journal, and any stranded staging file; read
+  `delete-intent.json` and `delete.ndjson` before acting on that source again.
+
+Restore to a new local directory with the commit from `verified.json` or the
+index. This checks the ref, parts and members again before publishing files:
+
+```sh
+python3 scripts/devbox-offroot-archive.py restore \
+  --host 10.37.121.175 --project video-agent --label vak-ci-20261220 \
+  --commit "$VERIFIED_ARCHIVE_COMMIT" --out /absolute/fresh/vak-ci-restored
+```
+
 ### Cold run evidence archive
 
 The rules owner can opt into run-end publication through
