@@ -32,9 +32,17 @@ def refuses(message):
 def capture(source, runner, stage, compressed):
     stage.mkdir(mode=0o700)
     request = dict(source=str(source), roots=[str(runner)])
+    # Unrelated processes on a shared runner may be nondumpable. The targeted
+    # Linux tests below exercise real procfs entries; isolate the capture here.
+    helper = """import importlib.util,json,pathlib,sys
+spec=importlib.util.spec_from_file_location('worker',sys.argv[1]); w=importlib.util.module_from_spec(spec); spec.loader.exec_module(w)
+p=pathlib.Path(sys.argv[2]); w.process_entries=lambda: ()
+if sys.platform != 'linux' or w.os.getuid() == 0:
+    w.boundary=lambda req:(p,p.stat())
+w.snapshot(json.loads(sys.argv[3]),pathlib.Path(sys.argv[4]))
+"""
     with compressed.open('wb') as out:
-        done = subprocess.run([sys.executable, '-B', str(SCRIPTS / 'lib/devbox-offroot.py'), 'snapshot', str(stage), json.dumps(request)], stdout=out, stderr=subprocess.PIPE, timeout=35)
-    return done
+        return subprocess.run([sys.executable, '-B', '-c', helper, str(SCRIPTS / 'lib/devbox-offroot.py'), str(source), json.dumps(request), str(stage)], stdout=out, stderr=subprocess.PIPE, timeout=35)
 
 
 def verify_no_mutation(path, before):
@@ -80,30 +88,27 @@ def core(scratch):
         with subprocess.Popen([sys.executable, '-c', 'import sys,time; f=open(sys.argv[1]); print("ready",flush=True); time.sleep(20)', str(target)], stdout=subprocess.PIPE) as active:
             try:
                 assert active.stdout.readline() == b'ready\n'
-                with refuses('source in use by PID'):
+                with patch.object(engine, 'process_entries', return_value=[Path('/proc') / str(active.pid)]), refuses('source in use by PID'):
                     engine.idle(source)
             finally:
                 active.terminate()
         with subprocess.Popen([sys.executable, '-c', 'import time; print("ready",flush=True); time.sleep(20)'], cwd=dirty, stdout=subprocess.PIPE) as active:
             try:
                 assert active.stdout.readline() == b'ready\n'
-                with refuses('source in use by PID'):
+                with patch.object(engine, 'process_entries', return_value=[Path('/proc') / str(active.pid)]), refuses('source in use by PID'):
                     engine.idle(source)
             finally:
                 active.terminate()
-        result = capture(source, runner, stage, compressed)
-        assert result.returncode == 0, result.stderr.decode()
-    else:
-        stage.mkdir(mode=0o700)
-        # macOS runs the portable part; real /proc and renameat2 gates run in Linux.
-        helper = """import importlib.util,json,pathlib,sys
-spec=importlib.util.spec_from_file_location('worker',sys.argv[1]); w=importlib.util.module_from_spec(spec); spec.loader.exec_module(w)
-p=pathlib.Path(sys.argv[2]); w.boundary=lambda req:(p,p.stat()); w.idle=lambda _:None
-w.snapshot(json.loads(sys.argv[3]),pathlib.Path(sys.argv[4]))
-"""
-        with compressed.open('wb') as out:
-            result = subprocess.run([sys.executable, '-B', '-c', helper, str(SCRIPTS / 'lib/devbox-offroot.py'), str(source), json.dumps(request), str(stage)], stdout=out, stderr=subprocess.PIPE, timeout=35)
-        assert result.returncode == 0, result.stderr.decode()
+        proc = Path('/proc/self').resolve()
+        deny_fd = Path.iterdir
+        def denied(path):
+            if path == proc / 'fd':
+                raise PermissionError
+            return deny_fd(path)
+        with patch.object(engine.os, 'getpid', return_value=0), patch.object(engine, 'process_entries', return_value=[proc]), patch.object(Path, 'iterdir', denied), refuses('cannot check SSH user process descriptors'):
+            engine.idle(source)
+    result = capture(source, runner, stage, compressed)
+    assert result.returncode == 0, result.stderr.decode()
     contents = (stage / 'capture.json').read_bytes()
     plan = relay.read_capture(contents)
     assert {x['path'] for x in plan['members']} == {'nested/report.txt', 'safe.zip'}
@@ -122,7 +127,8 @@ w.snapshot(json.loads(sys.argv[3]),pathlib.Path(sys.argv[4]))
         deletion = dict(request, commit='1' * 40, captureSha256=hashlib.sha256(contents).hexdigest())
         with refuses('deletion capture identity mismatch'):
             engine.retire(dict(deletion, captureSha256='0' * 64), stage)
-        engine.retire(deletion, stage)
+        with patch.object(engine, 'process_entries', return_value=[]):
+            engine.retire(deletion, stage)
         journal = [json.loads(l) for l in (stage / 'delete.ndjson').read_text().splitlines()]
         assert [row.get('path') for row in journal if row['state'] == 'absent'] == ['nested/report.txt', 'safe.zip']
         assert journal[-1] == {'count': 2, 'state': 'complete'}
@@ -132,7 +138,7 @@ w.snapshot(json.loads(sys.argv[3]),pathlib.Path(sys.argv[4]))
         done = capture(source, runner, stage2, compressed.with_suffix('.another'))
         assert done.returncode == 0, done.stderr.decode()
         target.write_text('changed after capture\n')
-        with refuses('deletion member changed'):
+        with patch.object(engine, 'process_entries', return_value=[]), refuses('deletion member changed'):
             engine.retire(dict(request, commit='1' * 40, captureSha256=hashlib.sha256((stage2 / 'capture.json').read_bytes()).hexdigest()), stage2)
         verify_no_mutation(target, b'changed after capture\n')
         assert '"state":"complete"' not in (stage2 / 'delete.ndjson').read_text()

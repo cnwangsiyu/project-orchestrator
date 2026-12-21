@@ -93,9 +93,13 @@ def boundary(request):
     return source, st
 
 
+def process_entries():
+    return Path('/proc').iterdir()
+
+
 def idle(source):
     # Check all visible processes without reading command lines or environments.
-    for proc in Path('/proc').iterdir():
+    for proc in process_entries():
         if not proc.name.isdigit() or int(proc.name) == os.getpid():
             continue
         try:
