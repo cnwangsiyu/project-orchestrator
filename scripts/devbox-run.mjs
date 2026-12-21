@@ -1210,8 +1210,15 @@ with open(str(repo)+'.lock','a') as lock:
     if meta.is_symlink() or (ws/'.git').is_symlink(): raise ValueError('unsafe slot receipt or gitfile: '+str(ws))
     if (ws/'.git').exists():
         gd=slot_gitdir(ws,repo); old=json.loads(meta.read_text()) if meta.is_file() else {}
-        if old and (old.get('slot')!=d['slot'] or old.get('repository')!=d['repository']):
-            raise ValueError('foreign checkout receipt: '+str(ws))
+        if old:
+            # The gitdir was verified above. An earlier registered root can
+            # still name that same store through a mount or symlink.
+            previous=old.get('repository')
+            same_store=False
+            if old.get('slot')==d['slot'] and isinstance(previous,str) and pathlib.Path(previous).is_absolute():
+                try: same_store=pathlib.Path(previous).samefile(repo)
+                except (OSError,ValueError): pass
+            if not same_store: raise ValueError('foreign checkout receipt: '+str(ws))
         # Capture both layouts before reset. A previously flattened engine may
         # still have its own gitfile even though the old index has no gitlink.
         trees={ws:gd}; saved=[]; untracked=[]; retire=[]

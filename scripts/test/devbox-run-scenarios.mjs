@@ -1481,16 +1481,21 @@ async function inputRootAliasScenario() {
       path: path.join(registerAlias ? root : alias, asset), bytes, verifiedAt: Date.now() / 1000,
     } } }));
     const registry = path.join(f.shared, 'resources.tsv');
-    const registered = registerAlias ? alias : root;
-    fs.writeFileSync(registry,
-      `devbox-host-first\tremote\topen\t-\talice@${host} caps=node root=${registered}\n` +
-      `devbox-host-second\tremote\topen\t-\tbob@${excluded} caps=node root=${excludedRoot}\n`);
     const flags = ['--pool', 'devbox-cn-light', '--exclude-host', excluded, '--exclude-reason', 'fixture maintenance',
       '--input', `name=${name},hash=${hash},rebuildable=yes,cost=1s,size=0.01,seed=${source}`];
-    const expected = path.join(registered, asset);
-    const command = `node -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync(process.env.DEVBOX_INPUTS_FILE))[${JSON.stringify(name)}];if(p!==${JSON.stringify(expected)}||fs.readFileSync(p,"utf8")!=="first\\n")process.exit(9)'`;
-    ok(await run(f, flags, command));
-    assert.equal(JSON.parse(fs.readFileSync(file)).inputs[key].path, expected, 'refresh a fresh index on root change');
+    const register = registered => fs.writeFileSync(registry,
+      `devbox-host-first\tremote\topen\t-\talice@${host} caps=node root=${registered}\n` +
+      `devbox-host-second\tremote\topen\t-\tbob@${excluded} caps=node root=${excludedRoot}\n`);
+    for (const registered of registerAlias ? [alias, root] : [root, alias]) {
+      register(registered);
+      const expected = path.join(registered, asset);
+      const command = `node -e 'const fs=require("fs");const p=JSON.parse(fs.readFileSync(process.env.DEVBOX_INPUTS_FILE))[${JSON.stringify(name)}];if(p!==${JSON.stringify(expected)}||fs.readFileSync(p,"utf8")!=="first\\n")process.exit(9)'`;
+      const result = await run(f, flags, command); ok(result);
+      assert.equal(JSON.parse(fs.readFileSync(file)).inputs[key].path, expected, 'refresh a fresh index on root change');
+      const ws = f.events().filter(event => event.op === 'run').at(-1).workspace;
+      const receipt = JSON.parse(fs.readFileSync(path.join(ws, '.devbox-run.json')));
+      assert.ok(receipt.repository.startsWith(registered + '/repos/'), 'rewrite old alias receipt after checking the owned gitdir');
+    }
     assert.ok(f.events().some(event => event.op === 'inputs' && event.host === host));
     assert.ok(f.events().every(event => event.host !== excluded), 'do not probe an excluded host');
     assert.ok(!f.events().some(event => event.op === 'seed'), 'reuse the original bytes without seeding');

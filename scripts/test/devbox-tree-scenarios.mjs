@@ -414,7 +414,7 @@ os.statvfs=fixture_statvfs
   assert.equal(hash(remoteScripts.probe), '0e588ca49c9990b44d630e7387c462e5a2438463e70e6f9f245866a018c36869', 'hardware probe measures the registered root and reports OS/architecture for placement');
   assert.equal(hash(remoteScripts['input-exists']), '0262de5525e89179996e8ed57e591d620d36ca53c7754ee894705b98bb7a0d2e', 'input creation diagnostic uses validated paths and stat-only existence checks');
   assert.equal(hash(remoteScripts.inspect), 'a956c1db29a8a35a0c6802df9d2f0dc40c461e92d70c89064694c2afa6c69440', 'inspect wire snapshot preserves workspace origin on clean reuse');
-  assert.equal(hash(remoteScripts.checkout), '086b7dbe1455455af5751aa4db6e6cbb99c4ee1163ee849f81aef6d67ac66db6', 'checkout wire snapshot records pre-reset origin and avoids duplicate index patches');
+  assert.equal(hash(remoteScripts.checkout), '48f5e752ad4470221b2463e2b087743d4af087d5615fbc416668402210c3aa91', 'checkout preserves the owned store across registered root aliases');
   assert.equal(hash(remoteScripts.submodule), '6a610f935b1c5f36808d3d3905059a66292a2f5b533336cf6057ff0f3208526f', 'submodule wire snapshot shares the slot hygiene helpers');
   assert.match(remoteScripts.run, /scope_command\(scope,weight_cores,d\['memoryBytes'\],scope_receipt\)/);
   assert.match(remoteScripts.run, /save\('done\.json',[^\n]+?runtimeResources[^\n]+?observedUsage/);
