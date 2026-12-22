@@ -278,6 +278,138 @@ def core(scratch):
     return compressed, plan['members']
 
 
+
+def retirement_recovery(scratch):
+    worker = SCRIPTS / 'lib/devbox-offroot.py'
+    helper = """import errno,importlib.util,json,os,pathlib,sys
+spec=importlib.util.spec_from_file_location('worker',sys.argv[1]); w=importlib.util.module_from_spec(spec); spec.loader.exec_module(w)
+r=json.loads(sys.argv[3]); source=pathlib.Path(r['source']); w.boundary=lambda _:(source,source.stat()); w.process_entries=lambda: ()
+mode=sys.argv[4]
+def rename(old_fd,old,new_fd,new):
+    if mode == 'deny':
+        raise OSError(errno.EACCES, 'fixture')
+    w.require(w.absent(new,new_fd), 'fixture destination exists')
+    os.rename(old,new,src_dir_fd=old_fd,dst_dir_fd=new_fd)
+    if mode == 'moved':
+        os._exit(91)
+w.rename_noreplace=rename
+chmod=os.fchmod
+def crash_chmod(fd, mode):
+    chmod(fd, mode)
+    os._exit(91)
+if mode == 'mode':
+    os.fchmod=crash_chmod
+unlink=os.unlink
+def crash_unlink(name, **opts):
+    unlink(name,**opts)
+    os._exit(91)
+if mode == 'unlinked':
+    os.unlink=crash_unlink
+try:
+    w.retire(r,pathlib.Path(sys.argv[2]))
+except w.Refused as e:
+    print(e,file=sys.stderr)
+    sys.exit(1)
+"""
+    runner = scratch / 'devbox-run'
+
+    def case(name):
+        root, stage = scratch / name, scratch / (name + '-stage')
+        path = root / 'source/.data/output.txt'
+        path.parent.mkdir(parents=True)
+        path.write_text('screened fixture\n')
+        held = path.parent / '.env'
+        held.write_text('protected fixture\n')
+        path.parent.chmod(0o555)
+        path.parent.parent.chmod(0o555)
+        done = capture(root, runner, stage, scratch / (name + '.zst'))
+        assert done.returncode == 0, done.stderr.decode()
+        raw = (stage / 'capture.json').read_bytes()
+        request = dict(source=str(root), roots=[str(runner)], commit='1' * 40, deleteAfterVerify=True,
+                       captureSha256=hashlib.sha256(raw).hexdigest())
+        return root, stage, path, held, request
+
+    def run(stage, request, fault='none'):
+        return subprocess.run([sys.executable, '-B', '-c', helper, str(worker), str(stage), json.dumps(request), fault],
+                              capture_output=True, timeout=20)
+
+    for fault in ('deny', 'mode', 'moved', 'unlinked', 'legacy-intact', 'legacy-missing', 'legacy-conflict'):
+        root, stage, path, held, request = case('retire-' + fault)
+        try:
+            if fault.startswith('legacy'):
+                quarantine = root / '.offroot-delete-legacy01'
+                saved = quarantine / '0'
+                if fault != 'legacy-intact':
+                    quarantine.mkdir(mode=0o700)
+                    if fault == 'legacy-missing':
+                        path.parent.chmod(0o755)
+                        path.unlink()
+                        path.parent.chmod(0o555)
+                    else:
+                        saved.write_text('unproved fixture')
+                with (stage / 'delete.ndjson').open('x') as log:
+                    engine.journal(log, state='start', commit=request['commit'], captureSha256=request['captureSha256'])
+                    engine.journal(log, state='intent', path='source/.data/output.txt', kind='archive', quarantine=str(saved))
+                if fault != 'legacy-intact':
+                    result = run(stage, request)
+                    assert result.returncode == 1 and b'operation=reconcile-intent errno=ESTALE' in result.stderr
+                    if fault == 'legacy-conflict':
+                        assert path.is_file() and saved.read_text() == 'unproved fixture'
+                    continue
+            else:
+                result = run(stage, request, fault)
+                if fault == 'deny':
+                    assert result.returncode == 1 and b'path="source/.data/output.txt" operation=rename-to-quarantine errno=EACCES' in result.stderr
+                    assert path.is_file() and stat.S_IMODE(path.parent.stat().st_mode) == 0o555
+                else:
+                    assert result.returncode == 91, result.stderr.decode()
+                    if fault in ('mode', 'moved'):
+                        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o755
+                    if fault == 'mode':
+                        assert path.is_file()
+                    else:
+                        assert not path.exists()
+            done = run(stage, request)
+            assert done.returncode == 0, done.stderr.decode()
+            assert not path.exists() and held.is_file()
+            assert stat.S_IMODE(path.parent.stat().st_mode) == stat.S_IMODE(path.parent.parent.stat().st_mode) == 0o555
+            assert not list(root.glob('.offroot-delete-*'))
+            rows = [json.loads(line) for line in (stage / 'delete.ndjson').read_bytes().splitlines()]
+            assert rows[-1] == {'state': 'complete', 'count': 1}
+            assert any(r['state'] == 'mode-restored' and r['path'] == 'source/.data' for r in rows)
+        finally:
+            path.parent.parent.chmod(0o755)
+            path.parent.chmod(0o755)
+
+    root, stage, path, held, request = case('foreign-directory')
+    foreign = path.parent.stat().st_ino
+    inspect = os.fstat
+
+    def fake_owner(fd):
+        st = inspect(fd)
+        return SimpleNamespace(st_mode=st.st_mode, st_dev=st.st_dev, st_ino=st.st_ino, st_uid=st.st_uid + 1) if st.st_ino == foreign else st
+
+    try:
+        with patch.object(engine, 'boundary', return_value=(root, root.stat())), patch.object(engine, 'process_entries', return_value=[]),              patch.object(os, 'fstat', fake_owner), patch.object(os, 'fchmod') as chmod, refuses('directory identity changed or not owned'):
+            engine.retire(request, stage)
+        chmod.assert_not_called()
+        assert path.is_file() and held.is_file()
+        path.parent.parent.chmod(0o755)
+        recovered = scratch / 'outside-approved-root'
+        path.parent.chmod(0o755)
+        path.parent.rename(recovered)
+        recovered.chmod(0o555)
+        path.parent.symlink_to(recovered)
+        result = run(stage, request)
+        assert result.returncode == 1 and b'operation=open-parent-no-follow errno=' in result.stderr
+        assert stat.S_IMODE(recovered.stat().st_mode) == 0o555 and (recovered / path.name).is_file()
+        recovered.chmod(0o755)
+    finally:
+        path.parent.parent.chmod(0o755)
+        if not path.parent.is_symlink():
+            path.parent.chmod(0o755)
+
+
 def lfs(scratch, data, members):
     origin = scratch / 'private.git'
     relay.command(['git', 'init', '-q', '--bare', str(origin)])
@@ -413,39 +545,55 @@ def resume(scratch):
     shared = scratch / 'shared'
     out = scratch / 'private-receipts'
     captures, uploads = [], []
-    helper = """import importlib.util,json,pathlib,sys
+    helper = """import errno,importlib.util,json,pathlib,sys
 spec=importlib.util.spec_from_file_location('worker',sys.argv[1]); w=importlib.util.module_from_spec(spec); spec.loader.exec_module(w)
 req=json.loads(sys.argv[4]); p=pathlib.Path(req['source']); w.boundary=lambda _:(p,p.stat()); w.process_entries=lambda: ()
-if sys.platform != 'linux':
+if sys.platform != 'linux' or req.get('fixtureFault'):
     def rename(old_fd,old,new_fd,new):
+        if req.get('fixtureFault'):
+            raise OSError(errno.EACCES, 'fixture rename failure')
         w.require(w.absent(new,new_fd), 'fixture rename destination exists')
         w.os.rename(old,new,src_dir_fd=old_fd,dst_dir_fd=new_fd)
     w.rename_noreplace=rename
-getattr(w,sys.argv[2])(req,pathlib.Path(sys.argv[3]))
+try:
+    getattr(w,sys.argv[2])(req,pathlib.Path(sys.argv[3]))
+except w.Refused as e:
+    print(e,file=sys.stderr)
+    sys.exit(1)
 """
 
     class Host:
+        fail = False
+
         def __init__(self, target, timeout):
-            self.stage = scratch / 'stage'
+            self.stage = '/tmp/devbox-offroot-' + '1' * 32
             self.timeout = timeout
-        def deploy(self):
-            self.stage.mkdir(mode=0o700)
+        @property
+        def workstage(self):
+            return scratch / Path(self.stage).name
+        def deploy(self, resume=False):
+            self.workstage.mkdir(mode=0o700, exist_ok=resume)
         def args(self, action, request):
             if action == 'snapshot':
                 captures.append(request['chunk'])
+            if action == 'retire' and self.fail:
+                request = dict(request, fixtureFault=True)
             return [sys.executable, '-B', '-c', helper, str(SCRIPTS / 'lib/devbox-offroot.py'), action,
-                    str(self.stage), json.dumps(request)]
+                    str(self.workstage), json.dumps(request)]
         def read(self, name, check=True):
             try:
-                return SimpleNamespace(stdout=(self.stage / name).read_bytes(), returncode=0)
+                return SimpleNamespace(stdout=(self.workstage / name).read_bytes(), returncode=0)
             except FileNotFoundError:
                 if check:
                     raise
                 return SimpleNamespace(stdout=b'', returncode=1)
+        def seed_journal(self, name, raw):
+            with (self.workstage / name).open('xb') as f:
+                f.write(raw)
         def write_capture(self, raw):
-            (self.stage / 'capture.json').write_bytes(raw)
+            (self.workstage / 'capture.json').write_bytes(raw)
         def cleanup(self):
-            shutil.rmtree(self.stage)
+            shutil.rmtree(self.workstage)
 
     @contextmanager
     def lease(_shared, _args):
@@ -573,11 +721,54 @@ getattr(w,sys.argv[2])(req,pathlib.Path(sys.argv[3]))
         relay.verify(args)
         assert uploads == [relay.chunk_prefix(prefix, n) for n in range(3)]
 
+        # Exercise the exact controller recovery path, with verified archive and
+        # manifest members, first using a live host journal and then a local seed.
+        source = scratch / 'retirement-continuation'
+        (source / 'read-only').mkdir(parents=True)
+        archived = source / 'read-only/normal.txt'; archived.write_text('approved fixture')
+        protected = source / 'read-only/.env'; protected.write_text('protected fixture')
+        (source / 'build').mkdir()
+        build = source / 'build/output'; build.write_text('rebuild fixture')
+        archived.parent.chmod(0o555)
+        args.path, args.label, args.out = str(source), 'resume-with-delete', scratch / 'continuation-receipt'
+        args.resume = False
+        with patch.object(relay, 'registered', return_value=(None, [str(runner)])):
+            try:
+                with patch.object(Host, 'fail', True), refuses('operation=rename-to-quarantine errno=EACCES'):
+                    relay.ingest(args, shared)
+                assert archived.is_file() and build.is_file() and stat.S_IMODE(archived.parent.stat().st_mode) == 0o555
+                record = json.loads((args.out / 'verified.json').read_bytes())
+                args.commit = '0' * 40
+                with refuses('deletion intent binding differs'):
+                    relay.resume_delete(args, shared)
+                args.commit = record['archiveCommit']
+                inventory = args.out / 'inventory.json'
+                valid_inventory = inventory.read_bytes()
+                inventory.write_bytes(valid_inventory + b' ')
+                with refuses('approved inventory changed'):
+                    relay.resume_delete(args, shared)
+                inventory.write_bytes(valid_inventory)
+                before = (list(captures), list(uploads))
+                with patch.object(Host, 'fail', True), refuses('operation=rename-to-quarantine errno=EACCES'):
+                    relay.resume_delete(args, shared)
+                Host(None, 60).cleanup()  # Emulate expiry of the remote /tmp stage.
+                relay.resume_delete(args, shared)
+                assert before == (captures, uploads)
+                assert not archived.exists() and not build.exists() and protected.exists()
+                assert stat.S_IMODE(archived.parent.stat().st_mode) == 0o555
+                deletion = json.loads((args.out / 'deleted.json').read_bytes())
+                assert deletion['archiveCommit'] == args.commit and deletion['memberCount'] == deletion['regenerableCount'] == 1
+                relay.resume_delete(args, shared)  # No second index append or unlink.
+            finally:
+                archived.parent.chmod(0o755)
+
+
 
 with tempfile.TemporaryDirectory(prefix='offroot-fixture-') as directory:
     scratch = Path(directory).resolve()
     compressed, members = core(scratch)
     bounded_capture(scratch)
+    retirement_recovery(scratch)
     if sys.argv[1:] == ['--lfs']:
         lfs(scratch, compressed, members)
         grouped_lfs(scratch)

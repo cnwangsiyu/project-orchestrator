@@ -2,7 +2,10 @@
 """Off-root snapshot host worker and streaming tar verifier."""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 import ctypes
+import errno
+import fcntl
 import gzip
 import hashlib
 import json
@@ -10,6 +13,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -646,90 +650,325 @@ def rename_noreplace(old_fd, old, new_fd, new):
         raise OSError(err, os.strerror(err))
 
 
-def retire(request, scratch):
-    with (scratch / 'capture.json').open('rb') as f:
-        require(digest(f) == request['captureSha256'], 'deletion capture identity mismatch')
-        f.seek(0)
-        plan = json.load(f)
-    source, st = boundary(request)
-    require(str(source) == plan['source'] and identity(st) == plan['root'], 'deletion root changed')
-    unchecked = idle(source)
-    root_fd = os.open(source, DIR)
-    # The staging directory for rename is private and on the source filesystem.
-    # Verify the moved inode before unlinking, never an unproved replacement.
-    quarantine = None
+@contextmanager
+def deletion_step(path, operation):
     try:
-        require(identity(os.fstat(root_fd)) == plan['root'], 'deletion root changed')
+        yield
+    except OSError as error:
+        name = errno.errorcode.get(error.errno, 'EIO')
+        raise Refused(f'delete path={json.dumps(path)} operation={operation} errno={name}') from None
+    except Refused as error:
+        if str(error).startswith('delete path='):
+            raise
+        raise Refused(f'delete path={json.dumps(path)} operation={operation} errno=ESTALE: {error}') from None
+
+
+def stat_entry(fd, name):
+    try:
+        return os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+class DirectoryModes:
+    def __init__(self, root, source, log):
+        self.root, self.source, self.log = root, source, log
+        self.root_id = identity(os.fstat(root))
+        self.pending = {}
+
+    def checked(self, fd, expected=None):
+        st = os.fstat(fd)
+        require(stat.S_ISDIR(st.st_mode) and st.st_dev == self.root_id[0] and st.st_uid == os.getuid() and
+                (expected is None or identity(st) == expected), 'directory identity changed or not owned')
+        return st
+
+    def mode_fd(self, fd, path, expected):
+        st = self.checked(fd, expected)
+        if sys.platform == 'linux':
+            require(os.readlink(f'/proc/self/fd/{fd}') == str(self.source / path), 'directory left approved path')
+        return stat.S_IMODE(st.st_mode)
+
+    def restore(self, fd, entry):
+        path, original = entry['path'], entry['mode']
+        with deletion_step(path, 'restore-directory-mode'):
+            before = self.mode_fd(fd, path, entry['identity'])
+            require(before in (original, original | 0o300), 'directory mode changed outside the journal')
+            if before != original:
+                os.fchmod(fd, original)
+                require(stat.S_IMODE(self.checked(fd, entry['identity']).st_mode) == original, 'mode restoration readback failed')
+            os.fsync(fd)
+            journal(self.log, state='mode-restored', path=path)
+            self.pending.pop(path)
+
+    @contextmanager
+    def writable(self, fd, path, bits=0o300):
+        with deletion_step(path, 'prepare-directory-mode'):
+            st = self.checked(fd)
+            original = stat.S_IMODE(st.st_mode)
+            entry = None
+            if original & bits != bits:
+                require(path not in self.pending, 'unreconciled directory mode')
+                require(not (original & stat.S_ISGID) or st.st_gid in {os.getegid(), *os.getgroups()},
+                        'cannot preserve directory setgid bit')
+                entry = dict(path=path, mode=original, identity=identity(st))
+                journal(self.log, state='mode-intent', **entry)
+                self.pending[path] = entry
+        try:
+            if entry is not None:
+                with deletion_step(path, 'add-owner-write-search'):
+                    require(self.mode_fd(fd, path, entry['identity']) == original, 'directory mode changed')
+                    os.fchmod(fd, original | 0o300)
+                    require(stat.S_IMODE(self.checked(fd, entry['identity']).st_mode) == original | 0o300,
+                            'temporary mode readback failed')
+                    os.fsync(fd)
+            yield
+        finally:
+            if entry is not None:
+                self.restore(fd, entry)
+
+    @contextmanager
+    def parent(self, name, check_leaf=True):
+        # Keep only the ancestors whose search permissions need changing open.
+        with ExitStack() as stack:
+            fd = self.root
+            prefix = '.'
+            for component in name.split('/')[:-1]:
+                stack.enter_context(self.writable(fd, prefix, bits=0o100))
+                with deletion_step(name, 'open-parent-no-follow'):
+                    require(not profile(fd), 'source profile changed')
+                    fd = os.open(component, DIR, dir_fd=fd)
+                    stack.callback(os.close, fd)
+                    self.checked(fd)
+                prefix = component if prefix == '.' else f'{prefix}/{component}'
+            if check_leaf:
+                stack.enter_context(self.writable(fd, prefix, bits=0o100))
+                with deletion_step(name, 'check-parent'):
+                    require(not profile(fd), 'source profile changed')
+            yield fd, prefix
+
+    def recover(self):
+        # Restore deeper directories first so their ancestors remain searchable.
+        for path in sorted(self.pending, key=lambda p: (p != '.', p.count('/')), reverse=True):
+            with deletion_step(path, 'open-mode-recovery-directory'):
+                with self.parent(path + '/_' if path != '.' else '_', check_leaf=False) as (fd, _):
+                    self.restore(fd, self.pending[path])
+
+
+def retirement_rows(plan, request):
+    rebuildable = plan.get('regenerable', [])
+    require(not rebuildable or (request.get('deleteAfterVerify') is True and
+            plan.get('screenVersion') in ('2026-12-21.1', SCREEN_VERSION)), 'regenerable deletion requires an approved manifest')
+    rows = [(row, expected, 'archive') for row, expected in zip(plan['members'], plan['pins'], strict=True)]
+    for row in rebuildable:
+        # A custom venv marker may already have been archived and removed by an earlier chunk.
+        require(retirement_rule(row['path'], row.get('type', 'file'), row.get('venvRoot')) == row['rule'] and
+                row['size'] == row['pin'][4], 'regenerable deletion rule mismatch')
+        rows.append((row, row['pin'], 'regenerable'))
+    for row, expected, kind in rows:
+        name, entry_type = row['path'], row.get('type', 'file')
+        require(safe_name(name) and not protected_name(name) and len(expected) == 8 and entry_type == member_type(expected[3]) and
+                expected[7] == 1 and (kind == 'regenerable' or entry_type in ('file', 'symlink')), 'invalid deletion member')
+        if entry_type == 'symlink':
+            require(not link_rule(row['target']), 'invalid deletion symlink target')
+    require(len({r['path'] for r, _, _ in rows}) == len(rows), 'duplicate deletion member')
+    return rows
+
+
+def quarantine_entry(source, raw, index):
+    p = Path(raw)
+    require(p.parent.parent == source and re.fullmatch(r'\.offroot-delete-[a-z0-9_-]{8,64}', p.parent.name) and
+            p.name == str(index), 'invalid journal quarantine path')
+    return p.parent.name, p.name
+
+
+def replay(log, rows, source, request, modes):
+    log.seek(0)
+    events = log.readlines()
+    if events and not events[-1].endswith('\n'):
+        # An incomplete final record cannot authorize a mutation: every
+        # write-ahead record was flushed and synced before the mutation.
+        log.seek(0)
+        for _ in events[:-1]:
+            log.readline()
+        log.truncate(log.tell())
+        events.pop()
+    log.seek(0, os.SEEK_END)
+    index, pending, staged, complete = 0, None, False, False
+    quarantines = set()
+    if not events:
+        return index, pending, staged, complete, False, quarantines
+    parents = {str(p) for row, _, _ in rows for p in PurePosixPath(row['path']).parents}
+    start = json.loads(events[0])
+    require(start.get('state') == 'start' and start.get('commit') == request['commit'] and
+            start.get('captureSha256') == request['captureSha256'], 'deletion journal binding differs')
+    for line in events[1:]:
+        event = json.loads(line)
+        state = event['state']
+        require(not complete, 'unexpected event after deletion completion')
+        if state == 'mode-intent':
+            path, mode, ident = event['path'], event['mode'], event['identity']
+            require(path in parents and path not in modes.pending and
+                    type(mode) is int and 0 <= mode <= 0o7777 and mode & 0o300 != 0o300 and
+                    isinstance(ident, list) and len(ident) == 3 and ident[0] == modes.root_id[0] and ident[2] == os.getuid(),
+                    'invalid directory mode journal')
+            modes.pending[path] = event
+        elif state == 'mode-restored':
+            require(event['path'] in modes.pending, 'directory mode restoration without intent')
+            modes.pending.pop(event['path'])
+        elif state == 'resume':
+            continue
+        elif state == 'complete':
+            require(index == len(rows) == event['count'] and not pending and not modes.pending, 'incomplete deletion journal')
+            complete = True
+        else:
+            require(index < len(rows), 'journal row exceeds capture')
+            row, _, kind = rows[index]
+            require(event['path'] == row['path'], 'journal member differs from capture')
+            if state == 'intent':
+                require(pending is None and event['kind'] == kind, 'unexpected deletion intent')
+                pending = quarantine_entry(source, event['quarantine'], index)
+                quarantines.add(pending[0])
+            elif state == 'staged':
+                require(pending is not None and not staged, 'unexpected staged deletion')
+                staged = True
+            elif state == 'absent':
+                require(pending is not None and event['kind'] == kind, 'absence without matching intent')
+                index, pending, staged = index + 1, None, False
+            else:
+                # A legacy rollback may have changed the inode ctime. Treat it
+                # as unresolved, and require the original capture pin on retry.
+                require(state == 'restored' and pending is not None and not staged, 'unexpected deletion event')
+    return index, pending, staged, complete, True, quarantines
+
+
+@contextmanager
+def quarantine_fd(modes, name, create=False):
+    with deletion_step('.', 'open-private-quarantine'):
+        if create and stat_entry(modes.root, name) is None:
+            with modes.writable(modes.root, '.'):
+                os.mkdir(name, mode=0o700, dir_fd=modes.root)
+                os.fsync(modes.root)
+        try:
+            fd = os.open(name, DIR, dir_fd=modes.root)
+        except FileNotFoundError:
+            require(not create, 'new quarantine vanished')
+            fd = None
+        if fd is not None:
+            try:
+                require(stat.S_IMODE(modes.checked(fd).st_mode) == 0o700, 'unsafe quarantine permissions')
+            except BaseException:
+                os.close(fd)
+                raise
+    try:
+        yield fd
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def retire_member(log, modes, source, row, expected, kind, pending, staged, index, new_quarantine):
+    name, entry_type = row['path'], row.get('type', 'file')
+    leaf, saved = name.rsplit('/', 1)[-1], str(index)
+    qname = pending[0] if pending is not None else new_quarantine
+    with modes.parent(name) as (pfd, parent):
+        with deletion_step(name, 'reconcile-intent'):
+            current = stat_entry(pfd, leaf)
+            if current is not None:
+                require(pin(current) == expected, 'deletion member changed')
+        with quarantine_fd(modes, qname, create=current is not None) as qfd:
+            with deletion_step(name, 'reconcile-intent'):
+                moved = stat_entry(qfd, saved) if qfd is not None else None
+                require(not (current is not None and moved is not None), 'both original and quarantine exist')
+                require(current is not None or (pending is not None and (moved is not None or staged)),
+                        'neither original nor verified staged entry exists')
+                require(not staged or current is None, 'original reappeared after staging')
+                if entry_type == 'socket':
+                    socket_idle(source / name)
+            if current is not None:
+                with modes.writable(pfd, parent):
+                    if pending is None:
+                        with deletion_step(name, 'journal-intent'):
+                            journal(log, state='intent', path=name, kind=kind, quarantine=str(source / qname / saved))
+                    with deletion_step(name, 'rename-to-quarantine'):
+                        rename_noreplace(pfd, leaf, qfd, saved)
+            if current is not None or moved is not None:
+                with deletion_step(name, 'verify-quarantine-entry'):
+                    actual = pin(os.stat(saved, dir_fd=qfd, follow_symlinks=False))
+                    message = 'moved member differs from screened capture'
+                    require(actual[:6] == expected[:6] and actual[7:] == expected[7:], message)
+                    if entry_type == 'file':
+                        with os.fdopen(os.open(saved, FILE, dir_fd=qfd), 'rb') as f:
+                            require(pin(os.fstat(f.fileno())) == actual and digest(f) == row['sha256'] and
+                                    pin(os.fstat(f.fileno())) == actual, message)
+                    elif entry_type == 'symlink':
+                        require(os.readlink(saved, dir_fd=qfd) == row['target'], message)
+                    elif entry_type == 'socket':
+                        socket_idle(source / name)
+                    require(pin(os.stat(saved, dir_fd=qfd, follow_symlinks=False)) == actual and absent(leaf, pfd), message)
+                    if not staged:
+                        os.fsync(pfd)
+                        os.fsync(qfd)
+                        journal(log, state='staged', path=name)
+                with deletion_step(name, 'unlink-quarantine-entry'):
+                    require(pin(os.stat(saved, dir_fd=qfd, follow_symlinks=False)) == actual, 'quarantined entry changed')
+                    os.unlink(saved, dir_fd=qfd)
+            with deletion_step(name, 'readback-absence'):
+                if qfd is not None:
+                    os.fsync(qfd)
+                os.fsync(pfd)
+                require(absent(leaf, pfd) and (qfd is None or absent(saved, qfd)), 'deletion absence not verified')
+                journal(log, state='absent', path=name, kind=kind)
+
+
+def retire(request, scratch):
+    with deletion_step('.', 'prepare-retirement'):
+        with (scratch / 'capture.json').open('rb') as f:
+            require(digest(f) == request['captureSha256'], 'deletion capture identity mismatch')
+            f.seek(0)
+            plan = json.load(f)
+        source, st = boundary(request)
+        require(str(source) == plan['source'] and identity(st) == plan['root'], 'deletion root changed')
+        rows = retirement_rows(plan, request)
         journal_name = request.get('deleteJournal', 'delete.ndjson')
         require(re.fullmatch(r'delete(?:-\d{5})?\.ndjson', journal_name), 'invalid deletion journal name')
-        with (scratch / journal_name).open('x') as log:
-            journal(log, state='start', commit=request['commit'], captureSha256=request['captureSha256'],
-                    uncheckablePids=sorted(unchecked))
-            quarantine = Path(tempfile.mkdtemp(prefix='.offroot-delete-', dir=source))
-            qfd = os.open(quarantine, DIR)
-            try:
-                rebuildable = plan.get('regenerable', [])
-                require(not rebuildable or (request.get('deleteAfterVerify') is True and plan.get('screenVersion') == SCREEN_VERSION),
-                        'regenerable deletion requires a current approved manifest')
-                rows = [(row, expected, 'archive') for row, expected in zip(plan['members'], plan['pins'], strict=True)]
-                for row in rebuildable:
-                    # A venv marker may already have been archived and removed by
-                    # an earlier chunk. Use the marker proof sealed at capture.
-                    require(retirement_rule(row['path'], row.get('type', 'file'), row.get('venvRoot')) == row['rule'] and
-                            row['size'] == row['pin'][4], 'regenerable deletion rule mismatch')
-                    rows.append((row, row['pin'], 'regenerable'))
-                for i, (row, expected, kind) in enumerate(rows):
-                    name, entry_type = row['path'], row.get('type', 'file')
-                    require(safe_name(name) and not protected_name(name) and entry_type == member_type(expected[3]) and
-                            expected[7] == 1 and (kind == 'regenerable' or entry_type in ('file', 'symlink')), 'invalid deletion member')
-                    if entry_type == 'symlink':
-                        require(not link_rule(row['target']), 'invalid deletion symlink target')
-                    leaf = name.rsplit('/', 1)[-1]
-                    pfd = parent_fd(root_fd, name, screen_profiles=True)
+        new_quarantine = '.offroot-delete-' + hashlib.sha256(os.fsencode(str(scratch / journal_name))).hexdigest()[:32]
+    with deletion_step('.', 'retire'):
+        with (scratch / '.retire.lock').open('a') as lock, ExitStack() as stack:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            root_fd = os.open(source, DIR)
+            stack.callback(os.close, root_fd)
+            require(identity(os.fstat(root_fd)) == plan['root'], 'deletion root changed')
+            with (scratch / journal_name).open('a+', encoding='ascii') as log:
+                modes = DirectoryModes(root_fd, source, log)
+                index, pending, staged, complete, started, cleanup = replay(log, rows, source, request, modes)
+                if complete:
+                    return
+                modes.recover()
+                unchecked = idle(source)
+                if not started:
+                    journal(log, state='start', commit=request['commit'], captureSha256=request['captureSha256'],
+                            uncheckablePids=sorted(unchecked))
+                    scratch_fd = os.open(scratch, DIR)
                     try:
-                        current = os.stat(leaf, dir_fd=pfd, follow_symlinks=False)
-                        require(pin(current) == expected, 'deletion member changed')
-                        if entry_type == 'socket':
-                            socket_idle(source / name)
-                        saved = str(i)
-                        journal(log, state='intent', path=name, kind=kind, quarantine=str(quarantine / saved))
-                        rename_noreplace(pfd, leaf, qfd, saved)
-                        try:
-                            moved = pin(os.stat(saved, dir_fd=qfd, follow_symlinks=False))
-                            message = 'moved member differs from screened capture'
-                            require(moved[:6] == expected[:6] and moved[7:] == expected[7:], message)
-                            if entry_type == 'file':
-                                with os.fdopen(os.open(saved, FILE, dir_fd=qfd), 'rb') as f:
-                                    require(pin(os.fstat(f.fileno())) == moved and digest(f) == row['sha256'] and
-                                            pin(os.fstat(f.fileno())) == moved, message)
-                            elif entry_type == 'symlink':
-                                require(os.readlink(saved, dir_fd=qfd) == row['target'], message)
-                            elif entry_type == 'socket':
-                                socket_idle(source / name)
-                            require(pin(os.stat(saved, dir_fd=qfd, follow_symlinks=False)) == moved, message)
-                            require(absent(leaf, pfd), 'source path reappeared')
-                        except BaseException:
-                            rename_noreplace(qfd, saved, pfd, leaf)
-                            journal(log, state='restored', path=name)
-                            raise
-                        os.unlink(saved, dir_fd=qfd)
-                        os.fsync(qfd)
-                        os.fsync(pfd)
-                        require(absent(leaf, pfd) and absent(saved, qfd), 'deletion absence not verified')
-                        journal(log, state='absent', path=name, kind=kind)
+                        os.fsync(scratch_fd)
                     finally:
-                        os.close(pfd)
+                        os.close(scratch_fd)
+                else:
+                    journal(log, state='resume', uncheckablePids=sorted(unchecked))
+                cleanup.add(new_quarantine)
+                for i in range(index, len(rows)):
+                    row, expected, kind = rows[i]
+                    retire_member(log, modes, source, row, expected, kind, pending, staged, i, new_quarantine)
+                    pending, staged = None, False
+                for name in sorted(cleanup):
+                    with modes.writable(root_fd, '.', bits=0o100), quarantine_fd(modes, name) as fd:
+                        if fd is not None:
+                            with deletion_step('.', 'remove-empty-quarantine'), modes.writable(root_fd, '.'):
+                                require(identity(os.stat(name, dir_fd=root_fd, follow_symlinks=False)) == identity(os.fstat(fd)),
+                                        'quarantine directory changed')
+                                os.rmdir(name, dir_fd=root_fd)
+                                os.fsync(root_fd)
                 journal(log, state='complete', count=len(rows))
-            finally:
-                os.close(qfd)
-    finally:
-        if quarantine is not None:
-            # Keep any stranded file in place on interruption or failed rollback.
-            try:
-                os.rmdir(quarantine.name, dir_fd=root_fd)
-            except OSError:
-                pass
-        os.close(root_fd)
 
 
 def validate_archive_member(row):
@@ -833,6 +1072,11 @@ if __name__ == '__main__':
         action, directory, request = sys.argv[1:]
         scratch = Path(directory)
         require(scratch == scratch.resolve() and scratch.stat().st_uid == os.getuid() and scratch.stat().st_mode & 0o077 == 0, 'unsafe host scratch')
+        if action == 'retire':
+            def interrupt(_signum, _frame):
+                # Let the active chmod context restore its original mode.
+                raise InterruptedError(errno.EINTR, 'retirement interrupted')
+            signal.signal(signal.SIGTERM, interrupt)
         {'scan': scan, 'snapshot': snapshot, 'retire': retire}[action](json.loads(request), scratch)
     except Exception as error:
         # Never print an exception that can quote payload bytes or a filename.

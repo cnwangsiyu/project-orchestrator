@@ -1377,8 +1377,8 @@ On a failed capture, rerun the same command with `--resume` and the original
 `inventory.json` and `chunks/` in that private receipt directory. The tool
 refuses source drift instead of mixing two tree versions under one label. If
 it reports drift, keep the partial label and use a new label and receipt
-directory. If `delete-intent.json` exists, inspect the journals rather than
-resuming. The current screen can replay legacy empty checkpoints with the same
+directory. If `delete-intent.json` exists, use the deletion-only recovery
+procedure below, not `ingest --resume`. The current screen can replay legacy empty checkpoints with the same
 `--resume` command, but only if the original request matches, no final/chunk ref
 exists, and neither publication nor deletion is recorded locally. It preserves
 those receipts under `prior-screen*/` before taking a fresh inventory. If an
@@ -1455,10 +1455,32 @@ kit version with no published ref, use a fresh `--out` without `--resume`.
 - Deletion rechecks scope, activity, ownership and entry identity. It journals
   intent before moving the entry into private same-filesystem staging, checks
   the staged file hash or link target, and records absence from both paths.
-  Sockets and FIFOs are checked by inode/type, never opened.
-  It never recursively deletes the source directory. A failed/partial delete
-  preserves the archive, the journal, and any stranded staging file; read
-  `delete-intent.json` and `delete.ndjson` before acting on that source again.
+  Sockets and FIFOs are checked by inode/type, never opened. If an owned real
+  directory needs owner write/search, the tool journals its original mode,
+  adds only `u+wx` through its open descriptor, and restores the mode before
+  leaving it. No recursive chmod or sudo. It never changes source files or
+  directories outside the approved root and never recursively removes it.
+
+If deletion was interrupted, keep the original private receipts and the host
+scratch/quarantine intact. Keep project writers stopped. Read the per-chunk
+`chunks/NNNNN/delete.ndjson` and `delete-host.log` for the relative path,
+operation and errno. Resume the already approved deletion using its indexed
+commit, not a new ingest or a new label:
+
+```sh
+python3 scripts/devbox-offroot-archive.py resume-delete \
+  --host 10.37.121.175 --slot "$ORIGINAL_HOST_SLOT" --project video-agent \
+  --label vak-ci-20261220 --commit "$VERIFIED_ARCHIVE_COMMIT" \
+  --out /absolute/original/vak-ci-receipts
+```
+
+`resume-delete` rechecks the index and remote manifests against the original
+inventory and pins without recapturing or uploading data. It restores any
+journaled directory modes left by a crash, skips completed journal entries,
+retries an intact original, or verifies and finishes an already staged entry.
+If the original and staging both exist, the pin changed, or both are missing
+without a durable `staged` record, it stops. Do not delete or edit the journal
+or run several overlapping labels against the same source.
 
 Restore to a new local directory with the commit from `verified.json` or the
 index. This checks the ref, parts, members and any regenerable manifests before
