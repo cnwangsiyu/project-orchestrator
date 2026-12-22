@@ -1381,7 +1381,7 @@ directory. If `delete-intent.json` exists, inspect the journals rather than
 resuming. The current screen can replay legacy empty checkpoints with the same
 `--resume` command, but only if the original request matches, no final/chunk ref
 exists, and neither publication nor deletion is recorded locally. It preserves
-those receipts under `prior-screen/` before taking a fresh inventory. If an
+those receipts under `prior-screen*/` before taking a fresh inventory. If an
 older screen published any data or has a nonempty preparation receipt, keep the
 old receipts/refs and use a new label for the new screen. For a failed pre-chunk
 kit version with no published ref, use a fresh `--out` without `--resume`.
@@ -1390,15 +1390,16 @@ kit version with no published ref, use a fresh `--out` without `--resume`.
   The tool refuses the home directory itself, ambiguous paths, mountpoints,
   the primary and extra runner roots, and aliases into their mounted storage.
   It refuses a live cwd or open descriptor in scope wherever Linux allows
-  inspection, and records uncheckable SSH-user PIDs in `liveness.json` and
-  the deletion journal. The check is not proof of quiescence across process
-  permissions or namespaces. The owner must stop project writers before
-  starting and keep them stopped until the command returns; it never stops a
-  process itself.
-- Credential-looking names and contents, browser profiles, Git stores, links,
-  and special files stay in place. The content screen looks for private-key
-  blocks, known token shapes, literal secret assignments, and literal auth
-  headers or password-bearing URLs. A source-code variable named `token` or
+  inspection. Kernel-protected SSH-user PIDs (for example, non-dumpable SSH
+  helpers) are recorded in `liveness.json` and the deletion journal and **do
+  not block**. An unreadable ordinary same-UID process still causes refusal.
+  These checks are not proof of quiescence across permissions or namespaces.
+  The owner must stop project writers before starting and keep them stopped
+  until the command returns; the tool never stops a process itself.
+- Credential-looking names, contents and symlink targets, browser profiles,
+  Git stores, hard links, and device nodes stay in place. The content screen
+  looks for private-key blocks, known token shapes, literal secret assignments,
+  and literal auth headers or password-bearing URLs. A variable named `token` or
   `authorization`, a placeholder, or opaque binary bytes alone are not a hold.
   Media, native libraries, models and SQLite in ordinary data paths are archived.
   Recognized ZIP, TAR and gzip containers get an additional bounded member
@@ -1406,18 +1407,22 @@ kit version with no published ref, use a fresh `--out` without `--resume`.
   (e.g. encrypted or over the expansion limit) stay in place. `held.ndjson`
   lists only the paths and reason/rule IDs. The tool does not follow links,
   open known credential files or upload the hold list.
-- Credential checks outrank the regenerable rules. The tool classifies regular
-  files under `venv`/`.venv`, `site-packages`, `node_modules`, `build`, `dist`,
+- Credential checks outrank the regenerable rules. Regular files and symlinks
+  under `venv`/`.venv`, `site-packages`, `node_modules`, `build`, `dist`,
   `dist-web`, `.gradle`, `DerivedData`, `CMakeFiles`, `target`, and named package
-  caches, plus `.pyc` under `__pycache__`, as regenerable. Directory rules are
-  relative to the requested source; do not approve retirement for a tree that
-  stores unique data under those output/cache names. No bytes from regenerable
-  files are uploaded. The final ref holds `regenerable/NNNNN.ndjson` manifests
-  (relative path, size, rule), independently fetched and SHA-256 checked. The
-  `verified-offroot-lfs` row indexes those paths, hashes and counts separately
-  from archive members. A label can contain only manifests. Without the flag,
-  regenerable files stay in place; with it, only the independently verified
-  lists of exact, unchanged archive and regenerable members can be deleted.
+  caches, plus `.pyc` under `__pycache__`, are regenerable. A custom-named
+  Python venv also qualifies its symlinks if an owned `pyvenv.cfg` file and
+  `bin/` directory identify it; the manifest records the venv root. Sockets
+  and FIFOs anywhere are manifest-only stale runtime artifacts; a Unix socket with a
+  visible live bind is refused. Directory rules are relative to the requested
+  source; do not approve retirement for trees with unique data under those
+  names. No regenerable file contents are uploaded. The final ref holds
+  `regenerable/NNNNN.ndjson` manifests (relative path, size, rule, non-regular
+  type and symlink target where applicable), independently fetched and SHA-256
+  checked. The `verified-offroot-lfs` row indexes the manifest paths, hashes
+  and counts separately from archive members. A label can contain only
+  manifests. Without the flag, regenerable entries stay in place; with it,
+  only independently verified, unchanged entries are eligible for deletion.
 - The metadata inventory groups paths by top-level subtree and bounds each
   capture by `--chunk-gib` (default 2 GiB) and at most 8,192 candidate files.
   Smaller subtrees can share a chunk. A file larger than the byte budget gets
@@ -1443,17 +1448,25 @@ kit version with no published ref, use a fresh `--out` without `--resume`.
   Git LFS, and scratch for one compressed chunk plus one part. `--scratch`
   selects a mini filesystem. The mini receipt directory contains metadata and
   must stay private. Restore also accepts pre-chunk labels.
-- Deletion rechecks scope, activity, ownership, file identity and content. It
-  journals intent before moving a member into private same-filesystem staging,
-  checks the staged SHA-256 before unlink, and records absence from both paths.
+- Symlinks outside regenerable paths are archived as links, never followed.
+  The tar entry and manifest preserve the exact target, including absolute,
+  relative and dangling targets. Independent readback checks the link type and
+  target, not anything the target points to.
+- Deletion rechecks scope, activity, ownership and entry identity. It journals
+  intent before moving the entry into private same-filesystem staging, checks
+  the staged file hash or link target, and records absence from both paths.
+  Sockets and FIFOs are checked by inode/type, never opened.
   It never recursively deletes the source directory. A failed/partial delete
   preserves the archive, the journal, and any stranded staging file; read
   `delete-intent.json` and `delete.ndjson` before acting on that source again.
 
 Restore to a new local directory with the commit from `verified.json` or the
 index. This checks the ref, parts, members and any regenerable manifests before
-publishing regular files with modes and timestamps. It does not restore
-regenerable files, links, empty source directories, or ownership:
+publishing regular files and archived symlinks. Restore never traverses a link
+while placing members. Restored links retain their original destinations, which
+may be dangling or point outside the restore directory; inspect them before use.
+Restore does not recreate regenerable entries, empty source directories, or
+ownership:
 
 ```sh
 python3 scripts/devbox-offroot-archive.py restore \

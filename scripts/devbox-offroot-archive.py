@@ -323,19 +323,32 @@ def read_capture(raw):
         require(set(row) in ({'path', 'reason'}, {'path', 'reason', 'rule'}) and isinstance(row['path'], str) and
                 re.fullmatch(r'[a-z-]+', row['reason']) and re.fullmatch(r'[a-z-]+', row.get('rule', 'none')), 'invalid held receipt')
     for row in plan['members']:
-        require(set(row) == {'path', 'size', 'mode', 'mtime', 'sha256'} and engine.safe_name(row['path']) and not engine.protected_name(row['path']) and SHA.fullmatch(row['sha256'])
-                and type(row['size']) is int and row['size'] >= 0 and type(row['mode']) is int and 0 <= row['mode'] <= 0o777 and type(row['mtime']) is int, 'invalid archive member receipt')
+        engine.validate_archive_member(row)
     for row in plan['regenerable']:
-        require(set(row) == {'path', 'size', 'rule', 'sha256', 'pin'} and SHA.fullmatch(row['sha256']), 'invalid regenerable capture')
-        regenerable_row(row)
+        public = regenerable_row(row)
+        fields = set(public) | {'pin'}
+        if row.get('type', 'file') == 'file':
+            fields.add('sha256')
+            require(SHA.fullmatch(row['sha256']), 'invalid regenerable content hash')
+        require(set(row) == fields, 'invalid regenerable capture')
     return plan
 
 
 def regenerable_row(row):
-    name, size, rule = row['path'], row['size'], row['rule']
-    require(engine.safe_name(name) and not engine.protected_name(name) and rule and engine.regenerable(name) == rule and
-            type(size) is int and size >= 0, 'invalid regenerable manifest member')
-    return dict(path=name, size=size, rule=rule)
+    name, size, rule, kind = row['path'], row['size'], row['rule'], row.get('type', 'file')
+    venv_root = row.get('venvRoot')
+    require(engine.safe_name(name) and not engine.protected_name(name) and rule and
+            engine.retirement_rule(name, kind, venv_root) == rule and type(size) is int and size >= 0,
+            'invalid regenerable manifest member')
+    public = dict(path=name, size=size, rule=rule)
+    if kind != 'file':
+        public['type'] = kind
+    if kind == 'symlink':
+        require(not engine.link_rule(row['target']), 'invalid regenerable symlink target')
+        public['target'] = row['target']
+        if venv_root is not None:
+            public['venvRoot'] = venv_root
+    return public
 
 
 def replace_receipt(path, value):
@@ -370,7 +383,8 @@ def locked_output(args, request):
         if args.resume:
             saved = path.read_bytes()
             legacy = {k: v for k, v in request.items() if k != 'screenVersion'}
-            require(saved in (json_bytes(request), json_bytes(legacy)), 'resume request differs from the original label, source, approval, budget or deletion flag')
+            require(saved in (json_bytes(request), json_bytes(legacy), json_bytes(dict(legacy, screenVersion='2026-12-21.1'))),
+                    'resume request differs from the original label, source, approval, budget or deletion flag')
             require(not (args.out / 'delete-intent.json').exists(), 'deletion may have started; inspect its journal before any retry')
         else:
             saved = json_bytes(request)
@@ -387,7 +401,9 @@ def upgrade_empty_receipts(out, binding, git, prefix):
     require(not any((out / name).exists() for name in ('verified.json', 'delete-intent.json', 'delete.ndjson')), error)
     children = chunk_prefix(prefix, 0).rsplit('/', 1)[0]
     require(not git('ls-remote', '--refs', 'origin', f'refs/heads/{prefix}', f'refs/heads/{children}/*').strip(), error)
-    legacy = out / 'prior-screen'
+    old_request = (out / 'request.json').read_bytes()
+    version = json.loads(old_request).get('screenVersion')
+    legacy = out / ('prior-screen-2026-12-21.1' if version == '2026-12-21.1' else 'prior-screen')
     legacy.mkdir(mode=0o700, exist_ok=True)
     require(legacy.is_dir() and not legacy.is_symlink(), 'unsafe previous screen receipt directory')
     for root in (out / 'chunks', legacy / 'chunks'):
@@ -395,7 +411,8 @@ def upgrade_empty_receipts(out, binding, git, prefix):
             require(root.is_dir() and not root.is_symlink(), error)
             for state in root.iterdir():
                 require(state.is_dir() and not state.is_symlink() and re.fullmatch(r'\d{5}', state.name), error)
-                require(not any(p.is_symlink() or p.name not in ('capture.json', 'prepared.json', 'checkpoint.json') for p in state.iterdir()), error)
+                require(not any(p.is_symlink() or p.name not in ('capture.json', 'prepared.json', 'checkpoint.json', 'regenerable.ndjson')
+                                for p in state.iterdir()), error)
                 for name in ('prepared.json', 'checkpoint.json'):
                     path = state / name
                     if path.exists():
@@ -403,7 +420,6 @@ def upgrade_empty_receipts(out, binding, git, prefix):
                         require(saved.get('commit') is None and saved['manifest']['members'] == [] and saved['manifest']['parts'] == [], error)
                 if (state / 'capture.json').exists():
                     require(json.loads((state / 'capture.json').read_bytes())['members'] == [], error)
-    old_request = (out / 'request.json').read_bytes()
     if (legacy / 'request.json').exists():
         require((legacy / 'request.json').read_bytes() == old_request, error)
     else:
@@ -506,12 +522,18 @@ def capture_stream(ssh, request, log, consume):
 
 def validate_chunk(capture, plan, rows):
     require(capture['source'] == plan['source'] and capture['root'] == plan['root'], 'chunk source identity mismatch')
-    wanted = {r['path']: r['pin'] for r in rows}
+    wanted = {r['path']: r for r in rows}
     for member, pin in zip(capture['members'], capture['pins'], strict=True):
-        require(wanted.pop(member['path'], None) == pin and member['size'] == pin[4], 'chunk member identity mismatch')
+        kind = member.get('type', 'file')
+        expected = wanted.pop(member['path'], {})
+        require(expected.get('pin') == pin and kind == engine.member_type(pin[3]) and pin[7] == 1 and
+                engine.retirement_rule(member['path'], kind, expected.get('venvRoot')) is None and
+                member['size'] == (0 if kind == 'symlink' else pin[4]), 'chunk member identity mismatch')
     for row in capture['regenerable']:
-        expected = wanted.pop(row['path'], None)
-        require(expected is not None and expected == row['pin'] and row['size'] == expected[4], 'chunk regenerable identity mismatch')
+        expected = wanted.pop(row['path'], {})
+        pin = row['pin']
+        require(expected.get('pin') == pin and row.get('venvRoot') == expected.get('venvRoot') and row['size'] == pin[4] and
+                pin[7] == 1 and row.get('type', 'file') == engine.member_type(pin[3]), 'chunk regenerable identity mismatch')
     for held in capture['held']:
         require(wanted.pop(held['path'], None) is not None, 'unexpected held chunk member')
     require(not wanted, 'chunk omitted a planned path')
@@ -777,7 +799,7 @@ def ingest(args, shared):
                           memberCount=sum(r['count'] for r in catalog), heldCount=len(holds), inventorySha256=inventory_sha,
                           regenerableCount=sum(r['count'] for r in rebuildable), regenerableBytes=sum(r['bytes'] for r in rebuildable),
                           regenerableManifests=[dict(r, repositoryPath=regenerable_path(prefix, r['index'])) for r in rebuildable],
-                          verification='independent ref and SHA-256 of LFS parts, tar members and regenerable manifests', at=now())
+                          verification='independent ref, LFS and manifest SHA-256, tar file hashes and exact symlink targets', at=now())
             index_verified(shared, args.out / 'verified.json', record)
             print(f'verified {commit} {prefix} files={record["memberCount"]} regenerable={record["regenerableCount"]} held={record["heldCount"]}', flush=True)
             if unchecked:

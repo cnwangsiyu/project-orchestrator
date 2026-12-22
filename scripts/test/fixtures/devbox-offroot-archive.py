@@ -7,9 +7,12 @@ import json
 from pathlib import Path
 import os
 import shutil
+import socket
 import sqlite3
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -42,6 +45,8 @@ spec=importlib.util.spec_from_file_location('worker',sys.argv[1]); w=importlib.u
 p=pathlib.Path(sys.argv[2]); w.process_entries=lambda: ()
 if sys.platform != 'linux' or w.os.getuid() == 0:
     w.boundary=lambda req:(p,p.stat())
+if sys.platform != 'linux':
+    w.socket_idle=lambda _:None
 w.snapshot(json.loads(sys.argv[3]),pathlib.Path(sys.argv[4]))
 """
     with compressed.open('wb') as out:
@@ -85,7 +90,38 @@ def core(scratch):
     with zipfile.ZipFile(source / 'work/build/cached.whl', 'w', compression=zipfile.ZIP_DEFLATED) as jar:
         jar.writestr('sub/.env', 'fixture archive content')
     target = dirty / 'report.txt'; target.write_text('off-root sample\n'); target.chmod(0o640)
-    link = source / 'outside'; link.symlink_to(live)
+    links = {'outside': str(live), 'dangling': '../missing/' + 'fixture' * 30, 'self-link': 'self-link',
+             'nested/relative': 'report.txt'}
+    for name, dest in links.items():
+        (source / name).symlink_to(dest)
+    archive_paths.update(links)
+    (source / 'node_modules/.bin').mkdir()
+    (source / 'node_modules/.bin/tool').symlink_to('../module/source.js')
+    (source / 'work/venv/python').symlink_to('/usr/bin/python3')
+    (source / 'custom-python/bin').mkdir(parents=True)
+    (source / 'custom-python/pyvenv.cfg').write_text('home = /fixture/python\n')
+    (source / 'custom-python/bin/python').symlink_to('/usr/bin/python3')
+    archive_paths.add('custom-python/pyvenv.cfg')
+    (source / 'work/build/private-link').symlink_to('../../.env')
+    (source / 'hardlink-origin').write_text('shared inode fixture')
+    os.link(source / 'hardlink-origin', source / 'hardlink-copy')
+    os.mkfifo(source / 'stale.fifo')
+    with socket.socket(socket.AF_UNIX) as bound:
+        cwd = Path.cwd()
+        try:
+            os.chdir(source)
+            bound.bind('runtime.sock')
+        finally:
+            os.chdir(cwd)
+        if sys.platform == 'linux':
+            with refuses('source contains a live Unix socket'):
+                engine.socket_idle(source / 'runtime.sock')
+    assert stat.S_ISSOCK((source / 'runtime.sock').lstat().st_mode)
+    extra_regen = {'node_modules/.bin/tool': ('symlink', 'node-modules', '../module/source.js'),
+                   'work/venv/python': ('symlink', 'python-venv', '/usr/bin/python3'),
+                   'custom-python/bin/python': ('symlink', 'python-venv', '/usr/bin/python3'),
+                   'stale.fifo': ('fifo', 'stale-runtime-artifact', None),
+                   'runtime.sock': ('socket', 'stale-runtime-artifact', None)}
     compressed = scratch / 'tar.zst'
     request = dict(source=str(source), roots=[str(runner)])
     stage = scratch / 'host'
@@ -128,8 +164,30 @@ def core(scratch):
             if path == proc / 'fd':
                 raise PermissionError
             return deny_fd(path)
-        with patch.object(engine.os, 'getpid', return_value=0), patch.object(engine, 'process_entries', return_value=[proc]), patch.object(Path, 'iterdir', denied):
-            assert engine.idle(source) == {int(proc.name)}
+        with patch.object(engine.os, 'getpid', return_value=0), patch.object(engine, 'process_entries', return_value=[proc]), \
+             patch.object(Path, 'iterdir', denied), refuses('cannot inspect ordinary SSH-user PID'):
+            engine.idle(source)
+        helper = 'import ctypes,time; assert ctypes.CDLL(None).prctl(4,0,0,0,0)==0; print("ready",flush=True); time.sleep(20)'
+        with subprocess.Popen([sys.executable, '-c', helper], stdout=subprocess.PIPE) as protected:
+            try:
+                assert protected.stdout.readline() == b'ready\n'
+                with patch.object(engine, 'process_entries', return_value=[Path('/proc') / str(protected.pid)]):
+                    assert engine.idle(source) == {protected.pid}
+            finally:
+                protected.terminate()
+    device_source = scratch / 'device-fixture'
+    (device_source / 'build').mkdir(parents=True)
+    (device_source / 'build/node').touch()
+    real_stat = os.stat
+
+    def device_stat(name, **options):
+        st = real_stat(name, **options)
+        if name == 'node' and options.get('dir_fd') is not None:
+            return SimpleNamespace(st_mode=stat.S_IFCHR | 0o600, st_uid=st.st_uid, st_dev=st.st_dev)
+        return st
+
+    with patch.object(engine.os, 'stat', device_stat):
+        assert engine.inventory(device_source, device_source.stat())['held'] == [dict(path='build/node', reason='unsupported-link-or-special-file')]
     result = capture(source, runner, stage, compressed)
     assert result.returncode == 0, result.stderr.decode()
     contents = (stage / 'capture.json').read_bytes()
@@ -138,22 +196,50 @@ def core(scratch):
     assert {x['path'] for x in plan['members']} == archive_paths
     holds = {r['path']: (r['reason'], r.get('rule')) for r in plan['held']}
     assert holds == {'.env': ('protected-path', None), 'capsule.zip': ('protected-container-path', 'credential-path'),
-                     'log.txt': ('protected-content', 'password-literal'), 'outside': ('unsupported-link-or-special-file', None),
-                     'node_modules/.npmrc': ('protected-path', None), 'work/build/signature.bin': ('protected-content', 'private-key'),
+                     'log.txt': ('protected-content', 'password-literal'), 'hardlink-copy': ('unsupported-link-or-special-file', None),
+                     'hardlink-origin': ('unsupported-link-or-special-file', None), 'node_modules/.npmrc': ('protected-path', None),
+                     'work/build/signature.bin': ('protected-content', 'private-key'),
+                     'work/build/private-link': ('protected-link-target', 'credential-path'),
                      'work/build/cached.whl': ('protected-container-path', 'credential-path')}
-    assert {r['path']: r['rule'] for r in plan['regenerable']} == regen
-    assert all(r['size'] == len(b'\0regenerable fixture\xff') for r in plan['regenerable'])
+    assert {r['path']: r['target'] for r in plan['members'] if r.get('type') == 'symlink'} == links
+    assert {r['path']: (r['type'], r['rule'], r.get('target')) for r in plan['regenerable'] if 'type' in r} == extra_regen
+    assert {r['path']: r['venvRoot'] for r in plan['regenerable'] if 'venvRoot' in r} == {'custom-python/bin/python': 'custom-python'}
+    inventory = engine.inventory(source, source.stat())
+    candidates = {row['path'] for row in inventory['candidates']}
+    chunk = dict(plan, held=[row for row in plan['held'] if row['path'] in candidates])
+    relay.validate_chunk(chunk, inventory, inventory['candidates'])
+    modified = [dict(row, venvRoot='.') if 'venvRoot' in row else row for row in chunk['regenerable']]
+    with refuses('chunk regenerable identity mismatch'):
+        relay.validate_chunk(dict(chunk, regenerable=modified), inventory, inventory['candidates'])
+    assert {r['path']: r['rule'] for r in plan['regenerable'] if 'type' not in r} == regen
+    assert all(r['size'] == len(b'\0regenerable fixture\xff') for r in plan['regenerable'] if 'type' not in r)
     assert engine.content_rule('dsn.txt', b'https://fixture-user:fixture-pass@service.invalid-example.local') == 'credential-url'
     assert engine.content_rule('config.json', b'{"apiKey":"testphrase1234567890"}') == 'key-or-token-literal'
     assert b'fixture-value-never-uploaded' not in contents
     engine.verify_tar([compressed], plan['members'])
     with refuses('archive member SHA-256 mismatch'):
-        engine.verify_tar([compressed], [dict(r, sha256='0' * 64) for r in plan['members']])
+        engine.verify_tar([compressed], [dict(r, sha256='0' * 64) if 'sha256' in r else r for r in plan['members']])
+    with refuses('archive symlink target mismatch'):
+        engine.verify_tar([compressed], [dict(r, target='changed') if r['path'] == 'outside' else r for r in plan['members']])
+    with refuses('archive member would be used as a directory'):
+        engine.verify_tar([compressed], [*plan['members'], dict(plan['members'][0], path='outside/report.txt')])
+    collision = scratch / 'restore-collision'; collision.mkdir()
+    (collision / 'nested').symlink_to(live)
+    # A previous chunk may already have restored a link. A following chunk must
+    # not use it as a parent, even though each chunk is individually valid.
+    try:
+        engine.verify_tar([compressed], plan['members'], collision)
+    except OSError:
+        assert not list(live.iterdir())
+    else:
+        raise AssertionError('restore followed a symlink parent')
     restored = scratch / 'restored'; restored.mkdir()
     engine.verify_tar([compressed], plan['members'], restored)
     verify_no_mutation(restored / 'nested/report.txt', b'off-root sample\n')
     assert (restored / 'nested/report.txt').stat().st_mode & 0o777 == 0o640
     assert not (restored / '.env').exists()
+    assert {name: os.readlink(restored / name) for name in links} == links
+    assert not any(os.path.lexists(restored / name) for name in extra_regen)
     if sys.platform == 'linux' and os.getuid() != 0:
         deletion = dict(request, commit='1' * 40, captureSha256=hashlib.sha256(contents).hexdigest(), deleteAfterVerify=True)
         with refuses('deletion capture identity mismatch'):
@@ -162,10 +248,11 @@ def core(scratch):
             engine.retire(deletion, stage)
         journal = [json.loads(l) for l in (stage / 'delete.ndjson').read_text().splitlines()]
         assert {r['path']: r['kind'] for r in journal if r['state'] == 'absent'} == {
-            **dict.fromkeys(archive_paths, 'archive'), **dict.fromkeys(regen, 'regenerable')}
+            **dict.fromkeys(archive_paths, 'archive'), **dict.fromkeys(regen.keys() | extra_regen.keys(), 'regenerable')}
         assert journal[0]['uncheckablePids'] == []
-        assert journal[-1] == {'count': len(archive_paths) + len(regen), 'state': 'complete'}
-        assert all(not (source / name).exists() for name in archive_paths | regen.keys())
+        assert journal[-1] == {'count': len(archive_paths) + len(regen) + len(extra_regen), 'state': 'complete'}
+        assert all(not os.path.lexists(source / name) for name in archive_paths | regen.keys() | extra_regen.keys())
+        assert live.is_dir() and not list(live.iterdir())
         assert all(os.path.lexists(source / name) for name in holds)
         target.write_text('second capture\n')
         stage2 = scratch / 'again'
@@ -176,6 +263,18 @@ def core(scratch):
             engine.retire(dict(request, commit='1' * 40, captureSha256=hashlib.sha256((stage2 / 'capture.json').read_bytes()).hexdigest()), stage2)
         verify_no_mutation(target, b'changed after capture\n')
         assert '"state":"complete"' not in (stage2 / 'delete.ndjson').read_text()
+        link_root = scratch / 'link-root'; link_root.mkdir()
+        replacement = link_root / 'artifact'; replacement.symlink_to('missing')
+        stage3 = scratch / 'link-check'
+        done = capture(link_root, runner, stage3, compressed.with_suffix('.link'))
+        assert done.returncode == 0, done.stderr.decode()
+        raw = (stage3 / 'capture.json').read_bytes()
+        deletion = dict(deletion, source=str(link_root), captureSha256=hashlib.sha256(raw).hexdigest())
+        replacement.unlink()
+        replacement.symlink_to('missing-replacement')
+        with patch.object(engine, 'process_entries', return_value=[]), refuses('deletion member changed'):
+            engine.retire(deletion, stage3)
+        assert os.readlink(replacement) == 'missing-replacement'
     return compressed, plan['members']
 
 
@@ -219,7 +318,16 @@ def lfs(scratch, data, members):
 
 
 
-def grouped_lfs(scratch, data, members):
+def grouped_lfs(scratch):
+    payload = b'grouped archive fixture\n'
+    tar = io.BytesIO()
+    info = tarfile.TarInfo('run/output.txt')
+    info.size = len(payload)
+    with tarfile.open(fileobj=tar, mode='w') as stream:
+        stream.addfile(info, io.BytesIO(payload))
+    data = scratch / 'grouped.tar.zst'
+    data.write_bytes(relay.command(['zstd', '-q', '-c'], data=tar.getvalue()).stdout)
+    members = [dict(path=info.name, size=info.size, mode=info.mode, mtime=info.mtime, sha256=hashlib.sha256(payload).hexdigest())]
     origin = scratch / 'grouped.git'
     source = scratch / 'grouped-source'
     url = origin.as_uri()
@@ -415,6 +523,10 @@ getattr(w,sys.argv[2])(req,pathlib.Path(sys.argv[3]))
         (source / 'build').mkdir(parents=True)
         artifact = source / 'build/out.bin'
         artifact.write_bytes(b'\0rebuild me\xff')
+        tool_link = source / 'build/tool'
+        tool_link.symlink_to('missing')
+        pipe = source / 'runtime.fifo'
+        os.mkfifo(pipe)
         held = source / 'build/.env'
         held.write_text('synthetic placeholder')
         args.path = str(source)
@@ -434,7 +546,7 @@ getattr(w,sys.argv[2])(req,pathlib.Path(sys.argv[3]))
         # Without the flag, a manifest-only label is useful evidence but the file stays.
         legacy_receipt('old-regenerable-preview', False)
         relay.ingest(args, shared)
-        assert artifact.exists() and not (args.out / 'delete-intent.json').exists()
+        assert artifact.exists() and tool_link.is_symlink() and pipe.is_fifo() and not (args.out / 'delete-intent.json').exists()
 
         legacy_receipt('old-regenerable-retire', True)
         with patch.object(relay, 'read_regenerable', refuse_readback), refuses('fixture independent manifest unreadable'):
@@ -445,13 +557,18 @@ getattr(w,sys.argv[2])(req,pathlib.Path(sys.argv[3]))
         with patch.object(relay, 'registered', return_value=(None, [str(runner)])):
             relay.ingest(args, shared)
         retired = json.loads((args.out / 'verified.json').read_bytes())
-        assert retired['memberCount'] == 0 and retired['regenerableCount'] == 1 and len(retired['regenerableManifests']) == 1
-        rows = (args.out / 'chunks/00000/regenerable.ndjson').read_bytes()
-        assert rows == relay.json_bytes(dict(path='build/out.bin', size=12, rule='build-output'))
-        assert retired['regenerableManifests'][0]['sha256'] == hashlib.sha256(rows).hexdigest()
+        assert retired['memberCount'] == 0 and retired['regenerableCount'] == 3
+        rows = []
+        for entry in retired['regenerableManifests']:
+            raw = (args.out / f'chunks/{entry["index"]:05d}/regenerable.ndjson').read_bytes()
+            assert entry['sha256'] == hashlib.sha256(raw).hexdigest()
+            rows.extend(map(json.loads, raw.splitlines()))
+        assert rows == [dict(path='build/out.bin', size=12, rule='build-output'),
+                        dict(path='build/tool', type='symlink', size=7, rule='build-output', target='missing'),
+                        dict(path='runtime.fifo', type='fifo', size=0, rule='stale-runtime-artifact')]
         events = list(map(json.loads, (args.out / 'delete.ndjson').read_bytes().splitlines()))
-        assert dict(state='absent', path='build/out.bin', kind='regenerable') in events
-        assert not artifact.exists() and held.is_file()
+        assert {e['path'] for e in events if e['state'] == 'absent' and e['kind'] == 'regenerable'} == {r['path'] for r in rows}
+        assert not artifact.exists() and not tool_link.is_symlink() and not pipe.exists() and held.is_file()
         args.commit = retired['archiveCommit']
         relay.verify(args)
         assert uploads == [relay.chunk_prefix(prefix, n) for n in range(3)]
@@ -463,7 +580,7 @@ with tempfile.TemporaryDirectory(prefix='offroot-fixture-') as directory:
     bounded_capture(scratch)
     if sys.argv[1:] == ['--lfs']:
         lfs(scratch, compressed, members)
-        grouped_lfs(scratch, compressed, members)
+        grouped_lfs(scratch)
         resume(scratch)
         print('off-root LFS transport and independent readback passed')
 print('off-root archive: scope, credential holds, independent LFS multipart readback, restore, and Linux journal checks')

@@ -23,7 +23,7 @@ MIB = 2 ** 20
 PART = 512 * MIB
 DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-SCREEN_VERSION = '2026-12-21.1'
+SCREEN_VERSION = '2026-12-21.2'
 PRIVATE = re.compile(r'(?:^|/)(?:\.git|\.ssh|\.gnupg|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.docker|\.aws|\.kube|\.android|\.config|\.bytedcli|\.remoteX|\.claude|\.env(?:[._-][^/]*)?|\.envrc|local\.properties|gradle\.properties|settings\.xml|credentials?(?:[._-][^/]*)?|id_(?:rsa|ed25519|ecdsa|dsa)(?:[._-][^/]*)?|cookies?(?:[._-][^/]*)?|login[ _-]?data[^/]*|session(?:s|store)?\.(?:json|sqlite)|(?:browser|chrome|chromium)[_-]?(?:profile|user[_-]?data)[^/]*|User Data|Local State|Web Data|Profiles?|keyrings?|auth\.json)(?:/|$)|\.(?:key|pem|p12|pfx|jks|keystore|keychain(?:-db)?|keytab|kdbx|cred|mobileprovision)$', re.I)
 SIGNATURE = re.compile(rb'(?P<private_key>-----BEGIN (?:[A-Z0-9 ]{0,48} )?PRIVATE KEY-----|-----BEGIN PGP (?:PRIVATE KEY BLOCK|MESSAGE)-----)'
                        rb'|(?P<cloud_key>\b(?:AKIA|ASIA)[A-Z0-9]{16}\b)'
@@ -103,6 +103,40 @@ def protected_name(name):
             re.search(r'(?:^|/)(?:\.chromium|\.cache/google-chrome|storage[-_]?state\.json|chrome-user-data[^/]*)(?:/|$)', name, re.I))
 
 
+def member_type(mode):
+    return {stat.S_IFREG: 'file', stat.S_IFLNK: 'symlink', stat.S_IFIFO: 'fifo', stat.S_IFSOCK: 'socket'}.get(stat.S_IFMT(mode))
+
+
+def retirement_rule(name, kind, venv_root=None):
+    if venv_root is not None:
+        require(kind == 'symlink' and (venv_root == '.' or
+                safe_name(venv_root) and not protected_name(venv_root) and name.startswith(venv_root + '/')),
+                'invalid venv root for symlink')
+        return 'python-venv'
+    if kind in ('fifo', 'socket'):
+        return 'stale-runtime-artifact'
+    return regenerable(name) if kind in ('file', 'symlink') else None
+
+
+def venv_marker(fd, dev):
+    try:
+        config = os.stat('pyvenv.cfg', dir_fd=fd, follow_symlinks=False)
+        binaries = os.stat('bin', dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return (config.st_uid == binaries.st_uid == os.getuid() and config.st_dev == binaries.st_dev == dev and
+            stat.S_ISREG(config.st_mode) and config.st_nlink == 1 and stat.S_ISDIR(binaries.st_mode))
+
+
+def link_rule(target):
+    require(isinstance(target, str) and target and '\x00' not in target, 'invalid symlink target')
+    raw = os.fsencode(target)
+    require(len(raw) <= 4096, 'invalid symlink target length')
+    if protected_name(target.replace('\\', '/')):
+        return 'credential-path'
+    return content_rule('link-target.txt', raw)
+
+
 def overlap(a, b):
     return a == b or a in b.parents or b in a.parents
 
@@ -154,20 +188,39 @@ def process_entries():
     return Path('/proc').iterdir()
 
 
+def record_inaccessible(proc, metadata, uncheckable):
+    # Linux gives protected procfs entries (e.g. non-dumpable SSH helpers)
+    # kernel ownership even if the process itself runs as the SSH user.
+    # Read only numeric UIDs, not argv, environment or process names.
+    uid = os.geteuid()
+    message = f'cannot inspect ordinary SSH-user PID {proc.name}'
+    try:
+        with (proc / 'status').open() as status:
+            uids = next((line.split()[1:3] for line in status if line.startswith('Uid:')), [])
+    except PermissionError:
+        require(proc.stat().st_uid != uid, message)
+        return
+    if str(uid) in uids:
+        try:
+            owner = metadata.lstat().st_uid
+        except PermissionError:
+            raise Refused(message) from None
+        require(owner == 0, message)
+        uncheckable.add(int(proc.name))
+
+
 def idle(source):
     # Check all accessible references without reading command lines or environments.
-    # SSH session helpers can be nondumpable even to the SSH user.
     uncheckable = set()
     for proc in process_entries():
         if not proc.name.isdigit() or int(proc.name) == os.getpid():
             continue
         try:
-            same_user = proc.stat().st_uid == os.getuid()
+            descriptors = proc / 'fd'
             try:
-                fd_paths = list((proc / 'fd').iterdir())
+                fd_paths = list(descriptors.iterdir())
             except PermissionError:
-                if same_user:
-                    uncheckable.add(int(proc.name))
+                record_inaccessible(proc, descriptors, uncheckable)
                 fd_paths = []
             for fd in [proc / 'cwd', *fd_paths]:
                 try:
@@ -175,14 +228,27 @@ def idle(source):
                 except (FileNotFoundError, ProcessLookupError):
                     continue
                 except PermissionError:
-                    if same_user:
-                        uncheckable.add(int(proc.name))
+                    record_inaccessible(proc, fd if fd.name == 'cwd' else descriptors, uncheckable)
                     continue
                 if dest.startswith('/'):
                     require(not under(Path(dest), source), f'source in use by PID {proc.name}')
         except (FileNotFoundError, ProcessLookupError):
             continue
     return uncheckable
+
+
+def socket_idle(path):
+    # proc fd links identify socket inodes, not their filesystem bind paths.
+    # A relative bind need not be relative to the process's current cwd, so
+    # err on the side of leaving matching relative names alone.
+    with open('/proc/net/unix', errors='surrogateescape') as table:
+        next(table)
+        for line in table:
+            columns = line.rstrip('\n').split(maxsplit=6)
+            if len(columns) == 7 and (bound_name := columns[-1].partition(' ')[2]):
+                bound = Path(os.path.normpath(bound_name))
+                matches = bound == path if bound.is_absolute() else bound.name == path.name
+                require(not matches, 'source contains a live Unix socket')
 
 
 def pin(st):
@@ -348,12 +414,15 @@ def inventory(source, root):
     # Metadata only: never enumerate protected subtrees or open their files.
     candidates, held = [], []
 
-    def walk(fd, prefix):
+    def walk(fd, prefix, venv_root=None):
         if profile(fd):
             held.append({'path': prefix or '.', 'reason': 'protected-profile'})
             return
         directory = pin(os.fstat(fd))
-        for leaf in sorted(os.listdir(fd)):
+        leaves = sorted(os.listdir(fd))
+        if 'pyvenv.cfg' in leaves and venv_marker(fd, root.st_dev):
+            venv_root = prefix or '.'
+        for leaf in leaves:
             name = f'{prefix}/{leaf}' if prefix else leaf
             st = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
             require(st.st_uid == os.getuid() and st.st_dev == root.st_dev, 'non-owned or separate-filesystem member')
@@ -363,11 +432,14 @@ def inventory(source, root):
                 child = os.open(leaf, DIR, dir_fd=fd)
                 try:
                     require(pin(os.fstat(child)) == pin(st), 'source directory changed')
-                    walk(child, name)
+                    walk(child, name, venv_root)
                 finally:
                     os.close(child)
-            elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
-                candidates.append({'path': name, 'pin': pin(st)})
+            elif member_type(st.st_mode) is not None and st.st_nlink == 1:
+                item = {'path': name, 'pin': pin(st)}
+                if venv_root is not None and stat.S_ISLNK(st.st_mode) and regenerable(name) is None:
+                    item['venvRoot'] = venv_root
+                candidates.append(item)
             else:
                 held.append({'path': name, 'reason': 'unsupported-link-or-special-file'})
         require(pin(os.fstat(fd)) == directory, 'source directory changed during inventory')
@@ -415,21 +487,45 @@ def snapshot(request, scratch):
         name, expected = row['path'], row['pin']
         require(safe_name(name) and not protected_name(name), 'invalid capture member')
         pfd = parent_fd(fd, name, screen_profiles=True)
-        rule = regenerable(name)
         copy = None
         try:
             leaf = name.rsplit('/', 1)[-1]
-            with os.fdopen(os.open(leaf, FILE, dir_fd=pfd), 'rb') as f:
-                st = os.fstat(f.fileno())
-                require(pin(st) == expected and stat.S_ISREG(st.st_mode) and st.st_nlink == 1, 'source member changed')
-                # The tar reads the screened copy, not a second read of the live inode.
-                if rule is None:
-                    copy = tempfile.SpooledTemporaryFile(max_size=8 * MIB, dir=scratch)
-                sha = scanner.screened(name, f, st.st_size, copy)
-                require(pin(os.fstat(f.fileno())) == expected, 'source member changed')
-            item = dict(path=name, size=st.st_size, sha256=sha)
+            st = os.stat(leaf, dir_fd=pfd, follow_symlinks=False)
+            kind = member_type(st.st_mode)
+            require(pin(st) == expected and kind is not None and st.st_nlink == 1, 'source member changed')
+            venv_root = row.get('venvRoot')
+            rule = retirement_rule(name, kind, venv_root)
+            item = dict(path=name, size=st.st_size)
+            if venv_root is not None:
+                marker = 'pyvenv.cfg' if venv_root == '.' else f'{venv_root}/pyvenv.cfg'
+                vfd = parent_fd(fd, marker, screen_profiles=True)
+                try:
+                    require(venv_marker(vfd, root.st_dev), 'Python environment marker changed')
+                finally:
+                    os.close(vfd)
+                item['venvRoot'] = venv_root
+            if kind == 'file':
+                with os.fdopen(os.open(leaf, FILE, dir_fd=pfd), 'rb') as f:
+                    require(pin(os.fstat(f.fileno())) == expected, 'source member changed')
+                    # The tar reads the screened copy, not a second read of the live inode.
+                    if rule is None:
+                        copy = tempfile.SpooledTemporaryFile(max_size=8 * MIB, dir=scratch)
+                    item['sha256'] = scanner.screened(name, f, st.st_size, copy)
+                    require(pin(os.fstat(f.fileno())) == expected, 'source member changed')
+            else:
+                item['type'] = kind
+                if kind == 'symlink':
+                    target = os.readlink(leaf, dir_fd=pfd)
+                    if target_rule := link_rule(target):
+                        raise Hold('protected-link-target', target_rule)
+                    item['target'] = target
+                elif kind == 'socket':
+                    socket_idle(source / name)
+                require(pin(os.stat(leaf, dir_fd=pfd, follow_symlinks=False)) == expected, 'source member changed')
             if rule is not None:
                 return 'regenerable', dict(item, rule=rule, pin=expected), None
+            if kind == 'symlink':
+                item['size'] = 0
             return 'archive', dict(item, mode=stat.S_IMODE(st.st_mode) & 0o777, mtime=st.st_mtime_ns // 10**9), copy
         except Hold as error:
             if copy is not None:
@@ -445,11 +541,15 @@ def snapshot(request, scratch):
     def write(tar, row, result):
         kind, item, copy = result
         if kind == 'archive':
-            with copy:
-                info = tarfile.TarInfo(item['path'])
-                info.size, info.mode, info.mtime = item['size'], item['mode'], item['mtime']
-                copy.seek(0)
-                tar.addfile(info, copy)
+            info = tarfile.TarInfo(item['path'])
+            info.size, info.mode, info.mtime = item['size'], item['mode'], item['mtime']
+            if item.get('type') == 'symlink':
+                info.type, info.linkname = tarfile.SYMTYPE, item['target']
+                tar.addfile(info)
+            else:
+                with copy:
+                    copy.seek(0)
+                    tar.addfile(info, copy)
             members.append(item)
             pins.append(row['pin'])
         elif kind == 'regenerable':
@@ -573,24 +673,40 @@ def retire(request, scratch):
                         'regenerable deletion requires a current approved manifest')
                 rows = [(row, expected, 'archive') for row, expected in zip(plan['members'], plan['pins'], strict=True)]
                 for row in rebuildable:
-                    require(regenerable(row['path']) == row['rule'] and row['size'] == row['pin'][4], 'regenerable deletion rule mismatch')
+                    # A venv marker may already have been archived and removed by
+                    # an earlier chunk. Use the marker proof sealed at capture.
+                    require(retirement_rule(row['path'], row.get('type', 'file'), row.get('venvRoot')) == row['rule'] and
+                            row['size'] == row['pin'][4], 'regenerable deletion rule mismatch')
                     rows.append((row, row['pin'], 'regenerable'))
                 for i, (row, expected, kind) in enumerate(rows):
-                    name = row['path']
-                    require(safe_name(name) and not protected_name(name), 'invalid deletion member')
+                    name, entry_type = row['path'], row.get('type', 'file')
+                    require(safe_name(name) and not protected_name(name) and entry_type == member_type(expected[3]) and
+                            expected[7] == 1 and (kind == 'regenerable' or entry_type in ('file', 'symlink')), 'invalid deletion member')
+                    if entry_type == 'symlink':
+                        require(not link_rule(row['target']), 'invalid deletion symlink target')
                     leaf = name.rsplit('/', 1)[-1]
                     pfd = parent_fd(root_fd, name, screen_profiles=True)
                     try:
                         current = os.stat(leaf, dir_fd=pfd, follow_symlinks=False)
-                        require(pin(current) == expected and stat.S_ISREG(current.st_mode), 'deletion member changed')
+                        require(pin(current) == expected, 'deletion member changed')
+                        if entry_type == 'socket':
+                            socket_idle(source / name)
                         saved = str(i)
                         journal(log, state='intent', path=name, kind=kind, quarantine=str(quarantine / saved))
                         rename_noreplace(pfd, leaf, qfd, saved)
                         try:
-                            with os.fdopen(os.open(saved, FILE, dir_fd=qfd), 'rb') as f:
-                                moved = os.fstat(f.fileno())
-                                actual = pin(moved)
-                                require(actual[:6] == expected[:6] and actual[7:] == expected[7:] and digest(f) == row['sha256'] and pin(os.fstat(f.fileno())) == actual, 'moved member differs from screened capture')
+                            moved = pin(os.stat(saved, dir_fd=qfd, follow_symlinks=False))
+                            message = 'moved member differs from screened capture'
+                            require(moved[:6] == expected[:6] and moved[7:] == expected[7:], message)
+                            if entry_type == 'file':
+                                with os.fdopen(os.open(saved, FILE, dir_fd=qfd), 'rb') as f:
+                                    require(pin(os.fstat(f.fileno())) == moved and digest(f) == row['sha256'] and
+                                            pin(os.fstat(f.fileno())) == moved, message)
+                            elif entry_type == 'symlink':
+                                require(os.readlink(saved, dir_fd=qfd) == row['target'], message)
+                            elif entry_type == 'socket':
+                                socket_idle(source / name)
+                            require(pin(os.stat(saved, dir_fd=qfd, follow_symlinks=False)) == moved, message)
                             require(absent(leaf, pfd), 'source path reappeared')
                         except BaseException:
                             rename_noreplace(qfd, saved, pfd, leaf)
@@ -616,9 +732,42 @@ def retire(request, scratch):
         os.close(root_fd)
 
 
+def validate_archive_member(row):
+    fields = {'path', 'size', 'mode', 'mtime'}
+    require(safe_name(row['path']) and not protected_name(row['path']) and type(row['size']) is int and row['size'] >= 0 and
+            type(row['mode']) is int and 0 <= row['mode'] <= 0o777 and type(row['mtime']) is int, 'invalid archive member receipt')
+    if row.get('type') == 'symlink':
+        require(set(row) == fields | {'type', 'target'} and row['size'] == 0 and not link_rule(row['target']),
+                'invalid archive symlink receipt')
+    else:
+        require(set(row) == fields | {'sha256'} and re.fullmatch(r'[a-f0-9]{64}', row['sha256']), 'invalid archive member receipt')
+
+
+def restore_parent(destination, name):
+    fd = os.open(destination, DIR)
+    try:
+        for component in name.split('/')[:-1]:
+            try:
+                os.mkdir(component, mode=0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+            child = os.open(component, DIR, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def verify_tar(parts, members, destination=None):
+    for row in members:
+        validate_archive_member(row)
     expected = {r['path']: r for r in members}
-    require(len(expected) == len(members) and all(safe_name(n) and not protected_name(n) for n in expected), 'unsafe or duplicate member manifest')
+    require(len(expected) == len(members), 'unsafe or duplicate member manifest')
+    for name in expected:
+        parents = PurePosixPath(name).parents
+        require(all(str(parent) not in expected for parent in parents), 'archive member would be used as a directory')
     errors = []
     with subprocess.Popen(['zstd', '-q', '-d', '-c'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as zstd:
         def feed():
@@ -635,12 +784,28 @@ def verify_tar(parts, members, destination=None):
             with tarfile.open(fileobj=zstd.stdout, mode='r|') as archive:
                 for item in archive:
                     row = expected.pop(item.name, None)
-                    require(row is not None and item.type == tarfile.REGTYPE and item.sparse is None and item.size == row['size'] and item.mode == row['mode'] and item.mtime == row['mtime'], 'unexpected archive member or metadata')
+                    require(row is not None and item.sparse is None and item.size == row['size'] and item.mode == row['mode'] and
+                            item.mtime == row['mtime'], 'unexpected archive member or metadata')
+                    if row.get('type') == 'symlink':
+                        require(item.type == tarfile.SYMTYPE and item.linkname == row['target'], 'archive symlink target mismatch')
+                        if destination is not None:
+                            pfd = restore_parent(destination, item.name)
+                            try:
+                                leaf = item.name.rsplit('/', 1)[-1]
+                                os.symlink(row['target'], leaf, dir_fd=pfd)
+                                os.utime(leaf, (item.mtime, item.mtime), dir_fd=pfd, follow_symlinks=False)
+                            finally:
+                                os.close(pfd)
+                        continue
+                    require(item.type == tarfile.REGTYPE and not item.linkname, 'unexpected archive member type')
                     out = None
                     if destination is not None:
-                        target = destination.joinpath(*item.name.split('/'))
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        out = target.open('xb')
+                        pfd = restore_parent(destination, item.name)
+                        try:
+                            leaf = item.name.rsplit('/', 1)[-1]
+                            out = os.fdopen(os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=pfd), 'wb')
+                        finally:
+                            os.close(pfd)
                     sha = hashlib.sha256()
                     try:
                         with archive.extractfile(item) as f:
