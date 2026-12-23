@@ -71,10 +71,29 @@ fs.writeFileSync(signalDriver, `set -T
 hit=0
 target_command="$1"
 export ROLLBACK_CONTROLLER_PID="$$"
+case "$RACE_STAGE" in
+  rollback_startup|rollback_restart)
+    armed_child=
+    armed_startups=0
+    wait() {
+      case "\${FUNCNAME[*]}" in
+        *protected_rollback_created*)
+          if [ "$armed_child" != "$1" ]; then
+            armed_child="$1"
+            armed_startups=$((armed_startups + 1))
+            # Publish readiness outside the DEBUG callback, after child=$!.
+            : > "$RES_DIR/rollback-armed-$armed_startups"
+          fi ;;
+      esac
+      builtin wait "$@"
+    } ;;
+esac
 pause_rollback_verdict() {
   [ "$RACE_STAGE" = rollback_wait_verdict ] && [ "$BASH_SUBSHELL" -eq 0 ] || return 0
   case "\${FUNCNAME[*]}" in *protected_rollback_created*) ;; *) return 0 ;; esac
-  case "$1" in 'kill -0 '* ) /bin/sleep 2 ;; esac
+  case "$1" in
+    'kill -0 '* ) while kill -0 "$child" 2>/dev/null; do /bin/sleep 0.02; done ;;
+  esac
 }
 inject_rollback_startup() {
   local cmd="$1" starts=0 group_signal=
@@ -89,6 +108,8 @@ inject_rollback_startup() {
     2) [ "$RACE_STAGE" != rollback_restart ] || group_signal=SIGHUP ;;
   esac
   [ -n "$group_signal" ] || return 0
+  # Stay before the signal shield until the controller has recorded our PID.
+  while [ ! -f "$RES_DIR/rollback-armed-$starts" ]; do /bin/sleep 0.02; done
   printf 'rollback-child-startup=%s\\n' "$starts"
   kill -s "$group_signal" -- "-$$"
 }
