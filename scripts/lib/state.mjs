@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readPause, readPoolPauses, readModelPauses, liftAuthPause, poolOf, claimProbes, probeArgs, readTraeBrowserHealth } from './trae-health.mjs';
+import { readPause, readPoolPauses, readModelPauses, liftAuthPause, poolOf, claimProbes, probeArgs, readTraeBrowserHealth, planExemptModels, planAllowsModel } from './trae-health.mjs';
 import { modelPreference } from './pipeline/policy.mjs';
 import { BALANCE, readTraeModels, freshLoad, readQueueState, companySnapshot, readQuotaHistory, ttadkBurn, freshTraeQuota, ttadkExpiringUnused, TTADK_EXPIRY_HINT } from './company-load.mjs';
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
@@ -831,7 +831,9 @@ export const analyze = (data) => {
   // A family whose hard pause has ended gets a recovery probe in the background (lib/trae-health.mjs); it stays out of
   // routing until the probe succeeds. TRAE_PROBE=0 turns this off (tests).
   const acctPause = tr?.home ? readPause(tr.home) : null;
-  const planQuota = acctPause?.kind === 'plan-quota' ? { since: acctPause.since, lastProbeAt: acctPause.lastProbeAt ?? null } : null;
+  const planQuota = acctPause?.kind === 'plan-quota' ? { since: acctPause.since, lastProbeAt: acctPause.lastProbeAt ?? null,
+    model: acctPause.model ?? null, exempt: planExemptModels(acctPause) } : null;
+  const planModelCount = planQuota ? (tr.models ?? []).filter((m) => planAllowsModel(acctPause, m)).length : 0;
   if (tr?.home && (tr.healthy || planQuota) && process.env.TRAE_PROBE !== '0')
     for (const d of claimProbes(tr.home, Date.now(), Object.values(tr.modelIds ?? {}).length ? Object.values(tr.modelIds) : tr.models)) {
       try { spawn(process.execPath, [WORKER, '--account', tr.name, ...probeArgs(d)], { detached: true, stdio: 'ignore', cwd: os.homedir() }).unref(); } catch {}
@@ -839,12 +841,15 @@ export const analyze = (data) => {
   const poolPauses = tr?.home ? readPoolPauses(tr.home) : {};
   // A model TRAE no longer resolves is out of .models on its own, its family-mates untouched (lib/trae-health.mjs).
   const modelPauses = tr?.home ? readModelPauses(tr.home) : {};
-  const blockedHealth=acctPause&&(acctPause.status!=='UNKNOWN'||!acctPause.missing);
+  const healthBlocked=acctPause&&acctPause.kind!=='plan-quota'&&(acctPause.status!=='UNKNOWN'||!acctPause.missing);
+  const planBlocked=!!planQuota&&planModelCount===0;
+  const blockedHealth=healthBlocked||planBlocked;
   const trae = tr ? { name: tr.name, kind: 'trae', home: tr.home, healthy: !!tr.healthy && !blockedHealth,
     healthState:acctPause?.status==='UNKNOWN'?'UNKNOWN':'KNOWN',reason:planQuota ? traePlanQuotaText(planQuota)
       : blockedHealth ? acctPause.status==='UNKNOWN'?acctPause.reason:`paused until ${new Date(acctPause.pausedUntil).toLocaleTimeString()} after worker failures (${acctPause.reason})` : tr.reason,
     live: !!tr.live, active: tr.active ?? 0, allModels: tr.models ?? [],
-    models: (tr.models ?? []).filter((m) => !poolPauses[poolOf(m)] && !modelPauses[String(m).toLowerCase()]), poolPauses, modelPauses,
+    models: (tr.models ?? []).filter((m) => (!planQuota || planAllowsModel(acctPause, m))
+      && !poolPauses[poolOf(m)] && !modelPauses[String(m).toLowerCase()]), poolPauses, modelPauses,
     planQuota, quota: planQuota ? null : freshTraeQuota(tr.quota), quotaError: tr.quotaError ?? null,
     load: freshLoad(tr.load), queue: readQueueState(tr.home),
     modelIds: tr.modelIds ?? {}, browser: false, traeBrowser: traeBrowserReady(), chromePlugin: null, search: true, searchLive: true } : null;

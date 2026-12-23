@@ -26,7 +26,7 @@ import { probeLowPriorityModel, readLowPriorityProbe, ROUTE_PROBE_BUDGET_MS } fr
 import { freshTraeQueueTime, liveTraeQueue, traeQueueValue, traeTurnQueueSample, TRAE_QUEUE_FRESH_MS } from './trae-queue-evidence.mjs';
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
 import { readPriorityQuotaData } from './priority-quota-data.mjs';
-import { isQueueOrStall } from './trae-health.mjs';
+import { isQueueOrStall, planAllowsModel, planExemptModels } from './trae-health.mjs';
 import { codexLoginExpired, expiredCodexQuota } from './codex-quota.mjs';
 import { MAIN_PROFILE, readRoutingAccount, readRoutingClaude } from './state.mjs';
 import { readHubDrain } from './hub-admission.mjs';
@@ -544,6 +544,9 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     }
     const healthRaw = home ? readHealth(path.join(home, 'worker-health.json')) : {}, h=object(healthRaw)?healthRaw:{};
     const plan = kind === 'trae' ? h.planQuota : null;
+    const planExempt = plan ? new Set(planExemptModels(plan)) : new Set();
+    const accountHealthy = a.healthy || (planExempt.size > 0 && !a.stateUnknown && !a.statusReadFailed
+      && !a.hubBroken && !a.paused);
     const unknownHealth = !object(healthRaw) || (h.pools !== undefined && !object(h.pools)) || (h.modelPauses !== undefined && !object(h.modelPauses))
       || Object.values(h.pools??{}).some((r)=>!object(r)) || Object.values(h.modelPauses??{}).some((r)=>!object(r));
     const currentLimit=kind==='ttadk'&&home?read(path.join(home,'quota-limit.json')):null;
@@ -584,9 +587,9 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     const localLoginProblem = loginProbeProblems.find(problem => problem.account === name)?.problem;
     const companyLogin = localLoginProblem ? null : loginFor(kind, name, a.companyLogin);
     normalized.push({ id: name, kind, catalog: declared(catalog), ...(companyLogin ? { companyLogin } : {}),
-      auth: stamp(((registryInvalid||invalidProfiles.has(name))&&!isClaude||a.stateUnknown||localLoginProblem)?null:a.auth ?? (isClaude ? Array.isArray(data.claude)?true:null : company ? a.healthy || quotaDenied : a.live === true)),
+      auth: stamp(((registryInvalid||invalidProfiles.has(name))&&!isClaude||a.stateUnknown||localLoginProblem)?null:a.auth ?? (isClaude ? Array.isArray(data.claude)?true:null : company ? accountHealthy || quotaDenied : a.live === true)),
       transport: localLoginProblem === 'cli-not-runnable' ? globalStamp(false, now)
-        : stamp(a.stateUnknown?null:a.transport ?? (isClaude ? Array.isArray(data.claude)?true:null : a.live ?? (company ? a.healthy || quotaDenied : null))), health: declared(!unknownHealth && !badWindows),
+        : stamp(a.stateUnknown?null:a.transport ?? (isClaude ? Array.isArray(data.claude)?true:null : a.live ?? (company ? accountHealthy || quotaDenied : null))), health: declared(!unknownHealth && !badWindows),
       capabilities: Object.fromEntries(Object.entries(caps).map(([k,v]) => [k,declared(v)])), quota, burn: stamp(burn),
       ...(a.browserRuntime ? { browserRuntime: { ...stamp(a.browserRuntime, a.browserRuntime.checkedAt, 30000), source: 'local-browser-runtime' } } : {}),
       providerDenied: personalLimit || currentLimit?.resetsAt>now?globalStamp(true,now):stamp(quotaDenied || (kind === 'chatgpt' && personalAccounts.includes(name) ? a.allowed === false : !company && spent)), denialResetAt: stamp(personalLimit?.resetsAt ?? currentLimit?.resetsAt ?? a.quotaOut?.resetsAt ?? a.usage?.resetsAt ?? windows.find((w) => w?.used >= 95)?.resetsAt),
@@ -598,8 +601,14 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         restricted: true, until: r.pausedUntil, recovery: r.kind === 'hard' ? 'awaiting-probe' : 'not-due', evidence: stamp(true), ...extra });
     };
     appendPause(h); for (const [family,r] of Object.entries(object(h?.pools) ? h.pools : {})) appendPause(r,{family});
-    if (plan) health.push({ accountId: name, generation: plan.incident, restricted: true, recovery: 'awaiting-probe',
-      evidence: globalStamp(true, now), planQuota: { since: plan.since, lastProbeAt: plan.lastProbeAt } });
+    if (plan) {
+      const blockedModels = catalog.filter(m => !planAllowsModel(plan, m));
+      if (!catalog.length) health.push({ accountId: name, generation: plan.incident, restricted: true, recovery: 'awaiting-probe',
+        evidence: globalStamp(true, now), planQuota: { since: plan.since, lastProbeAt: plan.lastProbeAt } });
+      else for (const [index, m] of blockedModels.entries()) health.push({ accountId: name, modelId: m,
+        generation: plan.incident, restricted: true, recovery: 'awaiting-probe', evidence: globalStamp(true, now),
+        ...(index === 0 ? { planQuota: { since: plan.since, lastProbeAt: plan.lastProbeAt } } : {}) });
+    }
     for (const [m,r] of Object.entries(object(h?.modelPauses) ? h.modelPauses : {})) {
       if (r?.kind === 'model-access' && Number.isFinite(r.pausedUntil)) health.push({ accountId: name, modelId: modelId(m),
         generation: r.generation, restricted: true, until: r.pausedUntil,

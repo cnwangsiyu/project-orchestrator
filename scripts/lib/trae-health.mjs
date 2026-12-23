@@ -6,7 +6,8 @@
 // sending it work (TTADK if usable, else the personal-quota OK gate) instead of every task failing once first.
 //
 // Pauses by kind (user, 2026-11-08: 30 minutes for a passing queue overflow was too long):
-// - plan-quota (enterprise subscription denial): all models stay out until a claimed turn succeeds.
+// - plan-quota (enterprise subscription denial): only the denied model (or a model denied during the same
+//   incident) can clear the pause; models that succeed while the incident is active are exempt and stay routable.
 // - transient (queue full — "request queue size is exceed", rate limits, gateway errors, timeouts, stalls): two within
 //   WINDOW_MIN pause it for 5 minutes, then 10, 20, at most 30 while pauses keep following each other without a success;
 // - auth (not logged in, 401, expired token): one pauses it for 30 minutes; lifted as soon as `login status` is fine again
@@ -46,7 +47,7 @@ import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { withLock, writeJson } from './shared-file.mjs';
-import { isAstra, modelId } from './pipeline/common.mjs';
+import { isAstra, modelId, policyModel } from './pipeline/common.mjs';
 import { appendOwnerAlert } from './worker-events.mjs';
 import { monitoringOwner } from './monitor-notify.mjs';
 import { LOGIN_ALERT_OWNER } from './company-login.mjs';
@@ -64,6 +65,7 @@ const UNAVAILABLE = /is unavailable because its metadata could not be resolved|m
 const REQUEST_BUFFER = /(?:^|[^\d])-4399(?!\d)|exceeded request buffer limit/i;
 const PLAN_QUOTA = 'plan-quota';
 const PLAN_DENIAL = /\busage quota for this period\b|\/subscription\/agent-plan(?:-enterprise)?\b/i;
+const PLAN_RECOVERY_WINDOW = 60 * 60000;
 const RESTRICTED_REASON = "restricted by the model vendor's policy until 08:00 China time (00:00 UTC); probed then";
 const nextUtcMidnight = (now) => (Math.floor(now / 86400000) + 1) * 86400000;
 // An explicit provider 983 retains its existing family-wide schedule. Only
@@ -96,6 +98,24 @@ export const failureKind = (why) => {
   return REQUEST_BUFFER.test(w) ? 'thread-too-large' : AUTH.test(w) ? 'auth' : HARD.test(w) || RESTRICTED.test(w) ? 'hard' : UNAVAILABLE.test(w) ? 'unavailable' : 'transient';
 };
 export const isQueueOrStall = why => /\b(?:queu(?:e(?:d|s|ing)?|ing)|stall(?:s|ed|ing)?|waiting without progress)\b/i.test(String(why??'').replaceAll('_',' '));
+const planDeniedIds = (plan) => [...new Set([plan?.model, ...(Array.isArray(plan?.denied) ? plan.denied : [])]
+  .map(modelId).filter(Boolean))];
+const planExemptIds = (plan) => {
+  const denied = new Set(planDeniedIds(plan));
+  return [...new Set((Array.isArray(plan?.exempt) ? plan.exempt : []).map(modelId).filter(id => id && !denied.has(id)))];
+};
+export const planExemptModels = planExemptIds;
+export const planAllowsModel = (plan, model) => {
+  if (!plan) return true;
+  const id = modelId(model);
+  if (!id) return false;
+  return !planDeniedIds(plan).includes(id) && planExemptIds(plan).includes(id);
+};
+const routableGptModel = model => {
+  if (poolOf(model) !== 'gpt') return false;
+  const p = policyModel(model);
+  return p === 'sol' || p === 'astra' || /^gpt-[\d.]+-(?:sol|astra|terra|luna)$/.test(p);
+};
 const file = (home) => path.join(home, 'worker-health.json');
 const object=r=>r!==null&&typeof r==='object'&&!Array.isArray(r);
 const unknown=missing=>({status:'UNKNOWN',missing,failures:[],pools:{},modelPauses:{},reason:'worker health record UNKNOWN'});
@@ -103,7 +123,13 @@ const read = (home) => { try {
   const r=JSON.parse(fs.readFileSync(file(home),'utf8'));
   if(!object(r)||(r.failures!==undefined&&(!Array.isArray(r.failures)||r.failures.some(f=>!object(f))))
     || (r.planQuota != null && (!object(r.planQuota) || !Number.isFinite(r.planQuota.since)
-      || !Number.isFinite(r.planQuota.pausedUntil) || typeof r.planQuota.incident !== 'string'))
+      || !Number.isFinite(r.planQuota.pausedUntil) || typeof r.planQuota.incident !== 'string'
+      || (r.planQuota.model != null && typeof r.planQuota.model !== 'string')
+      || ['denied','exempt'].some(k => r.planQuota[k] != null
+        && (!Array.isArray(r.planQuota[k]) || r.planQuota[k].some(m => typeof m !== 'string')))
+      || (r.planQuota.probeMayClear != null && typeof r.planQuota.probeMayClear !== 'boolean')))
+    || (r.planRecovery != null && (!object(r.planRecovery) || !Number.isFinite(r.planRecovery.since)
+      || !Number.isFinite(r.planRecovery.clearedAt)))
     ||['pools','modelPauses'].some(k=>r[k]!==undefined&&(!object(r[k])||Object.values(r[k]).some(p=>!object(p))))) return unknown(false);
   return r;
 } catch(e) {return unknown(e.code==='ENOENT');} };
@@ -192,11 +218,12 @@ function flushPlanAlerts(home, rec) {
   if (!rec.planAlerts?.length) return;
   try {
     for (const { incident, recovered } of rec.planAlerts) {
+      if (recovered && rec.planQuota) continue;
       const phase = recovered ? 'recovered' : 'exhausted';
       appendOwnerAlert({ owner: monitoringOwner() ?? LOGIN_ALERT_OWNER, runId: incident, kind: 'trae-plan-quota',
         text: recovered
           ? 'TRAE enterprise plan recovered. A recovery turn succeeded and TRAE is eligible for routing again.'
-          : 'TRAE enterprise PLAN QUOTA EXHAUSTED. Routing has paused all TRAE models. Recovery probes run every 30 minutes.' },
+          : 'TRAE enterprise PLAN QUOTA EXHAUSTED. Routing has paused non-exempt TRAE models. Recovery probes run every 30 minutes.' },
       `trae-plan-quota:${incident}:${phase}`);
     }
     delete rec.planAlerts;
@@ -204,19 +231,43 @@ function flushPlanAlerts(home, rec) {
   } catch { /* The next health check retries delivery with the same alert IDs. */ }
 }
 function recordPlanDenial(home, rec, now, model) {
+  const deniedId = modelId(model);
   if (!rec.planQuota) {
+    const recent = rec.planRecovery && now >= rec.planRecovery.clearedAt
+      && now - rec.planRecovery.clearedAt <= PLAN_RECOVERY_WINDOW ? rec.planRecovery : null;
     const incident = randomUUID();
-    rec.planQuota = { kind: PLAN_QUOTA, incident, since: now, pausedUntil: now + PROBE_INTERVAL,
-      lastProbeAt: null, model, reason: 'enterprise plan quota exhausted; recovery requires a successful probe' };
+    rec.planQuota = { kind: PLAN_QUOTA, incident, since: recent?.since ?? now, pausedUntil: now + PROBE_INTERVAL,
+      lastProbeAt: null, model: model ?? null, denied: deniedId ? [deniedId] : [], exempt: [],
+      reason: 'enterprise plan quota exhausted; recovery requires a successful probe' };
+    if (rec.planRecovery && !recent) delete rec.planRecovery;
     rec.planAlerts = [...(rec.planAlerts ?? []), { incident, recovered: false }];
     write(home, rec);
-  } else if (!rec.planQuota.model && model) {
-    rec.planQuota.model = model;
-    write(home, rec);
+  } else {
+    const p = { ...rec.planQuota };
+    const denied = planDeniedIds(p), exempt = planExemptIds(p);
+    let changed = false;
+    if (!p.model && model) { p.model = model; changed = true; }
+    if (deniedId && !denied.includes(deniedId)) { p.denied = [...denied, deniedId]; changed = true; }
+    if (deniedId && exempt.includes(deniedId)) { p.exempt = exempt.filter(id => id !== deniedId); changed = true; }
+    if (changed) { rec.planQuota = p; write(home, rec); }
   }
   flushPlanAlerts(home, rec);
   return rec.planQuota;
 }
+const clearPlanQuota = (rec, plan, now) => {
+  rec.planRecovery = { incident: plan.incident, since: plan.since, clearedAt: now,
+    model: plan.model ?? null, denied: planDeniedIds(plan), exempt: planExemptIds(plan) };
+  delete rec.planQuota;
+  rec.planAlerts = [...(rec.planAlerts ?? []), { incident: plan.incident, recovered: true }];
+};
+const exemptPlanModel = (rec, plan, model) => {
+  const id = modelId(model);
+  if (!id || planDeniedIds(plan).includes(id)) return plan;
+  const exempt = planExemptIds(plan);
+  if (exempt.includes(id)) return plan;
+  rec.planQuota = { ...plan, exempt: [...exempt, id] };
+  return rec.planQuota;
+};
 // Returns the pause now in force for what failed (the account, or the model's family, with .pool set; a vanished model
 // gets its own pause with .modelPause set), or null.
 export const noteFailure = (home, why, now = Date.now(), model = null) => failureKind(why) === 'thread-too-large' ? null : update(home, (rec) => {
@@ -232,9 +283,10 @@ export const noteFailure = (home, why, now = Date.now(), model = null) => failur
   }
   const pool = kind === 'auth' ? null : poolOf(model);
   if (!pool) {
-    const { pools, planQuota, planAlerts } = rec;
+    const { pools, planQuota, planAlerts, planRecovery } = rec;
     const out = { ...step(rec, why, now), ...(pools ? { pools } : {}),
-      ...(planQuota ? { planQuota } : {}), ...(planAlerts ? { planAlerts } : {}) };
+      ...(planQuota ? { planQuota } : {}), ...(planAlerts ? { planAlerts } : {}),
+      ...(planRecovery ? { planRecovery } : {}) };
     write(home, out);
     return out.pausedUntil && out.pausedUntil > now ? out : null;
   }
@@ -249,8 +301,9 @@ export const noteFailure = (home, why, now = Date.now(), model = null) => failur
   write(home, { ...rec, failures: rec.failures ?? [], pools: { ...(rec.pools ?? {}), [pool]: pr } });
   return pr.pausedUntil && pr.pausedUntil > now ? { ...pr, pool } : null;
 });
-// Ordinary success is not recovery evidence for a hard restriction. An older
-// turn may finish after a restriction was recorded. Only its claimed probe clears it.
+// Ordinary success is not recovery evidence for a family hard restriction. A
+// plan incident is model-scoped: success of a denied model clears it, while
+// success of any other model only exempts that model for the active incident.
 export const noteSuccess = (home, model = null, now = Date.now()) => update(home, (rec) => {
   const pool = poolOf(model);
   const pools = Object.fromEntries(Object.entries(rec.pools ?? {}).filter(([k,r]) => !pool || k !== pool || r?.kind === 'hard'));
@@ -258,10 +311,20 @@ export const noteSuccess = (home, model = null, now = Date.now()) => update(home
   const queueSignals=[...(Array.isArray(rec.queueSignals)?rec.queueSignals:[]),
     ...Object.values(rec.pools??{}).flatMap(r=>Array.isArray(r.queueSignals)?r.queueSignals:[])]
     .filter(f=>object(f)&&freshTraeQueueTime(f.t,now)&&modelId(f.model)!==modelId(model)).slice(-20);
-  write(home, { ...(rec.kind === 'hard' || rec.kind === 'auth' ? rec : { failures: [], pausedUntil: null, reason: null, kind: null, streak: 0 }),
+  const out = { ...(rec.kind === 'hard' || rec.kind === 'auth' ? rec : { failures: [], pausedUntil: null, reason: null, kind: null, streak: 0 }),
     pools: {}, modelPauses: {}, queueSignals,
-    ...(rec.planQuota ? { planQuota: rec.planQuota } : {}), ...(rec.planAlerts ? { planAlerts: rec.planAlerts } : {}),
-    ...(Object.keys(pools).length ? { pools } : {}), ...(Object.keys(pauses).length ? { modelPauses: pauses } : {}) });
+    ...(rec.planRecovery ? { planRecovery: rec.planRecovery } : {}),
+    ...(rec.planAlerts ? { planAlerts: rec.planAlerts } : {}),
+    ...(Object.keys(pools).length ? { pools } : {}), ...(Object.keys(pauses).length ? { modelPauses: pauses } : {}) };
+  delete out.planQuota;
+  const plan = rec.planQuota;
+  if (plan) {
+    if (modelId(model) && planDeniedIds(plan).includes(modelId(model))) clearPlanQuota(out, plan, now);
+    else out.planQuota = exemptPlanModel(out, plan, model);
+  }
+  write(home, out);
+  if (out.planAlerts?.length) flushPlanAlerts(home, out);
+  return out;
 });
 export const readPause = (home, now = Date.now()) => {
   const r = read(home);
@@ -290,13 +353,21 @@ const claimDueProbes = (home, now, models, planOnly) => update(home, (rec) => {
   const plan = rec.planQuota;
   if (plan) {
     if (plan.pausedUntil > now || plan.probingAt && now - plan.probingAt < PROBE_STALE_MIN * 60000) return [];
-    const candidates = [plan.model, ...models].filter(Boolean);
-    const distinct = [...new Map(candidates.map(model => [modelId(model), model])).values()];
-    const last = distinct.findIndex(model => modelId(model) === plan.lastModel);
-    const model = distinct[(last + 1) % distinct.length];
+    const listed = [...new Map((Array.isArray(models) ? models : []).filter(Boolean)
+      .map(model => [modelId(model), model])).values()];
+    const byId = new Map(listed.map(model => [modelId(model), model]));
+    const primary = modelId(plan.model);
+    const exempt = new Set(planExemptIds(plan));
+    const paused = id => {
+      const r = rec.modelPauses?.[id];
+      return r && (r.pausedUntil > now || r.kind === MODEL_ACCESS);
+    };
+    const model = primary && (listed.length === 0 || byId.has(primary)) ? (byId.get(primary) ?? plan.model)
+      : listed.find(m => routableGptModel(m) && !exempt.has(modelId(m)) && !paused(modelId(m)));
     if (!model) return [];
     const claim = randomUUID();
-    rec.planQuota = { ...plan, probingAt: now, probeClaim: claim, probeModel: modelId(model), startedAt: null };
+    rec.planQuota = { ...plan, probingAt: now, probeClaim: claim, probeModel: modelId(model), startedAt: null,
+      probeMayClear: modelId(model) === primary || planDeniedIds(plan).includes(modelId(model)) || !primary || !byId.has(primary) };
     write(home, rec);
     return [{ model, claim, scope: 'plan' }];
   }
@@ -332,18 +403,25 @@ export const startPlanProbe = (home, model, claim, now = Date.now()) => update(h
   return true;
 }, false);
 
-export const planProbeResult = (home, model, claim, ok, now = Date.now()) => update(home, (rec) => {
+export const planProbeResult = (home, model, claim, ok, now = Date.now(), why = '') => update(home, (rec) => {
   const p = rec.planQuota;
   if (!p || !claim || p.probeClaim !== claim || p.probeModel !== modelId(model)
     || !Number.isFinite(p.startedAt) || now < p.startedAt) return false;
   if (ok) {
-    delete rec.planQuota;
-    rec.planAlerts = [...(rec.planAlerts ?? []), { incident: p.incident, recovered: true }];
+    if (p.probeMayClear === true || planDeniedIds(p).includes(modelId(model))) clearPlanQuota(rec, p, now);
+    else {
+      rec.planQuota = { ...exemptPlanModel(rec, p, model), probeClaim: null, probingAt: null, startedAt: null };
+      delete rec.planQuota.probeMayClear;
+    }
   } else {
-    rec.planQuota = { ...p, probeClaim: null, probingAt: null, startedAt: null };
+    const denied = planDeniedIds(p), exempt = planExemptIds(p), id = modelId(model);
+    rec.planQuota = { ...p, probeClaim: null, probingAt: null, startedAt: null,
+      ...(failureKind(why) === PLAN_QUOTA && !denied.includes(id) ? { denied: [...denied, id] } : {}),
+      ...(failureKind(why) === PLAN_QUOTA && exempt.includes(id) ? { exempt: exempt.filter(x => x !== id) } : {}) };
+    delete rec.planQuota.probeMayClear;
   }
   write(home, rec);
-  flushPlanAlerts(home, rec);
+  if (rec.planAlerts?.length) flushPlanAlerts(home, rec);
   return true;
 }, false);
 

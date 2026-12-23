@@ -209,7 +209,7 @@ try {
   const dispatch = path.join(skill, 'fixture-plan.mjs');
   fs.writeFileSync(dispatch, `
 import { traeQuota } from './scripts/lib/state.mjs';
-import { noteFailure, claimProbes, startPlanProbe, planProbeResult } from './scripts/lib/trae-health.mjs';
+import { noteFailure, noteSuccess, claimProbes, startPlanProbe, planProbeResult } from './scripts/lib/trae-health.mjs';
 const [home, operation] = process.argv.slice(2), model = 'gpt-6.2-sol', now = Date.now();
 if (operation === 'deny') {
   noteFailure(home, 'usage quota for this period', now - 31 * 60000, model);
@@ -217,6 +217,8 @@ if (operation === 'deny') {
   const [probe] = claimProbes(home, now);
   startPlanProbe(home, model, probe.claim, now);
   planProbeResult(home, model, probe.claim, false, now);
+} else if (operation === 'exempt') {
+  noteSuccess(home, 'deepseek-v4.1-flash', now);
 } else {
   const next = now + 31 * 60000;
   const [probe] = claimProbes(home, next);
@@ -245,6 +247,13 @@ console.log(JSON.stringify(traeQuota({ dailyUsage: [{ quotaKey: model, quotaUsed
   assert.match(deniedText, /trae +PLAN QUOTA EXHAUSTED since \d\d:\d\d, last probe \d\d:\d\d/);
   assert.doesNotMatch(deniedText, /trae +(?:gpt.*day|week).*% used/);
   assert.equal(eventsOf('trae-plan-quota').length, 1);
+  execFileSync(process.execPath, [dispatch, traeHome, 'exempt'], { env, encoding: 'utf8' });
+  const exempted = JSON.parse((await quotaCLI(['--json'])).stdout);
+  assert.equal(exempted.trae.healthy, false, 'an exempt model outside the catalog does not mark TRAE usable');
+  assert.ok(exempted.trae.planQuota, 'an exempt model success leaves the plan incident active');
+  assert.deepEqual(exempted.trae.planQuota.exempt, ['deepseek-v4.1-flash']);
+  assert.match((await quotaCLI([])).stdout, /trae +PLAN QUOTA EXHAUSTED/);
+  assert.equal(eventsOf('trae-plan-quota').length, 1, 'an exempt-only success emits no recovery alert');
   execFileSync(process.execPath, [dispatch, traeHome, 'recover'], { env, encoding: 'utf8' });
   const recovered = JSON.parse((await quotaCLI(['--json'])).stdout);
   assert.equal(recovered.trae.healthy, true);

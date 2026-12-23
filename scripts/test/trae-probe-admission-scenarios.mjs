@@ -21,7 +21,8 @@ const SOL = 'gpt-6.2-sol', FLASH = 'deepseek-v4.1-flash', TERRA = 'gpt-5.6-terra
 const write = (file,data) => fs.writeFileSync(file,JSON.stringify(data));
 
 async function route({ readyAt, staleProbe = false, queued = false, freshWaiter = false, model = SOL,
-  flags = [], overrides = {}, only = [SOL,FLASH,TERRA], ttReady = false, reroute = false, remaining = 0, guard = false } = {}) {
+  flags = [], overrides = {}, only = [SOL,FLASH,TERRA], ttReady = false, reroute = false, remaining = 0, guard = false,
+  planQuota = null, category = 'implement' } = {}) {
   const home = fs.mkdtempSync(path.join(tmp,'trae-')), hub = 'ws://127.0.0.1:1';
   const env = { RULES_SHARED:home, CODEX_ACCOUNTS:path.join(home,'accounts.json'), QUOTA_CACHE:path.join(home,'quota.json'),
     PERSONAL_FALLBACK_FILE:path.join(home,'fallback.json'), ...overrides };
@@ -36,6 +37,7 @@ async function route({ readyAt, staleProbe = false, queued = false, freshWaiter 
   ]});
   if (readyAt) write(path.join(home,'lane-state.json'),{[model]:{t:readyAt,state:'ready',position:null,lastProgressAt:readyAt,itemsPerMin:5.4}});
   if (freshWaiter) write(path.join(home,'queue-status.json'),{thread:{model:SOL,t:now,state:'waiting',position:120}});
+  if (planQuota) write(path.join(home,'worker-health.json'),{planQuota});
   if (staleProbe) {
     const dir = path.join(home,'low-priority-probes'), t = now-10*minute-1;
     fs.mkdirSync(dir);
@@ -43,7 +45,7 @@ async function route({ readyAt, staleProbe = false, queued = false, freshWaiter 
   }
   const requests = [], durations = [];
   let probed = 0, status = 'inProgress';
-  const args = ['implement','--impact','service','--dry','--task-dir',home,...flags];
+  const args = [category,'--impact','service','--dry','--task-dir',home,...flags];
   const from = {account:'ttadk',model:TERRA,effort:'medium',workStarted:false,waitedMin:15};
   const task = parseTaskSpec(reroute ? nextRouteArgs(args,from,0) : args,{taskId:'fixture',requestId:'fixture'});
   if (reroute) write(path.join(home,'reroute.json'),{project:task.project,category:task.category,name:task.taskId,
@@ -137,6 +139,28 @@ try {
   assert.throws(()=>assertExclusionsJustified(routePure(restored,guarded.context.snapshot),guarded.context.snapshot,
     guarded.evidence,argv=>argv.join(' ')), {code:'EXCLUSION_UNJUSTIFIED'});
   console.log('PASS depleted TRAE Sol uses exact-model ready evidence or a bounded tiny probe before a company downgrade');
+
+  const planIncident = (exempt, denied = [SOL, FLASH]) => ({ kind:'plan-quota', incident:'fixture-incident', since:now-5*minute,
+    pausedUntil:now+30*minute, lastProbeAt:now, model:denied[0], denied, exempt, reason:'enterprise plan quota exhausted' });
+  const traeRows = (r, model) => r.plan.trace.candidates.filter(c => c.candidate.accountId === 'trae' && c.candidate.modelId === model);
+  {
+    const exempt = await route({ planQuota: planIncident([TERRA]), only: [SOL,FLASH,TERRA] });
+    assert.deepEqual([exempt.pick?.accountId, exempt.pick?.modelId], ['trae', TERRA]);
+    assert.ok(traeRows(exempt, TERRA).length > 0);
+    assert.ok(traeRows(exempt, TERRA).every(c => c.predicates.every(p => p.ok || p.reason?.code !== 'ACTIVE_RESTRICTION')));
+    for (const blocked of [SOL, FLASH]) {
+      assert.ok(traeRows(exempt, blocked).length > 0);
+      assert.ok(traeRows(exempt, blocked).every(c => c.predicates.some(p => !p.ok && p.reason?.code === 'ACTIVE_RESTRICTION')));
+    }
+    const noVision = await route({ planQuota: planIncident([FLASH], [SOL, TERRA]), only: [SOL,FLASH,TERRA], ttReady: true, category: 'image-read' });
+    assert.equal(noVision.pick?.accountId, 'ttadk');
+    assert.ok(traeRows(noVision, FLASH).some(c => c.predicates.some(p => !p.ok && p.reason?.code === 'CAPABILITY_VISION')),
+      'an exempt model still passes through the normal capability filters');
+    const offCatalog = await route({ planQuota: planIncident([TERRA]), only: [SOL,FLASH], ttReady: true });
+    assert.equal(offCatalog.pick?.accountId, 'ttadk');
+    assert.ok(traeRows(offCatalog, SOL).some(c => c.predicates.some(p => !p.ok && p.reason?.code === 'ACTIVE_RESTRICTION')));
+  }
+  console.log('PASS exempt TRAE plan models stay launchable under normal capability rules while denied models stay blocked');
 
   const previousHome = process.env.HOME;
   process.env.HOME = tmp;

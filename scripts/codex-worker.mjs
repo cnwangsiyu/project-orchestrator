@@ -75,7 +75,7 @@ import { probeBrowserRuntime, chromeExtensionHostConnected, bundledCodexCliPath 
 import { runWorkerTalkback, createTalkbackRelay } from './lib/worker-talkback.mjs';
 import { noteFailure, noteSuccess, notePolicyRestriction, rememberThreadModel, threadModel, probeResult, failureKind,
   isModelAccessFailure, noteModelAccessFailure, readModelPauses, startModelProbe, modelProbeResult,
-  readPause, startPlanProbe, planProbeResult } from './lib/trae-health.mjs';
+  readPause, startPlanProbe, planProbeResult, planAllowsModel } from './lib/trae-health.mjs';
 import { createQueueRecorder } from './lib/company-load.mjs';
 import { queueAuditRecord } from './lib/route-audit.mjs';
 import { saveQueue, readQueue, readQueueDecision, queueWaiting, queueBusy, sameQueueEpisode, lastQueueNoteAt } from './lib/worker-queue.mjs';
@@ -1379,12 +1379,13 @@ if (cmd === 'probe') {
   } catch (e) { out = String(e.stdout ?? '') + String(e.stderr ?? e.message); }
   fs.rmSync(dir, { recursive: true, force: true });
   const why = ok ? '' : (/"message":"([^"]{1,200})/.exec(out)?.[1] ?? out.trim().split('\n').at(-1) ?? 'failed').slice(0, 200);
-  const applied = planProbe ? planProbeResult(PROF.home, opts.model, opts['probe-claim'], ok)
+  const applied = planProbe ? planProbeResult(PROF.home, opts.model, opts['probe-claim'], ok, Date.now(), out)
     : modelProbe ? modelProbeResult(PROF.home, opts.model, opts['probe-claim'], ok,
     isPolicyBlock({status:'failed', error:out}) ? '983 (provider policy block)' : out)
     : probeResult(PROF.home, opts.model, ok, failureKind(out) === 'plan-quota' ? 'usage quota for this period' : why, Date.now(), opts['probe-claim']);
+  const planExemptOnly = planProbe && ok && readPause(PROF.home)?.kind === 'plan-quota';
   console.log(!applied ? `probe ignored: ${opts.model}; claim is missing or superseded` : ok
-    ? `probe ok: ${opts.model} answers again; ${planProbe ? 'the plan is available' : modelProbe ? 'its lane is back in routing' : 'its family is back in routing'}`
+    ? `probe ok: ${opts.model} answers again; ${planProbe ? planExemptOnly ? 'it is exempt for the active plan incident' : 'the plan is available' : modelProbe ? 'its lane is back in routing' : 'its family is back in routing'}`
     : `probe failed: ${opts.model}${modelProbe || planProbe ? '' : ` — ${why}`}`);
   process.exit(ok ? 0 : 1);
 }
@@ -1812,8 +1813,10 @@ const admittedTurns = new Map();
 const turnReceiptId = (threadId, turnId) => JSON.stringify([threadId, turnId]);
 const call = (method, params, options) => method === 'turn/start'
   ? admitHubTurn(os.homedir(), hub, params.threadId, () => {
-    if (PROF?.kind === 'trae' && readPause(PROF.home)?.kind === 'plan-quota')
-      throw Error('TRAE plan quota exhausted; reroute until a recovery probe succeeds');
+    const pause = PROF?.kind === 'trae' ? readPause(PROF.home) : null;
+    const turnModel = params.model ?? opts.model ?? (PROF ? threadModel(PROF.home, params.threadId) : null);
+    if (pause?.kind === 'plan-quota' && !planAllowsModel(pause, turnModel))
+      throw Error('TRAE plan quota exhausted for this model; reroute until a recovery probe succeeds');
     return sendRPC(method, params, options);
   },
     (turnId, clear) => {
@@ -2386,7 +2389,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
   // then probed), while TTADK stays telemetry-only and never pauses.
   if (PROF?.kind === 'trae') {
     const model = opts.model ?? threadModel(PROF.home, threadId);
-    if (traePlanDenied) console.log('trae-paused: enterprise plan quota exhausted; route.mjs skips all TRAE models until a recovery probe succeeds');
+    if (traePlanDenied) console.log('trae-paused: enterprise plan quota exhausted; route.mjs skips non-exempt TRAE models until a recovery probe succeeds');
     else if (turn.status === 'completed') noteSuccess(PROF.home, model);
     else if (policyBlock) {
       const p = notePolicyRestriction(PROF.home,
