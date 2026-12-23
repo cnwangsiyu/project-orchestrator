@@ -149,6 +149,7 @@ with tarfile.open(fileobj=stream, mode='w') as tar:
     for i in range(130):
         name = f'run{i}/output.log'
         raw = b'normal fixture output' if i not in (16, 129) else b'pass' + b'word: fixture-only-value\\n'
+        if i == 33: raw = b'a' * 1024**2  # Long unbroken log line must not stall the clean siblings.
         info = tarfile.TarInfo(name); info.size = len(raw)
         tar.addfile(info, io.BytesIO(raw))
         expected[name] = {'size': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
@@ -157,7 +158,7 @@ with bundle.open('wb') as out:
     subprocess.run(['zstd', '-q', '-c'], input=stream.getvalue(), stdout=out, check=True)
 before = set(wd.iterdir())
 verify = api['safe_archive_members']
-assert verify(bundle, expected, screen='group') == {'run16/output.log', 'run129/output.log'}
+assert verify(bundle, expected, screen='group') == {'run16/output.log', 'run33/output.log', 'run129/output.log'}
 assert set(wd.iterdir()) == before
 assert not verify(bundle, expected)
 expected['run0/output.log']['sha256'] = '0'*64

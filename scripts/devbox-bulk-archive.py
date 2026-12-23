@@ -110,12 +110,10 @@ def screen_members(node, members):
     module = HERE/'lib/devbox-archive-screen.mjs'
     payload = [{'log': name.endswith('.log'), 'data': base64.b64encode(data).decode()} for name, data in members]
     try:
-        result = command([node, str(module)], payload=json.dumps(payload).encode(), timeout=120)
+        result = command([node, str(module)], payload=json.dumps(payload).encode(), timeout=45)
     except (RuntimeError, subprocess.TimeoutExpired):
-        if len(members) == 1:
-            return {members[0][0]}  # A failed scan never licenses archival.
-        split = len(members)//2
-        return screen_members(node, members[:split]) | screen_members(node, members[split:])
+        # The scanner isolates each member. If its controller dies, the whole unproven batch stays local.
+        return {name for name, _ in members}
     held = json.loads(result.stdout)
     if not isinstance(held, list) or not all(type(i) is int and 0 <= i < len(members) for i in held):
         raise RuntimeError('invalid screening result')
