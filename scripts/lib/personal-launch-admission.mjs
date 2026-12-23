@@ -5,7 +5,7 @@ import path from 'node:path';
 import { company } from './pipeline/common.mjs';
 import { PERSONAL_PRIORITY_FILE, windowIncludes, personalPriorityWindow, activePersonalPriority } from './pipeline/personal-priority.mjs';
 import { publishPersonalQuota, readQuotaCache } from './routing-observations.mjs';
-import { readPersonalCodexQuota } from './codex-quota.mjs';
+import { codexLoginExpired, readPersonalCodexQuota } from './codex-quota.mjs';
 import { activePersonalProviderDenial } from './main-provider-denial.mjs';
 
 export function assertExclusiveNewThread({ account = 'main', vendor = 'codex', continuation,
@@ -30,6 +30,7 @@ export function assertExclusiveNewThread({ account = 'main', vendor = 'codex', c
   if (!windowIncludes(window, account, personalAccounts)) refuse(`exclusive personal window is active: ${account} is ineligible`);
   if (profiles[account]?.kind !== undefined && profiles[account].kind !== 'chatgpt') refuse(`personal account metadata for ${account} is unavailable`);
   const at = row?.seenAt ?? data?.checkedAt;
+  if (codexLoginExpired(row)) refuse(`${account} login expired`);
   const available = row?.live === true && !row.stateUnknown && !row.statusReadFailed
     && row.loggedIn !== false && row.healthy !== false && row.allowed !== false
     && (row.kind === undefined || row.kind === 'chatgpt') && Array.isArray(row.windows)

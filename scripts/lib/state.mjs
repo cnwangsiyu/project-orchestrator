@@ -3,13 +3,13 @@
 import { isNightMode } from './night-mode.mjs';
 import { readProjectAliases } from './project-aliases.mjs';
 import { accountRegistryPath, configuredPersonalAccounts, readAccountRegistry } from './personal-accounts.mjs';
-import { policyModel } from './pipeline/common.mjs';
+import { policyModel, traePlanQuotaText } from './pipeline/common.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readPause, readPoolPauses, readModelPauses, liftAuthPause, poolOf, claimProbes, readTraeBrowserHealth } from './trae-health.mjs';
+import { readPause, readPoolPauses, readModelPauses, liftAuthPause, poolOf, claimProbes, probeArgs, readTraeBrowserHealth } from './trae-health.mjs';
 import { modelPreference } from './pipeline/policy.mjs';
 import { BALANCE, readTraeModels, freshLoad, readQueueState, companySnapshot, readQuotaHistory, ttadkBurn, freshTraeQuota, ttadkExpiringUnused, TTADK_EXPIRY_HINT } from './company-load.mjs';
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
@@ -21,7 +21,7 @@ import { activePersonalProviderDenial } from './main-provider-denial.mjs';
 import { PERSONAL_LAUNCH_HEADROOM, PERSONAL_DEADLINE_TIE_H, personalLaunchChoice } from './personal-launch.mjs';
 import { activePersonalPriority, personalPriorityGuard, windowIncludes } from './pipeline/personal-priority.mjs';
 import { weeklyProjection } from './pipeline/quota.mjs';
-import { hubBroken, readCodexUsage, readPersonalCodexQuota } from './codex-quota.mjs';
+import { hubBroken, readCodexUsage, readPersonalCodexQuota, codexLoginExpired, expiredCodexQuota } from './codex-quota.mjs';
 export { hubBroken, PANIC_WINDOW_MIN, recentPanic } from './codex-quota.mjs';
 export { withLock } from './shared-file.mjs';
 
@@ -378,7 +378,7 @@ const readTrae = (name, prof, { routing = false } = {}) => {
   const pause = readPause(prof.home);
   out.healthState=pause?.status==='UNKNOWN'?'UNKNOWN':'KNOWN';
   if (pause?.status==='UNKNOWN'&&!pause.missing) {out.healthy=false;out.reason=pause.reason;}
-  else if (pause&&pause.status!=='UNKNOWN') { out.healthy = false; out.paused = pause; out.reason = `paused until ${fmt(pause.pausedUntil)} after worker failures (${pause.reason})`; }
+  else if (pause&&pause.status!=='UNKNOWN'&&pause.kind!=='plan-quota') { out.healthy = false; out.paused = pause; out.reason = `paused until ${fmt(pause.pausedUntil)} after worker failures (${pause.reason})`; }
   try {
     if (hubHealthy(prof.hub)) out.live = true; // fast path; routing then skips the slow list below
     if (routing && out.live) {
@@ -462,6 +462,10 @@ const readCodexAll = (reg, errors) => {
       accounts.push({ name, live: !broken, ...prof, ...updates[name], browser, chromePlugin: prof.chromePlugin ?? (browser ? chromePluginOf(prof.home) : null),
         allowed: u.allowed, staleHub: false, identitySource: u.id ? 'hub' : 'registry', hubBroken: broken });
     } catch (e) {
+      if (e.code === 'CODEX_LOGIN_EXPIRED') {
+        accounts.push({ ...prof, ...expiredCodexQuota, name, seenAt: Date.now() });
+        continue;
+      }
       const error = String(e.stderr || e.message).trim().split('\n')[0];
       accounts.push(prof.windows ? { ...rollForward(prof), name, live: false, error, loggedIn: identity.loggedIn, identitySource: 'registry' }
         : { name, live: false, error, ...identity, identitySource: 'registry', home: prof.home, hub: prof.hub, windows: null, resets: null });
@@ -630,6 +634,9 @@ export const readState = ({ fresh = false, profiles, registryError = null, readC
         const rechecked = readCodexAll(Object.fromEntries(retry.map(a => [a.name, profiles[a.name]])), next.errors);
         readings = readings.map(a => rechecked.find(r => r.name === a.name) ?? a);
       }
+      readings = readings.map(a => a.error && !codexLoginExpired(a)
+        && codexLoginExpired(prev?.codexAccounts.find(p => p.name === a.name))
+        ? { ...a, ...expiredCodexQuota } : a);
     } catch (e) {
       next.errors.codex = String(e.message).split('\n')[0];
       if (full) next.codexAccounts = (prev?.codexAccounts ?? []).filter(a => !['ttadk', 'trae'].includes(a.kind))
@@ -823,24 +830,28 @@ export const analyze = (data) => {
   // of .models, so route.mjs moves to the next family; an account pause makes TRAE unusable.
   // A family whose hard pause has ended gets a recovery probe in the background (lib/trae-health.mjs); it stays out of
   // routing until the probe succeeds. TRAE_PROBE=0 turns this off (tests).
-  if (tr?.home && tr.healthy && process.env.TRAE_PROBE !== '0') for (const d of claimProbes(tr.home)) {
-    try { spawn(process.execPath, [WORKER, '--account', tr.name, 'probe', '--model', d.model, '--probe-claim', d.claim, ...(d.scope === 'model' ? ['--probe-scope', 'model'] : [])], { detached: true, stdio: 'ignore', cwd: os.homedir() }).unref(); } catch {}
+  const acctPause = tr?.home ? readPause(tr.home) : null;
+  const planQuota = acctPause?.kind === 'plan-quota' ? { since: acctPause.since, lastProbeAt: acctPause.lastProbeAt ?? null } : null;
+  if (tr?.home && (tr.healthy || planQuota) && process.env.TRAE_PROBE !== '0')
+    for (const d of claimProbes(tr.home, Date.now(), Object.values(tr.modelIds ?? {}).length ? Object.values(tr.modelIds) : tr.models)) {
+      try { spawn(process.execPath, [WORKER, '--account', tr.name, ...probeArgs(d)], { detached: true, stdio: 'ignore', cwd: os.homedir() }).unref(); } catch {}
   }
   const poolPauses = tr?.home ? readPoolPauses(tr.home) : {};
   // A model TRAE no longer resolves is out of .models on its own, its family-mates untouched (lib/trae-health.mjs).
   const modelPauses = tr?.home ? readModelPauses(tr.home) : {};
-  const acctPause = tr?.home ? readPause(tr.home) : null;
   const blockedHealth=acctPause&&(acctPause.status!=='UNKNOWN'||!acctPause.missing);
   const trae = tr ? { name: tr.name, kind: 'trae', home: tr.home, healthy: !!tr.healthy && !blockedHealth,
-    healthState:acctPause?.status==='UNKNOWN'?'UNKNOWN':'KNOWN',reason:blockedHealth ? acctPause.status==='UNKNOWN'?acctPause.reason:`paused until ${new Date(acctPause.pausedUntil).toLocaleTimeString()} after worker failures (${acctPause.reason})` : tr.reason,
+    healthState:acctPause?.status==='UNKNOWN'?'UNKNOWN':'KNOWN',reason:planQuota ? traePlanQuotaText(planQuota)
+      : blockedHealth ? acctPause.status==='UNKNOWN'?acctPause.reason:`paused until ${new Date(acctPause.pausedUntil).toLocaleTimeString()} after worker failures (${acctPause.reason})` : tr.reason,
     live: !!tr.live, active: tr.active ?? 0, allModels: tr.models ?? [],
     models: (tr.models ?? []).filter((m) => !poolPauses[poolOf(m)] && !modelPauses[String(m).toLowerCase()]), poolPauses, modelPauses,
-    quota: freshTraeQuota(tr.quota), quotaError: tr.quotaError ?? null,
+    planQuota, quota: planQuota ? null : freshTraeQuota(tr.quota), quotaError: tr.quotaError ?? null,
     load: freshLoad(tr.load), queue: readQueueState(tr.home),
     modelIds: tr.modelIds ?? {}, browser: false, traeBrowser: traeBrowserReady(), chromePlugin: null, search: true, searchLive: true } : null;
   if (trae) trae.usable = trae.healthy && trae.models.length > 0;
   const personalAccounts = configuredPersonalAccounts();
-  const rows = (data.codexAccounts ?? []).filter((a) => a.kind !== 'ttadk' && a.kind !== 'trae').map((a) => {
+  const rows = (data.codexAccounts ?? []).filter((a) => a.kind !== 'ttadk' && a.kind !== 'trae').map((account) => {
+    const a = codexLoginExpired(account) ? { ...account, ...expiredCodexQuota } : account;
     const w = weekly(a.windows), s = winState(w, hist[`codex:${a.name}`]), w5 = shortWin(a.windows);
     const unconstrained = !!a.windows && !w; // read fine, but no limit window (or unlimited credits)
     const personal = personalAccounts.includes(a.name);

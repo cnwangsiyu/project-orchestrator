@@ -8,6 +8,7 @@ import { lowPriorityProbeScheduler } from './trae-low-priority-probe.mjs';
 import { traeQuota } from './state.mjs';
 import { nodeCliCommand, nodeCliEnv } from './node-cli-env.mjs';
 import { currentWorkerEntry, reconcileHubDispatch } from './hub-dispatch.mjs';
+import { claimProbes, probeArgs } from './trae-health.mjs';
 
 const runFile = promisify(execFile);
 
@@ -114,16 +115,23 @@ export const runHubForeground = async ({ account, profile, hub, script, entry = 
       }
     };
     reconcile();
+    const tickTrae = () => {
+      if (profile?.kind !== 'trae' || !profile.home || process.env.TRAE_PROBE === '0') return;
+      const models = profile.models?.map(model => profile.modelIds?.[model] ?? model) ?? Object.values(profile.modelIds ?? {});
+      for (const probe of claimProbes(profile.home, Date.now(), models, { planOnly: true }))
+        void runFile(process.execPath, [dispatchScript, '--account', name, ...probeArgs(probe)], { timeout: 195000 }).catch(() => {});
+      lowPriority?.tick();
+    };
     writeHubState(home, name, { mode: 'HEALTHY', failures: priorFailures, t: healthyAt, retryAt: null, reason: 'NONE' });
     log(`launchd hub supervisor: ${name}${reachable ? ' (standby; reachable hub retained)' : ''}`);
     if (lowPriority) log(`TRAE low-priority probe scheduler enabled: ${path.join(profile.home,'low-priority-probes')}`);
-    lowPriority?.tick();
+    tickTrae();
     while (!stopped && !failed) {
       await pause();
       if (stopped || failed) break;
       try { reconcile(); } catch { log(`hub dispatch reconciliation unavailable: ${name}; running turns retained`, true); }
       if (proxy && !(await health(proxy))) { failureReason = 'PROXY_UNREACHABLE'; throw Error('TTADK proxy became unreachable'); }
-      if (probe()) { misses = 0; lowPriority?.tick(); }
+      if (probe()) { misses = 0; tickTrae(); }
       else {
         misses++;
         const owned = hubChild && children.has(hubChild);

@@ -63,3 +63,7 @@ export const result = (ruleId, code = null, text = '', subjects = [], extra = {}
 export const tupleKey = (c) => [c.accountId, c.modelId, c.laneId, c.harness, c.effort].map(encodeURIComponent).join('|');
 export const isReview = (t) => ['review', 'review-high', 'second-opinion'].includes(t.category);
 export const adversarial = (t) => t.contentLabels.some((x) => ['adversarial', 'attack-material', 'policy-blocked'].includes(x));
+export function traePlanQuotaText({ since, lastProbeAt }) {
+  const time = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Los_Angeles' });
+  return `PLAN QUOTA EXHAUSTED since ${time.format(since)}, last probe ${lastProbeAt == null ? 'none' : time.format(lastProbeAt)}`;
+}

@@ -3,7 +3,7 @@ import { reportInstruction } from '../worker-report.mjs';
 import { WORKER_NOTES } from '../fixed-worker-notes.mjs';
 // Pure compatibility rendering. Receives paths, owner and digest from the CLI;
 // it never launches, reads metadata, or changes the selected tuple.
-import { policyModel, isAstra, company, companyDevice, known, adversarial, isReview } from './common.mjs';
+import { policyModel, isAstra, company, companyDevice, known, adversarial, isReview, traePlanQuotaText } from './common.mjs';
 import { dayExhaustion, unavailableDayQuota, previousReleaseFallback } from './release-fallback.mjs';
 import { candidateParts } from './candidates.mjs';
 import {mandatoryReview,projectReviewPolicy} from '../review-policy-data.mjs';
@@ -255,6 +255,8 @@ export function presentRoute(plan, view, context) {
   if(context.refreshRequired) notes.push('--fresh: account status refreshed through authenticated read-only interfaces.');
   const staleAccounts=snapshot.accounts.filter(a=>a.auth.source==='last-good-stale').map(a=>a.id);
   if(staleAccounts.length) why.push(`Status read incomplete: retained last-good stale observations for ${staleAccounts.join(', ')}; original sample ages and admission checks remain in force.`);
+  for (const h of snapshot.health.filter(h => h.planQuota && h.restricted))
+    why.push(`${h.accountId}: ${traePlanQuotaText(h.planQuota)}. Routing resumes after a successful recovery probe.`);
   for (const h of snapshot.health.filter(h => h.modelAccess && h.restricted && h.until !== null)) {
     const due = new Date(h.until).toISOString();
     why.push(`Model lane demoted: ${h.accountId}:${h.modelId} (provider denied model access); ${h.probeInFlight

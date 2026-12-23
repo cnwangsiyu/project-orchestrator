@@ -184,6 +184,74 @@ try {
   }
   console.log('PASS quota CLI treats missing, revoked, unknown-account and malformed retired priority windows as no window');
 
+  const quotaCLI = (args, opts = {}) => promisify(execFile)(process.execPath,
+    [path.join(skill, 'scripts/quota.mjs'), ...args], { env: { ...env, ...opts }, encoding: 'utf8' });
+  fs.unlinkSync(priorityFile);
+  const worker = path.join(skill, 'scripts/codex-worker.mjs');
+  const stub = fs.readFileSync(worker, 'utf8');
+  fs.writeFileSync(worker, `if(process.env.USAGE_EXPIRED==='1'){console.error('401 token_expired');process.exit(1);}\n${stub}`);
+  const mainExpired = JSON.parse((await quotaCLI(['--fresh', '--json'], { USAGE_EXPIRED: '1' })).stdout);
+  assert.equal(mainExpired.codex[0].loginState, 'expired');
+  assert.equal(mainExpired.codex[0].windows, null);
+  assert.equal(mainExpired.codex[0].usageLive, false);
+  assert.equal(mainExpired.codexPick, null);
+  const mainText = (await quotaCLI([], { USAGE_EXPIRED: '1' })).stdout;
+  assert.match(mainText, /main .*unavailable \(login expired\)/);
+  assert.doesNotMatch(mainText, /codex  main .*% used/);
+  const eventsOf = kind => fs.readFileSync(eventFile, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.kind === kind);
+  assert.equal(eventsOf('codex-login-expired').length, 1);
+  const mainRecovered = JSON.parse((await quotaCLI(['--fresh', '--json'])).stdout);
+  assert.equal(mainRecovered.codex[0].loginState, null);
+  assert.equal(mainRecovered.codex[0].windows[0].used, 15);
+  console.log('PASS expired personal login overrides old usage and alerts the owner');
+
+  const traeHome = fs.mkdtempSync(path.join(tmp, 'trae-'));
+  const dispatch = path.join(skill, 'fixture-plan.mjs');
+  fs.writeFileSync(dispatch, `
+import { traeQuota } from './scripts/lib/state.mjs';
+import { noteFailure, claimProbes, startPlanProbe, planProbeResult } from './scripts/lib/trae-health.mjs';
+const [home, operation] = process.argv.slice(2), model = 'gpt-6.2-sol', now = Date.now();
+if (operation === 'deny') {
+  noteFailure(home, 'usage quota for this period', now - 31 * 60000, model);
+  noteFailure(home, 'usage quota for this period', now, model);
+  const [probe] = claimProbes(home, now);
+  startPlanProbe(home, model, probe.claim, now);
+  planProbeResult(home, model, probe.claim, false, now);
+} else {
+  const next = now + 31 * 60000;
+  const [probe] = claimProbes(home, next);
+  startPlanProbe(home, model, probe.claim, next);
+  planProbeResult(home, model, probe.claim, true, next);
+}
+console.log(JSON.stringify(traeQuota({ dailyUsage: [{ quotaKey: model, quotaUsed: '0', quotaLimit: '80', quotaRemaining: '80', resetTime: Math.floor(now / 1000) + 3600 }],
+  usage: { quota_limit: 300, quota_remaining: 300, reset_time: Math.floor(now / 1000) + 86400 } }, now)));
+`);
+  const quota = JSON.parse(execFileSync(process.execPath, [dispatch, traeHome, 'deny'], { env, encoding: 'utf8' }));
+  assert.equal(quota.daily['gpt-6.2-sol'].used, 0);
+  assert.equal(quota.weekly.used, 0);
+  assert.equal(quota.weekly.limit, 300);
+  const liveCache = JSON.parse(fs.readFileSync(cache, 'utf8'));
+  const trae = { name: 'trae', kind: 'trae', home: traeHome, hub, healthy: true, live: true, models: ['gpt-6.2-sol'] };
+  liveCache.codexAccounts.push({ ...trae, seenAt: Date.now(), quota });
+  liveCache.companyAccounts = [{ name: 'trae', kind: 'trae' }];
+  fs.writeFileSync(cache, JSON.stringify(liveCache));
+  const registry = JSON.parse(fs.readFileSync(profiles, 'utf8'));
+  fs.writeFileSync(profiles, JSON.stringify({ ...registry, trae }));
+  const denied = JSON.parse((await quotaCLI(['--json'])).stdout);
+  assert.equal(denied.trae.healthy, false);
+  assert.equal(denied.trae.quota, null);
+  assert.ok(denied.trae.planQuota.lastProbeAt >= denied.trae.planQuota.since);
+  const deniedText = (await quotaCLI([])).stdout;
+  assert.match(deniedText, /trae +PLAN QUOTA EXHAUSTED since \d\d:\d\d, last probe \d\d:\d\d/);
+  assert.doesNotMatch(deniedText, /trae +(?:gpt.*day|week).*% used/);
+  assert.equal(eventsOf('trae-plan-quota').length, 1);
+  execFileSync(process.execPath, [dispatch, traeHome, 'recover'], { env, encoding: 'utf8' });
+  const recovered = JSON.parse((await quotaCLI(['--json'])).stdout);
+  assert.equal(recovered.trae.healthy, true);
+  assert.equal(recovered.trae.quota.weekly.used, 0);
+  assert.deepEqual(eventsOf('trae-plan-quota').map(row => row.alertId.split(':').at(-1)), ['exhausted', 'recovered']);
+  console.log('PASS plan status replaces priority counts and emits one owner alert per transition');
+
   console.log('\nall pass');
 } finally {
   for (const socket of sockets) socket.destroy(); await new Promise(resolve => server.close(resolve));

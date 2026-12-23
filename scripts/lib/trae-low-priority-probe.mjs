@@ -5,7 +5,7 @@ import { acquireLock, readRegularFile, writeJson } from './shared-file.mjs';
 import { openHubProbeSession } from './hub-state.mjs';
 import { admitHubTurn, terminalHubTurn as terminal } from './hub-admission.mjs';
 import { freshTraeQueueTime, TRAE_QUEUE_FRESH_MS } from './trae-queue-evidence.mjs';
-import { poolOf, readPause, readPoolPauses, readModelPauses, notePolicyRestriction } from './trae-health.mjs';
+import { failureKind, noteFailure, poolOf, readPause, readPoolPauses, readModelPauses, notePolicyRestriction } from './trae-health.mjs';
 import { isPolicyBlock } from './policy-block.mjs';
 
 const cadences = { tiny: TRAE_QUEUE_FRESH_MS, large: 3 * TRAE_QUEUE_FRESH_MS };
@@ -87,6 +87,8 @@ export async function probeLowPriorityModel({ home, hub, model, resetsAt, signal
       } else if (message.method === 'turn/completed' && terminal(p.turn?.status)) {
         turnEnded = true;
         if (p.turn.status === 'completed' && collecting) startedAt(t);
+        const errorText = JSON.stringify(p.turn.error ?? '');
+        if (p.turn.status === 'failed' && failureKind(errorText) === 'plan-quota') noteFailure(home, errorText, t, model);
         if (isPolicyBlock({status:p.turn.status,error:p.turn.error})) {
           notePolicyRestriction(home, '983 (provider policy block on queue probe)', t, model);
           delete ledger[kind].sample;
@@ -157,6 +159,8 @@ export async function probeLowPriorityModel({ home, hub, model, resetsAt, signal
     outcome = await Promise.race([accepted,ended]);
   } catch (error) {
     outcome = 'unavailable';
+    const errorText = JSON.stringify(error.rpcError ?? '');
+    if (failureKind(errorText) === 'plan-quota') noteFailure(home, errorText, now(), model);
     if (error.code === 'HUB_DRAINING' && pending) {
       turnEnded = true;
       outcome = null;

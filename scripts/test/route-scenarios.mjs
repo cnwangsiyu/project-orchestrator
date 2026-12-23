@@ -941,6 +941,47 @@ for (const [sc, args] of ERRORS) {
   if (bad.length) fail++;
   console.log(`${bad.length ? 'FAIL' : 'ok  '} outcome dedupe      ${cases.length} cases${bad.length ? ` — failing #${bad.join(', #')}` : ''}`);
 }
+{
+  const { noteFailure, claimProbes, startPlanProbe, planProbeResult, noteSuccess, readPause, readPoolPauses, failureKind } =
+    await import('../lib/trae-health.mjs');
+  const home = fs.mkdtempSync(path.join(tmp, 'trae-plan-'));
+  const sol = 'gpt-6.1-sol', astra = 'gpt-6-astra', minute = 60000, firstDue = now + 30 * minute;
+  const denial = JSON.stringify({ codexErrorInfo: 'usageLimitExceeded',
+    message: 'You have exceeded your usage quota for this period. https://ark.bytedance.net/subscription/agent-plan-enterprise' });
+  assert.equal(failureKind(denial), 'plan-quota');
+  assert.equal(failureKind('see https://ark.bytedance.net/subscription/agent-plan-enterprise'), 'plan-quota');
+  assert.equal(failureKind('daily quota exhausted'), 'hard');
+  const scenario = S.traePlan = { ...S.traeOnly, codex: S.traeOnly.codex.map(a => a.kind === 'trae' ? { ...a, home } : a) };
+  const preview = () => parseRouteJSON(run('traePlan', ['implement']));
+  assert.equal(preview().pick?.account, 'trae');
+  // The hold must persist even if the budget and its 30-minute probe deadline look favorable.
+  noteFailure(home, denial, now - h, sol);
+  noteFailure(home, denial, now, astra);
+  assert.equal(readPause(home, now).since, now - h);
+  assert.deepEqual(readPoolPauses(home, now), {});
+  assert.ok(preview().why.some(line => line.includes('PLAN QUOTA EXHAUSTED')));
+  assert.notEqual(preview().pick?.account, 'trae');
+  noteSuccess(home, astra, now);
+  assert.ok(readPause(home, now), 'an unrelated turn completion cannot clear the plan incident');
+  const [first] = claimProbes(home, now, [sol, astra]);
+  assert.equal(first.scope, 'plan');
+  assert.deepEqual(claimProbes(home, now, [sol, astra]), []);
+  assert.equal(planProbeResult(home, sol, first.claim, true, now), false);
+  assert.equal(startPlanProbe(home, sol, first.claim, now), true);
+  assert.equal(startPlanProbe(home, sol, first.claim, now), false);
+  assert.equal(planProbeResult(home, sol, first.claim, false, now + minute), true);
+  assert.deepEqual(claimProbes(home, firstDue - 1, [sol, astra]), []);
+  assert.equal(readPause(home, firstDue).lastProbeAt, now);
+  const [second] = claimProbes(home, firstDue, [sol, astra]);
+  assert.equal(second.model, astra);
+  assert.equal(planProbeResult(home, sol, first.claim, true, firstDue), false);
+  assert.equal(startPlanProbe(home, astra, second.claim, firstDue), true);
+  assert.equal(planProbeResult(home, astra, second.claim, true, firstDue + minute), true);
+  assert.equal(readPause(home, firstDue + minute), null);
+  assert.equal(preview().pick?.account, 'trae');
+  delete S.traePlan;
+  console.log('ok   TRAE plan denial, account fence, 30-minute claim cadence and cross-model recovery');
+}
 // Fallback models on the company account (user, 2026-11-10: "gpt 不可用/失败也按照评测结果做一下路由"): per-family
 // TRAE pauses; GPT out → DeepSeek-V4.1-Flash → Gemini-3.1-Pro → Claude; with GPT up, a different
 // family between Sol xhigh and Sol max; fallback-written service code gets a review by another family.

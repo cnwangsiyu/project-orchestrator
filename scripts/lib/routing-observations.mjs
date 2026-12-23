@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { withLock, writeJson } from './shared-file.mjs';
 import { object, nonnegative } from './pipeline/common.mjs';
 import { loginFact } from './company-login.mjs';
+import { codexLoginExpired, expiredCodexQuota } from './codex-quota.mjs';
 const read=file=>{try{return JSON.parse(fs.readFileSync(file,'utf8'));}catch{return null;}};
 const windows=v=>Array.isArray(v)&&v.every(w=>object(w)&&nonnegative(w.used));
 const good=a=>object(a)&&typeof a.name==='string'&&Array.isArray(a.models)&&a.models.every(m=>typeof m==='string')
@@ -14,12 +15,18 @@ const keys=['name','kind','models','modelIds','healthy','live','auth','transport
 export function mergeRoutingObservations(current, previous, now) {
   const data=object(current)?{...current}:{};
   const prior=object(previous)?previous:{};
-  const accounts=new Map((Array.isArray(prior.codexAccounts)?prior.codexAccounts:[]).filter(good)
+  const accounts=new Map((Array.isArray(prior.codexAccounts)?prior.codexAccounts:[]).filter(a => good(a) || codexLoginExpired(a))
     .map(a=>[a.name,{...a,statusSource:'last-good-stale',observationStale:true}]));
   for(const raw of Array.isArray(data.codexAccounts)?data.codexAccounts:[]) {
     if(!object(raw)||typeof raw.name!=='string') continue;
     const a={...raw,seenAt:raw.seenAt??data.checkedAt};
-    if(good(a)&&(!accounts.has(a.name)||a.seenAt>=accounts.get(a.name).seenAt)) accounts.set(a.name,a);
+    if (codexLoginExpired(a) && !(accounts.get(a.name)?.seenAt > a.seenAt)) {
+      accounts.set(a.name, { ...a, ...expiredCodexQuota });
+      continue;
+    }
+    const previous = accounts.get(a.name);
+    const recovered = codexLoginExpired(previous) && a.live === true && windows(a.windows);
+    if((good(a)||recovered)&&(!previous||a.seenAt>=previous.seenAt)) accounts.set(a.name,a);
     else if(!accounts.has(a.name)) accounts.set(a.name,a);
   }
   data.codexAccounts=[...accounts.values()];
@@ -56,8 +63,9 @@ export function saveRoutingObservations(file,data) {
   try {
     fs.mkdirSync(lock);held=true;
     const next=mergeRoutingObservations(data,read(target));
-    const clean={checkedAt:next.checkedAt,codexAccounts:next.codexAccounts.filter(good).map(a=>{
+    const clean={checkedAt:next.checkedAt,codexAccounts:next.codexAccounts.filter(a => good(a) || codexLoginExpired(a)).map(a=>{
       const account=Object.fromEntries(keys.filter(k=>Object.hasOwn(a,k)).map(k=>[k,a[k]]));
+      if (codexLoginExpired(a)) account.loginState = 'expired';
       const login=loginFact(a.companyLogin);
       if(login) account.companyLogin=login;
       return account;

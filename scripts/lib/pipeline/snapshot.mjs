@@ -178,6 +178,8 @@ export function createSnapshot(raw, options = {}) {
     return { accountId: h.accountId, modelId: h.modelId ? modelId(h.modelId) : null, family: h.family ?? null,
       generation: h.generation ?? 'UNKNOWN', restricted: !cleared && h.restricted !== false, until: nonnegative(h.until) ? h.until : null,
       recovery: cleared ? 'cleared' : h.recovery === 'not-due' ? 'not-due' : 'awaiting-probe',
+      ...(nonnegative(h.planQuota?.since) ? { planQuota: { since: h.planQuota.since,
+        lastProbeAt: nonnegative(h.planQuota.lastProbeAt) ? h.planQuota.lastProbeAt : null } } : {}),
       ...(h.modelAccess === true ? { modelAccess: true, probeInFlight: h.probeInFlight === true } : {}), evidence };
   }).sort((a, b) => compare(fingerprint(a), fingerprint(b)));
   const approvals = rows(raw.approvals ?? [], 'approvals').map(cloneApproval).filter(Boolean).sort((a, b) => compare(a.id, b.id));

@@ -4,6 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { appendOwnerAlert } from './worker-events.mjs';
+import { monitoringOwner } from './monitor-notify.mjs';
+import { LOGIN_ALERT_OWNER } from './company-login.mjs';
 
 const WORKER = fileURLToPath(new URL('../codex-worker.mjs', import.meta.url));
 
@@ -30,8 +33,27 @@ const parseUsage = (usage) => {
   } : null;
   return { plan, windows, resets, unlimited, id: usage.accountId ?? null, allowed: usage.ordinaryUsageAllowed ?? null };
 };
-export const readCodexUsage = (name, timeout, stderr = 'pipe') => parseUsage(JSON.parse(execFileSync(process.execPath,
-  [WORKER, '--account', name, 'usage'], { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', stderr] })));
+export const codexLoginExpired = (row) => row?.loginState === 'expired' || /\btoken_expired\b/i.test(String(row?.error ?? ''));
+export const expiredCodexQuota = { loginState: 'expired', error: 'login expired', loggedIn: false,
+  auth: false, transport: false, live: false, usageLive: false, healthy: false, windows: null, resets: null, allowed: null };
+export function reportCodexLoginExpired(name, now = Date.now()) {
+  const day = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Los_Angeles' }).format(now);
+  try {
+    appendOwnerAlert({ owner: monitoringOwner() ?? LOGIN_ALERT_OWNER, runId: `codex-login-${name}-${day}`,
+      kind: 'codex-login-expired', text: `Codex account ${name} login expired. Refresh its sign-in before using its quota.` },
+    `codex-login-expired:${name}:${day}`);
+  } catch { /* Quota admission remains blocked if the inbox is unavailable. */ }
+}
+
+export const readCodexUsage = (name, timeout) => {
+  try {
+    return parseUsage(JSON.parse(execFileSync(process.execPath, [WORKER, '--account', name, 'usage'],
+      { encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'] })));
+  } catch (error) {
+    if (codexLoginExpired({ error: error.stderr })) throw Object.assign(Error('login expired'), { code: 'CODEX_LOGIN_EXPIRED' });
+    throw error;
+  }
+};
 
 // A hub that answers but can't start threads (2026-11-08: a hub started inside a since-removed worktree panicked on every
 // new thread, "provider auth cwd must resolve", while every check here said healthy). Two checks that cost no quota:
@@ -80,7 +102,13 @@ export const hubBroken = (name, prof) => {
 export const readPersonalCodexQuota = (name, prof = {
   home: path.join(os.homedir(), '.codex'), hub: 'ws://127.0.0.1:47321',
 }) => {
-  const u = readCodexUsage(name, 10000, 'ignore');
+  let u;
+  try { u = readCodexUsage(name, 10000); }
+  catch (error) {
+    if (error.code !== 'CODEX_LOGIN_EXPIRED') throw error;
+    reportCodexLoginExpired(name);
+    return { ...expiredCodexQuota, name };
+  }
   const broken = hubBroken(name, prof);
   return { ...prof, ...u, name, live: !broken, healthy: !broken, auth: true, hubBroken: broken };
 };

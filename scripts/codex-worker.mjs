@@ -74,7 +74,8 @@ import { recordBrowserBlock, recordExclusionEvidence } from './lib/route-exclusi
 import { probeBrowserRuntime, chromeExtensionHostConnected, bundledCodexCliPath } from './lib/browser-runtime.mjs';
 import { runWorkerTalkback, createTalkbackRelay } from './lib/worker-talkback.mjs';
 import { noteFailure, noteSuccess, notePolicyRestriction, rememberThreadModel, threadModel, probeResult, failureKind,
-  isModelAccessFailure, noteModelAccessFailure, readModelPauses, startModelProbe, modelProbeResult } from './lib/trae-health.mjs';
+  isModelAccessFailure, noteModelAccessFailure, readModelPauses, startModelProbe, modelProbeResult,
+  startPlanProbe, planProbeResult } from './lib/trae-health.mjs';
 import { createQueueRecorder } from './lib/company-load.mjs';
 import { queueAuditRecord } from './lib/route-audit.mjs';
 import { saveQueue, readQueue, readQueueDecision, queueWaiting, queueBusy, sameQueueEpisode, lastQueueNoteAt } from './lib/worker-queue.mjs';
@@ -1365,22 +1366,25 @@ ${keep ? `\n# --- previous config ---\n${keep}` : ''}`);
 if (cmd === 'probe') {
   if (PROF?.kind !== 'trae' || typeof opts.model !== 'string') die('probe is for the TRAE account: --account trae probe --model M');
   const modelProbe = opts['probe-scope'] === 'model';
+  const planProbe = opts['probe-scope'] === 'plan';
+  if (planProbe && !startPlanProbe(PROF.home, opts.model, opts['probe-claim'])) die('Plan recovery probe claim is unavailable or already started', 1);
   if (modelProbe && !startModelProbe(PROF.home, opts.model, opts['probe-claim'])) die('Model recovery probe claim is unavailable or already started', 1);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-probe-'));
   let out = '', ok = false;
   try {
     out = execFileSync(nodeCliCommand(PROF.bin ?? 'traecli'), ['exec', '--skip-git-repo-check', '-C', dir, '-s', 'read-only', '-m', opts.model, '-c', 'model_reasoning_effort="low"', '--json', 'Reply with the single word OK.'],
       { encoding: 'utf8', timeout: 180000, stdio: ['ignore', 'pipe', 'pipe'], env: nodeCliEnv() });
-    ok = /"type":"turn\.completed"/.test(out) && !/"type":"(turn\.failed|error)"/.test(out);
+    ok = /"type"\s*:\s*"turn\.completed"/.test(out) && !/"type"\s*:\s*"(turn\.failed|error)"/.test(out);
   } catch (e) { out = String(e.stdout ?? '') + String(e.stderr ?? e.message); }
   fs.rmSync(dir, { recursive: true, force: true });
   const why = ok ? '' : (/"message":"([^"]{1,200})/.exec(out)?.[1] ?? out.trim().split('\n').at(-1) ?? 'failed').slice(0, 200);
-  const applied = modelProbe ? modelProbeResult(PROF.home, opts.model, opts['probe-claim'], ok,
+  const applied = planProbe ? planProbeResult(PROF.home, opts.model, opts['probe-claim'], ok)
+    : modelProbe ? modelProbeResult(PROF.home, opts.model, opts['probe-claim'], ok,
     isPolicyBlock({status:'failed', error:out}) ? '983 (provider policy block)' : out)
-    : probeResult(PROF.home, opts.model, ok, why, Date.now(), opts['probe-claim']);
+    : probeResult(PROF.home, opts.model, ok, failureKind(out) === 'plan-quota' ? 'usage quota for this period' : why, Date.now(), opts['probe-claim']);
   console.log(!applied ? `probe ignored: ${opts.model}; claim is missing or superseded` : ok
-    ? `probe ok: ${opts.model} answers again; ${modelProbe ? 'its lane' : 'its family'} is back in routing`
-    : `probe failed: ${opts.model}${modelProbe ? '' : ` — ${why}`}`);
+    ? `probe ok: ${opts.model} answers again; ${planProbe ? 'the plan is available' : modelProbe ? 'its lane is back in routing' : 'its family is back in routing'}`
+    : `probe failed: ${opts.model}${modelProbe || planProbe ? '' : ` — ${why}`}`);
   process.exit(ok ? 0 : 1);
 }
 if (cmd === 'note-failure') {
@@ -1395,7 +1399,8 @@ if (cmd === 'note-failure') {
   if (PROF?.kind !== 'trae') die('note-failure on this account only accepts modelNotFound');
   if (model && isModelAccessFailure(why)) { recordModelAccess(model); process.exit(0); }
   const p = noteFailure(PROF.home, why || 'traecli exec failed', Date.now(), model);
-  if (p?.modelPause) console.log(unavailableHint(p));
+  if (p?.kind === 'plan-quota') console.log('trae-paused: enterprise plan quota exhausted; routing resumes after a successful recovery probe');
+  else if (p?.modelPause) console.log(unavailableHint(p));
   else console.log(p ? `trae-paused: ${pausedWhat(p)} until ${new Date(p.pausedUntil).toLocaleTimeString()} (${p.reason}); route.mjs sends its work elsewhere meanwhile` : 'recorded');
   process.exit(0);
 }
@@ -2252,6 +2257,8 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
     }
   }
   const providerError = JSON.stringify(turn.error ?? '');
+  const traePlanDenied = PROF?.kind === 'trae' && !observation.unconfirmed && turn.status === 'failed'
+    && failureKind(providerError) === 'plan-quota';
   const ttadkDenial = PROF?.kind === 'ttadk' && !rawPolicyBlock && !observation.unconfirmed && turn.status === 'failed'
     ? ttadkModelDenial(turn.error) : null;
   const quota = turn.status === 'failed' && !ttadkDenial ? quotaLimitMatch(providerError) : null;
@@ -2263,6 +2270,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
   let personalDenied = configuredPersonalAccounts(ACCOUNTS).includes(account ?? 'main') && !observation.unconfirmed && turn.status === 'failed'
     && isUsageLimitExceeded(turn.error);
   const traeFailureModel = PROF?.kind === 'trae' ? (opts.model ?? actualModel ?? threadModel(PROF.home, threadId)) : null;
+  if (traePlanDenied) noteFailure(PROF.home, providerError, Date.now(), traeFailureModel);
   const accessFailure = !!traeFailureModel && !rawPolicyBlock && turn.status === 'failed' && isModelAccessFailure(providerError);
   const familyRestricted = !!traeFailureModel && !rawPolicyBlock && turn.status === 'failed' && /\b983\b/.test(providerError);
   const completion = classifyCompletion({ turn: (personalDenied || ttadkLimit || ttadkDenial) ? { ...turn, error: null } : accessFailure ? { ...turn, status: 'transport-failed' } : turn,
@@ -2373,7 +2381,8 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
   // then probed), while TTADK stays telemetry-only and never pauses.
   if (PROF?.kind === 'trae') {
     const model = opts.model ?? threadModel(PROF.home, threadId);
-    if (turn.status === 'completed') noteSuccess(PROF.home, model);
+    if (traePlanDenied) console.log('trae-paused: enterprise plan quota exhausted; route.mjs skips all TRAE models until a recovery probe succeeds');
+    else if (turn.status === 'completed') noteSuccess(PROF.home, model);
     else if (policyBlock) {
       const p = notePolicyRestriction(PROF.home,
         `cyberPolicy blocked this turn: ${JSON.stringify(turn.error ?? '').slice(0, 140)}`, Date.now(), model);
@@ -3429,6 +3438,9 @@ try {
   // A TRAE model that no longer resolves fails at thread/start (before any turn), so the turn recorder never sees it:
   // record it here so routing skips just that model (lib/trae-health.mjs, 2026-11-13).
   const msg = String(e?.message ?? e);
+  const providerError = e?.rpcError ? JSON.stringify(e.rpcError) : msg;
+  if (PROF?.kind === 'trae' && ['start', 'turn', 'wait'].includes(cmd) && failureKind(providerError) === 'plan-quota')
+    noteFailure(PROF.home, providerError, Date.now(), opts.model ?? threadModel(PROF.home, opts.thread));
   if (['start', 'turn'].includes(cmd) && failureKind(msg) === 'thread-too-large')
     await rejectRequestBuffer(attemptThreadId ?? opts.thread, { canCompact: e.rpcMethod === 'turn/start', allow: !stagedQueueSuccessor && !isPolicyBlock({ status: 'failed', error: msg }) });
   const policy = isPolicyBlock({ status: 'failed', error: e.rpcError ?? msg });

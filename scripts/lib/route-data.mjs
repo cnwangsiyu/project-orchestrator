@@ -27,6 +27,7 @@ import { freshTraeQueueTime, liveTraeQueue, traeQueueValue, traeTurnQueueSample,
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
 import { readPriorityQuotaData } from './priority-quota-data.mjs';
 import { isQueueOrStall } from './trae-health.mjs';
+import { codexLoginExpired, expiredCodexQuota } from './codex-quota.mjs';
 import { MAIN_PROFILE, readRoutingAccount, readRoutingClaude } from './state.mjs';
 import { readHubDrain } from './hub-admission.mjs';
 import { routePure } from './pipeline/index.mjs';
@@ -127,6 +128,9 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         // An independent hub/catalog error need not invalidate a successful login status check.
         if (loginFact(observed?.companyLogin)) a.companyLogin = observed.companyLogin;
         if(!object(observed)||observed.stateUnknown||observed.statusReadFailed) throw Error('account status read incomplete');
+        if (codexLoginExpired(a) && observed.live === true && !codexLoginExpired(observed)) {
+          for (const field of Object.keys(expiredCodexQuota)) delete a[field];
+        }
         Object.assign(a, observed, { seenAt: Date.now(), stateUnknown:observed.stateUnknown===true, transport: observed.live === true, statusSource: 'authenticated-status', observationStale:false });
         if (observed.quota === null && object(cached?.codexAccounts?.find(r=>r.name===a.name)?.quota))
           a.quota = cached.codexAccounts.find(r=>r.name===a.name).quota;
@@ -522,6 +526,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     const stamp = (value, sampledAt = accountAt, maxAgeMs = 600000) => ({...globalStamp(value,sampledAt,maxAgeMs),
       source:(isClaude?data.claudeObservationStale:a.observationStale)?'last-good-stale':'public-status-cache'});
     const kind = isClaude ? 'claude' : a.kind ?? 'chatgpt', name = isClaude ? 'claude' : a.name, company = ['ttadk', 'trae'].includes(kind);
+    if (kind === 'chatgpt' && codexLoginExpired(a)) Object.assign(a, expiredCodexQuota);
     const profile = profiles[name] ?? a, home = profile.home ?? a.home;
     const hub = profile.hub ?? (!registryInvalid && !registry?.main && name === 'main' ? MAIN_PROFILE.hub : null);
     let hubDrain;
@@ -538,6 +543,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       catch { catalog = []; } // An unreadable exclusion record cannot prove model access.
     }
     const healthRaw = home ? readHealth(path.join(home, 'worker-health.json')) : {}, h=object(healthRaw)?healthRaw:{};
+    const plan = kind === 'trae' ? h.planQuota : null;
     const unknownHealth = !object(healthRaw) || (h.pools !== undefined && !object(h.pools)) || (h.modelPauses !== undefined && !object(h.modelPauses))
       || Object.values(h.pools??{}).some((r)=>!object(r)) || Object.values(h.modelPauses??{}).some((r)=>!object(r));
     const currentLimit=kind==='ttadk'&&home?read(path.join(home,'quota-limit.json')):null;
@@ -555,7 +561,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       'image-generation': kind === 'chatgpt', 'claude-tools': isClaude };
     for (const origin of task.allowedOrigins) caps[`origin:${origin}`] = browser || a.publicBrowser === true;
     for (const app of task.allowedApps) caps[`app:${app}`] = desktop;
-    const quota = [], daily = normalizeTraeDaily(a.quota?.daily);
+    const quota = [], daily = normalizeTraeDaily(plan ? null : a.quota?.daily);
     if (kind === 'ttadk') quota.push({ bucketId: 'ttadk-daily', unit: 'tokens', usage: stamp(a.usage,a.usageSeenAt??accountAt), priority: stamp('available') });
     if (kind === 'trae') for (const [m, q] of Object.entries(daily)) quota.push({ bucketId: modelId(m), unit: 'model-bucket',
       usage: stamp(q, a.quota.sampledAt, 1800000), priority: stamp(q?.depleted ? 'depleted' : 'available', a.quota.sampledAt, 1800000),
@@ -592,6 +598,8 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         restricted: true, until: r.pausedUntil, recovery: r.kind === 'hard' ? 'awaiting-probe' : 'not-due', evidence: stamp(true), ...extra });
     };
     appendPause(h); for (const [family,r] of Object.entries(object(h?.pools) ? h.pools : {})) appendPause(r,{family});
+    if (plan) health.push({ accountId: name, generation: plan.incident, restricted: true, recovery: 'awaiting-probe',
+      evidence: globalStamp(true, now), planQuota: { since: plan.since, lastProbeAt: plan.lastProbeAt } });
     for (const [m,r] of Object.entries(object(h?.modelPauses) ? h.modelPauses : {})) {
       if (r?.kind === 'model-access' && Number.isFinite(r.pausedUntil)) health.push({ accountId: name, modelId: modelId(m),
         generation: r.generation, restricted: true, until: r.pausedUntil,

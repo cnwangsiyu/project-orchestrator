@@ -6,6 +6,7 @@
 // sending it work (TTADK if usable, else the personal-quota OK gate) instead of every task failing once first.
 //
 // Pauses by kind (user, 2026-11-08: 30 minutes for a passing queue overflow was too long):
+// - plan-quota (enterprise subscription denial): all models stay out until a claimed turn succeeds.
 // - transient (queue full — "request queue size is exceed", rate limits, gateway errors, timeouts, stalls): two within
 //   WINDOW_MIN pause it for 5 minutes, then 10, 20, at most 30 while pauses keep following each other without a success;
 // - auth (not logged in, 401, expired token): one pauses it for 30 minutes; lifted as soon as `login status` is fine again
@@ -46,6 +47,9 @@ import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { withLock, writeJson } from './shared-file.mjs';
 import { isAstra, modelId } from './pipeline/common.mjs';
+import { appendOwnerAlert } from './worker-events.mjs';
+import { monitoringOwner } from './monitor-notify.mjs';
+import { LOGIN_ALERT_OWNER } from './company-login.mjs';
 
 export const WINDOW_MIN = 15, HARD_MIN = 30, BACKOFF_MIN = [5, 10, 20, 30];
 // Whole-account hard failures back off 30, 60, 120, 240 minutes; family pauses use the recovery schedule below.
@@ -58,6 +62,8 @@ const HARD = /quota|daily limit|banned|\bban\b|封禁|封号|forbidden|\b403\b/i
 // Model-not-found errors: the model itself vanished or stopped resolving, so its family-mates are unaffected.
 const UNAVAILABLE = /is unavailable because its metadata could not be resolved|model\s+[`'"\w.-]*\s*(?:is\s+)?(?:not found|does not exist|unavailable|unsupported)|(?:-32600|code\s*-32600)[\s\S]*model|model[\s\S]*-32600/i;
 const REQUEST_BUFFER = /(?:^|[^\d])-4399(?!\d)|exceeded request buffer limit/i;
+const PLAN_QUOTA = 'plan-quota';
+const PLAN_DENIAL = /\busage quota for this period\b|\/subscription\/agent-plan(?:-enterprise)?\b/i;
 const RESTRICTED_REASON = "restricted by the model vendor's policy until 08:00 China time (00:00 UTC); probed then";
 const nextUtcMidnight = (now) => (Math.floor(now / 86400000) + 1) * 86400000;
 // An explicit provider 983 retains its existing family-wide schedule. Only
@@ -86,6 +92,7 @@ export const noteModelAccessFailure = (home, model, now = Date.now(), resetsAt =
 };
 export const failureKind = (why) => {
   const w = why ?? '';
+  if (PLAN_DENIAL.test(w)) return PLAN_QUOTA;
   return REQUEST_BUFFER.test(w) ? 'thread-too-large' : AUTH.test(w) ? 'auth' : HARD.test(w) || RESTRICTED.test(w) ? 'hard' : UNAVAILABLE.test(w) ? 'unavailable' : 'transient';
 };
 export const isQueueOrStall = why => /\b(?:queu(?:e(?:d|s|ing)?|ing)|stall(?:s|ed|ing)?|waiting without progress)\b/i.test(String(why??'').replaceAll('_',' '));
@@ -95,6 +102,8 @@ const unknown=missing=>({status:'UNKNOWN',missing,failures:[],pools:{},modelPaus
 const read = (home) => { try {
   const r=JSON.parse(fs.readFileSync(file(home),'utf8'));
   if(!object(r)||(r.failures!==undefined&&(!Array.isArray(r.failures)||r.failures.some(f=>!object(f))))
+    || (r.planQuota != null && (!object(r.planQuota) || !Number.isFinite(r.planQuota.since)
+      || !Number.isFinite(r.planQuota.pausedUntil) || typeof r.planQuota.incident !== 'string'))
     ||['pools','modelPauses'].some(k=>r[k]!==undefined&&(!object(r[k])||Object.values(r[k]).some(p=>!object(p))))) return unknown(false);
   return r;
 } catch(e) {return unknown(e.code==='ENOENT');} };
@@ -122,7 +131,7 @@ const update = (home, fn, fallback = null) => {
 // A model-unavailable failure never pauses the account or a family (noteFailure pauses the model itself instead).
 // A request-buffer failure belongs to the thread, not the account or model.
 export const pauseDecision = (failures, now = Date.now(), streak = 0) => {
-  const recent = (Array.isArray(failures)?failures:[]).filter((f) => object(f)&&Number.isFinite(f.t)&&now - f.t <= WINDOW_MIN * 60000 && !['unavailable', 'thread-too-large'].includes(failureKind(f.why)));
+  const recent = (Array.isArray(failures)?failures:[]).filter((f) => object(f)&&Number.isFinite(f.t)&&now - f.t <= WINDOW_MIN * 60000 && !['unavailable', 'thread-too-large', PLAN_QUOTA].includes(failureKind(f.why)));
   if (!recent.length) return null;
   const last = recent.reduce((a, f) => (f.t > a.t ? f : a));
   const serious = recent.filter((f) => failureKind(f.why) !== 'transient').reduce((a, f) => (!a || f.t > a.t ? f : a), null);
@@ -178,10 +187,41 @@ export const notePolicyRestriction = (home, why, now = Date.now(), model = null)
   });
 };
 export const PROBE_EVERY_MIN = 30, PROBE_STALE_MIN = 10;
+const PROBE_INTERVAL = PROBE_EVERY_MIN * 60000;
+function flushPlanAlerts(home, rec) {
+  if (!rec.planAlerts?.length) return;
+  try {
+    for (const { incident, recovered } of rec.planAlerts) {
+      const phase = recovered ? 'recovered' : 'exhausted';
+      appendOwnerAlert({ owner: monitoringOwner() ?? LOGIN_ALERT_OWNER, runId: incident, kind: 'trae-plan-quota',
+        text: recovered
+          ? 'TRAE enterprise plan recovered. A recovery turn succeeded and TRAE is eligible for routing again.'
+          : 'TRAE enterprise PLAN QUOTA EXHAUSTED. Routing has paused all TRAE models. Recovery probes run every 30 minutes.' },
+      `trae-plan-quota:${incident}:${phase}`);
+    }
+    delete rec.planAlerts;
+    write(home, rec);
+  } catch { /* The next health check retries delivery with the same alert IDs. */ }
+}
+function recordPlanDenial(home, rec, now, model) {
+  if (!rec.planQuota) {
+    const incident = randomUUID();
+    rec.planQuota = { kind: PLAN_QUOTA, incident, since: now, pausedUntil: now + PROBE_INTERVAL,
+      lastProbeAt: null, model, reason: 'enterprise plan quota exhausted; recovery requires a successful probe' };
+    rec.planAlerts = [...(rec.planAlerts ?? []), { incident, recovered: false }];
+    write(home, rec);
+  } else if (!rec.planQuota.model && model) {
+    rec.planQuota.model = model;
+    write(home, rec);
+  }
+  flushPlanAlerts(home, rec);
+  return rec.planQuota;
+}
 // Returns the pause now in force for what failed (the account, or the model's family, with .pool set; a vanished model
 // gets its own pause with .modelPause set), or null.
 export const noteFailure = (home, why, now = Date.now(), model = null) => failureKind(why) === 'thread-too-large' ? null : update(home, (rec) => {
   const kind = failureKind(why);
+  if (kind === PLAN_QUOTA) return recordPlanDenial(home, rec, now, model);
   // A model TRAE can't resolve pauses that model alone — never its family or the account — for MODEL_PAUSE_H hours.
   if (kind === 'unavailable' && model) {
     const id = String(model).toLowerCase();
@@ -192,8 +232,9 @@ export const noteFailure = (home, why, now = Date.now(), model = null) => failur
   }
   const pool = kind === 'auth' ? null : poolOf(model);
   if (!pool) {
-    const { pools } = rec;
-    const out = { ...step(rec, why, now), ...(pools ? { pools } : {}) };
+    const { pools, planQuota, planAlerts } = rec;
+    const out = { ...step(rec, why, now), ...(pools ? { pools } : {}),
+      ...(planQuota ? { planQuota } : {}), ...(planAlerts ? { planAlerts } : {}) };
     write(home, out);
     return out.pausedUntil && out.pausedUntil > now ? out : null;
   }
@@ -219,9 +260,14 @@ export const noteSuccess = (home, model = null, now = Date.now()) => update(home
     .filter(f=>object(f)&&freshTraeQueueTime(f.t,now)&&modelId(f.model)!==modelId(model)).slice(-20);
   write(home, { ...(rec.kind === 'hard' || rec.kind === 'auth' ? rec : { failures: [], pausedUntil: null, reason: null, kind: null, streak: 0 }),
     pools: {}, modelPauses: {}, queueSignals,
+    ...(rec.planQuota ? { planQuota: rec.planQuota } : {}), ...(rec.planAlerts ? { planAlerts: rec.planAlerts } : {}),
     ...(Object.keys(pools).length ? { pools } : {}), ...(Object.keys(pauses).length ? { modelPauses: pauses } : {}) });
 });
-export const readPause = (home, now = Date.now()) => { const r = read(home); return r.status==='UNKNOWN'?r:r.pausedUntil && r.pausedUntil > now ? r : null; };
+export const readPause = (home, now = Date.now()) => {
+  const r = read(home);
+  if (r.status === 'UNKNOWN') return r;
+  return r.planQuota ?? (r.pausedUntil > now ? r : null);
+};
 // The models TRAE no longer resolves, still out of routing now: {<model id>: record}.
 export const readModelPauses = (home, now = Date.now()) =>
   Object.fromEntries(Object.entries(read(home).modelPauses ?? {}).filter(([, r]) => r?.pausedUntil && (r.pausedUntil > now || r.kind === MODEL_ACCESS)));
@@ -230,8 +276,31 @@ const awaitingProbe = (r, now) => r?.kind === 'hard' && r.pausedUntil && r.pause
 export const readPoolPauses = (home, now = Date.now()) =>
   Object.fromEntries(Object.entries(read(home).pools ?? {}).filter(([, r]) => (r?.pausedUntil && r.pausedUntil > now) || awaitingProbe(r, now))
     .map(([k, r]) => [k, awaitingProbe(r, now) ? { ...r, reason: `${r.reason}; awaiting a recovery probe` } : r]));
-// Families whose hard pause has ended and that no probe is checking now: [{pool, model}]. Marks them as being probed.
-export const claimProbes = (home, now = Date.now()) => update(home, (rec) => {
+// An active plan incident takes precedence over model and family probes.
+export const claimProbes = (home, now = Date.now(), models = [], { planOnly = false } = {}) => {
+  if (planOnly) {
+    const { planQuota, planAlerts } = read(home);
+    if (!planAlerts?.length && (!planQuota || planQuota.pausedUntil > now)) return [];
+  }
+  return claimDueProbes(home, now, models, planOnly);
+};
+
+const claimDueProbes = (home, now, models, planOnly) => update(home, (rec) => {
+  flushPlanAlerts(home, rec);
+  const plan = rec.planQuota;
+  if (plan) {
+    if (plan.pausedUntil > now || plan.probingAt && now - plan.probingAt < PROBE_STALE_MIN * 60000) return [];
+    const candidates = [plan.model, ...models].filter(Boolean);
+    const distinct = [...new Map(candidates.map(model => [modelId(model), model])).values()];
+    const last = distinct.findIndex(model => modelId(model) === plan.lastModel);
+    const model = distinct[(last + 1) % distinct.length];
+    if (!model) return [];
+    const claim = randomUUID();
+    rec.planQuota = { ...plan, probingAt: now, probeClaim: claim, probeModel: modelId(model), startedAt: null };
+    write(home, rec);
+    return [{ model, claim, scope: 'plan' }];
+  }
+  if (planOnly) return [];
   const due = [];
   for (const [pool, r] of Object.entries(rec.pools ?? {}))
     if (awaitingProbe(r, now) && r.model && !(r.probingAt && now - r.probingAt < PROBE_STALE_MIN * 60000)) {
@@ -251,12 +320,39 @@ export const claimProbes = (home, now = Date.now()) => update(home, (rec) => {
   return due;
 }, []);
 
+export const probeArgs = ({ model, claim, scope }) =>
+  ['probe', '--model', model, '--probe-claim', claim, ...(scope ? ['--probe-scope', scope] : [])];
+
+export const startPlanProbe = (home, model, claim, now = Date.now()) => update(home, (rec) => {
+  const p = rec.planQuota;
+  if (!p || !claim || p.probeClaim !== claim || p.probeModel !== modelId(model) || p.startedAt != null
+    || now < p.probingAt || now - p.probingAt >= PROBE_STALE_MIN * 60000) return false;
+  rec.planQuota = { ...p, startedAt: now, lastProbeAt: now, lastModel: p.probeModel, pausedUntil: now + PROBE_INTERVAL };
+  write(home, rec);
+  return true;
+}, false);
+
+export const planProbeResult = (home, model, claim, ok, now = Date.now()) => update(home, (rec) => {
+  const p = rec.planQuota;
+  if (!p || !claim || p.probeClaim !== claim || p.probeModel !== modelId(model)
+    || !Number.isFinite(p.startedAt) || now < p.startedAt) return false;
+  if (ok) {
+    delete rec.planQuota;
+    rec.planAlerts = [...(rec.planAlerts ?? []), { incident: p.incident, recovered: true }];
+  } else {
+    rec.planQuota = { ...p, probeClaim: null, probingAt: null, startedAt: null };
+  }
+  write(home, rec);
+  flushPlanAlerts(home, rec);
+  return true;
+}, false);
+
 // The lock admits one probe process, even if the same launch is delivered twice.
 export const startModelProbe = (home, model, claim, now = Date.now()) => update(home, (rec) => {
   const id = modelId(model), r = rec.modelPauses?.[id], family = rec.pools?.[poolOf(id)];
   if (r?.kind !== MODEL_ACCESS || !claim || r.probeClaim !== claim || r.startedAt != null
     || !Number.isFinite(r.probingAt) || now < r.probingAt || r.probingAt < r.pausedUntil || now - r.probingAt >= PROBE_STALE_MIN * 60000
-    || rec.pausedUntil > now || family?.kind === 'hard' || family?.pausedUntil > now) return false;
+    || rec.planQuota || rec.pausedUntil > now || family?.kind === 'hard' || family?.pausedUntil > now) return false;
   rec.modelPauses[id] = { ...r, startedAt: now };
   write(home, rec);
   return true;
@@ -266,6 +362,7 @@ export const modelProbeResult = (home, model, claim, ok, why, now = Date.now()) 
   const id = modelId(model), r = rec.modelPauses?.[id];
   if (r?.kind !== MODEL_ACCESS || !claim || r.probeClaim !== claim
     || !Number.isFinite(r.startedAt) || r.startedAt < r.pausedUntil || now < r.startedAt) return false;
+  if (!ok && failureKind(why) === PLAN_QUOTA) recordPlanDenial(home, rec, now, id);
   if (ok) delete rec.modelPauses[id];
   else {
     rec.modelPauses[id] = accessPause(id, r.streak + (isModelAccessFailure(why) ? 1 : 0), now, r.resetsAt);
@@ -284,6 +381,7 @@ export const probeResult = (home, model, ok, why = '', now = Date.now(), claim =
   if (!pool || !rec.pools?.[pool]) return;
   const r=rec.pools[pool];
   if (!claim || claim!==r.probeClaim || !(r.probingAt>=r.pausedUntil) || now<r.probingAt) return false;
+  if (!ok && failureKind(why) === PLAN_QUOTA) recordPlanDenial(home, rec, now, model);
   if (ok) delete rec.pools[pool];
   else {
     const restricted = !!rec.pools[pool].restricted || RESTRICTED.test(rec.pools[pool].reason ?? '') || RESTRICTED.test(why);

@@ -23,6 +23,7 @@ import { readQuotaRefreshState } from './lib/worker-quota-refresh.mjs';
 import { readEventHistory } from './lib/worker-events.mjs';
 import { probeBrowserRuntime } from './lib/browser-runtime.mjs';
 import { reportCompanyLoginToolProblems } from './lib/company-login-monitor.mjs';
+import { reportCodexLoginExpired } from './lib/codex-quota.mjs';
 
 const args = process.argv.slice(2);
 if (args.includes('--help') || args.includes('-h')) {
@@ -82,6 +83,7 @@ try {
   else delete data.personalPriority;
 } catch { delete data.personalPriority; } // Retired, missing or invalid windows impose no preference.
 const st = analyze(data);
+for (const r of st.codex.rows) if (r.a.loginState === 'expired') reportCodexLoginExpired(r.a.name);
 const lean = leanLines(st, data);
 // Runtime installation is independent of the ten-minute usage cache. Report
 // each Codex browser account's current local fact without altering quota state.
@@ -101,7 +103,7 @@ if (args.includes('--json')) {
     checkedAt: new Date(data.checkedAt).toISOString(), errors: data.errors, stop: st.stop, policy: POLICY, hubs, running, browserReadiness,
     claude: { ...claude, windows: data.claude },
     codex: codex.rows.map((r) => ({ name: r.a.name, email: r.a.email ?? null, live: r.a.live, usageLive: r.a.usageLive, plan: r.a.plan ?? null,
-      windows: r.a.windows, week: r.s, spent: r.spent, throttledUntil: r.throttledUntil, unconstrained: r.unconstrained, resets: r.a.resets, cardPlan: r.cp })),
+      loginState: r.a.loginState ?? null, windows: r.a.windows, week: r.s, spent: r.spent, throttledUntil: r.throttledUntil, unconstrained: r.unconstrained, resets: r.a.resets, cardPlan: r.cp })),
     codexPick: codex.pick?.a.name ?? null, redeem: codex.redeem ? { account: codex.redeem.a.name, card: codex.redeem.cp.card?.id ?? null } : null,
     codexOut: codex.out, underused: codex.underused, frontLoad: codex.frontLoad, overspending: codex.overspending, lean,
     personalPriorityNotices: [],
@@ -110,7 +112,7 @@ if (args.includes('--json')) {
       usage: codex.ttadk.usage, usageError: codex.ttadk.usageError, burn: codex.ttadk.burn } : null,
     trae: codex.trae ? { name: codex.trae.name, healthy: codex.trae.healthy, reason: codex.trae.reason,
       loginState: codex.trae.companyLogin?.state ?? null, loginProblem: codex.trae.companyLoginProblem ?? null, quota: codex.trae.quota,
-      quotaError: codex.trae.quotaError, load: codex.trae.load, queue: codex.trae.queue } : null,
+      planQuota: codex.trae.planQuota, quotaError: codex.trae.quotaError, load: codex.trae.load, queue: codex.trae.queue } : null,
   }));
   process.exit(0);
 }
@@ -148,7 +150,8 @@ if (TRA) console.log(`  codex  ${TRA.name} (TRAE CLI, company balancing/fallback
 // TRAE's own quota (user-approved 2026-11-13): one daily bucket per model, plus the weekly pool. A depleted bucket only
 // puts that model in TRAE's low-priority queue; it changes no routing.
 const TRQ = TRA?.quota;
-if (TRQ) {
+if (TRA?.planQuota) console.log(`  trae   ${TRA.reason}`);
+else if (TRQ) {
   for (const [model, q] of Object.entries(TRQ.daily ?? {})) {
     const pct = q.used != null && q.limit ? Math.round((q.used / q.limit) * 100) : q.used ?? '?';
     console.log(`  trae   ${`${model} day`.padEnd(34)}${String(pct).padStart(3)}% used (${q.used ?? '?'}/${q.limit ?? '?'})${q.depleted ? ` — low-priority queue until ${fmt(q.resetsAt)}` : q.resetsAt ? `  resets ${fmt(q.resetsAt)}` : ''}`);
