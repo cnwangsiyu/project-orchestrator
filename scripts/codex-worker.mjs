@@ -75,7 +75,7 @@ import { probeBrowserRuntime, chromeExtensionHostConnected, bundledCodexCliPath 
 import { runWorkerTalkback, createTalkbackRelay } from './lib/worker-talkback.mjs';
 import { noteFailure, noteSuccess, notePolicyRestriction, rememberThreadModel, threadModel, probeResult, failureKind,
   isModelAccessFailure, noteModelAccessFailure, readModelPauses, startModelProbe, modelProbeResult,
-  startPlanProbe, planProbeResult } from './lib/trae-health.mjs';
+  readPause, startPlanProbe, planProbeResult } from './lib/trae-health.mjs';
 import { createQueueRecorder } from './lib/company-load.mjs';
 import { queueAuditRecord } from './lib/route-audit.mjs';
 import { saveQueue, readQueue, readQueueDecision, queueWaiting, queueBusy, sameQueueEpisode, lastQueueNoteAt } from './lib/worker-queue.mjs';
@@ -1810,7 +1810,11 @@ const write = (obj) => ws.send(JSON.stringify(obj));
 const admittedTurns = new Map();
 const turnReceiptId = (threadId, turnId) => JSON.stringify([threadId, turnId]);
 const call = (method, params, options) => method === 'turn/start'
-  ? admitHubTurn(os.homedir(), hub, params.threadId, () => sendRPC(method, params, options),
+  ? admitHubTurn(os.homedir(), hub, params.threadId, () => {
+    if (PROF?.kind === 'trae' && readPause(PROF.home)?.kind === 'plan-quota')
+      throw Error('TRAE plan quota exhausted; reroute until a recovery probe succeeds');
+    return sendRPC(method, params, options);
+  },
     (turnId, clear) => {
       admittedTurns.set(turnReceiptId(params.threadId, turnId), clear);
       try { recordProcessTurn(toolProcessScope, account ?? 'main', params.threadId, turnId); }
@@ -2273,7 +2277,7 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
   if (traePlanDenied) noteFailure(PROF.home, providerError, Date.now(), traeFailureModel);
   const accessFailure = !!traeFailureModel && !rawPolicyBlock && turn.status === 'failed' && isModelAccessFailure(providerError);
   const familyRestricted = !!traeFailureModel && !rawPolicyBlock && turn.status === 'failed' && /\b983\b/.test(providerError);
-  const completion = classifyCompletion({ turn: (personalDenied || ttadkLimit || ttadkDenial) ? { ...turn, error: null } : accessFailure ? { ...turn, status: 'transport-failed' } : turn,
+  const completion = classifyCompletion({ turn: (personalDenied || ttadkLimit || ttadkDenial || traePlanDenied) ? { ...turn, error: null } : accessFailure ? { ...turn, status: 'transport-failed' } : turn,
     final, leases: resourceState.held, ...observation });
   const truncated = completion?.status === 'TRUNCATED' ? completion : null;
   const uncertain = completion?.status === 'uncertain' ? completion : null;

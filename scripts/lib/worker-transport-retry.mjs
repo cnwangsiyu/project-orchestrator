@@ -25,6 +25,7 @@ export const transportHealthBlock = ({ home, model, now = Date.now() }) => {
   const health = read(path.join(home,'worker-health.json'));
   const lanes = read(path.join(home,'lane-state.json')), queues = read(path.join(home,'queue-state.json'));
   if (!health || !lanes || !queues) return 'lane health metadata unreadable';
+  if (health.planQuota) return 'TRAE plan quota exhausted; waiting for a successful recovery probe';
   const family = poolOf(model), id = String(model ?? '').toLowerCase();
   for (const row of [health,health.pools?.[family],health.modelPauses?.[id]].filter(Boolean))
     if (row.pausedUntil > now || ['hard', 'model-access'].includes(row.kind) && row.pausedUntil) return 'lane paused or awaiting a recovery probe';

@@ -15,7 +15,8 @@ import { createTaskSpec } from '../lib/pipeline/taskspec.mjs';
 import { TRANSPORT_CONTINUE_MESSAGE, transportQuotaBlock, transportHealthBlock, transportSourceBlock } from '../lib/worker-transport-retry.mjs';
 import { claimTransportContinuation, markTransportContinuationStarting, saveTransportContinuation, savedLaunch, saveLaunch } from '../lib/worker-launch.mjs';
 
-import { claimProbes, isModelAccessFailure, modelProbeResult, noteModelAccessFailure, noteSuccess, readModelPauses, startModelProbe } from '../lib/trae-health.mjs';
+import { claimProbes, isModelAccessFailure, modelProbeResult, noteModelAccessFailure, noteSuccess, readModelPauses,
+  readPause, startModelProbe } from '../lib/trae-health.mjs';
 
 const accessError = 'stream disconnected before completion: Model access temporarily restricted';
 const errors = [
@@ -188,6 +189,20 @@ try {
     assert.deepEqual(f.outcomes().map(r => [r.result,r.rounds]), [['transport-failed',0]]);
     assert.equal(f.run().status, 1);
     assert.equal(f.calls().filter(row => row.method === 'thread/start').length, 1);
+  });
+  check('A provider plan denial fences new turns without a transport retry', () => {
+    const f = follower('trae-plan-denial', {
+      errors: ['stream disconnected before completion: You have exceeded your usage quota for this period.'],
+    });
+    const result = f.run();
+    assert.equal(result.status, 1);
+    assert.match(result.stdout, /trae-paused: enterprise plan quota exhausted/);
+    assert.equal(f.calls().filter(row => row.method === 'turn/start').length, 1);
+    const pause = readPause(f.home);
+    assert.equal(pause.kind, 'plan-quota');
+    assert.match(transportHealthBlock({ home: f.home, model: 'glm-5.4-ap', now: pause.pausedUntil + 1 }), /plan quota exhausted/);
+    assert.equal(f.run('turn').status, 1);
+    assert.equal(f.calls().filter(row => row.method === 'turn/start').length, 1);
   });
   check('W754: after five overlapping failures and 40 minutes, route Sol while one Astra probe gets the lane', () => {
     const home = path.join(tmp,'w754'); fs.mkdirSync(home);
