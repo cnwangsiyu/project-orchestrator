@@ -494,6 +494,7 @@ def grouped_lfs(scratch):
 
     with patch.object(archive, 'ORIGIN', url):
         instance = Grouped(SimpleNamespace(root=None, shared=shared), {'host': 'fixture', 'target': 'unused', 'root': '/unused'}, area, scratch/'socket')
+        instance.initialize_repo()
         assert not (instance.repo/'old-receipt').exists()
         path = 'fixture/groups/data.tar.zst'
         expected = {r['path']: r for r in members}
