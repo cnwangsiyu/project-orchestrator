@@ -159,6 +159,11 @@ async function browserCold() {
   const profile = ['--profile', 'browser-cold'];
   const pinA = ['--hard-exclude-host', other];
   const holdFile = id => path.join(root, 'locks', id + '.d', 'info');
+  const publishedWaiter = () => {
+    const dir = path.join(root, 'pool-waiters', heavy);
+    const name = fs.readdirSync(dir).find(value => value.startsWith('waiter.'));
+    return fs.readFileSync(path.join(dir, name, 'info'), 'utf8');
+  };
   const quiet = { load1: 0, io_some_avg10: 0, io_some_avg60: 0, io_full_avg10: 0 };
   const batch = path.join(root, 'cold-batch.json');
   fs.writeFileSync(batch, JSON.stringify({ target: 60, critical: [10, 5], overhead: 0, isolated: true, estimate: 'measured' }));
@@ -207,10 +212,20 @@ async function browserCold() {
   // A legacy light slot on the enrolled host is still a peer; the cold waiter
   // drains just that host, then atomically excludes later light and heavy claims.
   eq(take('devbox-cn-light-1', 'existing-light').status, 0);
+  eq(take(b + '1', 'existing-other').status, 0);
+  const allMark = path.join(root, 'cold-eligible-paused');
+  const eligible = start(['wait-pool', heavy, ...args('cold-eligible'), '--timeout', '1', ...profile], { PAUSE_MARK: allMark });
+  await until(() => fs.existsSync(allMark));
+  assert.ok(publishedWaiter().split('\n').includes(`cold_yield_hosts\t${host},${other}`));
+  release(b + '1', 'existing-other');
+  fs.writeFileSync(allMark + '.release', '');
+  eq(await eligible, 0);
+  release(b + '1', 'cold-eligible');
   eq(wait('busy', ...profile, ...pinA).status, 2);
   const pauseMark = path.join(root, 'cold-drain-paused');
   const queued = start(['wait-pool', heavy, ...args('cold'), '--timeout', '1', ...profile, ...pinA], { PAUSE_MARK: pauseMark });
   await until(() => fs.existsSync(pauseMark));
+  assert.ok(publishedWaiter().split('\n').includes(`cold_yield_hosts\t${host}`));
   eq(wait('no-refill', ...pinA, '--cores', '0.25').status, 2);
   eq(take(b + '1', 'other-direct').status, 0); release(b + '1', 'other-direct');
   match(wait('other-host').stdout, new RegExp('slot=' + b)); release(b + '1', 'other-host');

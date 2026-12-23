@@ -1515,16 +1515,25 @@ Git policy on any repo.
 | Logs, receipts, and patches that do not qualify for source replay | Private `wangsiyu.chris/devbox-archive`, branch `runs`. `<host>/<yyyy-mm>/<run-id>.tar.zst` has an adjacent SHA-256 NDJSON manifest. The sweeper stores screened opaque patches at one content-addressed LFS object per source SHA-256, linked by each run's manifest. |
 | Active or referenced data; caches, inputs, worktrees, unscreened objects | Stay local; none of these are inferred safe from age or directory name. |
 
+Slot capture records the path, SHA-256 OID, and size of committed LFS pointer
+postimages instead of writing them to a patch when the bytes and mode match.
+The staged index and working tree are checked independently; other changes are
+still captured. Identical patches on the same host share one sealed inode in
+`slot-edit-objects/`, with a named alias per run. The last verified retirement
+of an alias releases that object; live aliases keep it local.
+
 The run-end fast path writes a verified pointer and leaves the short hot window
 intact. Its staged transfer is limited to 32 MiB. `devbox-bulk-archive.py`
-handles slipped runs oldest first after 24 hours, including screened opaque
-patches. A published path is immutable; supplementary bundles for the same run
-use `<run-id>.parts/`. The sweep holds a host-bound `res` lease, skips live
-owners, held or referenced runs and retained artifacts, reads Git LFS objects
-back into an empty cache, then appends and syncs the verified rows to
-`$RULES_SHARED/archive/index.ndjson`. It writes a host-side pointer before
-removing only the still-matching log/edit payloads and journals readback of
-absence. Small runner control receipts remain for existing consumers.
+handles slipped runs after 24 hours, including screened opaque patches. The
+hourly sweep prioritizes larger payloads. A published path is immutable;
+supplementary bundles for the same run use `<run-id>.parts/`. The sweep holds a
+host-bound `res` lease and skips live owners, held or referenced runs, and
+retained artifacts. It reads new LFS objects back into an empty cache before
+appending and syncing proofs to `$RULES_SHARED/archive/index.ndjson`. An
+already verified patch can use the same proof if its exact source SHA-256 and
+published LFS pointer still match. It writes a host-side pointer before
+removing only still-matching log/edit payloads, and journals the retirement.
+Small runner control receipts remain for existing consumers.
 
 After landing, stage the hourly LaunchAgent **from the installed kit release**:
 
@@ -1536,13 +1545,18 @@ plutil -lint /absolute/fresh/staged-archive.plist
 
 The owner installs and bootstraps the plist in the mini's user LaunchAgents
 and sets `archive/sweep.enabled` to activate it. Removing the sentinel stops
-future sweeps; `launchctl bootout` unloads the job. Each pass gives `.219`
-priority, then scans tiger, `.175`, the registered retired `.219` run root, and
-completed preflight gate reports on the mini. It does not remove live landing
-receipts, integration worktrees, retired checkout/Git stores, or VAK package
-inputs. `node scripts/fleet-report.mjs --hours 24 --json` and the text duty
-status report per-root cold allocated bytes, free bytes and sample age. A stale
-or missing sample is not zero backlog.
+future sweeps; `launchctl bootout` unloads the job. When landing a new sweep
+release, restage and reload the plist; an existing LaunchAgent remains pinned
+at the old release path. Each pass drains `.219`, tiger, and `.175`, then scans
+quarantine, the registered retired `.219` run root, and completed preflight gate
+reports on the mini. Source failures leave that run in place and do not stop
+other pages. A complete pass without retirement stops retrying holdbacks until
+the next scheduled pass. The sweep does not remove live landing receipts,
+integration worktrees, retired checkout/Git stores, or VAK package inputs.
+`node scripts/fleet-report.mjs --hours 24 --json` and the text duty status report
+cold bytes, free bytes, and sample age. Cold data above 20 GiB or two consecutive
+failed passes produces a `COLD ARCHIVE ALERT` in duty status; a stale or missing
+sample is not zero backlog.
 
 Restore to a fresh directory from verified journal rows:
 
