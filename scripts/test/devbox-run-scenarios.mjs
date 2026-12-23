@@ -222,6 +222,24 @@ if(op==='seed'&&c.slowSeed){
  }
  process.exit(1);
 }
+if(c.diskGc&&host===c.hosts[0]) {
+ const reclaimed=path.join(c.dir,'gc-reclaimed');
+ if(op==='inventory') {
+  const tree=(name,lastUsed)=>({slot:'devbox-cn-light',workspace:path.join(d.root,'wt','fixture',name,'devbox-cn-light'),lastUsed});
+  console.log(JSON.stringify([tree('id-222222222222',20),tree('id-111111111111',c.diskGc.dirtyLastUsed??10)]));return;
+ }
+ if(op==='run'&&d.cleanupOnly&&d.control.includes('/gc/')) {
+  const tree=d.command.includes('# devbox-run:gc')?JSON.parse(Buffer.from(d.command.match(/'([A-Za-z0-9+/=]+)'$/)[1],'base64')):null;
+  event('gc-job',{tree:tree?.workspace.split('/').at(-2),control:d.control,slot:d.slot});
+  if(c.diskGc.stall)await sleep(60000);
+  if(tree?.workspace.includes('id-111111111111'))console.log(JSON.stringify({skipped:'uncommitted edits'}));
+  else if(tree&&c.diskGc.reclaim) {
+   fs.writeFileSync(reclaimed,'');
+   console.log(JSON.stringify({reclaimedBytes:c.diskGc.reclaim*1024**3}));
+  }
+  return;
+ }
+}
 if(op==='inputs'&&d.readOnly&&c.prewarmHashStall===host)await sleep(60000);
 if(op==='seed'&&c.seedDelay)await sleep(c.seedDelay);
 if(op==='cleanup-pending'){
@@ -372,6 +390,7 @@ if(op==='inspect') {
  const result=cp.spawnSync('/bin/bash',['-c',command],{encoding:'utf8'});
  if(result.status){process.stderr.write(result.stderr);process.exit(result.status);}
  const info=JSON.parse(result.stdout);info.free=((c.diskFailHost===host || (c.diskAfterUpload===host && fs.existsSync(path.join(d.workspace,'.git'))))?40:100)*1024**3;
+ if(c.diskGc&&host===c.hosts[0])info.free=(c.diskGc.free+(fs.existsSync(path.join(c.dir,'gc-reclaimed'))?c.diskGc.reclaim:0))*1024**3;
  if(d.relative&&c.moduleVerifyMissing){
   const marker=path.join(c.dir,'module-verify-missing');
   if(c.moduleVerifyMissing==='always'||!fs.existsSync(marker)){fs.writeFileSync(marker,'observed');info.present=false;}
@@ -1338,6 +1357,16 @@ async function budgetScenarios() {
   assert.equal(commandOutcome(7).outcome,'command-failed');
   assert.equal(commandOutcome(125).outcome,'command-failed','a recorded command exit 125 is distinct from preparation expiry');
   assert.equal(commandOutcome(143).outcome,'cancelled');
+  const gc = runBudgets({ queueTimeout: 5, timeout: 10 }, () => assert.fail('GC used the queue watchdog'),
+    () => clock, (fn, ms) => { timer = { fn, ms }; return timer; }, () => { timer = undefined; });
+  gc.queue(); clock += 290000;
+  assert.equal(gc.pauseQueue(), true); assert.equal(timer, undefined);
+  clock += 180000;
+  assert.equal(gc.remaining(), 10000);
+  assert.equal(gc.queue(), clock + 10000); assert.equal(timer.ms, 10000);
+  clock += 9000;
+  assert.equal(gc.command(), true); assert.equal(timer.ms, 615000);
+  gc.finish();
   const scaled=fixture({admissionDelay:5219,transferDelay:476});
   const completed=await run(scaled,['--timeout','0.1','--queue-timeout','0.5'],'sleep 1.5; echo command-finished');
   ok(completed); returned(scaled);
@@ -2810,8 +2839,57 @@ async function employeeDiskReserveScenarios() {
   console.log('PASS employee reserve INFRA classification, one alternate, and ordinary failure controls');
 }
 
+async function diskGcBudgetScenarios() {
+  const f = fixture({ diskGc: { free: 56, reclaim: 2 } });
+  const allowed = await run(f, ['--disk-gib', '2'], 'echo product-started');
+  ok(allowed); returned(f);
+  assert.match(allowed.stdout, /opportunistic disk GC skipped.*free=56\.000 GiB needed=55\.000 GiB/);
+  assert.match(allowed.stdout, /product-started/);
+  assert.ok(!f.events().some(event => event.op === 'inventory'));
+
+  const requiredArgs = ['--disk-gib', '4'];
+  const reclaimed = await run(f, requiredArgs, 'echo product-started');
+  ok(reclaimed); returned(f);
+  const jobs = () => f.events().filter(event => event.op === 'gc-job').map(event => event.tree);
+  assert.deepEqual(jobs(), ['id-111111111111', 'id-222222222222'], 'oldest first; no maintenance once enough space is verified');
+  assert.deepEqual(reclaimed.summary.shards[0].attempts[0].diskGc, {
+    host: '192.0.2.1', neededGiB: 57, freeGiB: 58, budgetSec: 180, status: 'reclaimed',
+  });
+  fs.unlinkSync(path.join(f.dir, 'gc-reclaimed'));
+  const cached = await run(f, requiredArgs);
+  ok(cached); returned(f);
+  assert.match(cached.stdout, /recently checked: uncommitted edits/);
+  assert.deepEqual(jobs().slice(2), ['id-222222222222'], 'new invocation does not re-lease a recently dirty tree');
+  fs.unlinkSync(path.join(f.dir, 'gc-reclaimed'));
+  f.config.diskGc.dirtyLastUsed = 11;
+  fs.writeFileSync(path.join(f.dir, 'config.json'), JSON.stringify(f.config));
+  ok(await run(f, requiredArgs)); returned(f);
+  assert.deepEqual(jobs().slice(3), ['id-111111111111', 'id-222222222222'], 'reuse invalidates the dirty skip hint');
+
+  const stalled = fixture({ diskGc: { free: 56, stall: true } });
+  stalled.runner = path.join(stalled.dir, 'devbox-run.mjs');
+  fs.symlinkSync(path.join(path.dirname(script), 'lib'), path.join(stalled.dir, 'lib'), 'dir');
+  fs.symlinkSync(path.join(path.dirname(script), 'res'), path.join(stalled.dir, 'res'), 'dir');
+  fs.writeFileSync(stalled.runner, fs.readFileSync(script, 'utf8')
+    .replace('const requiredGcBudgetMs = 180000;', 'const requiredGcBudgetMs = 10000;')
+    .replace('const gcRecoveryReserveMs = 45000;', 'const gcRecoveryReserveMs = 3000;'));
+  const timedOut = await run(stalled, [...requiredArgs, '--queue-timeout', '0.1'], 'echo must-not-start');
+  assert.equal(timedOut.code, 72, timedOut.stdout + timedOut.stderr); returned(stalled);
+  const attempt = timedOut.summary.shards[0].attempts[0];
+  assert.equal(attempt.diskGc.status, 'timed-out');
+  assert.equal(attempt.expiredBudget, undefined);
+  assert.match(attempt.error, /required disk GC budget exhausted on 192\.0\.2\.1: free=56\.000 GiB needed=57\.000 GiB/);
+  assert.match(timedOut.stdout, /"exit":124,"signal":"SIGTERM","timedOut":true/);
+  assert.doesNotMatch(timedOut.stdout, /must-not-start/);
+  const events = stalled.events(), job = events.find(event => event.op === 'gc-job');
+  const cleanup = events.findIndex(event => event.op === 'cleanup' && event.control === job.control);
+  assert.ok(cleanup > events.indexOf(job) && cleanup < events.findIndex(event => event.op === 'return' && event.slot === job.slot));
+  console.log('PASS devbox disk GC skips fitting requests, orders and remembers dirty trees, and reports its own timeout after cleanup');
+}
+
 async function scenarios() {
   const only = process.env.DEVBOX_TEST_CASE;
+  if (!only || only === 'disk-gc-budget') { await diskGcBudgetScenarios(); if (only) return; }
   if (!only || only === 'employee-disk-reserve') { await employeeDiskReserveScenarios(); if (only) return; }
   if (!only || only === 'toolchains') { await toolchainScenarios(); if (only) return; }
   if (!only || only === 'parent-slot') { await parentSlotScenario(); if (only) return; }

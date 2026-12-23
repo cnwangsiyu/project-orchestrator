@@ -547,7 +547,8 @@ function executeRes(args, options) {
 }
 
 function checked(result, label) {
-  if (result.code) { const error = Error(`${label} failed (${result.code})${result.stderr ? `: ${result.stderr.trim()}` : ''}`); error.code = result.code; error.infraFailure = result.infraFailure; throw error; }
+  if (result.code) throw Object.assign(Error(`${label} failed (${result.code})${result.stderr ? `: ${result.stderr.trim()}` : ''}`),
+    { code: result.code, infraFailure: result.infraFailure, signal: result.signal, timedOut: result.timedOut });
   return result.stdout;
 }
 
@@ -1286,7 +1287,7 @@ for meta in (root/'wt').glob('*/*/*/.devbox-run.json'):
     if meta.is_symlink() or not meta.resolve().is_relative_to(root.resolve()): continue
     row=json.loads(meta.read_text())
     if row.get('lastUsed',time.time())<cutoff:
-        rows.append({'slot':row['slot'],'workspace':str(meta.parent),'repository':row['repository']})
+        rows.append({'slot':row['slot'],'workspace':str(meta.parent),'repository':row['repository'],'lastUsed':row['lastUsed']})
 print(json.dumps(rows))
 `,
   'warm-path': pythonHeader + `root=pathlib.Path(d['root']); record=root/'store-index'/d['key']
@@ -3280,67 +3281,165 @@ function prewarmOutcome(prewarm, shards, exit) {
   return { receipt, exit, message:`prewarm: seeded ${seededHosts.length} host(s)${seededHosts.length ? `: ${seededHosts.join(', ')}` : ''}${command}${alreadyCachedHosts.length ? `; already cached: ${alreadyCachedHosts.join(', ')}` : ''}` };
 }
 
-async function collectGarbage({ rows, days = 7, host, state, emit = text => process.stdout.write(text), skipSlot }) {
+const workspaceDiskGuardGiB = 53;
+const requiredGcBudgetMs = 180000;
+const gcRecoveryReserveMs = 45000; // child termination, verified cleanup, lease return, and disk readback
+const dirtyGcTtlMs = 60 * 60 * 1000;
+
+const childStatus = result => ({ exit: result.code, signal: result.signal ?? null, timedOut: Boolean(result.timedOut) });
+
+function readDirtyGcCache(file) {
+  try { return new Map(Object.entries(JSON.parse(fs.readFileSync(file, 'utf8')))); }
+  catch { return new Map(); } // Hints only; absent or corrupt state never changes retention checks.
+}
+
+async function saveDirtyGcCache(file, updates, state, deadline) {
+  if (!updates.size) return;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    await withStateLock(file, () => {
+      const cache = readDirtyGcCache(file);
+      for (const [id, entry] of updates) cache.set(id, entry);
+      const cutoff = Date.now() - dirtyGcTtlMs;
+      const recent = [...cache].filter(([, entry]) => entry?.at > cutoff).sort((a, b) => b[1].at - a[1].at);
+      writeJSON(file, Object.fromEntries(recent.slice(0, 2048)));
+    }, Infinity, state, Math.min(deadline ?? Infinity, Date.now() + 100));
+  } catch {} // Never block disk recovery on an advisory cache write.
+}
+
+async function collectGarbage({ rows, days = 7, host, state, emit = text => process.stdout.write(text), skipSlot, deadline, enough }) {
   let reclaimed = 0, failures = 0;
+  const required = deadline !== undefined;
+  const workDeadline = required ? deadline - gcRecoveryReserveMs : Infinity;
+  const work = required ? { state, deadline: workDeadline, killGrace: 1000, noRetry: true } : { state };
+  const returnOpts = { state, cancellable: false, timeout: required ? 5000 : 30000, ...(required ? { killGrace: 1000 } : {}) };
+  const expired = () => Date.now() >= workDeadline;
   for (const row of [...new Map(rows.filter(row => row.target && (!host || row.host === host)).map(row => [row.host, row])).values()]) {
-    if (state.cancel) break;
-    const root = await hostRoot(row, state);
-    const inventory = JSON.parse(checked(await ssh(row, 'inventory', { root, days }, { state }), 'GC inventory'));
-    // One extra short lease performs repo/image maintenance even with no expired trees.
-    const maintenance = rows.find(member => member.host === row.host && member.slot !== skipSlot && member.slot.includes('light'))
-      || rows.find(member => member.host === row.host && member.slot !== skipSlot);
-    const jobs = [...inventory, ...(maintenance ? [{ slot: maintenance.slot, maintenance: true }] : [])];
-    for (const item of jobs) {
-      const member = rows.find(r => r.slot === item.slot && r.host === row.host);
-      if (item.slot === skipSlot || state.cancel) continue;
-      const receipt = { slot: item.slot, tree: gcTreeId(item.workspace) };
-      const skipped = reason => emit(JSON.stringify({ ...receipt, skipped: reason }) + '\n');
-      const failed = (reason, exit) => {
-        failures++;
-        if (reason) emit(JSON.stringify({ ...receipt, failed: reason, exit }) + '\n');
-      };
-      if (!member) { skipped('slot not mapped'); continue; }
-      const by = `devbox-gc-${process.pid}-${randomUUID()}`;
-      const take = await executeRes(['take', member.slot, '--by', by, '--project', 'devbox-run', '--task', 'gc', '--for', 'expired worktree cleanup', '--maintenance', '--pid', String(process.pid)], { state });
-      if (take.code === 2 || take.code === 3) { skipped('slot busy or admission closed'); continue; }
-      if (take.code) {
-        try {
-          const info = Object.fromEntries(fs.readFileSync(path.join(sharedDir(), 'locks', `${member.slot}.d/info`), 'utf8').trim().split('\n').map(line => line.split('\t')));
-          if (info.by === by && info.pid === String(process.pid)) checked(await executeRes(['return', member.slot, '--by', by], { state, cancellable: false, timeout: 30000 }), 'interrupted GC return');
-        } catch (error) { if (error.code !== 'ENOENT') throw error; }
-      }
-      checked(take, 'GC slot acquisition');
-      let clean = true;
-      const config = (state.treeSettings ||= treeSettings(sharedDir()))[row.host];
-      const data = { root, ...item, slot: member.slot, days, docker: false, ...(config ? { treeConfig: config } : {}) };
-      const control = `${root}/gc/${randomUUID()}`;
-      try {
-        // Inventory is rechecked by gc AFTER leasing. GC itself gets the same supervisor.
-        const prep = await ssh(row, 'inspect', { root, control, reuseAllowed: false, repository: item.repository || `${root}/repos/.gc-unused`, commit: '0'.repeat(40) }, { state });
-        if (prep.code) { failed('GC preparation failed', prep.code); continue; }
-        const op = item.maintenance ? 'maintenance' : 'gc';
-        const result = await ssh(row, 'run', { workspace: root, control, slot: member.slot, cleanupOnly: true, command: remoteCommand(op, treeScript(op, remoteScripts[op], pythonHeader, data), data), env: {}, seconds: 120 }, { state, timeout: 140000, onOutput: emit });
-        const cleanup = await ssh(row, 'cleanup', { control, started: true }, { state, cancellable: false, timeout: 35000 });
-        clean = cleanup.code === 0 && cleanup.stdout.includes('group-gone');
-        if (!clean) throw Error(`BLOCKED: GC cleanup unconfirmed; retaining ${member.slot}`);
-        let reportedFailure = false;
-        for (const line of result.stdout.split('\n')) {
-          try {
-            const result = JSON.parse(line);
-            reclaimed += result.reclaimedBytes || 0;
-            reportedFailure ||= typeof result.failed === 'string';
-          } catch {}
+    if (state.cancel || expired()) break;
+    const root = await hostRoot(row, state, work);
+    const inventory = JSON.parse(checked(await ssh(row, 'inventory', { root, days }, work), 'GC inventory'));
+    const members = new Map(rows.filter(member => member.host === row.host).map(member => [member.slot, member]));
+    const cacheFile = path.join(cacheDir(), 'devbox-gc-dirty', createHash('sha256').update(`${row.host}\0${root}`).digest('hex') + '.json');
+    const cached = required ? readDirtyGcCache(cacheFile) : new Map(), updates = new Map();
+    // Cheap inventory metadata only. Do not stat/du or run Git to rank candidates.
+    const jobs = inventory.filter(item => !required || !item.treeRoot || item.treeRoot === root)
+      .sort((a, b) => (a.lastUsed ?? 0) - (b.lastUsed ?? 0));
+    const available = [...members.values()].filter(member => member.slot !== skipSlot && freeSlot(sharedDir(), member));
+    const maintenance = available.find(member => member.slot.includes('light')) || available[0];
+    if (maintenance) jobs.push({ slot: maintenance.slot, maintenance: true });
+    try {
+      for (const item of jobs) {
+        if (state.cancel || expired()) break;
+        if (item.slot === skipSlot) continue;
+        const member = members.get(item.slot);
+        const receipt = { slot: item.slot, tree: gcTreeId(item.workspace) };
+        const skipped = reason => emit(JSON.stringify({ ...receipt, skipped: reason }) + '\n');
+        const failed = (reason, result) => {
+          failures++;
+          if (reason) emit(JSON.stringify({ ...receipt, failed: reason, ...childStatus(result) }) + '\n');
+        };
+        if (!member) { skipped('slot not mapped'); continue; }
+        const id = item.workspace && Number.isFinite(item.lastUsed) ? createHash('sha256').update(item.workspace).digest('hex') : undefined;
+        const prior = id && cached.get(id);
+        if (prior?.lastUsed === item.lastUsed && prior?.at > Date.now() - dirtyGcTtlMs) { skipped('recently checked: uncommitted edits'); continue; }
+        if (!freeSlot(sharedDir(), member)) { skipped('slot busy'); continue; }
+        const by = `devbox-gc-${process.pid}-${randomUUID()}`;
+        const take = await executeRes(['take', member.slot, '--by', by, '--project', 'devbox-run', '--task', 'gc', '--for', 'expired worktree cleanup', '--maintenance', '--pid', String(process.pid)],
+          required ? { state, timeout: Math.max(1, Math.min(10000, workDeadline - Date.now())), killGrace: 1000 } : { state });
+        if (take.code === 2 || take.code === 3) { skipped('slot busy or admission closed'); continue; }
+        const returnSlot = label => executeRes(['return', member.slot, '--by', by], returnOpts).then(result => checked(result, label));
+        if (take.code) {
+          if (ownedHold(member, by)) await returnSlot('interrupted GC return');
+          if (!required) checked(take, 'GC slot acquisition');
+          failed('GC slot acquisition failed', take); continue;
         }
-        if (reportedFailure) failed();
-        else if (result.code) failed(item.maintenance ? 'maintenance failed' : 'tree check or removal failed', result.code);
-      } finally {
-        if (clean) checked(await executeRes(['return', member.slot, '--by', by], { state, cancellable: false, timeout: 30000 }), 'GC slot return');
+        let clean = true, freed = 0;
+        try {
+          if (state.cancel || expired()) continue;
+          const config = (state.treeSettings ||= treeSettings(sharedDir()))[row.host];
+          const data = { root, ...item, slot: member.slot, days, docker: false, ...(config ? { treeConfig: config } : {}) };
+          const control = `${root}/gc/${randomUUID()}`;
+          // Inventory is rechecked by gc AFTER leasing. GC itself gets the same supervisor.
+          const prep = await ssh(row, 'inspect', { root, control, reuseAllowed: false, repository: item.repository || `${root}/repos/.gc-unused`, commit: '0'.repeat(40) }, work);
+          if (prep.code) { failed('GC preparation failed', prep); continue; }
+          if (state.cancel || expired()) continue;
+          const op = item.maintenance ? 'maintenance' : 'gc';
+          const seconds = Math.min(120, Math.max(1, Math.floor((workDeadline - Date.now()) / 1000) - 2));
+          // A lost SSH stream does not establish shutdown. Keep the lease unless cleanup proves it.
+          clean = false;
+          const result = await ssh(row, 'run', { workspace: root, control, slot: member.slot, cleanupOnly: true, command: remoteCommand(op, treeScript(op, remoteScripts[op], pythonHeader, data), data), env: {}, seconds }, { ...work, timeout: 140000, onOutput: emit });
+          let reportedFailure = false;
+          for (const line of result.stdout.split('\n')) {
+            try {
+              const record = JSON.parse(line);
+              freed += record.reclaimedBytes || 0;
+              reportedFailure ||= typeof record.failed === 'string';
+              if (id && record.skipped === 'uncommitted edits') updates.set(id, { lastUsed: item.lastUsed, at: Date.now() });
+            } catch {}
+          }
+          reclaimed += freed;
+          if (result.code && (!reportedFailure || result.code !== 1 || result.signal || result.timedOut))
+            failed(item.maintenance ? 'maintenance failed' : 'tree check or removal failed', result);
+          else if (reportedFailure) failed();
+          const cleanup = await ssh(row, 'cleanup', { control, started: true }, { ...returnOpts, timeout: required ? 25000 : 35000, noRetry: required });
+          clean = cleanup.code === 0 && cleanup.stdout.includes('group-gone');
+          if (!clean) {
+            failed('GC cleanup unconfirmed', cleanup);
+            throw Error(`BLOCKED: GC cleanup unconfirmed; retaining ${member.slot}`);
+          }
+        } finally {
+          if (clean) await returnSlot('GC slot return');
+        }
+        if (freed > 0 && !state.cancel && await enough?.(reclaimed)) break;
       }
-    }
+    } finally { await saveDirtyGcCache(cacheFile, updates, state, deadline); }
   }
   emit(`reclaimedGiB=${(reclaimed / GiB).toFixed(3)}\n`);
   if (failures) emit(`failedJobs=${failures}\n`);
-  return failures;
+  return { failures, timedOut: expired() };
+}
+
+function ownedHold(row, by, pid = process.pid) {
+  const hold = readHold(row)?.fields;
+  return hold?.by === by && hold.pid === String(pid) ? hold : undefined;
+}
+
+function workspaceDiskNeed(opts, row, attempt, diskCosts, inspection, by, pid) {
+  // The lease already splits the workspace and any separately mounted input cache.
+  const claim = ownedHold(row, by, pid)?.claim_disk;
+  if (claim !== undefined && claim !== '' && Number.isFinite(Number(claim)) && Number(claim) >= 0) return Number(claim);
+  const input = attempt.inputPlan?.slots[row.slot];
+  const extra = (input?.extraDiskGiB ?? 0) - (row.inputsMount ? input?.inputsDiskGiB ?? 0 : 0);
+  return Number(opts.diskGib ?? diskCosts[row.slot] ?? (inspection.sameRefClean ? 0 : opts.pool === 'devbox-cn-light' ? 2 : 20)) + extra;
+}
+
+async function requiredDiskGc({ row, data, inspection, neededGiB, state, attempt, emit }) {
+  const deadline = Date.now() + requiredGcBudgetMs;
+  const disk = attempt.diskGc = { host: row.host, neededGiB, freeGiB: inspection.free / GiB, budgetSec: requiredGcBudgetMs / 1000 };
+  const initialFree = inspection.free;
+  const recheck = async () => {
+    if (state.cancel) throw Object.assign(Error('cancelled'), { code: state.cancel });
+    inspection = JSON.parse(checked(await ssh(row, 'inspect', { ...data, reuseAllowed: false },
+      { state, deadline, timeout: 8000, killGrace: 1000, noRetry: true }), 'disk recheck'));
+    disk.freeGiB = inspection.free / GiB;
+    return disk.freeGiB >= neededGiB;
+  };
+  const space = () => `${row.host}: free=${disk.freeGiB.toFixed(3)} GiB needed=${neededGiB.toFixed(3)} GiB`;
+  emit(`required disk GC on ${space()} (budget ${disk.budgetSec}s)\n`);
+  let result, error;
+  try {
+    result = await collectGarbage({ rows: [...readRegistry(sharedDir(), 'devbox-cn'), ...readRegistry(sharedDir(), 'devbox-cn-light')],
+      host: row.host, state, emit, skipSlot: row.slot, deadline, enough: bytes => initialFree + bytes >= neededGiB * GiB && recheck() });
+    if ((disk.freeGiB >= neededGiB || await recheck()) && Date.now() < deadline && !state.cancel) {
+      disk.status = 'reclaimed';
+      return inspection;
+    }
+  } catch (e) { error = e; }
+  disk.status = result?.timedOut || error?.timedOut || Date.now() >= deadline ? 'timed-out' : error ? 'failed' : 'insufficient';
+  if (error && Number.isInteger(error.code)) disk.child = childStatus(error);
+  attempt.diskGuard = true;
+  const reason = disk.status === 'timed-out' ? 'required disk GC budget exhausted' : error ? 'required disk GC failed' : 'disk guard refused after GC';
+  throw Object.assign(Error(`${reason} on ${space()}${error ? `; ${error.message}${disk.child ? ` ${JSON.stringify(disk.child)}` : ''}` : ''}`), { code: 72 });
 }
 
 function cancellationState(values = []) {
@@ -3354,8 +3453,19 @@ export function runBudgets(opts, stop, now = Date.now, schedule = setTimeout, un
   let queueLeft = opts.queueTimeout * 60000, queueSince, timer, expiredBudget;
   const expire = budget => { expiredBudget = budget; stop(budget === 'queue-transfer' ? 125 : 124); };
   const clear = () => { unschedule(timer); timer = undefined; };
+  const finish = () => {
+    if (queueSince !== undefined) { queueLeft -= now() - queueSince; queueSince = undefined; }
+    clear();
+  };
+  const pauseQueue = () => {
+    if (expiredBudget) return false;
+    finish();
+    if (queueLeft <= 0) { expire('queue-transfer'); return false; }
+    return true;
+  };
   return {
     get expiredBudget() { return expiredBudget; },
+    pauseQueue,
     queue() {
       clear(); queueSince = now();
       timer = schedule(() => expire('queue-transfer'), Math.max(0, queueLeft));
@@ -3363,19 +3473,13 @@ export function runBudgets(opts, stop, now = Date.now, schedule = setTimeout, un
     },
     remaining() { return Math.max(1, queueLeft - (queueSince === undefined ? 0 : now() - queueSince)); },
     command() {
-      if (expiredBudget) return false;
-      if (queueSince !== undefined) { queueLeft -= now() - queueSince; queueSince = undefined; }
-      clear();
-      if (queueLeft <= 0) { expire('queue-transfer'); return false; }
+      if (!pauseQueue()) return false;
       // The remote supervisor enforces the exact command deadline. Allow it to reap
       // children and publish its recorded exit before the local watchdog fires.
       timer = schedule(() => expire('command'), opts.timeout * 60000 + 15000);
       return true;
     },
-    finish() {
-      if (queueSince !== undefined) { queueLeft -= now() - queueSince; queueSince = undefined; }
-      clear();
-    },
+    finish,
   };
 }
 
@@ -3749,13 +3853,14 @@ async function shard(opts) {
         data.previousOwner = inspection.previousOwner || data.previousOwner;
         const previous = data.previousOwner || {};
         const provenance = `previous job=${previous.job || 'unknown'} run=${previous.runId || 'unknown'} holder=${previous.holder || 'unknown'}`;
-        if (inspection.free < 73 * GiB) {
-          await collectGarbage({ rows: [...readRegistry(sharedDir(), 'devbox-cn'), ...readRegistry(sharedDir(), 'devbox-cn-light')], host: row.host, state, emit, skipSlot: row.slot });
-          inspection = JSON.parse(checked(await ssh(row, 'inspect', { ...data, reuseAllowed: false }, { state }), 'disk recheck'));
-        }
-        if (inspection.free < 53 * GiB) {
-          attempt.diskGuard = true; emit(`[shard ${opts.shard}] disk guard refused ${row.host}: need 53 GiB free\n`);
-          throw Object.assign(Error('workspace disk guard'), { code: 72 });
+        const neededGiB = workspaceDiskGuardGiB + workspaceDiskNeed(opts, row, attempt, diskCosts, inspection, by, holdPid);
+        if (inspection.free < neededGiB * GiB) {
+          if (!budgets.pauseQueue()) throw Object.assign(Error('queue/transfer limit reached before required disk GC'), { code: 125 });
+          inspection = await phases.measure('requiredDiskGc', () => requiredDiskGc({ row, data, inspection, neededGiB, state, attempt, emit }));
+          opts.deadline = budgets.queue();
+        } else if (inspection.free < 73 * GiB) {
+          // Opportunistic cleanup must not delay a request that already fits.
+          emit(`[shard ${opts.shard}] opportunistic disk GC skipped on ${row.host}: free=${(inspection.free / GiB).toFixed(3)} GiB needed=${neededGiB.toFixed(3)} GiB\n`);
         }
         attempt.warmWorkspace=opts.placementInputs.some(input=>input.warm) ? !attempt.missingInputs.some(name=>name.startsWith('warm.')) : inspection.present && Object.hasOwn(diskCosts,row.slot);
         prepared = true;
@@ -4183,6 +4288,7 @@ async function shard(opts) {
         employeeDiskRetry = attempt;
         diskHosts.add(row.host); avoid = row; continue;
       }
+      if (attempt.diskGc && ['timed-out', 'failed'].includes(attempt.diskGc.status)) break;
       if (attempt.diskGuard && diskRetries++ === 0) { diskHosts.add(row.host); avoid = row; continue; }
       if (attempt.inputTransferDeadline && row) {
         if (attempt.uploadBudgetRefusal) uploadBudgetRefusals.set(row.host, attempt.error);
@@ -4845,7 +4951,7 @@ async function main(args) {
     try {
       const rows = [...readRegistry(sharedDir(), 'devbox-cn'), ...readRegistry(sharedDir(), 'devbox-cn-light')];
       if (opts.host && !rows.some(row => row.host === opts.host)) throw Error('GC host has no open mapped slots');
-      const failures = await collectGarbage({ rows, days: opts.days, host: opts.host, state });
+      const { failures } = await collectGarbage({ rows, days: opts.days, host: opts.host, state });
       return state.cancel || (failures ? 1 : 0);
     } finally { clearInterval(watch); await closeControlConnections(state); }
   }
