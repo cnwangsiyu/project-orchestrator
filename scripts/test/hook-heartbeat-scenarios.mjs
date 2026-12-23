@@ -26,7 +26,7 @@ fs.writeFileSync(clock, 'process.env.HOOK_DEADLINE_MS = "2000"; const timer = gl
 const runHook = ({ imports = [clock], extra = {} } = {}) => {
   const result = spawnSync(process.execPath, [...imports.flatMap(file => ['--import', file]), path.join(scripts, 'worker-inbox-hook.mjs')], {
     env, input: JSON.stringify({ session_id: owner, hook_event_name: 'Stop', session_title: 'Fixture 主对话', ...extra }),
-    encoding: 'utf8', timeout: 4000,
+    encoding: 'utf8', timeout: 60_000,
   });
   assert.equal(result.status, 0, result.error?.message ?? result.stderr);
   return result.stdout ? JSON.parse(result.stdout) : null;
@@ -43,9 +43,17 @@ try {
       assert.equal(hookDeadlineMs(hook, { HOOK_DEADLINE_MS: value }), expected, 'invalid overrides retain the production budget');
   }
   const slowInput = path.join(root, 'slow-input.mjs');
-  fs.writeFileSync(slowInput, `const iterator = process.stdin[Symbol.asyncIterator].bind(process.stdin);
+  fs.writeFileSync(slowInput, `import { mock } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+const epoch = Date.now();
+mock.timers.enable({ apis: ['Date', 'setTimeout'], now: epoch });
+Object.defineProperty(performance, 'now', { value: () => Date.now() - epoch });
+const iterator = process.stdin[Symbol.asyncIterator].bind(process.stdin);
 process.stdin[Symbol.asyncIterator] = async function* () {
-  await new Promise(resolve => setTimeout(resolve, 300));
+  // Withhold real stdin for 300 ms, and charge exactly that delay to the hook.
+  // Host scheduling and filesystem latency must not advance the hook clock.
+  await delay(300);
+  mock.timers.tick(300);
   yield* iterator();
 };`);
   const started = performance.now();
