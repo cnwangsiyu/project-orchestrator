@@ -28,7 +28,7 @@ def relay_slot(shared):
         os.close(fd)
 
 
-def lfs_clean(argv, blocks, *, env, timeout):
+def lfs_clean(argv, blocks, *, env, timeout, checkpoint=None):
     """Feed one object's bytes straight to Git LFS, without a second stage file."""
     deadline = time.monotonic() + timeout
 
@@ -38,6 +38,12 @@ def lfs_clean(argv, blocks, *, env, timeout):
             raise subprocess.TimeoutExpired('git lfs clean', timeout)
         return wait
 
+    def interval():
+        if checkpoint is None:
+            return remaining()
+        checkpoint()
+        return min(remaining(), 1)
+
     with subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
         try:
@@ -46,15 +52,20 @@ def lfs_clean(argv, blocks, *, env, timeout):
             for block in blocks:
                 view = memoryview(block)
                 while view:
-                    if not select.select([], [fd], [], remaining())[1]:
-                        raise subprocess.TimeoutExpired('git lfs clean', timeout)
+                    if not select.select([], [fd], [], interval())[1]:
+                        continue
                     try:
                         view = view[os.write(fd, view):]
                     except BlockingIOError:
                         continue
             proc.stdin.close()
             proc.stdin = None
-            pointer, _ = proc.communicate(timeout=remaining())
+            while True:
+                try:
+                    pointer, _ = proc.communicate(timeout=interval())
+                    break
+                except subprocess.TimeoutExpired:
+                    remaining()
             if proc.returncode:
                 raise RuntimeError('git lfs clean failed')
             return pointer

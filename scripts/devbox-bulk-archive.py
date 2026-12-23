@@ -28,6 +28,9 @@ import uuid
 from io import BytesIO
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from lib.devbox_archive_waiters import YIELDED, browser_waiting
+
 _relay_spec = importlib.util.spec_from_file_location('devbox_archive_relay', HERE/'lib/devbox_archive_relay.py')
 relay = importlib.util.module_from_spec(_relay_spec)
 _relay_spec.loader.exec_module(relay)
@@ -40,6 +43,44 @@ UID = re.compile(r'/runs/([a-f0-9-]{36})(?:/|$)')
 GIB = 2 ** 30
 
 
+class ArchivePause(BaseException):
+    def __init__(self, code):
+        self.code = code
+
+
+class ArchiveControl:
+    shared = host = None
+    stopping = publishing = yielding = False
+    next_probe = 0
+
+    def checkpoint(self):
+        if self.publishing:
+            return
+        if self.stopping:
+            raise ArchivePause(130)
+        now = time.monotonic()
+        if self.host and now >= self.next_probe and not self.yielding:
+            self.next_probe = now + 5
+            if browser_waiting(self.shared, self.host):
+                self.yielding = True
+        if self.yielding:
+            raise ArchivePause(YIELDED)
+
+    def begin_publish(self):
+        # Force a fresh check at the last cancellable point.
+        self.next_probe = 0
+        self.checkpoint()
+        self.publishing = True
+
+    def finish_publish(self):
+        self.publishing = False
+        self.next_probe = 0
+        self.checkpoint()
+
+
+control = ArchiveControl()
+
+
 class ArchiveCommandError(RuntimeError):
     def __init__(self, program, result):
         self.returncode = result.returncode
@@ -49,10 +90,30 @@ class ArchiveCommandError(RuntimeError):
         super().__init__(f'{program} operation failed (exit {self.returncode}{detail})')
 
 
-def command(args, *, out=None, payload=None, env=None, timeout=600, check=True):
-    input_args = {'stdin': subprocess.DEVNULL} if payload is None else {'input': payload}
-    result = subprocess.run(args, **input_args, stdout=out or subprocess.PIPE,
-                            stderr=subprocess.PIPE, env=env, timeout=timeout)
+def command(args, *, out=None, payload=None, env=None, timeout=600, check=True, cleanup=False):
+    if control.publishing or cleanup:
+        result = subprocess.run(args, input=payload, stdin=subprocess.DEVNULL if payload is None else None,
+                                stdout=out or subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=timeout)
+    else:
+        control.checkpoint()
+        deadline = time.monotonic() + timeout
+        with subprocess.Popen(args, stdin=subprocess.DEVNULL if payload is None else subprocess.PIPE,
+                              stdout=out or subprocess.PIPE, stderr=subprocess.PIPE, env=env) as proc:
+            try:
+                while True:
+                    control.checkpoint()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(args, timeout)
+                    try:
+                        stdout, stderr = proc.communicate(input=payload, timeout=min(remaining, 1))
+                        break
+                    except subprocess.TimeoutExpired:
+                        payload = None  # communicate retains partially written input across retries.
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        result = subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
     if check and result.returncode:
         raise ArchiveCommandError(Path(args[0]).name, result)
     return result
@@ -127,6 +188,7 @@ def safe_archive_members(archive, expected, *, screen=False, node='node', allow_
             batch_bytes = 0
             with tarfile.open(fileobj=proc.stdout, mode='r|') as tar:
                 for item in tar:
+                    control.checkpoint()
                     if allow_extra and item.name not in expected:
                         if not item.isfile(): raise RuntimeError('unsafe reused archive member')
                         continue
@@ -149,6 +211,7 @@ def safe_archive_members(archive, expected, *, screen=False, node='node', allow_
                                 held.add(item.name)
                             sha = hashlib.sha256()
                             for block in iter(lambda: stream.read(1024 * 1024), b''):
+                                control.checkpoint()
                                 sha.update(block)
                             digest = sha.hexdigest()
                     if digest != expected[item.name]['sha256']:
@@ -197,6 +260,8 @@ class Archive:
         for name in ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES'):
             self.env.pop(name, None)
         self.base = {'root': self.root, 'cutoff': time.time()-86400, 'retired': bool(args.root)}
+
+    def initialize_repo(self):
         self.git('clone', '--quiet', '--no-checkout', '--depth=1', '--branch=runs', ORIGIN, str(self.repo), outside=True)
         # Do not materialize the history of archive pointers and manifests on the controller.
         self.git('sparse-checkout', 'set', '--no-cone', '/.gitattributes')
@@ -261,12 +326,19 @@ class Archive:
         with self.compressed_group(details) as source:
             def blocks():
                 nonlocal size
-                for block in iter(lambda: source.read(1024**2), b''):
+                while True:
+                    control.checkpoint()
+                    if not select.select([source], [], [], 1)[0]:
+                        continue
+                    block = os.read(source.fileno(), 1024**2)
+                    if not block:
+                        break
                     sha.update(block)
                     size += len(block)
                     yield block
             pointer = relay.lfs_clean(['git', '-C', str(self.repo), '-c', 'maintenance.auto=false', '-c', 'gc.auto=0',
-                                       'lfs', 'clean', '--', path], blocks(), env=self.env, timeout=1890)
+                                       'lfs', 'clean', '--', path], blocks(), env=self.env, timeout=1890,
+                                      checkpoint=control.checkpoint)
         claimed = LFS.fullmatch(pointer.decode())
         digest = sha.hexdigest()
         if not size or not claimed or (claimed[1], int(claimed[2])) != (digest, size):
@@ -328,8 +400,14 @@ class Archive:
             process.stdout.write(JSON.stringify(result.archiveRows || []));
         """
         with tempfile.TemporaryDirectory(prefix='replay-', dir=self.scratch) as scratch:
-            result = command([self.args.node, '--input-type=module', '-e', script, self.host, self.target, self.root,
-                              f'{self.root}/runs/{run}', str(self.args.shared), scratch], timeout=190, check=False)
+            # This run may publish and verify its own source archive.
+            control.begin_publish()
+            try:
+                result = command([self.args.node, '--input-type=module', '-e', script, self.host, self.target, self.root,
+                                  f'{self.root}/runs/{run}', str(self.args.shared), scratch], timeout=190, check=False)
+            finally:
+                control.publishing = False
+            control.finish_publish()
         if result.returncode:
             return []
         rows = json.loads(result.stdout)
@@ -508,6 +586,7 @@ class Archive:
                 break
         if not required:
             return
+        control.begin_publish()
         if self.git('diff', '--cached', '--quiet', check=False).returncode == 1:
             self.git('commit', '--quiet', '-m', f'Archive browser evidence quarantined on {self.host}')
             self.git('push', 'origin', f'HEAD:{REF}')
@@ -530,6 +609,7 @@ class Archive:
                                       'sha256': proof[row['name']]['sha256'], 'quarantineId': key,
                                       'removedBytes': row['bytes'], 'readback_at': stamp()} for row in removed])
             print(json.dumps({'quarantineArchived': key, 'commit': commit, 'removedBytes': sum(r['bytes'] for r in removed)}), flush=True)
+        control.finish_publish()
 
     def metric(self, point):
         dir = self.args.shared/'archive'/'metrics'
@@ -600,6 +680,7 @@ class Archive:
                     self.git('add', '--sparse', '--', obj)
             if (self.repo/bundle_path).is_file() and not self.pointer(bundle_path):
                 self.git('add', '--sparse', '--', bundle_path + '.ndjson')
+        control.begin_publish()
         changed = self.git('diff', '--cached', '--quiet', check=False).returncode
         if changed not in (0, 1):
             raise RuntimeError('archive index inspection failed')
@@ -629,6 +710,8 @@ class Archive:
                            'removedBytes': f['bytes'], 'readback_at': stamp()} for f in result]
                 append(self.args.shared, retire)
                 results.extend(retire)
+        self.save_cursor(last)
+        control.finish_publish()
         point = self.plan(last)
         self.metric(point)
         self.save_cursor(last)
@@ -639,6 +722,16 @@ class Archive:
 
 class GroupedArchive(Archive):
     """Pack and transfer independent immutable groups, serialize only Git publication."""
+
+    staging_cursor = None
+
+    def restore_staging_cursor(self):
+        if self.staging_cursor is not None:
+            after, = self.staging_cursor
+            if after is None:
+                self.cursor_file().unlink(missing_ok=True)
+            else:
+                self.save_cursor(after)
 
     def phase(self, name, fn, *args, **kwargs):
         started = time.monotonic()
@@ -911,6 +1004,7 @@ class GroupedArchive(Archive):
         if self.args.continue_on_error and last:
             # Record pagination, not verification. Skipped data is still local
             # and will be reconsidered on the next complete cycle.
+            self.staging_cursor = (after,)
             self.save_cursor(last)
         plans = self.phase('remotePlan', self.describe_page, sizes) if ids else []
         code, patches, all_files = {}, {}, {}
@@ -959,6 +1053,8 @@ class GroupedArchive(Archive):
                     return [result] if (result := self.stage_group(parts)) else []
                 staged = [value for group in groups for value in self.recover_slices(group, stage, 'bundle-group')]
                 new_paths = [name for path, _expected, _rows, _held in staged if not self.pointer(path) for name in (path, path+'.ndjson')]
+                control.begin_publish()
+                self.staging_cursor = None
                 commit = self.publish(new_paths) if new_paths or previous or staged else self.git('rev-parse', 'HEAD').stdout.decode().strip()
                 expected = {path: proof for path, proof, _rows, _held in staged}
                 proof = dict(previous)
@@ -989,6 +1085,7 @@ class GroupedArchive(Archive):
                 finished = [v for batch in pool.map(lambda ids: self.retire_lane(ids, retire_run), lanes) for v in batch]
                 self.times['retirement'] = time.monotonic() - t
                 self.grouped_runs.update(run for run, _name in (k for k in proof if isinstance(k, tuple)))
+        control.finish_publish()
         point = self.phase('inventory', self.plan, last) if last else metric
         self.metric(point)
         self.save_cursor(last)
@@ -1139,6 +1236,7 @@ def main():
     parser.add_argument('--max-runs', type=int, default=256)
     parser.add_argument('--inventory', action='store_true')
     parser.add_argument('--cursor', action='store_true', help='resume after the previous page; revisit holdbacks on the next cycle')
+    parser.add_argument('--yield-to-browser', action='store_true', help='release the host between archive transactions for res browser-cold waiters')
     parser.add_argument('--payload-first', action='store_true', help='process positive-size logs and edits before receipts')
     parser.add_argument('--largest-first', action='store_true', help='order cold run payloads by descending allocated bytes')
     parser.add_argument('--reuse-verified-patches', action='store_true',
@@ -1184,6 +1282,9 @@ def main():
                 or (args.root and slot['host'] != '10.37.251.219')):
             raise RuntimeError('host not in archive scope')
     args.shared = args.shared.resolve(strict=True)
+    if args.yield_to_browser and slot is not None:
+        control.shared, control.host = args.shared, slot['host']
+        control.checkpoint()
     archive_dir = args.shared/'archive'
     archive_dir.mkdir(mode=0o700, exist_ok=True)
     if archive_dir.is_symlink():
@@ -1203,20 +1304,26 @@ def main():
                 klass = GroupedArchive if args.grouped else Archive
                 archive = klass(args, slot, Path(scratch), Path(sock)/'mux')
                 try:
+                    archive.initialize_repo()
                     archive.execute_quarantine() if args.quarantine else archive.execute()
+                except ArchivePause:
+                    if args.grouped:
+                        archive.restore_staging_cursor()
+                    raise
                 finally:
-                    command([*archive.connection, '-O', 'exit', archive.target], check=False, timeout=15)
+                    command([*archive.connection, '-O', 'exit', archive.target], check=False, timeout=15, cleanup=True)
 
 
-if __name__ == '__main__':
+def cli():
     def stop(_sig, _frame):
-        raise KeyboardInterrupt
+        control.stopping = True
 
-    signal.signal(signal.SIGTERM, stop)
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
     try:
         main()
-    except KeyboardInterrupt:
-        sys.exit(130)
+    except ArchivePause as pause:
+        sys.exit(pause.code)
     except (BlockingIOError, relay.RelayBusy):
         print('bulk archive deferred: archive or relay lock busy', file=sys.stderr)
         sys.exit(75)
@@ -1224,3 +1331,7 @@ if __name__ == '__main__':
         # Do not emit subprocess stderr or source values.
         print(f'bulk archive stopped: {type(error).__name__}: {error if isinstance(error, RuntimeError) else "operation refused"}', file=sys.stderr)
         sys.exit(1)
+
+
+if __name__ == '__main__':
+    cli()

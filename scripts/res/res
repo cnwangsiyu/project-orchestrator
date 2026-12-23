@@ -4774,6 +4774,7 @@ try:
             # Drain at most one host while queued, leaving unrelated hosts
             # available. Keep the target through load/PSI decay after returns.
             ready_hosts, drain_hosts = [], []
+            yield_hosts = set()
             for id in candidates:
                 box = remote[id][1]
                 score = input_placement['slots'].get(id, {}) if input_placement else None
@@ -4782,10 +4783,15 @@ try:
                 if gate_open(reason): ready_hosts.append(box)
                 elif reason in ('browser-cold-busy', 'load', 'io-pressure', 'browser-cold-io-pressure'):
                     drain_hosts.append(box)
+                else: continue
+                if not input_placement or score:
+                    yield_hosts.add(box)
             drain = own.get('cold_drain_host')
             options = ready_hosts or drain_hosts
-            if drain not in options:
-                own['cold_drain_host'] = next(iter(options), '')
+            selected = drain if drain in options else next(iter(options), '')
+            eligible_hosts = ','.join(sorted(yield_hosts))
+            if drain != selected or own.get('cold_yield_hosts') != eligible_hosts:
+                own.update(cold_drain_host=selected, cold_yield_hosts=eligible_hosts)
                 refresh_waiter()
         if input_placement:
             override = can_override()
