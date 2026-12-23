@@ -40,7 +40,34 @@ ORIGIN = 'git@code.byted.org:wangsiyu.chris/devbox-archive.git'
 URL = 'https://code.byted.org/wangsiyu.chris/devbox-archive'
 LFS = re.compile(r'version https://git-lfs.github.com/spec/v1\noid sha256:([a-f0-9]{64})\nsize (\d+)\n')
 UID = re.compile(r'/runs/([a-f0-9-]{36})(?:/|$)')
+RUN_ID = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
 GIB = 2 ** 30
+
+# Bump the revision or any listed screening rule and previously held runs are
+# eligible for screening again (the local held cache records this version).
+SCREEN_RULE_REVISION = '2026-12-23.1'
+SCREEN_RULE_FILES = (
+    'lib/devbox-archive-screen.mjs',
+    'lib/log-redaction.mjs',
+    'lib/devbox-transfer-check.mjs',
+    'lib/nightly-audit.mjs',
+    'lib/private-key-blocks.mjs',
+    'lib/credential-labels.mjs',
+    'lib/build-log-findings.mjs',
+    'lib/xml-log-findings.mjs',
+    'lib/properties-log-findings.mjs',
+)
+
+
+def screen_version():
+    digest = hashlib.sha256(SCREEN_RULE_REVISION.encode())
+    for name in SCREEN_RULE_FILES:
+        try:
+            digest.update((HERE/name).read_bytes())
+        except OSError:
+            digest.update(b'missing')
+        digest.update(b'\0')
+    return digest.hexdigest()
 
 
 class ArchivePause(BaseException):
@@ -153,6 +180,9 @@ def append(shared, rows):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o022:
             raise RuntimeError('unsafe archive index')
+        # Concurrent host writers serialize their row batches on the index
+        # itself; readers take the matching shared lock.
+        fcntl.flock(fd, fcntl.LOCK_EX)
         for row in rows:
             raw = (json.dumps(row, separators=(',', ':')) + '\n').encode()
             if os.write(fd, raw) != len(raw):
@@ -359,9 +389,18 @@ class Archive:
         names = self.git('ls-tree', '-r', '-z', '--name-only', 'HEAD', '--', self.host).stdout.decode().split('\0')
         published = {Path(item).name.removesuffix('.tar.zst') for item in names if item.endswith('.tar.zst')}
         published.update(getattr(self, 'grouped_runs', set()))
-        return self.ssh('list', {'maxRuns': self.args.max_runs, 'skipRuns': sorted(published),
-                                 'payloadFirst': self.args.payload_first, 'largestFirst': self.args.largest_first,
-                                 'after': after})
+        details = {'maxRuns': self.args.max_runs, 'skipRuns': sorted(published),
+                   'payloadFirst': self.args.payload_first, 'largestFirst': self.args.largest_first,
+                   'after': after}
+        revisit = getattr(self, 'revisit_runs', None)
+        if revisit is not None:
+            details['onlyRuns'] = sorted(revisit)
+            details['maxRuns'] = max(self.args.max_runs, len(revisit))
+        held = getattr(self, 'held', None)
+        version = getattr(self, 'screen_version', None)
+        if held and version:
+            details.update(held=held, heldVersion=version, screenVersion=version)
+        return self.ssh('list', details)
 
     def cursor_file(self):
         suffix = (('-retired' if self.args.root else '') + ('-payload' if self.args.payload_first else '')
@@ -370,7 +409,7 @@ class Archive:
         return self.args.shared/'archive'/f'.cursor-{self.host}{suffix}.json'
 
     def read_cursor(self):
-        if not self.args.cursor or self.args.inventory:
+        if not self.args.cursor or self.args.inventory or getattr(self, 'revisit_runs', None) is not None:
             return None
         try:
             with os.fdopen(os.open(self.cursor_file(), os.O_RDONLY | os.O_NOFOLLOW)) as f:
@@ -383,7 +422,7 @@ class Archive:
         return mark
 
     def save_cursor(self, mark):
-        if self.args.cursor and mark:
+        if self.args.cursor and mark and getattr(self, 'revisit_runs', None) is None:
             atomic_json(self.cursor_file(), mark)
 
     def replay_code(self, run, plan):
@@ -615,6 +654,8 @@ class Archive:
         dir = self.args.shared/'archive'/'metrics'
         dir.mkdir(mode=0o700, exist_ok=True)
         record = {'host': self.host, 'root': self.root, 'coldBytes': point['coldBytes'], 'freeBytes': point['free'], 'sampledAt': stamp()}
+        if isinstance(point.get('total'), int):
+            record['totalBytes'] = point['total']
         suffix = '-retired' if self.args.root else ''
         atomic_json(dir/f'{self.host}{suffix}.json', record)
 
@@ -725,6 +766,168 @@ class GroupedArchive(Archive):
 
     staging_cursor = None
 
+    def held_file(self):
+        suffix = '-retired' if self.args.root else ''
+        return self.args.shared/'archive'/f'.held-{self.host}{suffix}.json'
+
+    def load_held(self):
+        path = self.held_file()
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size > 32 * 1024 ** 2:
+                    return {}
+                data = json.load(stream)
+        except (FileNotFoundError, OSError, ValueError):
+            return {}
+        if not isinstance(data, dict) or data.get('screenVersion') != self.screen_version:
+            return {}
+        runs = data.get('runs')
+        if not isinstance(runs, dict):
+            return {}
+        clean = {}
+        for run, entry in runs.items():
+            if not isinstance(run, str) or not RUN_ID.fullmatch(run) or not isinstance(entry, dict):
+                continue
+            held = self.identity_map(entry.get('held'))
+            kept = self.identity_map(entry.get('kept'))
+            if held:
+                clean[run] = {'held': held, 'kept': {name: key for name, key in kept.items() if name not in held}}
+        return clean
+
+    @staticmethod
+    def identity_map(value):
+        clean = {}
+        if not isinstance(value, dict):
+            return clean
+        for name, meta in value.items():
+            if not isinstance(name, str) or not isinstance(meta, dict):
+                continue
+            if not all(key in meta for key in ('size', 'mtime', 'inode')):
+                continue
+            clean[name] = {'size': str(meta['size']), 'mtime': str(meta['mtime']), 'inode': str(meta['inode'])}
+        return clean
+
+    def save_held(self):
+        path = self.held_file()
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        if path.parent.is_symlink():
+            raise RuntimeError('unsafe archive held cache')
+        with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as out:
+            try:
+                json.dump({'screenVersion': self.screen_version, 'runs': self.held}, out, separators=(',', ':'))
+                out.flush()
+                os.fsync(out.fileno())
+                os.replace(out.name, path)
+            finally:
+                Path(out.name).unlink(missing_ok=True)
+
+    @staticmethod
+    def held_key(item):
+        if not all(key in item for key in ('size', 'mtime', 'inode')):
+            return None
+        return {'size': str(item['size']), 'mtime': str(item['mtime']), 'inode': str(item['inode'])}
+
+    def filter_held(self, run, files):
+        """Drop unchanged held or already-archived files; any change stays eligible."""
+        entry = self.held.get(run)
+        if not entry:
+            return files
+        held_cache, kept_cache = entry['held'], entry['kept']
+        kept, seen, changed = [], set(), False
+        for item in files:
+            name = item['name']
+            seen.add(name)
+            key = self.held_key(item)
+            cached = held_cache.get(name)
+            if key is not None and cached == key:
+                continue
+            if cached is not None:
+                del held_cache[name]
+                changed = True
+            archived = kept_cache.get(name)
+            if key is not None and archived == key:
+                continue
+            if archived is not None:
+                del kept_cache[name]
+                changed = True
+            kept.append(item)
+        for name in list(held_cache):
+            if name not in seen:
+                del held_cache[name]
+                changed = True
+        for name in list(kept_cache):
+            if name not in seen:
+                del kept_cache[name]
+                changed = True
+        if not held_cache:
+            self.held.pop(run, None)
+            changed = True
+        if changed:
+            self.held_dirty = True
+        return kept
+
+    def record_held(self, entries, held):
+        """Remember held files plus the identity of every other local file."""
+        lock = getattr(self, 'held_lock', None)
+        if lock is None:
+            lock = self.held_lock = threading.Lock()
+        observed_all = getattr(self, 'observed', {})
+        retiring_all = getattr(self, 'retiring', {})
+        changed = False
+        with lock:
+            for entry in entries:
+                run = entry['run']
+                observed = observed_all.get(run)
+                if observed is None:
+                    observed = {item['name']: self.held_key(item) for item in entry['files'] if self.held_key(item)}
+                retiring = retiring_all.get(run, ())
+                previous = self.held.get(run) or {'held': {}, 'kept': {}}
+                held_map = {name: key for name, key in previous['held'].items() if name in observed}
+                for item in entry['files']:
+                    name = item['name']
+                    key = self.held_key(item)
+                    if item['member'] in held:
+                        if key is not None:
+                            held_map[name] = key
+                        else:
+                            held_map.pop(name, None)
+                    else:
+                        held_map.pop(name, None)
+                if held_map:
+                    kept_map = {name: key for name, key in observed.items()
+                                if name not in held_map and name not in retiring}
+                    updated = {'held': held_map, 'kept': kept_map}
+                else:
+                    updated = None
+                if updated != self.held.get(run):
+                    changed = True
+                    if updated is None:
+                        self.held.pop(run, None)
+                    else:
+                        self.held[run] = updated
+        if changed:
+            self.held_dirty = True
+
+    def defer_run(self, run):
+        if isinstance(run, str) and RUN_ID.fullmatch(run):
+            self.deferred.add(run)
+
+    def defer_items(self, items):
+        for item in items:
+            self.defer_run(item.get('run') if isinstance(item, dict) else item)
+
+    def load_revisit(self, path):
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 ** 2:
+                raise RuntimeError('invalid revisit list')
+            runs = json.load(stream)
+        if (not isinstance(runs, list) or len(runs) > 4096
+                or not all(isinstance(run, str) and RUN_ID.fullmatch(run) for run in runs)):
+            raise RuntimeError('invalid revisit list')
+        return set(runs)
+
     def restore_staging_cursor(self):
         if self.staging_cursor is not None:
             after, = self.staging_cursor
@@ -768,6 +971,7 @@ class GroupedArchive(Archive):
                     splits += 1
                 else:
                     self.refused(phase, error)
+                    self.defer_items(part)
         return results
 
     def existing_patches(self, hashes):
@@ -776,6 +980,7 @@ class GroupedArchive(Archive):
         if not index.exists():
             return found
         with os.fdopen(os.open(index, os.O_RDONLY | os.O_NOFOLLOW)) as stream:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_SH)
             for line in stream:
                 try:
                     row = json.loads(line)
@@ -836,6 +1041,7 @@ class GroupedArchive(Archive):
             if expected:
                 self.phase('screenTransfer', self.ssh, 'bundle-group', {'entries': text}, destination=screen)
                 held = self.phase('screenMembers', safe_archive_members, screen, expected, screen='group', node=self.args.node)
+                self.record_held(text, held)
             entries = make_entries(excluded=held)
             rows = [{'run': run, **{k: f[k] for k in ('name', 'member', 'size', 'sha256')}} for run, f in flattened(entries)]
             if not rows:
@@ -961,6 +1167,7 @@ class GroupedArchive(Archive):
                     errors = 0
                 except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as error:
                     self.refused('retire', error)
+                    self.defer_run(run)
                     errors += 1
                     # A per-run refusal leaves the protocol synchronized; a
                     # transport failure needs a fresh stream for the next run.
@@ -974,9 +1181,17 @@ class GroupedArchive(Archive):
         self.times, self.failures, self.timing_lock = Counter(), Counter(), threading.Lock()
         started = time.monotonic()
         self.grouped_runs = set()
+        self.screen_version = screen_version()
+        self.held = self.load_held()
+        self.held_lock = threading.Lock()
+        self.held_dirty = False
+        self.deferred = set()
+        revisit = getattr(self.args, 'revisit_file', None)
+        self.revisit_runs = self.load_revisit(revisit) if revisit else None
         index = self.args.shared/'archive/index.ndjson'
         if index.exists():
             with os.fdopen(os.open(index, os.O_RDONLY | os.O_NOFOLLOW)) as stream:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_SH)
                 for line in stream:
                     try:
                         row = json.loads(line)
@@ -987,10 +1202,11 @@ class GroupedArchive(Archive):
                         self.grouped_runs.add(row['run'])
         after = self.read_cursor()
         metric = self.phase('inventory', self.plan, after)
-        if after and not metric['runs']:
+        if after and not metric['runs'] and metric.get('earlier', True):
             metric = self.phase('inventory', self.plan)
+        self.deferred.update(metric.get('deferred') or ())
         self.metric(metric)
-        print(json.dumps({k: metric[k] for k in ('free', 'coldBytes')}), flush=True)
+        print(json.dumps({'host': self.host, 'free': metric['free'], 'coldBytes': metric['coldBytes']}), flush=True)
         if self.args.inventory:
             return
         ids, sizes, allocated = {}, [], 0
@@ -1000,23 +1216,36 @@ class GroupedArchive(Archive):
             ids[run] = [when, run]
             sizes.append((run, size))
             allocated += size
+        processed_all = len(ids) == len(metric['runs'])
         last = next(reversed(ids.values()), None)
-        if self.args.continue_on_error and last:
+        if self.args.continue_on_error and last and self.revisit_runs is None:
             # Record pagination, not verification. Skipped data is still local
             # and will be reconsidered on the next complete cycle.
             self.staging_cursor = (after,)
             self.save_cursor(last)
         plans = self.phase('remotePlan', self.describe_page, sizes) if ids else []
         code, patches, all_files = {}, {}, {}
+        observed, retiring = {}, {}
         for plan in plans:
             run = plan['run']
             code[run] = [] if self.args.verified_patches_only else self.phase('sourceReplay', self.replay_code, run, plan)
-            plan['files'] = [f for f in plan['files'] if not f.get('hold') and f not in code[run]
-                             and (not self.args.verified_patches_only or f['name'].endswith('.patch'))]
+            observed[run] = {f['name']: self.held_key(f) for f in plan['files'] if self.held_key(f)}
+            eligible = [f for f in plan['files'] if not f.get('hold') and f not in code[run]]
+            plan['files'] = self.filter_held(run, eligible)
+            if self.args.verified_patches_only:
+                plan['files'] = [f for f in plan['files'] if f['name'].endswith('.patch')]
             all_files[run] = list(plan['files'])
+            retiring[run] = ({f['name'] for f in plan['files']
+                              if f['name'] == 'output.log' or f['name'].startswith('slot-edits/')}
+                             | {f['name'] for f in code[run]})
             for f in plan['files']:
                 if f['name'].endswith('.patch'):
                     patches.setdefault(f['sha256'], (run, f['name']))
+        self.observed, self.retiring = observed, retiring
+        if self.held_dirty:
+            with self.held_lock:
+                self.save_held()
+            self.held_dirty = False
         lockdir = self.args.shared/'archive'/'patch-claims'
         lockdir.mkdir(mode=0o700, exist_ok=True)
         if lockdir.is_symlink():
@@ -1043,6 +1272,8 @@ class GroupedArchive(Archive):
                     patch = f['name'].endswith('.patch')
                     digest = f['sha256']
                     if patch and not (digest in granted and patches[digest] == (plan['run'], f['name'])):
+                        if digest not in previous and digest not in granted:
+                            self.defer_run(plan['run'])
                         continue
                     f['member'] = 'patches/'+digest+'.patch' if patch else f'runs/{plan["run"]}/{f["name"]}'
                     retained.append(f)
@@ -1077,6 +1308,10 @@ class GroupedArchive(Archive):
                     for row in rows:
                         item = {**row, 'objectPath': path}
                         proof[row['sha256'] if row['name'].endswith('.patch') else (row['run'], row['name'])] = item
+                if self.held_dirty:
+                    with self.held_lock:
+                        self.save_held()
+                        self.held_dirty = False
                 t = time.monotonic()
                 def retire_run(run, retire):
                     return self.finalize_run(run, all_files[run], code[run], proof, pointers, commit, retire)
@@ -1086,13 +1321,24 @@ class GroupedArchive(Archive):
                 self.times['retirement'] = time.monotonic() - t
                 self.grouped_runs.update(run for run, _name in (k for k in proof if isinstance(k, tuple)))
         control.finish_publish()
-        point = self.phase('inventory', self.plan, last) if last else metric
-        self.metric(point)
+        if staged or metric.get('more') is None:
+            point = self.phase('inventory', self.plan, last) if last else metric
+            end_of_cycle = not point['runs']
+        else:
+            point = metric
+            end_of_cycle = not metric['runs'] or (processed_all and not metric['more'])
+        if self.revisit_runs is not None and not end_of_cycle:
+            processed = set(ids)
+            self.deferred.update(row[1] for row in point.get('runs', [])
+                                 if isinstance(row, list) and len(row) >= 2 and isinstance(row[1], str) and row[1] not in processed)
+        if point is not metric:
+            self.metric(point)
         self.save_cursor(last)
-        print(json.dumps({'verifiedCommit': commit, 'runs': len(plans), 'groups': len(staged),
+        print(json.dumps({'host': self.host, 'verifiedCommit': commit, 'runs': len(plans), 'groups': len(staged),
                           'effectivePipelines': min(len(lanes), self.args.pipelines), 'relayPipelines': min(1, len(groups)), 'heldEvidence': sum(len(v[3]) for v in staged),
                           'retiredFiles': sum(n for _b, n in finished), 'removedBytes': sum(b for b, _n in finished),
-                          'free': point['free'], 'coldBytes': point['coldBytes'], 'endOfPageCycle': not point['runs'],
+                          'free': point['free'], 'coldBytes': point['coldBytes'], 'endOfPageCycle': end_of_cycle,
+                          'deferredRuns': sorted(self.deferred),
                           'pageFailures': dict(self.failures), 'timingSeconds': {k: round(v, 3) for k, v in self.times.items()},
                           'wallSeconds': round(time.monotonic()-started, 3)}), flush=True)
 
@@ -1245,6 +1491,7 @@ def main():
                         help='retire only already archived patches, without pushing any evidence')
     parser.add_argument('--continue-on-error', action='store_true',
                         help='checkpoint a page before processing and isolate individual source failures')
+    parser.add_argument('--revisit-file', help='JSON list of deferred run ids to revisit instead of paging all runs')
     parser.add_argument('--quarantine', action='store_true', help='archive detached browser-evidence quarantine')
     parser.add_argument('--grouped', action='store_true', help='bundle multiple cold runs in each LFS object')
     parser.add_argument('--group-gib', type=float, default=1)
@@ -1255,6 +1502,8 @@ def main():
         parser.error('invalid batch size, run cap or scratch')
     if args.continue_on_error and not (args.grouped and args.cursor):
         parser.error('--continue-on-error requires --grouped and --cursor')
+    if args.revisit_file and not args.grouped:
+        parser.error('--revisit-file requires --grouped')
     if (args.largest_first or args.verified_patches_only or args.reuse_verified_patches) and not args.grouped:
         parser.error('patch priority and proof reuse require --grouped')
     if args.verified_patches_only:
@@ -1289,7 +1538,8 @@ def main():
     archive_dir.mkdir(mode=0o700, exist_ok=True)
     if archive_dir.is_symlink():
         raise RuntimeError('unsafe archive directory')
-    with relay.relay_slot(args.shared), os.fdopen(os.open(archive_dir/'bulk.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'w') as f:
+    relay_name = slot['host'] if args.grouped else None
+    with relay.relay_slot(args.shared, relay_name), os.fdopen(os.open(archive_dir/'bulk.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'w') as f:
         mode = fcntl.LOCK_SH if args.grouped else fcntl.LOCK_EX
         fcntl.flock(f.fileno(), mode | fcntl.LOCK_NB)
         with ExitStack() as locks:
@@ -1298,7 +1548,9 @@ def main():
                 fcntl.flock(host_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             scratch = locks.enter_context(tempfile.TemporaryDirectory(prefix='cold-batch-', dir=args.scratch))
             if args.kit_mini:
-                KitArchive(args, Path(scratch)).execute()
+                archive = KitArchive(args, Path(scratch))
+                archive.initialize_repo()
+                archive.execute()
                 return
             with tempfile.TemporaryDirectory(prefix='cold-ssh-', dir='/tmp') as sock:
                 klass = GroupedArchive if args.grouped else Archive

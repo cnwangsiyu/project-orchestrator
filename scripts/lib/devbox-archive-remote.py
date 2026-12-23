@@ -66,8 +66,9 @@ def live(row):
         return False
 
 
-def terminal(ctl, request):
-    if ctl.is_symlink() or not UUID.fullmatch(ctl.name) or ctl.resolve() != ctl or ctl.name in request['blocked']:
+def terminal(ctl, request, *, ignore_blocked=False):
+    if (ctl.is_symlink() or not UUID.fullmatch(ctl.name) or ctl.resolve() != ctl
+            or (not ignore_blocked and ctl.name in request['blocked'])):
         return False
     # Retained artifact receipts are a pending consumer, even past their date.
     if any((ctl/name).exists() or (ctl/name).is_symlink() for name in ('artifact-retention.json', 'artifact-manifest.json', 'artifact-archive.tar', 'artifacts')):
@@ -115,6 +116,33 @@ def names(ctl):
         raise ValueError('slot-edits symlink')
     top = [p.name for p in ctl.iterdir() if allowed(p.name)]
     return sorted(top + (['slot-edits/'+p.name for p in folder.iterdir() if allowed('slot-edits/'+p.name)] if folder.is_dir() else []))
+
+
+def cached_held(ctl, entry, current):
+    """True only when every local file still matches a recorded held run."""
+    if not isinstance(entry, dict):
+        return False
+    held = entry.get('held')
+    kept = entry.get('kept', {})
+    if not isinstance(held, dict) or not held or not isinstance(kept, dict):
+        return False
+    expected = {**kept, **held}
+    if set(current) != set(expected):
+        return False
+    for name in current:
+        row = expected[name]
+        if not isinstance(row, dict):
+            return False
+        try:
+            st = (ctl/name).lstat()
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return False
+        if (str(st.st_size), str(st.st_mtime_ns), str(st.st_ino)) != (
+                str(row.get('size')), str(row.get('mtime')), str(row.get('inode'))):
+            return False
+    return True
 
 
 def digest_file(f, name):
@@ -171,7 +199,8 @@ def describe(ctl, request):
                         pass
                 if os.fstat(f.fileno()).st_ctime_ns != st.st_ctime_ns:
                     raise ValueError('source changed')
-            data.append(dict(name=name, size=st.st_size, bytes=st.st_blocks*512, sha256=digest, inode=str(st.st_ino), ctime=str(st.st_ctime_ns)))
+            data.append(dict(name=name, size=st.st_size, bytes=st.st_blocks*512, sha256=digest,
+                             inode=str(st.st_ino), mtime=str(st.st_mtime_ns), ctime=str(st.st_ctime_ns)))
         except (OSError, ValueError):
             data.append(dict(name=name, hold=True))
     return dict(run=ctl.name, month=time.strftime('%Y-%m', time.gmtime((ctl/'done.json').stat().st_mtime)), files=data,
@@ -484,28 +513,51 @@ def main(mode, request):
         return group_operation(mode, runs, request)
     if mode == 'list':
         rows = []
+        deferred = []
         total, counted = 0, set()
         largest_first = request.get('largestFirst', False)
+        explicit_after = request.get('after') is not None
         after = request.get('after') or ([-sys.maxsize, ''] if largest_first else [0, ''])
         skip = set(request.get('skipRuns', []))
+        only = request.get('onlyRuns')
+        only = None if only is None else set(only)
+        held = request.get('held') if request.get('heldVersion') == request.get('screenVersion') else None
+        earlier = 0
         for ctl in runs.iterdir():
             try:
                 if not terminal(ctl, request):
+                    if ctl.name in request['blocked'] and terminal(ctl, request, ignore_blocked=True):
+                        if only is None or ctl.name in only:
+                            deferred.append(ctl.name)
                     continue
-                infos = [(ctl/name).lstat() for name in names(ctl) if name == 'output.log' or name.endswith('.patch')]
+                current = names(ctl)
+                infos = [(ctl/name).lstat() for name in current if name == 'output.log' or name.endswith('.patch')]
                 count = sum(st.st_blocks*512 for st in infos)
                 for st in infos:
                     identity = (st.st_dev, st.st_ino)
                     if identity not in counted:
                         total += st.st_blocks*512
                         counted.add(identity)
+                if only is not None and ctl.name not in only:
+                    continue
+                entry = held.get(ctl.name) if isinstance(held, dict) else None
+                if entry is not None and cached_held(ctl, entry, current):
+                    continue
                 key = [-count if largest_first else int((ctl/'done.json').stat().st_mtime), ctl.name]
-                if key > after and (ctl.name not in skip or count) and (count or not request.get('payloadFirst')):
+                if not ((ctl.name not in skip or count) and (count or not request.get('payloadFirst'))):
+                    continue
+                if key > after:
                     rows.append([*key, count])
+                elif explicit_after:
+                    earlier += 1
             except (OSError, ValueError):
                 continue
         usage = os.statvfs(root)
-        print(json.dumps({'free': usage.f_bavail*usage.f_frsize, 'coldBytes': total, 'runs': sorted(rows)[:request['maxRuns']]}))
+        rows.sort()
+        limit = request['maxRuns']
+        print(json.dumps({'free': usage.f_bavail*usage.f_frsize, 'total': usage.f_blocks*usage.f_frsize,
+                          'coldBytes': total, 'runs': rows[:limit], 'more': len(rows) > limit,
+                          'earlier': earlier, 'deferred': deferred}))
         return
     run = request['run']
     if not UUID.fullmatch(run):

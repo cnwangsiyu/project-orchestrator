@@ -1547,11 +1547,16 @@ The owner installs and bootstraps the plist in the mini's user LaunchAgents
 and sets `archive/sweep.enabled` to activate it. Removing the sentinel stops
 future sweeps; `launchctl bootout` unloads the job. When landing a new sweep
 release, restage and reload the plist; an existing LaunchAgent remains pinned
-at the old release path. Each pass drains `.219`, tiger, and `.175`, then scans
-quarantine, the registered retired `.219` run root, and completed preflight gate
-reports on the mini. Source failures leave that run in place and do not stop
-other pages. A complete pass without retirement stops retrying holdbacks until
-the next scheduled pass. The sweep does not remove live landing receipts,
+at the old release path. Each pass drains `.219`, tiger, and `.175` in
+least-free-disk order, one `res` lease per host and in parallel, then scans
+quarantine and completed preflight gate reports on the mini. Source failures
+leave that run in place and do not stop other pages. A complete pass without
+retirement stops retrying holdbacks until the next scheduled pass, and the
+pass summary on stderr names every failed stage. Runs already held by screening
+whose local files keep the same size, mtime, inode, and screening-rule version
+stay out of later pages; any change makes the run eligible again. After a
+cycle with retirements, only candidates skipped as busy or claimed are
+revisited. The sweep does not remove live landing receipts,
 integration worktrees, retired checkout/Git stores, or VAK package inputs.
 `node scripts/fleet-report.mjs --hours 24 --json` and the text duty status report
 cold bytes, free bytes, and sample age. Cold data above 20 GiB or two consecutive
@@ -1580,13 +1585,16 @@ The writer cache is pruned with remote verification after independent readback;
 the private scratch is removed at batch exit. The shared `runs` ref is updated
 without force under a short publication lock and existing patch proofs can be reused.
 
-Bulk sweeps and off-root relay commands share one controller slot. If it is busy,
-retry after the other relay finishes. The hourly sweep drains `.219`, tiger and
-`.175` in order before quarantine, the retired root, and Mini evidence. Payload
-staging and LFS transfers within a relay are serial. `--pipelines` only affects
-remote metadata and retirement fanout, not controller payload staging. The
-separate run-end fast path still has its 32 MiB transfer cap. Each batch reports
-planning, transport, screening, LFS upload, fresh readback and retirement times.
+Bulk sweeps take one controller relay slot per host, while off-root archive
+commands, quarantine, and Mini evidence take the shared relay slot. If that
+slot is busy, retry after the other relay finishes. The hourly sweep drains
+`.219`, tiger, and `.175` in parallel before quarantine and Mini evidence. Index
+appends and cursor/metric/held-cache writes are safe under concurrency, and Git
+publication is serialized on the shared `runs` ref. Payload staging and LFS
+transfers within a relay are serial. `--pipelines` only affects remote metadata
+and retirement fanout, not controller payload staging. The separate run-end
+fast path still has its 32 MiB transfer cap. Each batch reports planning,
+transport, screening, LFS upload, fresh readback and retirement times.
 
 Slot reuse treats `.data/vak-web-runs` as browser evidence, not disposable
 scratch. After the existing live-workspace and retained-input checks, it renames

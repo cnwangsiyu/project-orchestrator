@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import fcntl
 import os
+import re
 import select
 import subprocess
 import time
@@ -12,12 +13,15 @@ class RelayBusy(RuntimeError):
 
 
 @contextmanager
-def relay_slot(shared):
+def relay_slot(shared, name=None):
     archive = shared / 'archive'
     archive.mkdir(mode=0o700, exist_ok=True)
     if archive.is_symlink():
         raise RuntimeError('unsafe archive directory')
-    fd = os.open(archive / 'relay.lock', os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    if name is not None and not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', name):
+        raise RuntimeError('invalid archive relay slot name')
+    lock = 'relay.lock' if name is None else f'relay-{name}.lock'
+    fd = os.open(archive / lock, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

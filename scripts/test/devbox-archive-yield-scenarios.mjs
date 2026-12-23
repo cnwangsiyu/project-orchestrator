@@ -31,21 +31,29 @@ import json, os, sys
 from pathlib import Path
 shared = Path(os.environ['RULES_SHARED'])
 args = sys.argv[1:]
-slot = 'devbox-cn-fixture-1'
-hold = shared/'locks'/f'{slot}.d'
+def slot_for(box):
+    return 'devbox-cn-fixture-' + box.rsplit('.', 1)[-1]
+def hold_for(slot):
+    return shared/'locks'/f'{slot}.d'
 def emit(value):
     with (shared/'events').open('a') as log:
         print(value, file=log)
 if args[0] == 'wait-pool':
     box = args[args.index('--for')+1].split()[-1]
+    slot = slot_for(box)
+    hold = hold_for(slot)
     hold.mkdir(parents=True)
     (hold/'info').write_text('by\\t'+args[args.index('--by')+1]+'\\npid\\t'+args[args.index('--pid')+1]+'\\n')
     (hold/'box').write_text(box)
     emit('claim '+box)
     print('slot='+slot)
 elif args[0] == 'slot-host':
+    slot = args[1]
+    hold = hold_for(slot)
     print(json.dumps(dict(slot=slot, kind='remote', host=(hold/'box').read_text(), target='fixture@fixture', root='/fixture')))
 elif args[0] == 'return':
+    slot = args[1]
+    hold = hold_for(slot)
     emit('return '+(hold/'box').read_text())
     (hold/'box').unlink(); (hold/'info').unlink(); hold.rmdir()
 else:
@@ -81,16 +89,19 @@ archive.pointer = lambda *args: None
 archive.publish = lambda *args: emit('publish') or 'fixture-commit'
 archive.verify_grouped = lambda *args: emit('verify') or {}
 def stage(self, parts):
+    slot = sys.argv[sys.argv.index('--slot')+1]
     command([sys.executable, '-c', """
 import os, time
 from pathlib import Path
+import sys
 shared = Path(os.environ['RULES_SHARED'])
-(shared/'stage.pid').write_text(str(os.getpid()))
+box = (shared/'locks'/(sys.argv[1]+'.d')/'box').read_text()
+(shared/f'stage-{box}.pid').write_text(str(os.getpid()))
 with (shared/'events').open('a') as log:
     print('stage', file=log)
 while not (shared/'stage.release').exists():
     time.sleep(0.02)
-"""], timeout=50)
+""", slot], timeout=50)
     return ('fixture.tar.zst', {}, [], [])
 archive.stage_group = stage
 def retire(self, ids, process):
@@ -214,12 +225,27 @@ try {
   const stopped = fixture('stopped', '10.37.251.219');
   const child = start(stopped, []);
   await event(stopped, 'stage');
+  const stageDeadline = Date.now() + 20000;
+  while (stopped.events().filter(label => label === 'stage').length < 3) {
+    assert.ok(Date.now() < stageDeadline && child.exitCode === null, `missing parallel stages: ${stopped.events()}`);
+    await delay(25);
+  }
   child.kill('SIGTERM');
   await finish(stopped, 130);
-  assert.deepEqual(stopped.events(), [`claim ${stopped.box}`, 'stage', 'cleanup', `return ${stopped.box}`]);
+  const stoppedHosts = ['10.37.251.219', '10.199.23.51', '10.37.121.175'];
+  const events = stopped.events();
+  assert.deepEqual(events.filter(label => label.startsWith('claim ')).sort(), stoppedHosts.map(h => `claim ${h}`).sort());
+  assert.equal(events.filter(label => label === 'stage').length, 3);
+  assert.equal(events.filter(label => label === 'cleanup').length, 3);
+  assert.deepEqual(events.filter(label => label.startsWith('return ')).sort(), stoppedHosts.map(h => `return ${h}`).sort());
+  assert.ok(Math.max(...events.map((label, index) => label.startsWith('claim ') ? index : -1))
+    < Math.min(...events.map((label, index) => label.startsWith('return ') ? index : Infinity)),
+  `hosts did not hold leases concurrently: ${events}`);
   assert.deepEqual(JSON.parse(fs.readFileSync(stopped.cursor)), [1, first]);
-  const pid = Number(fs.readFileSync(path.join(stopped.shared, 'stage.pid'), 'utf8'));
-  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  for (const host of stoppedHosts) {
+    const pid = Number(fs.readFileSync(path.join(stopped.shared, `stage-${host}.pid`), 'utf8'));
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  }
 
   const script = path.join(tree, 'stage-devbox-archive-launchd.py');
   fs.copyFileSync(path.join(source, 'stage-devbox-archive-launchd.py'), script);
