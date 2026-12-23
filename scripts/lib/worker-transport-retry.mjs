@@ -2,7 +2,7 @@ import { configuredPersonalAccounts } from './personal-accounts.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { rulesShared } from './global-rules.mjs';
-import { poolOf } from './trae-health.mjs';
+import { poolOf, planAllowsModel } from './trae-health.mjs';
 
 export const TRANSPORT_BACKOFF_MS = 60000;
 export const TRANSPORT_CONTINUE_MESSAGE = 'The previous turn was cut off by a network/stream error. Continue the task from where you stopped; do not redo finished steps; re-check the state of anything you were changing.';
@@ -25,7 +25,8 @@ export const transportHealthBlock = ({ home, model, now = Date.now() }) => {
   const health = read(path.join(home,'worker-health.json'));
   const lanes = read(path.join(home,'lane-state.json')), queues = read(path.join(home,'queue-state.json'));
   if (!health || !lanes || !queues) return 'lane health metadata unreadable';
-  if (health.planQuota) return 'TRAE plan quota exhausted; waiting for a successful recovery probe';
+  if (health.planQuota && !planAllowsModel(health.planQuota, model))
+    return 'TRAE plan quota exhausted; waiting for a successful recovery probe';
   const family = poolOf(model), id = String(model ?? '').toLowerCase();
   for (const row of [health,health.pools?.[family],health.modelPauses?.[id]].filter(Boolean))
     if (row.pausedUntil > now || ['hard', 'model-access'].includes(row.kind) && row.pausedUntil) return 'lane paused or awaiting a recovery probe';

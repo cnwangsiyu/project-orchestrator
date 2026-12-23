@@ -942,10 +942,10 @@ for (const [sc, args] of ERRORS) {
   console.log(`${bad.length ? 'FAIL' : 'ok  '} outcome dedupe      ${cases.length} cases${bad.length ? ` — failing #${bad.join(', #')}` : ''}`);
 }
 {
-  const { noteFailure, claimProbes, startPlanProbe, planProbeResult, probeResult, noteSuccess, readPause, readPoolPauses, failureKind } =
-    await import('../lib/trae-health.mjs');
+  const { noteFailure, claimProbes, startPlanProbe, planProbeResult, probeResult, noteSuccess, readPause, readPoolPauses, failureKind,
+    planAllowsModel } = await import('../lib/trae-health.mjs');
   const home = fs.mkdtempSync(path.join(tmp, 'trae-plan-'));
-  const sol = 'gpt-6.1-sol', astra = 'gpt-6-astra', minute = 60000, firstDue = now + 30 * minute;
+  const sol = 'gpt-6.1-sol', astra = 'gpt-6-astra', gem = 'gemini-3.1-pro-preview', minute = 60000;
   const denial = JSON.stringify({ codexErrorInfo: 'usageLimitExceeded',
     message: 'You have exceeded your usage quota for this period. https://ark.bytedance.net/subscription/agent-plan-enterprise' });
   assert.equal(failureKind(denial), 'plan-quota');
@@ -954,38 +954,118 @@ for (const [sc, args] of ERRORS) {
   const scenario = S.traePlan = { ...S.traeOnly, codex: S.traeOnly.codex.map(a => a.kind === 'trae' ? { ...a, home } : a) };
   const preview = () => parseRouteJSON(run('traePlan', ['implement']));
   assert.equal(preview().pick?.account, 'trae');
-  // The hold must persist even if the budget and its 30-minute probe deadline look favorable.
+  // The hold must persist even if the budget and its 30-minute probe deadline look favorable; it is model-scoped.
   noteFailure(home, denial, now - h, sol);
-  noteFailure(home, denial, now, astra);
-  assert.equal(readPause(home, now).since, now - h);
+  let pause = readPause(home, now);
+  assert.equal(pause.since, now - h);
+  assert.equal(pause.model, sol);
+  assert.deepEqual(pause.denied, [sol]);
+  assert.deepEqual(pause.exempt, []);
+  assert.equal(planAllowsModel(pause, sol), false);
+  assert.equal(planAllowsModel(pause, gem), false);
   assert.deepEqual(readPoolPauses(home, now), {});
   assert.ok(preview().why.some(line => line.includes('PLAN QUOTA EXHAUSTED')));
   assert.notEqual(preview().pick?.account, 'trae');
+  // A success from a model outside the incident only exempts that model; the pause and its alert state stay active.
   noteSuccess(home, astra, now);
-  assert.ok(readPause(home, now), 'an unrelated turn completion cannot clear the plan incident');
-  const [first] = claimProbes(home, now, [sol, astra]);
+  pause = readPause(home, now);
+  assert.ok(pause, 'an unrelated turn completion cannot clear the plan incident');
+  assert.deepEqual(pause.exempt, [astra]);
+  assert.equal(planAllowsModel(pause, astra), true);
+  assert.equal(planAllowsModel(pause, sol), false);
+  const exemptPick = parseRouteJSON(run('traePlan', ['implement', '--exclude-account', 'main']));
+  assert.equal(exemptPick.pick?.account, 'trae');
+  assert.equal(exemptPick.pick?.model, astra);
+  // A model that was exempt and is then denied moves back into denied.
+  noteFailure(home, denial, now + minute, astra);
+  pause = readPause(home, now + minute);
+  assert.deepEqual(pause.denied, [sol, astra]);
+  assert.deepEqual(pause.exempt, []);
+  // The recovery probe targets the denied primary model, never an arbitrary listed model.
+  const claimAt = now + 30 * minute;
+  const [first] = claimProbes(home, claimAt, [astra, gem, sol]);
   assert.equal(first.scope, 'plan');
-  assert.deepEqual(claimProbes(home, now, [sol, astra]), []);
-  assert.equal(planProbeResult(home, sol, first.claim, true, now), false);
-  assert.equal(startPlanProbe(home, sol, first.claim, now), true);
-  assert.equal(startPlanProbe(home, sol, first.claim, now), false);
-  assert.equal(planProbeResult(home, sol, first.claim, false, now + minute), true);
-  assert.deepEqual(claimProbes(home, firstDue - 1, [sol, astra]), []);
-  assert.equal(readPause(home, firstDue).lastProbeAt, now);
-  const [second] = claimProbes(home, firstDue, [sol, astra]);
-  assert.equal(second.model, astra);
-  assert.equal(planProbeResult(home, sol, first.claim, true, firstDue), false);
-  assert.equal(startPlanProbe(home, astra, second.claim, firstDue), true);
-  assert.equal(planProbeResult(home, astra, second.claim, true, firstDue + minute), true);
-  assert.equal(readPause(home, firstDue + minute), null);
+  assert.equal(first.model, sol);
+  assert.deepEqual(claimProbes(home, claimAt, [astra, gem, sol]), []);
+  assert.equal(planProbeResult(home, sol, first.claim, true, claimAt), false);
+  assert.equal(startPlanProbe(home, sol, first.claim, claimAt), true);
+  assert.equal(startPlanProbe(home, sol, first.claim, claimAt), false);
+  assert.equal(planProbeResult(home, sol, first.claim, false, claimAt + minute, denial), true);
+  assert.deepEqual(claimProbes(home, claimAt + 29 * minute, [astra, gem, sol]), []);
+  assert.equal(readPause(home, claimAt + 30 * minute).lastProbeAt, claimAt);
+  const [second] = claimProbes(home, claimAt + 30 * minute, [astra, gem, sol]);
+  assert.equal(second.model, sol, 'a failed primary probe is retried as the recovery probe');
+  assert.equal(planProbeResult(home, sol, first.claim, true, claimAt + 30 * minute), false);
+  assert.equal(startPlanProbe(home, sol, second.claim, claimAt + 30 * minute), true);
+  assert.equal(planProbeResult(home, sol, second.claim, true, claimAt + 31 * minute), true);
+  assert.equal(readPause(home, claimAt + 31 * minute), null);
   assert.equal(preview().pick?.account, 'trae');
-  const familyPause = noteFailure(home, 'daily quota exhausted', firstDue + minute, sol);
+  const familyPause = noteFailure(home, 'daily quota exhausted', claimAt + 31 * minute, sol);
   const [familyProbe] = claimProbes(home, familyPause.pausedUntil);
   assert.equal(probeResult(home, sol, false, denial, familyPause.pausedUntil, familyProbe.claim), true);
   assert.equal(readPause(home).kind, 'plan-quota');
+  assert.equal(readPause(home).since, now - h, 'a re-denial within an hour keeps the incident original since');
   assert.equal(readPoolPauses(home, familyPause.pausedUntil).gpt.pausedUntil, familyPause.pausedUntil);
   delete S.traePlan;
-  console.log('ok   TRAE plan denial, account fence, 30-minute claim cadence and cross-model recovery');
+  console.log('ok   TRAE plan denial, model-scoped exemption, denied-model recovery probe and original since');
+}
+{
+  const { noteFailure, claimProbes, startPlanProbe, planProbeResult, noteSuccess, readPause, failureKind, planAllowsModel } =
+    await import('../lib/trae-health.mjs');
+  const minute = 60000, denial = 'usage quota for this period';
+  const sol = 'gpt-6.1-sol', astra = 'gpt-6-astra', gem = 'gemini-3.1-pro-preview', flash = 'deepseek-v4.1-flash';
+  // Unknown denied model: the recovery probe falls back to the first routable GPT model, skipping non-GPT entries.
+  const unknown = fs.mkdtempSync(path.join(tmp, 'trae-plan-unknown-'));
+  noteFailure(unknown, denial, now);
+  const [fallback] = claimProbes(unknown, now + 30 * minute, [gem, sol, astra]);
+  assert.equal(fallback.scope, 'plan');
+  assert.equal(fallback.model, sol);
+  assert.equal(startPlanProbe(unknown, sol, fallback.claim, now + 30 * minute), true);
+  assert.equal(planProbeResult(unknown, sol, fallback.claim, true, now + 30 * minute + 1), true);
+  assert.equal(readPause(unknown, now + 30 * minute + 1), null);
+  // A primary model no longer listed falls back to the first routable GPT model, skipping exempt and paused ones.
+  const gone = fs.mkdtempSync(path.join(tmp, 'trae-plan-gone-'));
+  noteFailure(gone, denial, now, 'gpt-5.5');
+  noteSuccess(gone, astra, now + 1);
+  assert.deepEqual(readPause(gone, now + 1).exempt, [astra]);
+  const [replacement] = claimProbes(gone, now + 30 * minute, [astra, gem, sol]);
+  assert.equal(replacement.model, sol);
+  const gonePaused = fs.mkdtempSync(path.join(tmp, 'trae-plan-gone-paused-'));
+  noteFailure(gonePaused, denial, now, 'gpt-5.5');
+  noteFailure(gonePaused, 'gpt-6-astra is unavailable because its metadata could not be resolved', now + 1, astra);
+  const [unpaused] = claimProbes(gonePaused, now + 30 * minute, [astra, gem, sol]);
+  assert.equal(unpaused.model, sol);
+  // A primary still listed wins over other GPT models regardless of list order.
+  const primary = fs.mkdtempSync(path.join(tmp, 'trae-plan-primary-'));
+  noteFailure(primary, denial, now, astra);
+  const [chosen] = claimProbes(primary, now + 30 * minute, [sol, astra]);
+  assert.equal(chosen.model, astra);
+  // Success of any other model denied during this incident clears the pause.
+  const deniedPair = fs.mkdtempSync(path.join(tmp, 'trae-plan-denied-pair-'));
+  noteFailure(deniedPair, denial, now, sol);
+  noteFailure(deniedPair, denial, now + 1, astra);
+  noteSuccess(deniedPair, astra, now + 2);
+  assert.equal(readPause(deniedPair, now + 2), null);
+  // A legacy/out-of-band probe result for a non-denied model only exempts it and never emits a recovery.
+  const legacy = fs.mkdtempSync(path.join(tmp, 'trae-plan-legacy-'));
+  noteFailure(legacy, denial, now, sol);
+  const file = path.join(legacy, 'worker-health.json'), rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+  rec.planQuota = { ...rec.planQuota, pausedUntil: now - 1, probingAt: now - 2 * minute, probeClaim: 'legacy-claim',
+    probeModel: flash, startedAt: now - minute, lastProbeAt: now - minute };
+  delete rec.planQuota.probeMayClear;
+  fs.writeFileSync(file, JSON.stringify(rec));
+  assert.equal(planProbeResult(legacy, flash, 'legacy-claim', true, now), true);
+  const after = readPause(legacy, now);
+  assert.ok(after, 'a legacy non-denied probe success cannot clear the pause');
+  assert.equal(planAllowsModel(after, flash), true);
+  assert.equal(planAllowsModel(after, sol), false);
+  const [retry] = claimProbes(legacy, now, [sol, flash]);
+  assert.equal(retry.model, sol);
+  assert.equal(startPlanProbe(legacy, sol, retry.claim, now), true);
+  assert.equal(planProbeResult(legacy, sol, retry.claim, true, now + 1), true);
+  assert.equal(readPause(legacy, now + 1), null);
+  assert.equal(failureKind(denial), 'plan-quota');
+  console.log('ok   TRAE plan recovery probe fallback, denied-only clearing and legacy exemption');
 }
 // Fallback models on the company account (user, 2026-11-10: "gpt 不可用/失败也按照评测结果做一下路由"): per-family
 // TRAE pauses; GPT out → DeepSeek-V4.1-Flash → Gemini-3.1-Pro → Claude; with GPT up, a different

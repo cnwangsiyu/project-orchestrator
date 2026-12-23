@@ -203,6 +203,10 @@ try {
     assert.match(transportHealthBlock({ home: f.home, model: 'glm-5.4-ap', now: pause.pausedUntil + 1 }), /plan quota exhausted/);
     assert.equal(f.run('turn').status, 1);
     assert.equal(f.calls().filter(row => row.method === 'turn/start').length, 1);
+    noteSuccess(f.home, 'glm-5.4-ap', pause.pausedUntil + 1);
+    assert.equal(transportHealthBlock({ home: f.home, model: 'glm-5.4-ap', now: pause.pausedUntil + 2 }), null,
+      'a model exempt from the plan incident is not fenced by the transport retry guard');
+    assert.match(transportHealthBlock({ home: f.home, model: 'gpt-6.1-sol', now: pause.pausedUntil + 2 }), /plan quota exhausted/);
   });
   check('W754: after five overlapping failures and 40 minutes, route Sol while one Astra probe gets the lane', () => {
     const home = path.join(tmp,'w754'); fs.mkdirSync(home);
