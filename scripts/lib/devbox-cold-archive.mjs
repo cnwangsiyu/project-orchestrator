@@ -401,7 +401,7 @@ export async function retireColdArchive({ shared, host, control, ssh, now = Date
   return { removedBytes };
 }
 
-export const coldArchivePython = String.raw`
+export const coldArchivePython = fs.readFileSync(new URL('./devbox_slot_edit_store.py', import.meta.url), 'utf8') + String.raw`
 import re, stat, hashlib, fcntl, tempfile
 cold_uuid=re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
 cold_edit=re.compile(r'slot-edits/[a-f0-9]{16}-[a-f0-9]{32}\.(?:patch|index\.patch|untracked\.zlist|json)')
@@ -426,8 +426,12 @@ def cold_file(ctl,name):
 def cold_open(p,limit):
     fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
     f=os.fdopen(fd,'rb'); st=os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_size>limit:
-        f.close(); raise RuntimeError('cold archive requires a bounded regular file')
+    try:
+        if (not stat.S_ISREG(st.st_mode) or st.st_size>limit or st.st_uid!=os.getuid()
+                or (st.st_nlink!=1 and not slot_patch_link(p,st))):
+            raise RuntimeError('cold archive requires a bounded regular file')
+    except BaseException:
+        f.close(); raise
     return f,st
 
 def cold_read_json(p):
@@ -470,7 +474,10 @@ def cold_plan(ctl):
         if len(files)>=128 or st.st_size>remaining:
             omitted.append(name); continue
         f,st=cold_open(p,remaining)
-        with f: files.append({'name':name,'size':st.st_size,'digest':cold_digest(f)})
+        with f:
+            digest=cold_digest(f)
+            slot_patch_check(p,st,digest)
+            files.append({'name':name,'size':st.st_size,'digest':digest})
         remaining-=st.st_size
     return {'run':ctl.name,'month':time.strftime('%Y-%m',time.gmtime((ctl/'done.json').stat().st_mtime)),
             'files':files,'omitted':len(omitted),'omittedPatch':any(n.endswith('.patch') for n in omitted)}
@@ -480,6 +487,7 @@ def cold_send(ctl):
     p=cold_file(ctl,d['name']); f,st=cold_open(p,cold_max)
     with f:
         if st.st_size!=d['size'] or cold_digest(f)!=d['digest']: raise RuntimeError('cold archive changed')
+        slot_patch_check(p,st,d['digest'])
         f.seek(0)
         import shutil
         shutil.copyfileobj(f,sys.stdout.buffer,1024*1024)
@@ -504,6 +512,7 @@ def cold_record(ctl):
             p=cold_file(ctl,row['name']); f,st=cold_open(p,cold_max)
             with f:
                 if row['size']!=st.st_size or row['sha256']!=cold_digest(f): raise RuntimeError('cold archive changed before recording')
+                slot_patch_check(p,st,row['sha256'])
             rows[row['name']]=row
         with tempfile.NamedTemporaryFile(mode='w',dir=ctl,delete=False) as tmp:
             try:
@@ -532,9 +541,10 @@ def cold_retire(ctl,expected,cutoff):
             with f:
                 if st.st_mtime>cutoff or st.st_size!=row['size'] or cold_digest(f)!=row['sha256']: continue
                 if not os.path.samestat(st,p.lstat()) or st.st_ctime_ns!=os.fstat(f.fileno()).st_ctime_ns: continue
-                p.unlink()
+                released=slot_patch_unlink(p,st,row['sha256'])
             if p.exists() or p.is_symlink(): raise RuntimeError('cold source unlink not verified')
-            removed.append({'name':name,'bytes':st.st_blocks*512})
+            slot_patch_sync(p.parent)
+            removed.append({'name':name,'bytes':released})
     return removed
 `;
 

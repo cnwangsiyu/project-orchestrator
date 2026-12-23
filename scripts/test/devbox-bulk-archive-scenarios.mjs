@@ -169,5 +169,58 @@ else:
     raise AssertionError('accepted wrong member hash')
 `, path.join(tools, 'devbox-bulk-archive.py'), dir], { encoding: 'utf8', timeout: 20000 });
   assert.equal(streaming.status, 0, streaming.stderr || String(streaming.error));
-  console.log('opaque cold-archive, mini evidence, pending references and changed-byte guards passed');
+  const resilience = spawnSync('python3', ['-B', '-c', `
+import collections, contextlib, os, runpy, subprocess, sys, threading, time, types
+from pathlib import Path
+bulk, sweep = (runpy.run_path(p) for p in sys.argv[1:3])
+page = lambda cold, end, retired=0, errors={}: {'coldBytes':cold,'endOfPageCycle':end,'retiredFiles':retired,'pageFailures':errors}
+def drive(steps):
+    iterator = iter(steps)
+    outcome = sweep['pages'](lambda: next(iterator))
+    assert next(iterator, None) is None
+    return outcome
+assert drive([(0,[page(100,False,1)]),(1,[]),(0,[page(0,True,1)])]) == ('failed',0), 'one failed page does not end pass'
+assert drive([(0,[page(100,True,1)]),(0,[page(100,True)])]) == ('held',100), 'retry after progress, stop on full stalled cycle'
+assert drive([(0,[page(10,False,errors={'retire':1})]),(0,[page(0,True,1)])]) == ('failed',0)
+assert drive([(75,[])]) == ('busy',None)
+assert drive([(1,[])]*3) == ('failed',None)
+assert drive([(0,[page(0,True)])]) == ('ok',0)
+threshold = 20*2**30
+first = sweep['health']('failed',{},threshold+1)
+assert first['pressure'] and not first['repeatedFailure']
+assert sweep['health']('failed',first,None)['repeatedFailure']
+assert not sweep['health']('ok',first,threshold)['pressure']
+assert sweep['health']('busy',first,None)['consecutiveFailures'] == 1
+
+late = Path(sys.argv[3])/'sweep-temp'; late.mkdir()
+old = late/'devbox-archive-sweep.abc123'; old.mkdir(mode=0o700); (old/'cold-batch-abcdefgh').mkdir()
+fresh = late/'devbox-archive-sweep.def456'; fresh.mkdir(mode=0o700)
+foreign = late/'other-temp.abc123'; foreign.mkdir(mode=0o700)
+now=time.time(); os.utime(old,(now-90000,now-90000)); os.utime(foreign,(now-90000,now-90000))
+sweep['clean_orphans'](late,now)
+assert not old.exists() and fresh.is_dir() and foreign.is_dir()
+
+archive = object.__new__(bulk['GroupedArchive'])
+archive.args = types.SimpleNamespace(continue_on_error=True)
+archive.host = 'fixture'
+archive.timing_lock = threading.Lock()
+archive.failures = collections.Counter()
+def stage(items):
+    if 3 in items:
+        raise bulk['ArchiveCommandError']('ssh', subprocess.CompletedProcess([],1,stderr=b'cold archive source operation refused: source-changed\\n'))
+    return items
+assert archive.recover_slices([1,2,3,4,5],stage,'bundle-group') == [1,2,4,5]
+assert archive.failures['bundle-group'] == 1
+@contextlib.contextmanager
+def stream():
+    yield None
+archive.retire_stream = stream
+def process(run, retire):
+    if run == 2: raise RuntimeError('remote retirement refused')
+    return run
+assert archive.retire_lane([1,2,3],process) == [1,3]
+assert archive.failures['retire'] == 1
+`, path.join(tools, 'devbox-bulk-archive.py'), path.join(tools, 'devbox-archive-sweep.py'), dir], { encoding: 'utf8' });
+  assert.equal(resilience.status, 0, resilience.stderr);
+  console.log('opaque cold-archive, mini evidence, pending references, changed-byte guards and sweep recovery passed');
 } finally { fs.rmSync(dir, { recursive: true, force: true }); }

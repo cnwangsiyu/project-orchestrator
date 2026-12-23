@@ -140,6 +140,16 @@ try {
   const json = cli(['--hours', '72', '--json']); assert.equal(json.status, 0, json.stderr); assert.equal(JSON.parse(json.stdout).schema, 1);
   for (const args of [['--hours', '0'], ['--hours', 'bad'], ['--since', 'invalid'], ['--hours', '1', '--since', '2026-11-16T00:00:00Z']]) assert.equal(cli(args).status, 1);
   assert.deepEqual(fs.readdirSync(tmp).sort(), before, 'report must remain read-only');
+  fs.mkdirSync(path.join(tmp, 'archive/metrics'), { recursive: true });
+  fs.mkdirSync(path.join(tmp, 'archive/sweep-status'));
+  const archiveSample = { root: '/runner', freeBytes: 73 * 2 ** 30, sampledAt: new Date(now).toISOString() };
+  fs.writeFileSync(path.join(tmp, 'archive/metrics/10.199.23.51.json'), JSON.stringify({ ...archiveSample, host: '10.199.23.51', coldBytes: 21 * 2 ** 30 }));
+  fs.writeFileSync(path.join(tmp, 'archive/metrics/10.37.251.219.json'), JSON.stringify({ ...archiveSample, host: '10.37.251.219', coldBytes: 20 * 2 ** 30 }));
+  fs.writeFileSync(path.join(tmp, 'archive/sweep-status/10.37.121.175.json'), JSON.stringify({ host: '10.37.121.175', consecutiveFailures: 2, checkedAt: archiveSample.sampledAt }));
+  const pressure = readFleet({ directory: tmp, now, since });
+  assert.deepEqual(pressure.coldArchiveAlerts.map(a => a.host), ['10.199.23.51', '10.37.121.175']);
+  assert.ok(fleetBoxLines(pressure).some(line => line.includes('COLD ARCHIVE ALERT 10.199.23.51: 21 GiB cold')));
+  assert.match(formatFleet(pressure), /COLD ARCHIVE ALERT 10\.37\.121\.175: 2 consecutive failed passes/);
   fs.writeFileSync(path.join(tmp, 'devbox-hosts.json'), '{}');
   assert.equal(readFleet({ directory: tmp, now, since }).boxes[0].diskFreeGiB, null);
   fs.writeFileSync(path.join(tmp, 'devbox-hosts.json'), '{');

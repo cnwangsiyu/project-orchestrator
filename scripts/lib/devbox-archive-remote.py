@@ -12,6 +12,9 @@ import tarfile
 import tempfile
 import time
 
+if 'slot_patch_check' not in globals():
+    from devbox_slot_edit_store import slot_patch_check, slot_patch_link, slot_patch_unlink
+
 UUID = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
 EDIT = re.compile(r'slot-edits/[a-f0-9]{16}-[a-f0-9]{32}\.(?:patch|untracked\.zlist|json)')
 INDEX = re.compile(r'slot-edits/[a-f0-9]{16}-[a-f0-9]{32}\.index\.patch')
@@ -42,10 +45,13 @@ def source(path, limit=2 * 1024 ** 3):
         raise ValueError('non-canonical archive path')
     f = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb')
     info = os.fstat(f.fileno())
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
-            or info.st_size > limit):
+    try:
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > limit
+                or (info.st_nlink != 1 and not slot_patch_link(path, info))):
+            raise ValueError('unsafe archive source')
+    except BaseException:
         f.close()
-        raise ValueError('unsafe archive source')
+        raise
     return f, info
 
 
@@ -89,8 +95,13 @@ def protected_refs(runs):
                 continue
         except FileNotFoundError:
             pass
-        with source(p, 1024 ** 2)[0] as f:
-            out.update(m.group(1).decode() for m in pattern.finditer(f.read()))
+        try:
+            with source(p, 1024 ** 2)[0] as f:
+                out.update(m.group(1).decode() for m in pattern.finditer(f.read()))
+        except FileNotFoundError:
+            # An input list can disappear after the initial existence check.
+            # Do not ignore a replacement, symlink, or other unreadable input.
+            if p.exists() or p.is_symlink(): raise
     return out
 
 
@@ -129,6 +140,13 @@ def digest_file(f, name):
     return sha.hexdigest()
 
 
+def planned_source(path, info, item):
+    slot_patch_check(path, info, item['sha256'])
+    # Creating or retiring another alias changes ctime, not the sealed bytes.
+    return (str(info.st_ino) == item['inode'] and info.st_size == item['size']
+            and (str(info.st_ctime_ns) == item['ctime'] or info.st_nlink > 1))
+
+
 def describe(ctl, request):
     if not terminal(ctl, request):
         return None
@@ -141,6 +159,7 @@ def describe(ctl, request):
             f, st = source(ctl/name)
             with f:
                 digest = digest_file(f, name)
+                slot_patch_check(ctl/name, st, digest)
                 if name.startswith('slot-edits/') and name.endswith('.json') and st.st_size <= 16384:
                     f.seek(0)
                     try:
@@ -179,7 +198,7 @@ def bundle(ctl, request):
                 raise ValueError('invalid bundle entry')
             f, st = source(ctl/name)
             with f:
-                if str(st.st_ino) != item['inode'] or str(st.st_ctime_ns) != item['ctime'] or st.st_size != item['size']:
+                if not planned_source(ctl/name, st, item):
                     raise ValueError('source changed since screened plan')
                 info = tarfile.TarInfo('payload.patch' if request.get('blob') else name)
                 info.mode = 0o600; info.size = item['size']
@@ -233,18 +252,18 @@ def retire(ctl, request):
             try:
                 f, st = source(ctl/name)
                 with f:
-                    if (str(st.st_ino) != row['inode'] or str(st.st_ctime_ns) != row['ctime'] or st.st_size != row['size']
+                    if (not planned_source(ctl/name, st, row)
                             or digest_file(f, name) != row['sha256'] or not os.path.samestat(st, (ctl/name).lstat())
                             or os.fstat(f.fileno()).st_ctime_ns != st.st_ctime_ns):
                         continue
                     if not pointed:
                         save_pointer(ctl, request)
                         pointed = True
-                    (ctl/name).unlink()
+                    released = slot_patch_unlink(ctl/name, st, row['sha256'])
                     dirty.add((ctl/name).parent)
                 if not (ctl/name).exists() and not (ctl/name).is_symlink():
-                    removed.append({'name': name, 'bytes': st.st_blocks*512})
-            except FileNotFoundError:
+                    removed.append({'name': name, 'bytes': released})
+            except (FileNotFoundError, ValueError):
                 continue
         for directory in dirty:
             sync_directory(directory)
@@ -444,7 +463,7 @@ def group_operation(mode, runs, request):
                 seen.add(member)
                 f, st = source(runs/run/name)
                 with f:
-                    if (str(st.st_ino), str(st.st_ctime_ns), st.st_size) != (item['inode'], item['ctime'], item['size']):
+                    if not planned_source(runs/run/name, st, item):
                         raise ValueError('grouped source changed before packing')
                     info = tarfile.TarInfo(member); info.mode = 0o600; info.size = item['size']
                     pack.addfile(info, f)
@@ -465,16 +484,22 @@ def main(mode, request):
         return group_operation(mode, runs, request)
     if mode == 'list':
         rows = []
-        total = 0
-        after = request.get('after') or [0, '']
+        total, counted = 0, set()
+        largest_first = request.get('largestFirst', False)
+        after = request.get('after') or ([-sys.maxsize, ''] if largest_first else [0, ''])
         skip = set(request.get('skipRuns', []))
         for ctl in runs.iterdir():
             try:
                 if not terminal(ctl, request):
                     continue
-                count = sum((ctl/name).lstat().st_blocks*512 for name in names(ctl) if name == 'output.log' or name.endswith('.patch'))
-                total += count
-                key = [int((ctl/'done.json').stat().st_mtime), ctl.name]
+                infos = [(ctl/name).lstat() for name in names(ctl) if name == 'output.log' or name.endswith('.patch')]
+                count = sum(st.st_blocks*512 for st in infos)
+                for st in infos:
+                    identity = (st.st_dev, st.st_ino)
+                    if identity not in counted:
+                        total += st.st_blocks*512
+                        counted.add(identity)
+                key = [-count if largest_first else int((ctl/'done.json').stat().st_mtime), ctl.name]
                 if key > after and (ctl.name not in skip or count) and (count or not request.get('payloadFirst')):
                     rows.append([*key, count])
             except (OSError, ValueError):
@@ -517,6 +542,13 @@ if __name__ == '__main__':
             retire_stream()
         else:
             main(sys.argv[1], json.load(sys.stdin))
-    except (OSError, ValueError, RuntimeError):
-        print('cold archive source operation refused', file=sys.stderr)
+    except (OSError, ValueError, RuntimeError) as error:
+        if isinstance(error, BlockingIOError): reason = 'busy'
+        elif isinstance(error, FileNotFoundError): reason = 'missing-source'
+        elif isinstance(error, PermissionError): reason = 'permission'
+        elif isinstance(error, OSError): reason = 'io-error'
+        elif str(error) in ('run not cold', 'grouped run became active'): reason = 'source-not-cold'
+        elif str(error).startswith(('source changed', 'grouped source changed')): reason = 'source-changed'
+        else: reason = 'invalid-source'
+        print('cold archive source operation refused: '+reason, file=sys.stderr)
         sys.exit(1)

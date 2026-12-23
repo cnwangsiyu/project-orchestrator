@@ -233,14 +233,37 @@ export function readFleet({ directory = process.env.RES_DIR || process.env.RULES
     }
   } catch (error) { if (error.code !== 'ENOENT') warnings.push('Cold archive metrics unavailable.'); }
   if (archiveSamples.length) report.coldArchives = archiveSamples;
+  const archiveAlerts = new Map();
+  for (const sample of archiveSamples) {
+    const alert = archiveAlerts.get(sample.host) ?? { host: sample.host, coldBytes: 0, consecutiveFailures: 0 };
+    alert.coldBytes += sample.coldBytes;
+    archiveAlerts.set(sample.host, alert);
+  }
+  for (const host of ['10.37.251.219', '10.199.23.51', '10.37.121.175']) {
+    const pass = readOptional(`archive/sweep-status/${host}.json`);
+    if (pass?.host !== host || !Number.isSafeInteger(pass.consecutiveFailures) || pass.consecutiveFailures < 2
+        || !Number.isFinite(Date.parse(pass.checkedAt))) continue;
+    const alert = archiveAlerts.get(host) ?? { host, coldBytes: 0 };
+    archiveAlerts.set(host, { ...alert, consecutiveFailures: pass.consecutiveFailures });
+  }
+  const actionable = [...archiveAlerts.values()].filter(a => a.coldBytes > 20 * 2 ** 30 || a.consecutiveFailures >= 2);
+  if (actionable.length) report.coldArchiveAlerts = actionable;
   report.warnings.push(...warnings); return report;
 }
 
 const number = value => value == null ? '?' : String(value);
 const disks = box => box.filesystems?.map(disk => `${disk.role} ${disk.path}: ${number(disk.freeGiB)}/${number(disk.totalGiB)} GiB free` +
   (disk.probedAt ? ` (${disk.probedAt}${disk.stale ? ', STALE' : ''})` : ' (probe unavailable)')).join('; ');
-const coldArchiveLines = report => (report.coldArchives || []).map(a =>
-  `Cold archive ${a.host} ${a.root}: ${round(a.coldBytes / 2 ** 30)} GiB awaiting archive; ${round(a.freeBytes / 2 ** 30)} GiB free (${a.sampledAt}${a.stale ? ', STALE' : ''})`);
+const coldArchiveLines = report => [
+  ...(report.coldArchiveAlerts || []).map(a => {
+    const reasons = [];
+    if (a.coldBytes > 20 * 2 ** 30) reasons.push(`${round(a.coldBytes / 2 ** 30)} GiB cold (limit 20 GiB)`);
+    if (a.consecutiveFailures >= 2) reasons.push(`${a.consecutiveFailures} consecutive failed passes`);
+    return `COLD ARCHIVE ALERT ${a.host}: ${reasons.join('; ')}`;
+  }),
+  ...(report.coldArchives || []).map(a =>
+    `Cold archive ${a.host} ${a.root}: ${round(a.coldBytes / 2 ** 30)} GiB awaiting archive; ${round(a.freeBytes / 2 ** 30)} GiB free (${a.sampledAt}${a.stale ? ', STALE' : ''})`),
+];
 export function fleetBoxLines(report) {
   const boxes = [report.totals.mini, ...report.boxes].map(box => box.dynamic ? 'mini: weighted local compute; see res status local for claims and headroom' : `${box.id}: ${box.slots} slots, busy ${number(box.busyPct)}%, idle ${number(box.idlePct)}%, wait p90 ${number(box.waits.p90Minutes)} min, ${box.currentHolders.length} held` +
     (box.id === 'mini' ? '' : disks(box) ? `, ${disks(box)}` : `, disk free ${number(box.diskFreeGiB)} GiB${box.diskProbedAt ? ` (probe ${box.diskProbedAt}${box.diskProbeStale ? ', STALE' : ''})` : ' (probe unavailable)'}${box.quarantined ? ', QUARANTINED' : ''}`));

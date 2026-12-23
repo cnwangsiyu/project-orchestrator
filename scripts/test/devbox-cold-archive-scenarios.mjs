@@ -125,7 +125,7 @@ try {
   fs.mkdirSync(other);
   work('checkout', '--', 'example.mjs');
   const capture = `import json,os,pathlib,subprocess,sys,time\n${slotHygienePython}\n` +
-    `root,control,workspace,origin=sys.argv[1:]; tree=pathlib.Path(workspace)\n` +
+    `root,control,workspace,origin=sys.argv[1:]; tree=pathlib.Path(workspace).resolve()\n` +
     `slot_archive(tree,tree,{'root':root,'control':control},[],[],origin)`;
   const saved = turn('python3', ['-c', capture, root, other, source, sourceURL]);
   assert.equal(saved.code, 0, saved.stderr);
@@ -140,5 +140,74 @@ try {
   assert.equal(archived.indexed, 1, JSON.stringify(archived));
   const copied = readIndex().find(row => row.storage === 'git' && row.path.startsWith(`${other}/`));
   assert.equal(git('--git-dir', sourceRemote, 'rev-parse', `${copied.stagedCommit}^{tree}`), git('--git-dir', sourceRemote, 'rev-parse', `${copied.commit}^{tree}`));
+
+  // A source-only checkout can acquire both staged and unstaged hydrated LFS
+  // content. Exact pointer postimages are omitted, not nearby real edits.
+  const mixed = path.join(tmp, 'mixed-source');
+  git('init', '-q', mixed);
+  const mg = (...args) => git('-C', mixed, ...args);
+  const writeMixed = (name, contents) => fs.writeFileSync(path.join(mixed, name), contents);
+  const hydrated = Buffer.from([0, 1, 2, 3, 255]);
+  const pointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${dig(hydrated)}\nsize ${hydrated.length}\n`;
+  writeMixed('.gitattributes', '*.ttf filter=lfs -text\n');
+  for (const name of ['staged font.ttf', '字体.ttf', 'changed.ttf', 'only-index.ttf']) writeMixed(name, pointer);
+  writeMixed('app.mjs', 'export const n = 1;\n');
+  mg('add', '.'); mg('commit', '-qm', 'pointer base');
+  writeMixed('staged font.ttf', hydrated);
+  writeMixed('only-index.ttf', Buffer.from([0, 1, 2, 3, 254]));
+  mg('add', 'staged font.ttf', 'only-index.ttf');
+  writeMixed('only-index.ttf', hydrated);
+  writeMixed('字体.ttf', hydrated);
+  writeMixed('changed.ttf', Buffer.from([0, 1, 2, 3, 254]));
+  writeMixed('app.mjs', 'export const n = 2;\n');
+  const captures = ['aaaaaaaa-bbbb-cccc-dddd-111111111111', 'aaaaaaaa-bbbb-cccc-dddd-222222222222'].map(id => {
+    const ctl = path.join(root, 'runs', id);
+    fs.mkdirSync(ctl);
+    const result = turn('python3', ['-c', capture, root, ctl, mixed, sourceURL]);
+    assert.equal(result.code, 0, result.stderr);
+    const dir = path.join(ctl, 'slot-edits'), listed = fs.readdirSync(dir);
+    const meta = JSON.parse(fs.readFileSync(path.join(dir, listed.find(name => name.endsWith('.json'))), 'utf8'));
+    const patches = listed.filter(name => name.endsWith('.patch'));
+    assert.equal(patches.length, 2);
+    const treePatch = patches.find(name => !name.endsWith('.index.patch'));
+    const indexPatch = patches.find(name => name.endsWith('.index.patch'));
+    const working = fs.readFileSync(path.join(dir, treePatch), 'utf8');
+    const indexed = fs.readFileSync(path.join(dir, indexPatch), 'utf8');
+    assert.match(working, /app\.mjs/);
+    assert.match(working, /changed\.ttf/);
+    assert.equal(working.match(/^diff --git /gm).length, 2);
+    assert.match(indexed, /only-index\.ttf/);
+    assert.equal(indexed.match(/^diff --git /gm).length, 1);
+    const proofs = new Map(meta.lfsEquivalent.map(row => [row.path, row]));
+    assert.deepEqual([...proofs.keys()].sort(), ['only-index.ttf', 'staged font.ttf', '字体.ttf'].sort());
+    assert.deepEqual(proofs.get('staged font.ttf'), { path: 'staged font.ttf', size: hydrated.length, oid: dig(hydrated), worktree: true, index: true });
+    assert.deepEqual(proofs.get('only-index.ttf'), { path: 'only-index.ttf', size: hydrated.length, oid: dig(hydrated), worktree: true });
+    for (const name of ['done', 'owner', 'group']) {
+      const p = path.join(ctl, `${name}.json`);
+      fs.writeFileSync(p, JSON.stringify({ run: id, gone: true, pid: 2147483647, start: '42' }));
+      fs.utimesSync(p, old, old);
+    }
+    return { id, ctl, treePatch: `slot-edits/${treePatch}`, digest: dig(working) };
+  });
+  const aliases = captures.map(c => path.join(c.ctl, c.treePatch));
+  const object = path.join(root, 'slot-edit-objects', captures[0].digest.slice(0, 2), captures[0].digest);
+  assert.deepEqual(aliases.map(p => fs.statSync(p).ino), [fs.statSync(object).ino, fs.statSync(object).ino]);
+  assert.equal(fs.statSync(object).nlink, 3);
+  const apply = (op, item, fields) => turn('python3', [new URL('../lib/devbox-archive-remote.py', import.meta.url).pathname, op], {
+    input: JSON.stringify({ root: fs.realpathSync(root), run: item.id, cutoff: now/1000 - 86400, blocked: [], ...fields }),
+  });
+  const plans = captures.map(item => {
+    const result = apply('describe', item);
+    assert.equal(result.code, 0, result.stderr);
+    return JSON.parse(result.stdout).files.find(f => f.name === item.treePatch);
+  });
+  assert.deepEqual(plans.map(p => p.sha256), [captures[0].digest, captures[0].digest]);
+  for (const [i, item] of captures.entries()) {
+    const result = apply('retire', item, { files: [plans[i]], ref: 'refs/heads/runs', commit: 'fixture', object: 'fixture' });
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(fs.existsSync(aliases[i]), false);
+    assert.equal(fs.existsSync(object), i === 0);
+    assert.equal(JSON.parse(result.stdout)[0].bytes > 0, i === 1);
+  }
   console.log('devbox cold archive scenarios passed');
 } finally { fs.rmSync(tmp, { recursive: true, force: true }); }

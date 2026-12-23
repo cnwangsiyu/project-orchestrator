@@ -31,7 +31,7 @@ HERE = Path(__file__).resolve().parent
 _relay_spec = importlib.util.spec_from_file_location('devbox_archive_relay', HERE/'lib/devbox_archive_relay.py')
 relay = importlib.util.module_from_spec(_relay_spec)
 _relay_spec.loader.exec_module(relay)
-REMOTE = (HERE/'lib/devbox-archive-remote.py').read_text()
+REMOTE = (HERE/'lib/devbox_slot_edit_store.py').read_text() + '\n' + (HERE/'lib/devbox-archive-remote.py').read_text()
 REF = 'refs/heads/runs'
 ORIGIN = 'git@code.byted.org:wangsiyu.chris/devbox-archive.git'
 URL = 'https://code.byted.org/wangsiyu.chris/devbox-archive'
@@ -40,12 +40,21 @@ UID = re.compile(r'/runs/([a-f0-9-]{36})(?:/|$)')
 GIB = 2 ** 30
 
 
+class ArchiveCommandError(RuntimeError):
+    def __init__(self, program, result):
+        self.returncode = result.returncode
+        hint = re.search(rb'^cold archive source operation refused: (busy|missing-source|permission|source-changed|source-not-cold|invalid-source|io-error)$', result.stderr, re.M)
+        self.reason = hint[1].decode() if program == 'ssh' and hint else None
+        detail = f'; {self.reason}' if self.reason else ''
+        super().__init__(f'{program} operation failed (exit {self.returncode}{detail})')
+
+
 def command(args, *, out=None, payload=None, env=None, timeout=600, check=True):
     input_args = {'stdin': subprocess.DEVNULL} if payload is None else {'input': payload}
     result = subprocess.run(args, **input_args, stdout=out or subprocess.PIPE,
                             stderr=subprocess.PIPE, env=env, timeout=timeout)
     if check and result.returncode:
-        raise RuntimeError(f'{Path(args[0]).name} operation failed (exit {result.returncode})')
+        raise ArchiveCommandError(Path(args[0]).name, result)
     return result
 
 
@@ -229,17 +238,18 @@ class Archive:
         data = json.dumps({**self.base, 'blocked': active_refs(self.args.shared), **details}).encode()
         script = 'set -o pipefail; nice -n 10 timeout 1800 python3 -c ' + shlex.quote(REMOTE) + ' bundle-group | nice -n 10 zstd -q -T1 -1 -c'
         # The request is metadata only. Keep SSH stdin independent of the streamed payload.
-        with tempfile.TemporaryFile(dir=self.scratch) as request:
+        with tempfile.TemporaryFile(dir=self.scratch) as request, tempfile.TemporaryFile(dir=self.scratch) as diagnostics:
             request.write(data)
             request.seek(0)
             with subprocess.Popen([*self.connection, self.target, 'bash -c ' + shlex.quote(script)],
-                                  stdin=request, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                                  stdin=request, stdout=subprocess.PIPE, stderr=diagnostics) as proc:
                 timer = threading.Timer(1830, proc.kill)
                 timer.start()
                 try:
                     yield proc.stdout
-                    if proc.wait(timeout=30):
-                        raise RuntimeError('compressed group transfer failed or timed out')
+                    if rc := proc.wait(timeout=30):
+                        diagnostics.seek(0)
+                        raise ArchiveCommandError('ssh', subprocess.CompletedProcess([], rc, stderr=diagnostics.read(16384)))
                 finally:
                     timer.cancel()
                     timer.join()
@@ -280,10 +290,13 @@ class Archive:
         published = {Path(item).name.removesuffix('.tar.zst') for item in names if item.endswith('.tar.zst')}
         published.update(getattr(self, 'grouped_runs', set()))
         return self.ssh('list', {'maxRuns': self.args.max_runs, 'skipRuns': sorted(published),
-                                 'payloadFirst': self.args.payload_first, 'after': after})
+                                 'payloadFirst': self.args.payload_first, 'largestFirst': self.args.largest_first,
+                                 'after': after})
 
     def cursor_file(self):
-        suffix = ('-retired' if self.args.root else '') + ('-payload' if self.args.payload_first else '')
+        suffix = (('-retired' if self.args.root else '') + ('-payload' if self.args.payload_first else '')
+                  + ('-largest' if self.args.largest_first else '')
+                  + ('-verified-patches' if self.args.verified_patches_only else ''))
         return self.args.shared/'archive'/f'.cursor-{self.host}{suffix}.json'
 
     def read_cursor(self):
@@ -640,6 +653,32 @@ class GroupedArchive(Archive):
             with self.timing_lock:
                 self.times[name] += time.monotonic() - started
 
+    def refused(self, phase, error):
+        with self.timing_lock:
+            self.failures[phase] += 1
+        detail = str(error) if isinstance(error, ArchiveCommandError) else type(error).__name__
+        print(f'archive {self.host} {phase} deferred: {detail}', file=sys.stderr, flush=True)
+
+    def recover_slices(self, items, action, phase):
+        if not self.args.continue_on_error:
+            return action(items)
+        # Retry isolated source races, not a disconnected host or slow transport.
+        # Keep the recovery work bounded even if every member was changed.
+        pending, results, splits = [items], [], 0
+        while pending:
+            part = pending.pop()
+            try:
+                results.extend(action(part))
+            except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as error:
+                if (len(part) > 1 and splits < 16 and isinstance(error, ArchiveCommandError)
+                        and error.reason in ('source-changed', 'source-not-cold', 'missing-source', 'invalid-source')):
+                    pivot = len(part)//2
+                    pending.extend((part[pivot:], part[:pivot]))
+                    splits += 1
+                else:
+                    self.refused(phase, error)
+        return results
+
     def existing_patches(self, hashes):
         found = {}
         index = self.args.shared/'archive/index.ndjson'
@@ -684,8 +723,10 @@ class GroupedArchive(Archive):
             size += allocated
         if keys:
             chunks.append(keys)
+        def describe(keys):
+            return self.recover_slices(keys, lambda batch: self.ssh('describe-group', {'ids': batch}), 'describe-group')
         with ThreadPoolExecutor(max_workers=self.args.pipelines) as pool:
-            return [plan for batch in pool.map(lambda keys: self.ssh('describe-group', {'ids': keys}), chunks) for plan in batch]
+            return [plan for batch in pool.map(describe, chunks) for plan in batch]
 
     def stage_group(self, plans):
         def make_entries(text_only=False, excluded=()):
@@ -784,7 +825,7 @@ class GroupedArchive(Archive):
         rows, selected = [], []
         for f in files:
             row = proof.get((run, f['name'])) or (proof.get(f['sha256']) if f['name'].endswith('.patch') else None)
-            if not row:
+            if not row or row['size'] != f['size']:
                 continue
             path = row['objectPath']
             pin = pointers.get(path)
@@ -796,6 +837,9 @@ class GroupedArchive(Archive):
                          'archiveSha256': pin[0], 'archiveSize': pin[1], 'storage': 'git-lfs', 'verified_at': stamp(),
                          'reason': ('opaque-patch-without-verified-git-replay' if f['name'].endswith('.patch') else
                                     'independent-run-log' if f['name'] == 'output.log' else 'runner-control-evidence')})
+            if self.args.reuse_verified_patches and row.get('verified_at'):
+                rows[-1].update(verificationMethod='prior-lfs-readback-and-exact-source-sha',
+                                previousVerificationAt=row.get('previousVerificationAt', row['verified_at']))
             if f['name'] == 'output.log' or f['name'].startswith('slot-edits/'):
                 selected.append(f)
         append(self.args.shared, rows)
@@ -812,8 +856,31 @@ class GroupedArchive(Archive):
         append(self.args.shared, removed)
         return sum(r['removedBytes'] for r in removed), len(removed)
 
+    def retire_lane(self, ids, process):
+        if not self.args.continue_on_error:
+            with self.retire_stream() as retire:
+                return [process(run, retire) for run in ids]
+        done, errors, retire = [], 0, None
+        with ExitStack() as stream:
+            for run in ids:
+                try:
+                    if retire is None:
+                        retire = stream.enter_context(self.retire_stream())
+                    done.append(process(run, retire))
+                    errors = 0
+                except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as error:
+                    self.refused('retire', error)
+                    errors += 1
+                    # A per-run refusal leaves the protocol synchronized; a
+                    # transport failure needs a fresh stream for the next run.
+                    if str(error) != 'remote retirement refused':
+                        stream.close()
+                        retire = None
+                        if errors >= 3: break
+        return done
+
     def execute(self):
-        self.times, self.timing_lock = Counter(), threading.Lock()
+        self.times, self.failures, self.timing_lock = Counter(), Counter(), threading.Lock()
         started = time.monotonic()
         self.grouped_runs = set()
         index = self.args.shared/'archive/index.ndjson'
@@ -843,12 +910,17 @@ class GroupedArchive(Archive):
             sizes.append((run, size))
             allocated += size
         last = next(reversed(ids.values()), None)
+        if self.args.continue_on_error and last:
+            # Record pagination, not verification. Skipped data is still local
+            # and will be reconsidered on the next complete cycle.
+            self.save_cursor(last)
         plans = self.phase('remotePlan', self.describe_page, sizes) if ids else []
         code, patches, all_files = {}, {}, {}
         for plan in plans:
             run = plan['run']
-            code[run] = self.phase('sourceReplay', self.replay_code, run, plan)
-            plan['files'] = [f for f in plan['files'] if not f.get('hold') and f not in code[run]]
+            code[run] = [] if self.args.verified_patches_only else self.phase('sourceReplay', self.replay_code, run, plan)
+            plan['files'] = [f for f in plan['files'] if not f.get('hold') and f not in code[run]
+                             and (not self.args.verified_patches_only or f['name'].endswith('.patch'))]
             all_files[run] = list(plan['files'])
             for f in plan['files']:
                 if f['name'].endswith('.patch'):
@@ -860,7 +932,7 @@ class GroupedArchive(Archive):
         with ExitStack() as stack:
             previous = self.existing_patches(patches)
             granted = set()
-            for digest in patches.keys() - previous.keys():
+            for digest in (() if self.args.verified_patches_only else patches.keys() - previous.keys()):
                 lock = stack.enter_context(os.fdopen(os.open(lockdir/digest, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'w'))
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -885,29 +957,38 @@ class GroupedArchive(Archive):
                 plan['files'] = retained
             groups = list(self.group([plan for plan in plans if plan['files']]))
             with ThreadPoolExecutor(max_workers=self.args.pipelines) as pool:
-                staged = [result for group in groups if (result := self.stage_group(group))]
+                def stage(parts):
+                    return [result] if (result := self.stage_group(parts)) else []
+                staged = [value for group in groups for value in self.recover_slices(group, stage, 'bundle-group')]
                 new_paths = [name for path, _expected, _rows, _held in staged if not self.pointer(path) for name in (path, path+'.ndjson')]
                 commit = self.publish(new_paths) if new_paths or previous or staged else self.git('rev-parse', 'HEAD').stdout.decode().strip()
                 expected = {path: proof for path, proof, _rows, _held in staged}
                 proof = dict(previous)
                 # Prior receipts are hash-pinned at the same remote object path. Require fresh
                 # object/member proof also for opaque patches reused from earlier batches.
+                reused_pins = {}
                 for digest, row in previous.items():
-                    prior = expected.setdefault(row['objectPath'], {})
-                    # Legacy and grouped formats have different other members; load their manifests below.
-                    prior[row['member']] = {'size': row['size'], 'sha256': digest}
+                    path = row['objectPath']
+                    if self.args.reuse_verified_patches:
+                        pin = (row['archiveSha256'], row['archiveSize'])
+                        if self.pointer(path) != pin:
+                            raise RuntimeError('previously verified patch pointer changed after refresh')
+                        reused_pins[path] = pin
+                    else:
+                        # A reused opaque member may live in either archive format.
+                        expected.setdefault(path, {})[row['member']] = {'size': row['size'], 'sha256': digest}
                 pointers = self.phase('lfsReadback', self.verify_grouped, expected, commit, {p for p, *_ in staged}) if expected else {}
+                pointers.update(reused_pins)
                 for path, _expected, rows, _held in staged:
                     for row in rows:
                         item = {**row, 'objectPath': path}
                         proof[row['sha256'] if row['name'].endswith('.patch') else (row['run'], row['name'])] = item
                 t = time.monotonic()
-                def retire_lane(ids):
-                    with self.retire_stream() as retire:
-                        return [self.finalize_run(run, all_files[run], code[run], proof, pointers, commit, retire) for run in ids]
+                def retire_run(run, retire):
+                    return self.finalize_run(run, all_files[run], code[run], proof, pointers, commit, retire)
                 ids = list(all_files)
                 lanes = [ids[off::self.args.pipelines] for off in range(self.args.pipelines) if off < len(ids)]
-                finished = [v for batch in pool.map(retire_lane, lanes) for v in batch]
+                finished = [v for batch in pool.map(lambda ids: self.retire_lane(ids, retire_run), lanes) for v in batch]
                 self.times['retirement'] = time.monotonic() - t
                 self.grouped_runs.update(run for run, _name in (k for k in proof if isinstance(k, tuple)))
         point = self.phase('inventory', self.plan, last) if last else metric
@@ -917,7 +998,7 @@ class GroupedArchive(Archive):
                           'effectivePipelines': min(len(lanes), self.args.pipelines), 'relayPipelines': min(1, len(groups)), 'heldEvidence': sum(len(v[3]) for v in staged),
                           'retiredFiles': sum(n for _b, n in finished), 'removedBytes': sum(b for b, _n in finished),
                           'free': point['free'], 'coldBytes': point['coldBytes'], 'endOfPageCycle': not point['runs'],
-                          'timingSeconds': {k: round(v, 3) for k, v in self.times.items()},
+                          'pageFailures': dict(self.failures), 'timingSeconds': {k: round(v, 3) for k, v in self.times.items()},
                           'wallSeconds': round(time.monotonic()-started, 3)}), flush=True)
 
     def verify_grouped(self, required, commit, exact):
@@ -1060,7 +1141,14 @@ def main():
     parser.add_argument('--max-runs', type=int, default=256)
     parser.add_argument('--inventory', action='store_true')
     parser.add_argument('--cursor', action='store_true', help='resume after the previous page; revisit holdbacks on the next cycle')
-    parser.add_argument('--payload-first', action='store_true', help='process oldest positive-size logs and edits first')
+    parser.add_argument('--payload-first', action='store_true', help='process positive-size logs and edits before receipts')
+    parser.add_argument('--largest-first', action='store_true', help='order cold run payloads by descending allocated bytes')
+    parser.add_argument('--reuse-verified-patches', action='store_true',
+                        help='reuse journaled LFS patch proof after checking the published pointer and local SHA-256')
+    parser.add_argument('--verified-patches-only', action='store_true',
+                        help='retire only already archived patches, without pushing any evidence')
+    parser.add_argument('--continue-on-error', action='store_true',
+                        help='checkpoint a page before processing and isolate individual source failures')
     parser.add_argument('--quarantine', action='store_true', help='archive detached browser-evidence quarantine')
     parser.add_argument('--grouped', action='store_true', help='bundle multiple cold runs in each LFS object')
     parser.add_argument('--group-gib', type=float, default=1)
@@ -1069,6 +1157,12 @@ def main():
     if (not 0 < args.batch_gib <= 20 or not 1 <= args.max_runs <= (2048 if args.grouped else 256)
             or not 1 <= args.group_gib <= 4 or not 1 <= args.pipelines <= 4 or not args.scratch.is_dir()):
         parser.error('invalid batch size, run cap or scratch')
+    if args.continue_on_error and not (args.grouped and args.cursor):
+        parser.error('--continue-on-error requires --grouped and --cursor')
+    if (args.largest_first or args.verified_patches_only or args.reuse_verified_patches) and not args.grouped:
+        parser.error('patch priority and proof reuse require --grouped')
+    if args.verified_patches_only:
+        args.reuse_verified_patches = args.payload_first = True
     if args.grouped and (args.kit_mini or args.quarantine):
         parser.error('--grouped supports standard devbox run archives only')
     if args.quarantine and (args.root or args.kit_mini or args.inventory or args.payload_first):
@@ -1125,6 +1219,9 @@ if __name__ == '__main__':
         main()
     except KeyboardInterrupt:
         sys.exit(130)
+    except (BlockingIOError, relay.RelayBusy):
+        print('bulk archive deferred: archive or relay lock busy', file=sys.stderr)
+        sys.exit(75)
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         # Do not emit subprocess stderr or source values.
         print(f'bulk archive stopped: {type(error).__name__}: {error if isinstance(error, RuntimeError) else "operation refused"}', file=sys.stderr)
