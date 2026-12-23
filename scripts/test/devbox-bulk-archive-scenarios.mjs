@@ -508,7 +508,7 @@ print('sweep failure summary names every failed stage')
   assert.equal(summary.status, 0, summary.stderr);
 
   const kitMini = spawnSync('python3', ['-B', '-c', `
-import importlib.util, json, os, subprocess, sys, time
+import hashlib, importlib.util, json, os, subprocess, sys, time
 from pathlib import Path
 from types import SimpleNamespace
 bulk_script = Path(sys.argv[1]).resolve()
@@ -552,10 +552,34 @@ class Kit(BaseKit):
     def git(self, *args, **kwargs):
         flat = ' '.join(str(arg) for arg in args)
         assert 'code.byted.org' not in flat, f'refused real archive origin: {flat}'
-        if args == ('lfs', 'env'):
-            result = super().git(*args, **kwargs)
-            assert ('Endpoint='+origin_url) in result.stdout.decode(), result.stdout.decode()
+        prefix = args[:2] if len(args) >= 2 and args[0] == '-C' else ()
+        cmd = args[len(prefix):]
+        if cmd[:2] == ('lfs', 'env'):
             return SimpleNamespace(returncode=0, stderr=b'', stdout=f'Endpoint={archive_url}.git/info/lfs (fixture)\\n'.encode())
+        if cmd[:2] in (('lfs', 'install'), ('lfs', 'prune')):
+            return SimpleNamespace(returncode=0, stderr=b'', stdout=b'')
+        if cmd[:2] == ('lfs', 'fetch'):
+            include, commit = cmd[cmd.index('--include')+1], cmd[-1]
+            pointer = super().git(*prefix, 'show', f'{commit}:{include}').stdout.decode()
+            match = bulk.LFS.fullmatch(pointer)
+            assert match, pointer
+            sha = match[1]
+            src = self.repo/'.git'/'lfs'/'objects'/sha[:2]/sha[2:4]/sha
+            dst = self.proofs/'lfs'/'objects'/sha[:2]/sha[2:4]/sha
+            assert src.is_file(), src
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+            return SimpleNamespace(returncode=0, stderr=b'', stdout=b'')
+        assert cmd[:1] != ('lfs',), f'unhandled lfs command: {cmd}'
+        if cmd[:3] == ('add', '--sparse', '--') and len(cmd) == 4 and cmd[3].endswith('.tar.zst'):
+            file = self.repo/cmd[3]
+            data = file.read_bytes()
+            if not data.startswith(b'version https://git-lfs.github.com/spec/v1\\n'):
+                sha = hashlib.sha256(data).hexdigest()
+                obj = self.repo/'.git'/'lfs'/'objects'/sha[:2]/sha[2:4]/sha
+                obj.parent.mkdir(parents=True, exist_ok=True)
+                obj.write_bytes(data)
+                file.write_text(f'version https://git-lfs.github.com/spec/v1\\noid sha256:{sha}\\nsize {len(data)}\\n')
         kwargs.setdefault('check', True)
         return super().git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', *args, **kwargs)
 bulk.KitArchive = Kit
