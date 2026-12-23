@@ -942,7 +942,7 @@ for (const [sc, args] of ERRORS) {
   console.log(`${bad.length ? 'FAIL' : 'ok  '} outcome dedupe      ${cases.length} cases${bad.length ? ` — failing #${bad.join(', #')}` : ''}`);
 }
 {
-  const { noteFailure, claimProbes, startPlanProbe, planProbeResult, noteSuccess, readPause, readPoolPauses, failureKind } =
+  const { noteFailure, claimProbes, startPlanProbe, planProbeResult, probeResult, noteSuccess, readPause, readPoolPauses, failureKind } =
     await import('../lib/trae-health.mjs');
   const home = fs.mkdtempSync(path.join(tmp, 'trae-plan-'));
   const sol = 'gpt-6.1-sol', astra = 'gpt-6-astra', minute = 60000, firstDue = now + 30 * minute;
@@ -979,6 +979,11 @@ for (const [sc, args] of ERRORS) {
   assert.equal(planProbeResult(home, astra, second.claim, true, firstDue + minute), true);
   assert.equal(readPause(home, firstDue + minute), null);
   assert.equal(preview().pick?.account, 'trae');
+  const familyPause = noteFailure(home, 'daily quota exhausted', firstDue + minute, sol);
+  const [familyProbe] = claimProbes(home, familyPause.pausedUntil);
+  assert.equal(probeResult(home, sol, false, denial, familyPause.pausedUntil, familyProbe.claim), true);
+  assert.equal(readPause(home).kind, 'plan-quota');
+  assert.equal(readPoolPauses(home, familyPause.pausedUntil).gpt.pausedUntil, familyPause.pausedUntil);
   delete S.traePlan;
   console.log('ok   TRAE plan denial, account fence, 30-minute claim cadence and cross-model recovery');
 }

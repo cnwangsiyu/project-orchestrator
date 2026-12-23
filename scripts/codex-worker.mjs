@@ -1367,6 +1367,7 @@ if (cmd === 'probe') {
   if (PROF?.kind !== 'trae' || typeof opts.model !== 'string') die('probe is for the TRAE account: --account trae probe --model M');
   const modelProbe = opts['probe-scope'] === 'model';
   const planProbe = opts['probe-scope'] === 'plan';
+  if (!planProbe && readPause(PROF.home)?.kind === 'plan-quota') die('TRAE plan recovery supersedes the lane probe', 1);
   if (planProbe && !startPlanProbe(PROF.home, opts.model, opts['probe-claim'])) die('Plan recovery probe claim is unavailable or already started', 1);
   if (modelProbe && !startModelProbe(PROF.home, opts.model, opts['probe-claim'])) die('Model recovery probe claim is unavailable or already started', 1);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-probe-'));

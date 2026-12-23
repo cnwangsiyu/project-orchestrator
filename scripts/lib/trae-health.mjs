@@ -362,7 +362,12 @@ export const modelProbeResult = (home, model, claim, ok, why, now = Date.now()) 
   const id = modelId(model), r = rec.modelPauses?.[id];
   if (r?.kind !== MODEL_ACCESS || !claim || r.probeClaim !== claim
     || !Number.isFinite(r.startedAt) || r.startedAt < r.pausedUntil || now < r.startedAt) return false;
-  if (!ok && failureKind(why) === PLAN_QUOTA) recordPlanDenial(home, rec, now, id);
+  if (!ok && failureKind(why) === PLAN_QUOTA) {
+    rec.modelPauses[id] = { ...r, probingAt: null, probeClaim: null, startedAt: null };
+    recordPlanDenial(home, rec, now, model);
+    write(home, rec);
+    return true;
+  }
   if (ok) delete rec.modelPauses[id];
   else {
     rec.modelPauses[id] = accessPause(id, r.streak + (isModelAccessFailure(why) ? 1 : 0), now, r.resetsAt);
@@ -381,7 +386,12 @@ export const probeResult = (home, model, ok, why = '', now = Date.now(), claim =
   if (!pool || !rec.pools?.[pool]) return;
   const r=rec.pools[pool];
   if (!claim || claim!==r.probeClaim || !(r.probingAt>=r.pausedUntil) || now<r.probingAt) return false;
-  if (!ok && failureKind(why) === PLAN_QUOTA) recordPlanDenial(home, rec, now, model);
+  if (!ok && failureKind(why) === PLAN_QUOTA) {
+    rec.pools[pool] = { ...r, probingAt: null, probeClaim: null };
+    recordPlanDenial(home, rec, now, model);
+    write(home, rec);
+    return true;
+  }
   if (ok) delete rec.pools[pool];
   else {
     const restricted = !!rec.pools[pool].restricted || RESTRICTED.test(rec.pools[pool].reason ?? '') || RESTRICTED.test(why);
