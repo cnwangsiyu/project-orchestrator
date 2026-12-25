@@ -944,6 +944,7 @@ export const auditWorkerEvents = (rows = auditRows(), since = 0) => {
       if (!acked) a.unacknowledged++;
       else {
         a.acknowledgedCount++;
+        if (row.event === 'message' && row.name?.startsWith('nightly-review-')) continue;
         const at = exactAckAt(row, a.ack) ?? a.receipts.findLast((r) => (row.seq >= r.from && row.seq <= r.through) || r.ids?.includes(row.id))?.t;
         if (Number.isFinite(at)) a.delays.push(Math.max(0, at - row.t));
         else a.latencyUnknown++;
@@ -953,6 +954,7 @@ export const auditWorkerEvents = (rows = auditRows(), since = 0) => {
   return [...owners.values()].map(({ delays, runs, ack, receipts, acknowledgedCount, ...a }) => {
     delays.sort((a, b) => a - b);
     const p = (n) => delays.length ? delays[Math.max(0, Math.ceil(delays.length * n) - 1)] : null;
-    return { ...a, acknowledged: acknowledgedCount, finishToAckMs: { p50: p(.5), p90: p(.9), max: delays.at(-1) ?? null }, retentionDays: 7 };
+    return { ...a, acknowledged: acknowledgedCount,
+      finishToAckMs: { sampleCount: delays.length, p50: p(.5), p90: p(.9), max: delays.at(-1) ?? null }, retentionDays: 7 };
   });
 };

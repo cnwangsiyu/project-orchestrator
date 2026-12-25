@@ -143,7 +143,13 @@ try {
   ], errors: {}, history: {} }));
   const candidateRoute = row(2, 'p', 'candidate', 'implement', { routeId: 'route:candidate', kindResult: 'launch' });
   const otherRoute = { ...candidateRoute, routeId: 'route:other' };
-  fs.appendFileSync(routeLog, [candidateRoute, otherRoute, { kind: 'launch', t: now - 60000, project: 'p', name: 'candidate',
+  const voidedRoute = { ...candidateRoute, name: 'abandoned', routeId: 'route:abandoned' };
+  fs.appendFileSync(routeLog, [candidateRoute, otherRoute,
+    { ...candidateRoute, name: 'blocked', routeId: 'route:blocked', kindResult: 'blocked' },
+    { ...candidateRoute, name: 'R-route-check', routeId: 'route:check', routeArgs: ['implement', '--name', 'R-route-check'] },
+    { ...candidateRoute, name: 'R-route-check', routeId: 'route:task', routeArgs: ['implement', '--task-dir', '/fixture'] },
+    voidedRoute, { t: now - 1000, kind: 'void', routeId: voidedRoute.routeId },
+    { kind: 'launch', t: now - 60000, project: 'p', name: 'candidate',
     routeAt: otherRoute.t, routeId: otherRoute.routeId, ...pick }].map(JSON.stringify).join('\n') + '\n');
   const evidenceResult = JSON.parse(execFileSync(process.execPath, [review, '--cached', '--until', String(now), '--json'], { env, encoding: 'utf8' }));
   const [ttadk, trae] = evidenceResult.companyHealth;
@@ -158,6 +164,8 @@ try {
   }
   const coverage = evidenceResult.globalRules.coverage;
   assert.equal(coverage.decisionsWithoutLaunchEvidence, coverage.launchEvidenceGaps.length);
+  assert.ok(coverage.launchEvidenceGaps.some(gap => gap.routeId === 'route:task'));
+  assert.ok(!coverage.launchEvidenceGaps.some(gap => ['route:blocked', 'route:check', 'route:abandoned'].includes(gap.routeId)));
   assert.deepEqual(coverage.launchEvidenceGaps.filter(gap => gap.name === 'candidate'), [
     { t: candidateRoute.t, routeId: candidateRoute.routeId, project: 'p', name: 'candidate', kindResult: 'launch', status: 'UNKNOWN' },
   ]);

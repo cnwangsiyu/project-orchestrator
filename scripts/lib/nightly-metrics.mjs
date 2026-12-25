@@ -92,14 +92,16 @@ export function computeNightly({ day, review, resources, usage, agents, roster, 
   const metrics = [], findings = [], unknown = new Set();
   const pointer = (source, field) => `${evidence[source] ?? source}#${field}`;
   const historyPointer = field => pointer('metrics', `resourceHistory.${field}`);
-  const add = (id, value, limit, source, field, { project = null, owner = null, ownerResolution, comparison = 'observe', unknownClass = id } = {}) => {
+  const add = (id, value, limit, source, field, { project = null, owner = null, ownerResolution, comparison = 'observe',
+    unknownClass = id, sampleCount, triggered = comparison === 'above' ? value > limit : comparison === 'below' ? value < limit
+      : comparison === 'at-or-below' ? value <= limit : false } = {}) => {
     const missing = value == null;
     if (missing && unknownClass) unknown.add(unknownClass);
-    const triggered = !missing && (comparison === 'above' ? value > limit : comparison === 'below' ? value < limit : comparison === 'at-or-below' ? value <= limit : false);
     const row = { id, project, owner, value, threshold: limit, comparison, status: missing ? 'UNKNOWN' : triggered ? 'FINDING' : 'OK', evidence: [pointer(source, field)] };
+    if (sampleCount !== undefined) row.sampleCount = sampleCount;
     if (ownerResolution) row.ownerResolution = ownerResolution;
     metrics.push(row);
-    if (triggered) findings.push({ ...row, class: id.split('/')[0] });
+    if (!missing && triggered) findings.push({ ...row, class: id.split('/')[0] });
   };
   const rules = review?.globalRules;
   const aliases = readProjectAliases();
@@ -125,16 +127,34 @@ export function computeNightly({ day, review, resources, usage, agents, roster, 
   if (rules?.coverage?.decisionsWithoutLaunchEvidence > 0) unknown.add('launch-evidence');
   const acks = rules?.acknowledgements;
   add('rules-acks', Array.isArray(acks) ? `${acks.filter(a => a.current).length}/${acks.length} current` : null, null, 'review', 'globalRules.acknowledgements');
+  const liveSessions = new Map((Array.isArray(agents) ? agents : []).filter(a =>
+    fullSessionId(a?.sessionId) && /主对话$/.test(a.name ?? '') && !retiredOrchestratorTitle(a.name)).map(a => [a.sessionId, a]));
+  const changedAt = review?.digestChangedAt;
+  add('rules-version-age-hours', finite(changedAt) ? Math.max(0, now - changedAt) / 3600000 : null, null,
+    'review', 'digestChangedAt', { unknownClass: null });
+  let skippedStaleAcks = 0;
   for (const a of acks ?? []) {
     if (a.current === true) continue;
-    const firstSeen = a.staleSince ?? (finite(a.at) ? Math.max(a.at, review.digestChangedAt ?? a.at) : null);
-    add(`stale-rules/${a.session ?? a.orchestrator}`, a.current === false && finite(firstSeen) ? (now - firstSeen) / 3600000 : null,
+    const session = liveSessions.get(a.session);
+    if (!session) {
+      if (a.current === false) skippedStaleAcks++;
+      continue;
+    }
+    const sessionSince = finite(session.startedAt) ? session.startedAt : a.staleSince;
+    const dueSince = finite(changedAt) && finite(sessionSince) ? Math.max(changedAt, sessionSince, a.staleSince ?? changedAt) : null;
+    add(`stale-rules/${a.session}`, a.current === false && finite(dueSince) ? Math.max(0, now - dueSince) / 3600000 : null,
       config.staleRulesHoursMax, 'review', 'globalRules.acknowledgements', { owner: a.session, project: a.project, comparison: 'above', unknownClass: 'rules-acks' });
+    if (finite(dueSince)) metrics.at(-1).evidence.push(pointer('review', 'digestChangedAt'), pointer('agents', 'startedAt'));
   }
+  add('rules-acks-skipped', Array.isArray(acks) ? skippedStaleAcks : null, null, 'review', 'globalRules.acknowledgements', { unknownClass: null });
   if (!Array.isArray(review?.workerInbox)) add('inbox-p90', null, config.inboxP90MinutesMax, 'review', 'workerInbox');
   for (const i of review?.workerInbox ?? []) {
-    add(`inbox-p90/${i.owner}`, finite(i.finishToAckMs?.p90) ? i.finishToAckMs.p90 / 60000 : i.acknowledged === 0 && i.totalUnacknowledged === 0 ? 0 : null,
-      config.inboxP90MinutesMax, 'review', 'workerInbox', { owner: i.owner, comparison: 'above', unknownClass: 'inbox-latency' });
+    const sampleCount = i.finishToAckMs?.sampleCount ?? null;
+    const enough = sampleCount >= config.inboxP90SamplesMin;
+    const p90 = finite(i.finishToAckMs?.p90) ? i.finishToAckMs.p90 / 60000 : null;
+    const empty = sampleCount === 0 && !i.latencyUnknown;
+    add(`inbox-p90/${i.owner}`, empty ? '—' : p90, config.inboxP90MinutesMax, 'review', 'workerInbox',
+      { owner: i.owner, comparison: enough ? 'above' : 'observe', sampleCount, unknownClass: 'inbox-latency' });
     add(`inbox-pending/${i.owner}`, `${i.unacknowledged}/${i.totalUnacknowledged} pending; ${i.launchesWithoutIdentity} identity gaps; ${i.latencyUnknown} latency gaps`, null, 'review', 'workerInbox', { owner: i.owner });
     if (i.latencyUnknown > 0 || i.launchesWithoutIdentity > 0 || i.ownerStatus === 'UNKNOWN') unknown.add('inbox-identity');
   }
@@ -157,7 +177,14 @@ export function computeNightly({ day, review, resources, usage, agents, roster, 
     add(id, value ?? null, null, 'resources', `utilisation.${field}`);
   for (const [model, value] of entries(u?.quota?.trae?.highPriorityUnitsUnusedAtResetByModel))
     add(`trae-unused-reset-units/${model}`, value, null, 'resources', `utilisation.quota.trae.highPriorityUnitsUnusedAtResetByModel.${model}`, { unknownClass: 'trae-unused-reset-units' });
-  add('resource-over-gate-hours', u?.cpu?.hoursOverGate ?? null, config.overGateHoursMax, 'resources', 'utilisation.cpu.hoursOverGate', { comparison: 'above' });
+  const overGate = u?.cpu?.hoursOverGate ?? null;
+  const totalOverGateHours = finite(u?.cpu?.totalOverGateMs) ? u.cpu.totalOverGateMs / 3600000 : overGate;
+  const longestOverGate = u?.cpu?.longestOverGateMinutes ?? null;
+  add('resource-over-gate-hours', overGate, `> ${config.overGateHoursMax} h total or ≥ ${config.overGateSpanMinutesMin} min continuous`,
+    'resources', 'utilisation.cpu.hoursOverGate', { comparison: 'combined',
+      triggered: totalOverGateHours > config.overGateHoursMax || longestOverGate >= config.overGateSpanMinutesMin });
+  if (longestOverGate !== null) metrics.at(-1).evidence.push(pointer('resources', 'utilisation.cpu.longestOverGateMinutes'));
+  add('resource-longest-over-gate-minutes', longestOverGate, null, 'resources', 'utilisation.cpu.longestOverGateMinutes', { unknownClass: null });
   add('resource-coverage-pct', resources?.coverage?.coveragePct ?? null, config.resourceCoveragePctMin, 'resources', 'coverage', { comparison: 'below' });
   for (const [field, value] of entries(resources?.coverage).filter(([k]) => /Minutes$/.test(k))) add(`coverage/${field}`, value, null, 'resources', `coverage.${field}`);
   const resourceHistory = resourceLogMetrics(resourceLog, resourceRegistry, now);
@@ -236,8 +263,15 @@ export function computeNightly({ day, review, resources, usage, agents, roster, 
 
 export function metricTable(result) {
   const lines = ['| Metric | Value | Threshold | Status |', '|---|---|---|---|'];
-  const ordered = [...result.metrics].sort((a, b) => (a.status === 'FINDING' ? 0 : a.status === 'UNKNOWN' ? 1 : 2) - (b.status === 'FINDING' ? 0 : b.status === 'UNKNOWN' ? 1 : 2));
-  for (const r of ordered.slice(0, 37)) lines.push(`| ${esc(r.id)} | ${esc(round(r.value) ?? r.value)} | ${esc(r.comparison === 'observe' ? 'observe' : `${r.comparison} ${r.threshold}`)} | ${r.status} |`);
+  const reportFirst = new Set(['rules-acks-skipped', 'rules-version-age-hours', 'resource-over-gate-hours', 'resource-longest-over-gate-minutes']);
+  const priority = r => r.status === 'FINDING' ? 0 : reportFirst.has(r.id) ? 1 : r.status === 'UNKNOWN' ? 2 : 3;
+  const ordered = [...result.metrics].sort((a, b) => priority(a) - priority(b));
+  for (const r of ordered.slice(0, 37)) {
+    const samples = r.sampleCount === undefined ? '' : ` (${r.sampleCount ?? 'UNKNOWN'} samples)`;
+    const value = esc(round(r.value) ?? r.value);
+    const threshold = r.comparison === 'observe' ? 'observe' : r.comparison === 'combined' ? r.threshold : `${r.comparison} ${r.threshold}`;
+    lines.push(`| ${esc(r.id)} | ${value}${samples} | ${esc(threshold)} | ${r.status} |`);
+  }
   if (ordered.length > 37) lines.push(`| Additional metrics | ${ordered.length - 37}; see metrics.json | observe | recorded |`);
   return lines.join('\n');
 }

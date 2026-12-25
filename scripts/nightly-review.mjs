@@ -314,7 +314,8 @@ function compute(data) {
     evidence: { review: path.join(data, 'review-data-24h.json'), resources: path.join(data, 'resource-review-24h.json'),
       metrics: path.join(path.dirname(data), 'metrics.json'),
       resourceLog: path.join(data, 'log.tsv'), resourceRegistry: path.join(data, 'resources.tsv'),
-      weekly: path.join(data, 'review-data-168h.json'), usage: path.join(data, 'orch-usage-24h.json'), resourceHistory: path.join(data, 'resource-review-96h.json') } });
+      weekly: path.join(data, 'review-data-168h.json'), usage: path.join(data, 'orch-usage-24h.json'),
+      agents: path.join(data, 'agents.json'), resourceHistory: path.join(data, 'resource-review-96h.json') } });
   atomic(path.join(attemptDir, 'metrics.json'), result);
   atomic(path.join(dir, `${day}.metrics.json`), result);
   fs.writeFileSync(path.join(attemptDir, 'script-report.md'), nightlyReport(result));

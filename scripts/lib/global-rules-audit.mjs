@@ -2,6 +2,15 @@ import { readProjectAliases } from './project-aliases.mjs';
 import { findDecision, isRouteDecision, nameMatches, routedSeat, compareLaunch } from './global-rules.mjs';
 import { rulesAcknowledgements } from './rules-acknowledgements.mjs';
 
+export function expectsLaunchEvidence(row) {
+  if (!isRouteDecision(row) || row.kindResult === 'blocked' || row.executable === false) return false;
+  // Dry checks normally leave no record. Older R-route-check probes were logged without a launch scope.
+  if (!Array.isArray(row.routeArgs)) return true;
+  if (row.routeArgs.includes('--dry')) return false;
+  return !(row.name === 'R-route-check' && !row.launchContract
+    && !row.routeArgs.some(arg => /^--(?:cwd|task-dir)(?:=|$)/.test(arg)));
+}
+
 export const auditGlobalRules = ({ records, version, since, profiles = {}, ledgerRoot, shared }) => {
   const aliases = readProjectAliases(shared);
   const recent = records.filter((row) => row.t >= since && row.t <= Date.now());
@@ -46,7 +55,8 @@ export const auditGlobalRules = ({ records, version, since, profiles = {}, ledge
   for (const row of launchMismatches) add(row,`launch mismatch: ${row.differences.map(d=>d.field).join(', ')}${row.blocked?' (blocked; missing recorded personal approval)':''}`);
   for (const row of acknowledgements.filter((ack) => ack.current === false)) add(row, `rules-ack ${row.version ?? 'missing'} != ${version}`);
   for (const row of acknowledgements.filter(ack => ack.status === 'UNKNOWN')) add(row, 'rules-ack UNKNOWN: acknowledgement unavailable');
-  const launchEvidenceGaps = recent.filter(row => isRouteDecision(row) && !launches.some(launch => {
+  const voided = new Set(records.filter(row => row.kind === 'void' && row.routeId).map(row => row.routeId));
+  const launchEvidenceGaps = recent.filter(row => expectsLaunchEvidence(row) && !voided.has(row.routeId) && !launches.some(launch => {
     if (launch.routeId && row.routeId) return launch.routeId === row.routeId;
     return launch.routeAt === row.t && (!launch.project || aliases.same(launch.project, row.project))
       && nameMatches(launch.name, row, launch.project, aliases);

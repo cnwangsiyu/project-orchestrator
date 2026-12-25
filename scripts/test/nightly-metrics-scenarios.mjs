@@ -7,7 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { computeNightly, resourceLogMetrics, thresholds, metricTable, nightlyBrief } from '../lib/nightly-metrics.mjs';
 import { nightlyRecipients, rulesOwner, deliveryPlan, decisionMessage, deliverNightly } from '../lib/nightly-delivery.mjs';
-import { readEvents, inbox, eventLine } from '../lib/worker-events.mjs';
+import { readEvents, inbox, eventLine, auditWorkerEvents } from '../lib/worker-events.mjs';
+import { resourceUtilisation } from '../lib/resource-utilisation.mjs';
 import { rulesAcknowledgements } from '../lib/rules-acknowledgements.mjs';
 
 const now = Date.parse('2026-11-17T12:00:00Z');
@@ -18,7 +19,7 @@ const review = {
   globalRules: {unrouted: [], launchMismatches: [], personalQuotaWithoutOK: [], coverage: {decisionsWithoutLaunchEvidence: 0}, acknowledgements: [
     {project: 'video-agent', orchestrator: 'Video 主对话', session: 'video-session', current: true},
     {project: 'routing', orchestrator: '全局规则主对话', session: 'routing-session', current: true}]},
-  workerInbox: [{owner: 'video-session', finishToAckMs: {p90: 30 * 60000}, acknowledged: 1, unacknowledged: 0, totalUnacknowledged: 0, latencyUnknown: 0, launchesWithoutIdentity: 0}],
+  workerInbox: [{owner: 'video-session', finishToAckMs: {p90: 30 * 60000, sampleCount: 5}, acknowledged: 5, unacknowledged: 0, totalUnacknowledged: 0, latencyUnknown: 0, launchesWithoutIdentity: 0}],
   companyHealth: [{name: 'trae', ssoExpiresAt: now + 100 * 3600000, quotaExpiresAt: now + 100 * 3600000}]
 };
 const resources = {coverage: {coveragePct: 80}, utilisation: {
@@ -53,13 +54,56 @@ for (const [id, mutate] of [
   assert.match(prompt, new RegExp('"id": "' + id + '"'));
   assert.doesNotMatch(prompt, /"metrics"/);
 }
-const overloaded = structuredClone(resources); overloaded.utilisation.cpu.hoursOverGate = .01;
-assert.deepEqual(computeNightly({...base, resources: overloaded}).findings.map(f => f.id), ['resource-over-gate-hours']);
-const stale = structuredClone(review); stale.globalRules.acknowledgements[0] = {...stale.globalRules.acknowledgements[0], current: false, at: now - 72 * 3600000};
-assert.equal(computeNightly({...base, review: stale}).findings.some(f => f.class === 'stale-rules'), false, 'fresh digest gets 24h grace');
-stale.digestChangedAt = now - 25 * 3600000;
-assert.equal(computeNightly({...base, review: stale}).findings.some(f => f.class === 'stale-rules'), true);
-console.log('PASS every configured anomaly triggers with evidence; digest age determines stale-ack grace');
+const gate = utilisation => computeNightly({...base, resources: {...resources, utilisation: {
+  ...resources.utilisation, cpu: {...resources.utilisation.cpu, ...utilisation}
+}}});
+const gateFinding = result => result.findings.some(f => f.id === 'resource-over-gate-hours');
+for (const hoursOverGate of [.085, 1, 1.01]) {
+  const result = gate({hoursOverGate});
+  assert.equal(gateFinding(result), hoursOverGate > 1);
+  assert.equal(result.metrics.find(m => m.id === 'resource-over-gate-hours').value, hoursOverGate);
+}
+const gateSample = (minutes, state, observed = true) => ({
+  t: now + minutes * 60000, host: 'fixture', heavyGate: {authoritative: observed, state}
+});
+const closed = [-30, -20, -10].map(minute => gateSample(minute, 'OVERLOADED'));
+const open = gateSample(0, 'OK');
+assert.equal(gate(resourceUtilisation([...closed, open], {now}).cpu).metrics
+  .find(m => m.id === 'resource-longest-over-gate-minutes').value, 30);
+assert.equal(gateFinding(gate(resourceUtilisation([...closed, open], {now}).cpu)), true);
+assert.equal(gateFinding(gate(resourceUtilisation([...closed, open], {now, since: now - 1799999}).cpu)), false);
+assert.equal(gateFinding(gate(resourceUtilisation([closed[0], closed[2], open], {now}).cpu)), false, 'a telemetry gap breaks the span');
+assert.equal(gateFinding(gate(resourceUtilisation([closed[0], gateSample(-20, 'OVERLOADED', false), closed[2], open], {now}).cpu)), false);
+
+const sessionId = 'aaaaaaaa-0000-4000-8000-000000000001';
+const retiredId = 'aaaaaaaa-0000-4000-8000-000000000002';
+const stale = structuredClone(review);
+const staleAck = {...stale.globalRules.acknowledgements[0], current: false, at: now - 72 * 3600000};
+stale.globalRules.acknowledgements = [staleAck, {...staleAck, session: retiredId}, {...staleAck, session: sessionId}];
+const liveAgents = [{name: staleAck.orchestrator, sessionId, startedAt: now - 48 * 3600000}];
+const staleMetrics = () => computeNightly({...base, review: stale, agents: liveAgents});
+assert.equal(staleMetrics().findings.some(f => f.class === 'stale-rules'), false, 'fresh digest gets 24h grace');
+stale.digestChangedAt = now - 72 * 3600000;
+assert.deepEqual(staleMetrics().findings.filter(f => f.class === 'stale-rules').map(f => [f.id, f.value]), [[`stale-rules/${sessionId}`, 48]]);
+assert.equal(staleMetrics().metrics.find(m => m.id === 'rules-version-age-hours').value, 72);
+assert.equal(staleMetrics().metrics.find(m => m.id === 'rules-acks-skipped').value, 2);
+liveAgents[0].startedAt = now - 3 * 3600000;
+assert.equal(staleMetrics().findings.some(f => f.class === 'stale-rules'), false, 'a new session gets its own grace period');
+
+const events = Array.from({length: 5}, (_, index) => ({
+  owner: sessionId, id: `fixture-${index}`, name: 'worker', event: 'finished', t: now - 180 * 60000,
+  ackAt: now - 140 * 60000
+}));
+const nightly = {...events[0], id: 'nightly', name: 'nightly-review-2026-11-16', event: 'message', ackAt: now};
+const inboxMetrics = rows => computeNightly({...base, review: {...review, workerInbox: auditWorkerEvents(rows)}});
+const small = inboxMetrics([...events.slice(1), nightly]);
+assert.equal(small.findings.some(f => f.class === 'inbox-p90'), false);
+assert.equal(small.metrics.find(m => m.id === `inbox-p90/${sessionId}`).sampleCount, 4);
+const slow = inboxMetrics([...events, nightly]);
+assert.deepEqual(slow.findings.map(f => [f.id, f.value, f.sampleCount]), [[`inbox-p90/${sessionId}`, 40, 5]]);
+assert.equal(auditWorkerEvents([...events, nightly])[0].acknowledged, 6, 'acknowledgement accounting still includes nightly notices');
+assert.match(metricTable(slow), /40 \(5 samples\)/);
+console.log('PASS live rules staleness, minimum worker inbox samples, and continuous or cumulative gate limits');
 
 const missing = computeNightly({...base, resources: null, review: null});
 assert.ok(missing.unknownClasses.length); assert.ok(missing.findings.some(f => f.id === 'new-unknown-classes'));

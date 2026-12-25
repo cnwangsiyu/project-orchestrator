@@ -38,7 +38,8 @@ export function quotaUtilisation(records, { since = -Infinity, now = Date.now(),
 }
 
 export function resourceUtilisation(samples, { now = Date.now(), since = now - 24 * 3600000, maxGapMs = 600000, quotaRecords = [] } = {}) {
-  let cpuH = 0, idleH = 0, idleReadyH = 0, readyCpuH = 0, gateH = 0, overH = 0;
+  let cpuH = 0, idleH = 0, idleReadyH = 0, readyCpuH = 0, gateH = 0;
+  let overGateStart = null, totalOverGateMs = 0, longestOverGateMs = 0;
   let memoryH = 0, memoryGiBHours = 0, memoryMin = Infinity, memoryMax = 0, pressureH = 0, pressureObservedH = 0;
   let kernelPressureH = 0, kernelPressureObservedH = 0;
   let queueH = 0, taskQueueH = 0, readyTaskH = 0, taskH = 0, idleCauseH = 0;
@@ -47,7 +48,10 @@ export function resourceUtilisation(samples, { now = Date.now(), since = now - 2
   const knownLock = (l) => l && (l.state === 'FREE' || l.state === 'STALE' || l.state === 'HELD' && l.stale === false && l.pidIdentity === 'observed' && l.local === true);
   for (let i = 0; i + 1 < samples.length; i++) {
     const a = samples[i], b = samples[i + 1], gap = b.t - a.t, span = Math.min(b.t, now) - Math.max(a.t, since);
-    if (a.host !== b.host || gap <= 0 || gap > maxGapMs || span <= 0) continue;
+    if (a.host !== b.host || gap <= 0 || gap > maxGapMs || span <= 0) {
+      overGateStart = null;
+      continue;
+    }
     const h = span / 3600000, cpuKnown = finite(a.cpu?.idle) && finite(b.cpu?.idle);
     const tasksKnown = (a.taskStateComplete === true || a.attributionComplete === true && a.taskStateComplete !== false)
       && (b.taskStateComplete === true || b.attributionComplete === true && b.taskStateComplete !== false)
@@ -59,7 +63,12 @@ export function resourceUtilisation(samples, { now = Date.now(), since = now - 2
       cpuH += h; idleH += a.cpu.idle / 100 * h;
       if (tasksKnown) { readyCpuH += h; if (a.cpu.idle > 50 && ready.length) idleReadyH += h; }
     }
-    if (gateKnown) { gateH += h; if (a.heavyGate.state === 'OVERLOADED') overH += h; }
+    if (gateKnown) gateH += h;
+    if (gateKnown && a.heavyGate.state === 'OVERLOADED') {
+      totalOverGateMs += span;
+      overGateStart ??= Math.max(a.t, since);
+      longestOverGateMs = Math.max(longestOverGateMs, Math.min(b.t, now) - overGateStart);
+    } else overGateStart = null;
     if (finite(a.memory?.availableBytes) && finite(b.memory?.availableBytes)) {
       const gib = a.memory.availableBytes / GIB;
       memoryH += h; memoryGiBHours += gib * h; memoryMin = Math.min(memoryMin, gib); memoryMax = Math.max(memoryMax, gib);
@@ -109,7 +118,9 @@ export function resourceUtilisation(samples, { now = Date.now(), since = now - 2
   const laneH = [...lanes.values()].reduce((n, v) => n + v.observedHours, 0), occupiedH = [...lanes.values()].reduce((n, v) => n + v.occupiedHours, 0);
   return { cpu: { observedHours: round(cpuH), meanIdlePct: cpuH ? round(idleH / cpuH * 100) : null,
     readinessObservedHours: round(readyCpuH), hoursIdleAbove50WithReadyTasks: readyCpuH ? round(idleReadyH) : null,
-    gateObservedHours: round(gateH), hoursOverGate: gateH ? round(overH) : null },
+    gateObservedHours: round(gateH), hoursOverGate: gateH ? round(totalOverGateMs / 3600000) : null,
+    totalOverGateMs: gateH ? totalOverGateMs : null,
+    longestOverGateMinutes: gateH ? longestOverGateMs / 60000 : null },
     memory: { observedHours: round(memoryH), meanAvailableGiB: memoryH ? round(memoryGiBHours / memoryH) : null,
       minAvailableGiB: memoryH ? round(memoryMin) : null, maxAvailableGiB: memoryH ? round(memoryMax) : null,
       pressureObservedHours: round(pressureObservedH), pressureHours: pressureObservedH ? round(pressureH) : null,
