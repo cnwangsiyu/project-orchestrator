@@ -165,7 +165,9 @@ class ProtectionTests(unittest.TestCase):
             self.assertEqual(launcher.main(), 0)
             self.assertEqual(run.call_count, 1)
             self.assertEqual(run.call_args.kwargs["env"]["BYTEDCLI_NO_AUTO_UPGRADE"], "1")
-            self.assertIn("--remote-control", run.call_args_list[0].args[0])
+            launched = run.call_args_list[0].args[0]
+            self.assertNotIn("--remote-control", launched)
+            self.assertEqual(launched[launched.index("--settings") + 1], '{"remoteControlAtStartup":false}')
             self.assertIn("bypassPermissions", run.call_args_list[0].args[0])
 
     def test_ps_columns_and_start_identity(self):

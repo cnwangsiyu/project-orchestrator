@@ -181,7 +181,7 @@ export function routePure(taskSpec, stateSnapshot, history = []) {
   }
   const companyRows = assessment.rows.filter((r) => company(candidateParts(snapshot, r.candidate).account));
   const capacityOnly = companyRows.some((r) => r.predicates.filter((p) => !p.ok).every((p) => p.reason.code === 'PROVIDER_QUOTA_DENIED'));
-  if (task.background && (capacityOnly || (!companyRows.length && !assessment.companyUnknown))) return makePlan('defer', task, snapshot, {
+  if (!snapshot.workerProviders && task.background && (capacityOnly || (!companyRows.length && !assessment.companyUnknown))) return makePlan('defer', task, snapshot, {
     ...fields, deferUntil: null, trigger: 'company-capacity-change', reason: reason('pBackground', 'BACKGROUND_WAIT_COMPANY', 'No complete eligible company set is available.', [task.taskId]),
     runnerUp: null, gates: [{id:`capacity:${task.taskId}`,kind:'capacity-decision',phase:'prelaunch',state:'needsOK',scope:null,reason:reason('choose','CAPACITY_DECISION','No authorized lane can start: choose whether to wait for capacity or change task scope.',[task.taskId]),evidenceIds:[]}], timerOwner: task.owner });
   const gatedRows = assessment.rows.filter((r) => r.predicates.filter((p) => !p.ok).every((p) => p.gate));

@@ -6,6 +6,31 @@ Why `scripts/route.mjs` routes the way it does, and the quota policy behind it. 
 this file is its rationale. Researched 2026-11-03 (Claude Code 2.1.317,
 codex-cli 0.166); re-check `claude --help`, `codex debug models` and the sources at the bottom when a model changes.
 
+## Provider switch
+
+`workerProviders` in `references/kit-config.json` limits which providers may start workers. While it is set, it overrides
+every order, tier table, fallback and standing grant below. Missing or `null` means no limit; a malformed value stops routing.
+
+| Field | Meaning |
+|---|---|
+| `allow` | Provider kinds that may start workers: `claude`, `ttadk`, `trae`, `cursor`, `chatgpt` (personal Codex accounts) |
+| `since`, `reason`, `reviewOn` | Decision date, its source and the review date; `route.mjs` and `quota.mjs` print them |
+| `models` | Claude alias for `simple`, `ordinary` and `hard` tasks |
+| `simple` | What counts as simple: categories, status polling (`--browser-kind poll`, `--watcher`) and low-stakes edits (`--stakes low`) |
+
+With `allow: ["claude"]`:
+
+- Every category gets a Claude background launch. Simple tasks use `sonnet`; ordinary and hard tasks use `opus`. A simple
+  task that is hard-tier, high-stakes or has failed on quality uses `opus`.
+- The switch is the standing approval for Claude quota. Max effort, Fable, `--signing`, content restrictions and review
+  classification keep their own gates.
+- Reviews use a fresh Claude session that did not write the change, because no other vendor is available.
+- When Claude is denied or only the orchestrators' reserve is left, the route is blocked and asks the user. It never falls
+  back to another provider. Unreadable usage does not block.
+- Claude has no proven desktop-control or image-generation tool. Those briefs tell the worker to check first and report BLOCKED.
+- `codex-worker.mjs start`, `turn` and `probe`, tracked one-shots, automatic reroutes, continuations, compaction and hub
+  quota probes are refused or skipped for the other providers. Status, wait, ack, dispose, mine, steer and interrupt still work.
+
 ## The lineup at a glance
 
 Relative cost is the output-token price normalized to Sol 6.1 = Sonnet 5.5 = 1 (Codex: plan credits; Claude: API

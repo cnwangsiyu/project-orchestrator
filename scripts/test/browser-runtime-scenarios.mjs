@@ -27,7 +27,7 @@ fs.writeFileSync(cache, JSON.stringify({ checkedAt: now, claude: [week], codexAc
   usage: name === 'ttadk' ? { used: 1, limit: 500000000, resetsAt: now + 12 * 3600000 } : undefined,
 })) }));
 fs.writeFileSync(path.join(tmp, 'personal-fallback.json'), '{"enabled":false}');
-const env = { RULES_SHARED: tmp, CODEX_ACCOUNTS: accounts, QUOTA_CACHE: cache, ROUTE_LOG_FILE: path.join(tmp, 'routes.jsonl') };
+const env = { KIT_WORKER_PROVIDERS: 'null', RULES_SHARED: tmp, CODEX_ACCOUNTS: accounts, QUOTA_CACHE: cache, ROUTE_LOG_FILE: path.join(tmp, 'routes.jsonl') };
 let probes = 0, connected = true, appVersion = '26.1115';
 const readBrowserRuntime = (name, profile, options) => {
   probes++; return probeBrowserRuntime(name, profile, { ...options, app, appVersion, hostConnected: () => connected });

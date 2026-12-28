@@ -18,12 +18,15 @@ import { captureMaskAudit } from './lib/worker-mask-audit.mjs';
 import { isModelNotFound, MODEL_NOT_FOUND, recordModelNotFound } from './lib/model-availability.mjs';
 import { POLICY_BLOCK_RE } from './lib/policy-block.mjs';
 import { parseRouteArgs, rerouteWorker, routeFlag } from './lib/worker-reroute.mjs';
+import { registeredProviderRefusal } from './lib/personal-accounts.mjs';
 
 const args = process.argv.slice(2), sep = args.indexOf('--'), opts = {};
 for (let i = 0; i < (sep < 0 ? args.length : sep); i += 2) opts[args[i].replace(/^--/, '')] = args[i + 1];
 canonicalPathOptions(opts);
 for (const file of [opts.log, opts.out].filter(Boolean)) assertMaskTarget(file);
 setEventObserver(requestBoardRefresh);
+const refusal = opts.account && registeredProviderRefusal('one-shot run', opts.account);
+if (refusal) { console.error(`run-tracked: ${refusal}`); process.exit(2); }
 let tracker;
 const trackerMetadata = { owner: opts.owner, name: opts.name ?? 'exec', account: opts.account ?? 'main', model: opts.model ?? null,
   effort: opts.effort ?? null, followerCommand: 'exec',

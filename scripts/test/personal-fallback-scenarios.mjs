@@ -370,7 +370,7 @@ try {
     fs.writeFileSync(path.join(home, 'models_cache.json'), JSON.stringify({ models: [
       { slug: 'gpt-6.2-sol' }, { slug: SOL }, { slug: ASTRA }, { slug: 'gpt-6-astra' }, { slug: 'gpt-7-astra', visibility: 'hide' },
     ] }));
-    const env = { RULES_SHARED: home, CODEX_ACCOUNTS: registry, QUOTA_CACHE: cache, ROUTE_NOW: String(NOW),
+    const env = { KIT_WORKER_PROVIDERS: 'null', RULES_SHARED: home, CODEX_ACCOUNTS: registry, QUOTA_CACHE: cache, ROUTE_NOW: String(NOW),
       ROUTE_LOG_FILE: path.join(home, 'routes.jsonl'), QUOTA_LOG_FILE: path.join(home, 'quota-log.jsonl') };
     const context = acquireRoute(task(), { env, now: NOW, root });
     assert.equal(context.snapshot.personalFallback.enabled, true); assert.equal(context.snapshot.personalFallback.queueWaitMinutes, 20);

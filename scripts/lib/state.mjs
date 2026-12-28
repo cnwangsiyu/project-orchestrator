@@ -23,6 +23,7 @@ import { activePersonalPriority, personalPriorityGuard, windowIncludes } from '.
 import { weeklyProjection } from './pipeline/quota.mjs';
 import { hubBroken, readCodexUsage, readPersonalCodexQuota, codexLoginExpired, expiredCodexQuota } from './codex-quota.mjs';
 export { hubBroken, PANIC_WINDOW_MIN, recentPanic } from './codex-quota.mjs';
+import { providerAllowed, readWorkerProviders, switchLine } from './worker-providers.mjs';
 export { withLock } from './shared-file.mjs';
 
 export const now = Date.now();
@@ -63,13 +64,15 @@ const readClaude = () => {
   const out = execFileSync(nodeCliCommand('claude', process.env, os.tmpdir()), ['-p', '/usage'], { encoding: 'utf8', timeout: 90000, cwd: os.tmpdir(), stdio: ['ignore', 'pipe', 'ignore'], env: nodeCliEnv() });
   const windows = [];
   for (const line of out.split('\n')) {
-    const m = line.match(/^\s*Current (.+?):\s*(\d+(?:\.\d+)?)% used(?:\s*·\s*resets\s+(.+))?$/);
+    // Other segments, such as "day 7 of 7", can sit between the share and the reset.
+    const m = line.match(/^\s*Current (.+?):\s*(\d+(?:\.\d+)?)% used((?:\s*·.*)?)$/);
     if (!m) continue;
+    const reset = m[3].split('·').map(part => part.trim()).find(part => /^resets\s/i.test(part))?.replace(/^resets\s+/i, '');
     const label = m[1].replace(/\s+/g, ' ');
     const windowMins = /session/i.test(label) ? 300 : /week/i.test(label) ? 10080 : null;
     // A window for one model only (e.g. "week (Fable)") doesn't limit other work, so it doesn't decide the status.
     const scoped = /\((?!all models)[^)]*\)/i.test(label);
-    windows.push({ label, used: Number(m[2]), resetsAt: m[3] ? parseReset(m[3].trim()) : null, windowMins, scoped });
+    windows.push({ label, used: Number(m[2]), resetsAt: reset ? parseReset(reset) : null, windowMins, scoped });
   }
   if (!windows.length) throw new Error('no usage lines in `claude -p /usage` output');
   return windows;
@@ -796,7 +799,7 @@ const cardPlan = (s, resets, spent, providerGated) => {
 
 // ---- the analysis every caller shares ----
 export const analyze = (data) => {
-  const P = POLICY, hist = data.history ?? {};
+  const P = POLICY, hist = data.history ?? {}, providers = readWorkerProviders();
   // Claude
   const cw = weekly(data.claude), cs = winState(cw, hist.claude), c5 = shortWin(data.claude);
   // With no reset time, assume a full window ahead (the most cautious budget).
@@ -834,7 +837,7 @@ export const analyze = (data) => {
   const planQuota = acctPause?.kind === 'plan-quota' ? { since: acctPause.since, lastProbeAt: acctPause.lastProbeAt ?? null,
     model: acctPause.model ?? null, exempt: planExemptModels(acctPause) } : null;
   const planModelCount = planQuota ? (tr.models ?? []).filter((m) => planAllowsModel(acctPause, m)).length : 0;
-  if (tr?.home && (tr.healthy || planQuota) && process.env.TRAE_PROBE !== '0')
+  if (tr?.home && (tr.healthy || planQuota) && providerAllowed(providers, 'trae') && process.env.TRAE_PROBE !== '0')
     for (const d of claimProbes(tr.home, Date.now(), Object.values(tr.modelIds ?? {}).length ? Object.values(tr.modelIds) : tr.models)) {
       try { spawn(process.execPath, [WORKER, '--account', tr.name, ...probeArgs(d)], { detached: true, stdio: 'ignore', cwd: os.homedir() }).unref(); } catch {}
   }
@@ -922,13 +925,22 @@ export const analyze = (data) => {
     && (codex.frontLoad || ((ps.used + (ps.rate ?? 0) * after.deadline) < 100 && (after.cp?.deadlineH || ps.elapsed >= 0.1)));
   codex.overspending = !!ps && !codex.frontLoad && cardsHeld === 0 && open.length <= 1 && ps.projected != null && ps.projected > P.overspend;
   // Claude may never outlast-fail Codex: with Codex out it takes only what fits its room.
-  const stop = !claude.readable && !codex.readable && !codex.ttadk?.healthy && !codex.trae?.healthy;
-  return { claude, codex, stop, policy: P };
+  const personalOff = !providerAllowed(providers, 'chatgpt');
+  if (personalOff) Object.assign(codex, { off: true, pick: null, redeem: null, rotate: null, launchWhy: null, exclusiveWait: false,
+    out: false, throttledOnly: false, underused: false, frontLoad: false, overspending: false });
+  const stop = !providers?.allow.includes('claude') && !claude.readable && !codex.readable && !codex.ttadk?.healthy && !codex.trae?.healthy;
+  return { claude, codex, stop, policy: P, workerProviders: providers };
 };
 
 // ---- the lean, as lines; every line is derived from analyze() ----
 export const leanLines = (st, data) => {
-  const { claude: C, codex: X } = st, out = [];
+  const { claude: C, workerProviders: providers } = st, out = [];
+  // A lane that is off gets no hint: nothing may be started or spent there.
+  const on = kind => providerAllowed(providers, kind);
+  const X = !providers ? st.codex : { ...st.codex, ttadk: on('ttadk') ? st.codex.ttadk : null, trae: on('trae') ? st.codex.trae : null,
+    rows: on('chatgpt') ? st.codex.rows : [], throttled: on('chatgpt') ? st.codex.throttled : [],
+    companyUnknown: st.codex.companyUnknown.filter(a => on(a.kind)), registryError: on('chatgpt') ? st.codex.registryError : null };
+  if (providers) out.push(switchLine(providers, now));
   if (X.launchWhy) out.push(X.launchWhy);
   const multi = X.rows.length > 1, who = (r) => `${r.a.name}${r.a.email ? ` (${r.a.email})` : ''}`;
   if (X.companyUnknown.length || X.registryError) out.push(`company account state unknown (${X.companyUnknown.map((a) => `${a.name}/${a.kind}`).join(', ') || X.registryError}): check quota.mjs --fresh; personal quota needs the user's OK`);
@@ -976,7 +988,8 @@ export const leanLines = (st, data) => {
   if (X.redeem) out.push(`Reset card due on ${X.redeem.a.name}. Ask the user (card) before redeeming; if unanswered, do not redeem.`);
   if (X.rotate) out.push(`${companyDevice ? 'approved ChatGPT-account work' : 'new Codex work'} → rotate across ${X.rotate.map((r) => r.a.name).join(', ')} (each must be spent within ${hours(Math.max(...X.rotate.map((r) => r.deadline)))}); route.mjs alternates per launch`);
   else if (X.pick && multi) out.push(`${companyDevice ? 'approved ChatGPT-account work (images, company capability fallback)' : 'new Codex work'} → account ${who(X.pick)} (week ${X.pick.s?.used ?? '-'}%, quota deadline in ${hours(X.pick.deadline)})${X.pickStale ? ' — from a stale reading' : ''}`);
-  if (X.exclusiveWait) out.push('New personal Codex work waits for personal capacity; qualified company lanes remain available through route.mjs.');
+  if (X.off) { /* Personal ChatGPT is off. */ }
+  else if (X.exclusiveWait) out.push('New personal Codex work waits for personal capacity; qualified company lanes remain available through route.mjs.');
   else if (X.out && (companyDevice || T?.usable || TR?.usable)) out.push('Personal ChatGPT accounts are out; qualified company work continues through route.mjs on TTADK/TRAE.');
   else if (X.out && X.throttledOnly) out.push(`codex paused: 5h windows full, free in ${hours(X.nextFree)} — Claude takes it only while it has spare; otherwise request a capacity decision`);
   else if (X.out) out.push(`codex out on every account (next free in ${hours(X.nextFree)}): tell the user; ${C.status === 'over' || C.status === 'unknown'
@@ -985,7 +998,13 @@ export const leanLines = (st, data) => {
   else if (!X.readable) out.push('personal Codex usage unreadable: route any qualified company lane; report account uncertainty and probe the hubs, never assume usable personal capacity.');
   else out.push('codex first: everything either vendor can do runs on Codex');
   const cw = C.week;
-  if (C.status === 'unknown') out.push('claude usage unreadable: no new Claude workers except Claude-only work; check `claude -p /usage`');
+  if (providers) {
+    if (!on('claude')) { /* Claude workers are off. */ }
+    else if (C.status === 'unknown') out.push('claude usage unreadable: launch Claude workers anyway; check `claude -p /usage`');
+    else if (C.room <= 0) out.push(`claude quota is short (week ${cw.used}%, ${C.reserve}% kept for the orchestrators until the reset in ${hours(cw.left)}): route.mjs asks the user; no other provider takes the work`);
+    else out.push(`claude takes all worker tasks: ${C.room}% of the week left for workers (used ${cw.used}%, projected ${cw.projected ?? '?'}%, ${C.reserve}% kept for the orchestrators)`);
+  }
+  else if (C.status === 'unknown') out.push('claude usage unreadable: no new Claude workers except Claude-only work; check `claude -p /usage`');
   else if (C.status === 'over') out.push(`claude over budget (week ${cw.used}%, projected ${cw.projected ?? '?'}% vs ${C.cap}% now, ${C.reserve}% kept for the orchestrators until the reset in ${hours(cw.left)}): no new Claude workers except Claude-only work that can't wait; Claude-strength work goes to Codex; keep the orchestrator lean`);
   else if (C.status === 'near') out.push(`claude near budget (projected ${cw.projected ?? cw.used}%, spare line ${C.spareLine}%, cap ${C.cap}%): Claude-only work, design and high-stakes calls; everything else on Codex`);
   else out.push(companyDevice ? `claude has spare (projected ${cw.projected ?? cw.used}% ≤ ${C.spareLine}%), but on this company device it takes work neither company account can do, after scoped personal approval` : `claude has spare (projected ${cw.projected ?? cw.used}% ≤ ${C.spareLine}%): normal Claude work still needs a scoped personal-quota approval; claude-tools retains standing permission`);
@@ -997,7 +1016,7 @@ export const leanLines = (st, data) => {
   for (const r of X.rows) if (r.cp && r.cp !== X.redeem?.cp && (r.cp.deadlineH || r.cp.lapse || (r.spent && !r.cp.redeem)))
     out.push(`${multi ? `${r.a.name}: ` : ''}${r.cp.line}`);
   if (C.avoidFable) out.push('Fable window nearly used: no Fable');
-  if (C.expiring && !companyDevice) out.push(`claude week resets in ${hours(cw.left)} with ${C.room}% spendable beyond the ${C.reserve}% reserve: stronger settings are fine on Claude`);
+  if (C.expiring && !companyDevice && !providers) out.push(`claude week resets in ${hours(cw.left)} with ${C.room}% spendable beyond the ${C.reserve}% reserve: stronger settings are fine on Claude`);
   for (const r of X.rows) if (!companyDevice && r.s?.left != null && r.s.left < POLICY.expiringH && 100 - r.s.used >= POLICY.expiringRoom && !r.spent)
     out.push(`codex ${r.a.name} week resets in ${hours(r.s.left)} with ${100 - r.s.used}% left: put Codex work there now, at stronger settings`);
   return out;

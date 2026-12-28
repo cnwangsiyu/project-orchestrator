@@ -25,6 +25,7 @@ import { modelLoad } from './company-load.mjs';
 import { probeLowPriorityModel, readLowPriorityProbe, ROUTE_PROBE_BUDGET_MS } from './trae-low-priority-probe.mjs';
 import { freshTraeQueueTime, liveTraeQueue, traeQueueValue, traeTurnQueueSample, TRAE_QUEUE_FRESH_MS } from './trae-queue-evidence.mjs';
 import { normalizeTraeDaily } from './trae-quota-aliases.mjs';
+import { accountKind, providerAllowed, readWorkerProviders } from './worker-providers.mjs';
 import { readPriorityQuotaData } from './priority-quota-data.mjs';
 import { isQueueOrStall, planAllowsModel, planExemptModels } from './trae-health.mjs';
 import { codexLoginExpired, expiredCodexQuota } from './codex-quota.mjs';
@@ -89,6 +90,7 @@ export function taskContext(env = process.env) {
 }
 export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE_NOW ?? Date.now()), root, readAccount = readRoutingAccount, readClaude = readRoutingClaude, readBrowserRuntime = probeBrowserRuntime, prior, refreshExclusions = false } = {}) {
   if (!nonnegative(now)) throw Error('ROUTE_NOW must be a finite epoch timestamp');
+  const workerProviders = readWorkerProviders(env);
   const shared = env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
   const cachePath = env.QUOTA_CACHE || path.join(shared, 'quota.json'), routeLog = env.ROUTE_LOG_FILE || path.join(shared, 'route-log.jsonl');
   const registryPath = accountRegistryPath(env);
@@ -117,7 +119,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   if (live && !prior) saveRoutingObservations(cachePath,data);
   if (live && !prior && !registryInvalid) for (const a of accounts) {
     const p = profiles[a.name], at = a.seenAt ?? data.checkedAt;
-    if (!object(p)) continue;
+    if (!object(p) || !providerAllowed(workerProviders, accountKind(a.name, p))) continue;
     const reset=a.quotaOut?.resetsAt??a.usage?.resetsAt;
     const deniedUntilReset=a.kind==='ttadk' && reset>now && (!!a.quotaOut || /quota|daily token/i.test(a.reason??''));
     if ((parsed.flags.fresh || !deniedUntilReset) && (parsed.flags.fresh || refreshExclusions || a.stateUnknown || a.live !== true || !nonnegative(at) || now-at > 600000 || a.kind==='trae' && parsed.category==='browser')) {
@@ -160,6 +162,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   // cache TTL. Offline replay uses its supplied facts and never probes this host.
   if (live && !prior && !parsed.browserHost && ['browser', 'ui-browser', 'computer-use'].includes(parsed.category)) for (const a of accounts) {
     const profile = profiles[a.name];
+    if (!providerAllowed(workerProviders, a.kind ?? profile?.kind)) continue;
     if (['ttadk', 'chatgpt'].includes(a.kind ?? profile?.kind ?? 'chatgpt')) {
       try { a.browserRuntime = readBrowserRuntime(a.name, profile, { desktop: parsed.category === 'computer-use' }); }
       catch { a.browserRuntime = { ready: false, why: `${a.name} browser runtime probe failed`, checkedAt: Date.now() }; }
@@ -170,7 +173,8 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       a.browserRuntime = { ready, why: `${a.name}: ${detail}`, checkedAt: Date.now() };
     }
   }
-  if (live && !prior && (parsed.flags.fresh || refreshExclusions || !Array.isArray(data.claude) || now-data.checkedAt > 600000)) {
+  if (live && !prior && providerAllowed(workerProviders, 'claude') && (parsed.flags.fresh || refreshExclusions || !Array.isArray(data.claude) || now-data.checkedAt > 600000
+    || workerProviders && !data.claude.some(w => object(w) && !w.scoped && w.windowMins > 0))) {
     try { const observed=readClaude(); if(!Array.isArray(observed)||!observed.length) throw Error('Claude usage incomplete');
       data.claude = observed; data.claudeSeenAt = Date.now(); data.claudeObservationStale=false;
     } catch { data.claudeObservationStale=true; }
@@ -452,8 +456,8 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
   let retryAssumption = missingTerminalActual ? 'A finished attempt had no confirmed actual tuple; using the next available recorded retry baseline.' : null;
   if (retryHistory && !attempts.length && !['tool','infra'].includes(parsed.failureKind)) {
     const deviceAccounts=env.ROUTE_SNAPSHOT_FILE?array(injectedSnapshot?.accounts):accounts;
-    const a = deviceAccounts.some(a=>['trae','ttadk'].includes(a.kind)) && !['image-gen','claude-tools','computer-use'].includes(parsed.category) ? {kind:'trae'} : {kind:'chatgpt'}, initial = createTaskSpec({...parsed, flags:{...flags,failures:'0'}, failures:0, previousAttempts:[]});
-    const model = modelId(modelPreference(initial,a)[0]), effort = policyEffort(initial,{family:familyOf(model),modelId:model},a,{accounts:[]});
+    const a = workerProviders?.allow.includes('claude') ? {kind:'claude'} : deviceAccounts.some(a=>['trae','ttadk'].includes(a.kind)) && !['image-gen','claude-tools','computer-use'].includes(parsed.category) ? {kind:'trae'} : {kind:'chatgpt'}, initial = createTaskSpec({...parsed, flags:{...flags,failures:'0'}, failures:0, previousAttempts:[]});
+    const model = modelId(modelPreference(initial,a,workerProviders ? {workerProviders} : null)[0]), effort = policyEffort(initial,{family:familyOf(model),modelId:model},a,{accounts:[],...(workerProviders ? {workerProviders} : {})});
     addActual({model,effort,account:familyOf(model)==='claude'?'claude':a.kind==='trae'?'assumed-company':'assumed-personal'}, {id:'assumed-first-rung',failureKind:parsed.failures?parsed.failureKind:'infra',assumed:true});
     retryAssumption = `No actual launch history found; assumed first category ladder rung ${model}/${effort} for --failures ${parsed.failures}.`;
   }
@@ -478,7 +482,13 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     allowedOrigins: !parsed.browserHost && ['browser', 'ui-browser'].includes(parsed.category) ? [...BROWSER_ORIGINS, ...array(projectConfig.browserOrigins), ...(parsed.category === 'ui-browser' ? ['localhost', '127.0.0.1'] : []), ...parsed.allowedOrigins] : parsed.allowedOrigins,
     floor: { profileIds: [], previousAttemptIds: [], relationVersion: VERSION, historyStatus: attempts.length || !parsed.failures ? 'KNOWN' : 'UNKNOWN' } });
   const finish = snapshot => {
-    const unknownToolChannels = attempts.filter(a=>a.failureKind==='tool' && !snapshot.accounts.some(p=>p.id===a.actual?.accountId));
+    // An attempt on a provider that is now off did not fail on an allowed channel.
+    if (workerProviders) {
+      for (const a of attempts) if (a.failureKind === 'tool' && a.actual && !snapshot.accounts.some(p => p.id === a.actual.accountId))
+        a.browserChannel ??= accountKind(a.actual.accountId, profiles[a.actual.accountId]);
+      task = createTaskSpec({...task,previousAttempts:attempts});
+    }
+    const unknownToolChannels = workerProviders ? [] : attempts.filter(a=>a.failureKind==='tool' && !snapshot.accounts.some(p=>p.id===a.actual?.accountId));
     if(retryHistory && unknownToolChannels.length && ['browser','ui-browser','computer-use'].includes(task.category)) {
       const baseline = createTaskSpec({...task,previousAttempts:attempts.filter(a=>!unknownToolChannels.includes(a)),failures:0,
         flags:{...task.flags,failures:'0'},floor:{...task.floor,historyStatus:'KNOWN'}});
@@ -490,7 +500,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         retryAssumption=`Prior actual browser account is unknown; assumed failed ${channel} channel from the cached initial route, preserving the supplied model/effort floor.`;
       }
     }
-    if (retryHistory && !attempts.length && parsed.failureKind === 'tool') {
+    if (retryHistory && !attempts.length && parsed.failureKind === 'tool' && !workerProviders) {
       const inferred = [];
       for (let i=0; i<parsed.failures; i++) {
         const baseline = createTaskSpec({...task, failures:0, previousAttempts:inferred, flags:{...task.flags, failures:'0'},
@@ -508,7 +518,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
         ? canonicalPath(flags['trusted-cwd'] ?? projectConfig.root ?? projectConfig.projectRoot) : null,
       slowTests: Array.isArray(projectConfig.slowTests) ? projectConfig.slowTests : []};
   };
-  if (env.ROUTE_SNAPSHOT_FILE) return finish(createSnapshot({ ...injectedSnapshot,
+  if (env.ROUTE_SNAPSHOT_FILE) return finish(createSnapshot({ ...injectedSnapshot, workerProviders,
     transportFailures: [...array(injectedSnapshot.transportFailures), ...rows.filter(r => r.kind === 'outcome' && transportOutcome(r))] }, { now }));
   const fallbackFile = env.PERSONAL_FALLBACK_FILE || path.join(shared, 'personal-fallback.json');
   const personalFallback = read(fallbackFile, fs.existsSync(fallbackFile) ? null : read(path.join(root, 'references/personal-fallback.json')));
@@ -554,7 +564,11 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     const quotaDenied = currentLimit?.resetsAt>now || !!(a.quotaOut && (!a.quotaOut.resetsAt || a.quotaOut.resetsAt>now)) || (!a.healthy && /quota|daily token/i.test(a.reason ?? ''));
     const windows = array(isClaude ? data.claude : a.windows), badWindows = (isClaude ? data.claude : a.windows) !== undefined
       && (!Array.isArray(isClaude ? data.claude : a.windows) || windows.some((w)=>!object(w)));
-    const spent = windows.some((w) => object(w)&&!w.scoped && (w.used >= 99 || (w.windowMins < 1440 && w.used >= 95)) && (!w.resetsAt || w.resetsAt > now));
+    // Under the switch, missing usage cannot hold Claude work. A last reading is
+    // still a lower bound until its own reset, so a spent window stays spent.
+    const claudeOpen = isClaude && !!workerProviders;
+    const observedWindows = claudeOpen ? windows.filter(w => object(w) && w.resetsAt > now) : windows;
+    const spent = (claudeOpen && data.claudeObservationStale ? observedWindows : windows).some((w) => object(w)&&!w.scoped && (w.used >= 99 || (w.windowMins < 1440 && w.used >= 95)) && (!w.resetsAt || w.resetsAt > now));
     const browser = kind === 'trae' && task.category === 'browser'
       ? (a.browserRuntime?.ready ?? a.traeBrowser) === true
       : isClaude || a.browser === true || profile.browser === true || a.browserRuntime?.ready === true || (kind === 'trae' && a.traeBrowser === true);
@@ -576,7 +590,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     const declared=(value)=>isClaude||profileCatalog?{...globalStamp(value,now),source:'declared-harness'}:stamp(value);
     const history = data.history?.[isClaude ? 'claude' : `codex:${name}`];
     const personal = kind === 'chatgpt' && personalAccounts.includes(name);
-    const budget = personalBudget(windows, a.resets, history, now, isClaude);
+    const budget = personalBudget(observedWindows, a.resets, history, now, isClaude);
     if (personal) {
       const card = array(a.resets?.credits).filter(c => c?.id && (c.expiresAt == null || c.expiresAt > now))
         .sort((a,b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity))[0];
@@ -587,14 +601,14 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     const localLoginProblem = loginProbeProblems.find(problem => problem.account === name)?.problem;
     const companyLogin = localLoginProblem ? null : loginFor(kind, name, a.companyLogin);
     normalized.push({ id: name, kind, catalog: declared(catalog), ...(companyLogin ? { companyLogin } : {}),
-      auth: stamp(((registryInvalid||invalidProfiles.has(name))&&!isClaude||a.stateUnknown||localLoginProblem)?null:a.auth ?? (isClaude ? Array.isArray(data.claude)?true:null : company ? accountHealthy || quotaDenied : a.live === true)),
+      auth: claudeOpen ? globalStamp(true, now) : stamp(((registryInvalid||invalidProfiles.has(name))&&!isClaude||a.stateUnknown||localLoginProblem)?null:a.auth ?? (isClaude ? Array.isArray(data.claude)?true:null : company ? accountHealthy || quotaDenied : a.live === true)),
       transport: localLoginProblem === 'cli-not-runnable' ? globalStamp(false, now)
-        : stamp(a.stateUnknown?null:a.transport ?? (isClaude ? Array.isArray(data.claude)?true:null : a.live ?? (company ? accountHealthy || quotaDenied : null))), health: declared(!unknownHealth && !badWindows),
+        : claudeOpen ? globalStamp(true, now) : stamp(a.stateUnknown?null:a.transport ?? (isClaude ? Array.isArray(data.claude)?true:null : a.live ?? (company ? accountHealthy || quotaDenied : null))), health: declared(!unknownHealth && (claudeOpen || !badWindows)),
       capabilities: Object.fromEntries(Object.entries(caps).map(([k,v]) => [k,declared(v)])), quota, burn: stamp(burn),
       ...(a.browserRuntime ? { browserRuntime: { ...stamp(a.browserRuntime, a.browserRuntime.checkedAt, 30000), source: 'local-browser-runtime' } } : {}),
-      providerDenied: personalLimit || currentLimit?.resetsAt>now?globalStamp(true,now):stamp(quotaDenied || (kind === 'chatgpt' && personalAccounts.includes(name) ? a.allowed === false : !company && spent)), denialResetAt: stamp(personalLimit?.resetsAt ?? currentLimit?.resetsAt ?? a.quotaOut?.resetsAt ?? a.usage?.resetsAt ?? windows.find((w) => w?.used >= 95)?.resetsAt),
+      providerDenied: personalLimit || currentLimit?.resetsAt>now?globalStamp(true,now):claudeOpen?globalStamp(spent,now):stamp(quotaDenied || (kind === 'chatgpt' && personalAccounts.includes(name) ? a.allowed === false : !company && spent)), denialResetAt: (claudeOpen ? v => globalStamp(v,now) : stamp)(personalLimit?.resetsAt ?? currentLimit?.resetsAt ?? a.quotaOut?.resetsAt ?? a.usage?.resetsAt ?? windows.find((w) => w?.used >= 95)?.resetsAt),
       resets: a.resets, workerClass: a.workerClass, ...(hubDrain ? { hubDrain } : {}),
-      budget:stamp(budget) });
+      budget:claudeOpen ? globalStamp(budget,now) : stamp(budget) });
     const appendPause = (r, extra = {}) => {
       if (!object(r) || (!(r.pausedUntil > now) && r.kind !== 'hard')) return;
       health.push({ accountId: name, modelId: null, family: null, generation: String(r.generation ?? r.t ?? r.pausedUntil),
@@ -708,7 +722,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       restricted: true, until: row.until, recovery: 'not-due', evidence: globalStamp(true, now) });
   }
   const currentSolModels = [...models.keys()].filter(id => policyModel(id) === 'sol');
-  const snapshot = createSnapshot({ schemaVersion:VERSION, collectedFrom, collectedThrough:now, decisionAt:now, accounts:normalized, models:[...models.values()], lanes, health,
+  const snapshot = createSnapshot({ schemaVersion:VERSION, workerProviders, collectedFrom, collectedThrough:now, decisionAt:now, accounts:normalized, models:[...models.values()], lanes, health,
     qualityRelations:['gpt-6-luna','gpt-6.1-terra','gpt-5.6-terra','gpt-5.5','gpt-5.6-sol'].flatMap((from)=>['low','medium','high','xhigh','max'].flatMap((e,i,efforts)=>
       currentSolModels.flatMap(id => efforts.slice(i).map(to => ({from:`${from}:${e}`,to:`${id}:${to}`,version:VERSION,evidenceId:'policy-light-to-sol'}))))),
     resources: { held:false, ownedReturned:true, registeredResources:readLeases(shared).registered,

@@ -160,7 +160,7 @@ try {
   fs.mkdirSync(trae.home);
   const cache = path.join(tmp, 'quota.json'), historyFile = path.join(tmp, 'history.jsonl');
   fs.writeFileSync(historyFile, history.map((s) => JSON.stringify(s) + '\n').join(''));
-  const fixtureEnv = { PATH: process.env.PATH, HOME: tmp, RULES_SHARED: tmp, ROUTE_NOW: String(now), CODEX_ACCOUNTS: path.join(tmp, 'none.json'), QUOTA_CACHE: cache, QUOTA_LOG_FILE: historyFile,
+  const fixtureEnv = { KIT_WORKER_PROVIDERS: 'null', PATH: process.env.PATH, HOME: tmp, RULES_SHARED: tmp, ROUTE_NOW: String(now), CODEX_ACCOUNTS: path.join(tmp, 'none.json'), QUOTA_CACHE: cache, QUOTA_LOG_FILE: historyFile,
     ROUTE_LOG_FILE: path.join(tmp, 'no-routes.jsonl'), QUOTA_LOG: '0', ROUTE_LOG: '0', TRAE_PROBE: '0' };
   const writeCache = (tt = ttadk) => fs.writeFileSync(cache, JSON.stringify({ checkedAt: now, claude: null, codexAccounts: [tt, trae], errors: {}, history: {} }));
   const route = (args) => { const r = spawnSync(process.execPath, [path.join(root, 'route.mjs'), ...fixtureExclusions(args,tmp,now), '--json'], { env: fixtureEnv, encoding: 'utf8', timeout: 5000 }); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout); };
