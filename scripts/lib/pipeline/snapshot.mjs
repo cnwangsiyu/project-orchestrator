@@ -7,6 +7,7 @@ import { activePersonalPriority } from './personal-priority.mjs';
 import { RUN_USAGE_HISTORY_MS } from './ttadk-reserve.mjs';
 import { TRAE_QUEUE_FRESH_MS, validTraeTurnQueueSample } from '../trae-queue-evidence.mjs';
 import { loginIssue } from '../company-login.mjs';
+import { normalizeWorkerProviders, scopeToProviders } from '../worker-providers.mjs';
 
 export const FRESHNESS = freeze({ cacheMs: 600000, telemetryMs: 1800000, quotaMs: 1800000 });
 // A frozen object alone is not proof that the normalization boundary ran.
@@ -47,6 +48,8 @@ const bool = (x) => typeof x === 'boolean';
 const usageOK = (q) => object(q) && nonnegative(q.used) && finite(q.limit) && q.limit > 0 && nonnegative(q.resetsAt);
 export function createSnapshot(raw, options = {}) {
   raw = object(raw) ? raw : {};
+  const workerProviders = normalizeWorkerProviders(raw.workerProviders);
+  raw = scopeToProviders(raw, workerProviders);
   const decisionAt = options.now ?? raw.decisionAt;
   const collectedFrom = raw.collectedFrom ?? raw.sampledAt ?? null, collectedThrough = raw.collectedThrough ?? raw.sampledAt ?? null;
   const diagnostics = [];
@@ -195,6 +198,7 @@ export function createSnapshot(raw, options = {}) {
     personalFallback: personalFallbackPolicy(raw.personalFallback, decisionAt),
     priorityQuotaPolicy: quotaHeadroomPolicy(raw.priorityQuotaPolicy),
     ...(personalPriority ? { personalPriority } : {}),
+    ...(workerProviders ? { workerProviders } : {}),
     resources: obs(raw.resources, 'resources', object), dependencies: obs(raw.dependencies, 'dependencies', strings),
     rotationState: Number.isSafeInteger(raw.rotationState) && raw.rotationState >= 0 ? raw.rotationState : 0,
     etaHistory: rows(raw.etaHistory ?? [], 'etaHistory').filter((h) => idOK(h.attemptId) && nonnegative(h.minutes) && h.minutes > 0

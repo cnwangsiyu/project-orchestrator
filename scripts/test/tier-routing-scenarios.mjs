@@ -20,7 +20,7 @@ const registry = path.join(tmp, 'accounts.json'), fallback = path.join(tmp, 'fal
 fs.writeFileSync(registry, '{}'); fs.writeFileSync(approvals, '[]');
 // These tier controls predate standing fallback grants; dedicated suites cover those grants.
 fs.writeFileSync(fallback, JSON.stringify({ enabled: false }));
-const fixtureEnv = { PATH: process.env.PATH, HOME: fixtureHome, TMPDIR: tmp, TMP: tmp, TEMP: tmp,
+const fixtureEnv = { KIT_WORKER_PROVIDERS: 'null', PATH: process.env.PATH, HOME: fixtureHome, TMPDIR: tmp, TMP: tmp, TEMP: tmp,
   RULES_SHARED: shared, CODEX_ACCOUNTS: registry, PERSONAL_FALLBACK_FILE: fallback, ROUTE_APPROVAL_FILE: approvals,
   ORCHESTRATOR_OWNER: '', QUOTA_LOG: '0', ROUTE_LOG: '0', TRAE_PROBE: '0' };
 const now = Date.parse('2026-12-04T05:30:00Z'), h = 3600000;

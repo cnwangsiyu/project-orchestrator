@@ -1,7 +1,7 @@
 import { readProjectAliases } from './project-aliases.mjs';
 import { reviewInstructions } from './worker-outcome.mjs';
 import { reportInstruction } from './worker-report.mjs';
-import { configuredPersonalAccounts } from './personal-accounts.mjs';
+import { configuredPersonalAccounts, registeredProviderRefusal } from './personal-accounts.mjs';
 import { claudeWorkspacePreamble, savedLaunch } from './worker-launch.mjs';
 import { recordCutoverTerminal } from './attempt-reconciliation.mjs';
 import { alertQueueCutover, writeQueueCutover, readQueueCutover, readQueueCutoverTurn, readQueueCutoverTurns, stopQueueCutoverTurn, resolveQueueOverlap, reportQueueOverlap, reportQueueLateInterrupt, armQueueSourceInterrupt, completedQueueItems, queueLateInterruptRefusal, publishRecoveredTurn } from './queue-cutover.mjs';
@@ -245,6 +245,12 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
   const modelDenial = reason === 'ttadk-model-expired';
   const missingModel = reason === MODEL_NOT_FOUND;
   if (!args) return refuse('saved route arguments are unavailable',REROUTE_EXIT.stopped);
+  // An automatic hop would only prolong work on a provider the user turned off.
+  const providerOff = !selection && registeredProviderRefusal('automatic reroute', from.account);
+  if (providerOff) {
+    console.log(`reroute-skipped: ${providerOff}`);
+    return refuse(providerOff,REROUTE_EXIT.needsUser);
+  }
   if (!selection && !missingModel && (routeFlag(args, 'background') || opts.background)) return REROUTE_EXIT.stopped;
   if (typeof opts.cwd === 'string') args = setRouteFlag(args, 'cwd', path.resolve(opts.cwd));
   if (typeof opts.name === 'string') args = setRouteFlag(args, 'name', opts.name);

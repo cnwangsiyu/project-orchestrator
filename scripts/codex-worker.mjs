@@ -2,7 +2,7 @@
 import { retryQueueControl } from './lib/queue-control.mjs';
 import { claimResetRedemption, resetApprovalRef, resetCardHelp } from './lib/reset-redemption.mjs';
 import { taskWorkerSandbox, validateTaskContract, assertBriefTuple, assertArtifactContract, contractError } from './lib/launch-contract.mjs';
-import { accountRegistryPath, configuredPersonalAccounts, readAccountRegistry } from './lib/personal-accounts.mjs';
+import { accountRegistryPath, configuredPersonalAccounts, readAccountRegistry, registeredProviderRefusal } from './lib/personal-accounts.mjs';
 import { modelId, newestRelease, policyModel } from './lib/pipeline/common.mjs';
 import { claimCursor, cursorProfile, cursorScope, cursorModelAllowed, needsGitWrite, CURSOR_GIT_WRITE_UNAVAILABLE, CURSOR_EFFORTS } from './lib/cursor-lane.mjs';
 import { runCursor } from './lib/cursor-worker.mjs';
@@ -172,6 +172,17 @@ if (argv.includes('--help') || argv.includes('-h') || argv[0] === 'help') {
 const dispatchArgs = [...argv];
 const dispatchAccount = dispatchArgs.indexOf('--account');
 if (dispatchAccount >= 0) dispatchArgs.splice(dispatchAccount, 2);
+// The provider switch stops every new model turn here, before any tracker, hub
+// or probe claim. Status, wait, steer and interrupt of a running turn pass.
+const providerOff = action => {
+  const accountAt = process.argv.indexOf('--account');
+  try { return registeredProviderRefusal(action, accountAt >= 0 ? process.argv[accountAt + 1] : 'main'); }
+  catch (error) { return error.message; } // A damaged setting refuses the start.
+};
+if (['start', 'turn', 'probe'].includes(dispatchArgs[0])) {
+  const refusal = providerOff(dispatchArgs[0]);
+  if (refusal) { console.error(`codex-worker: ${refusal}`); process.exit(2); }
+}
 if (['start', 'turn'].includes(dispatchArgs[0])) {
   // Re-enter before tracking, connecting, or admitting a provider turn.
   // execve preserves the PID and the launcher's process ownership.
@@ -1922,7 +1933,7 @@ const rejectRequestBuffer = async (thread, evidence = {}) => {
   // Buffer rejection must not issue a recovery read of the oversized thread.
   redactionStatusOnly = true;
   const at = thread ? markRequestBufferExceeded(account ?? 'main', thread, opts) : Date.now();
-  if (thread && evidence.allow && evidence.canCompact) {
+  if (thread && evidence.allow && evidence.canCompact && !providerOff('compaction')) {
     const size = await threadSize(threadHome, thread);
     let limit;
     try { limit = sizeLimits(opts, process.env, size.contextWindow, contextPolicy).bytes; } catch {}
@@ -2445,7 +2456,8 @@ const report = async (threadId, turn, final, usage, observation = {}) => {
         return transportQuotaBlock({kind:PROF?.kind,account:account ?? 'main',payload});
       } catch { return 'lane quota could not be confirmed'; }
     };
-    let block = accessFailure || familyRestricted ? 'provider model access unavailable; re-route to a healthy lane'
+    const switchBlock = providerOff('continuation');
+    let block = switchBlock ? switchBlock : accessFailure || familyRestricted ? 'provider model access unavailable; re-route to a healthy lane'
       : opts['no-auto-continue'] ? '--no-auto-continue' : resourceState.held.length ? 'worker still holds res leases' : await quotaBlock();
     if (!block) block = claimTransportContinuation(account ?? 'main',threadId,turn.id);
     if (!block) {

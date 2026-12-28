@@ -9,6 +9,7 @@ import { modelId, company } from './pipeline/common.mjs';
 import { modelFamily } from './worker-model.mjs';
 import { assertExclusiveNewThread } from './personal-launch-admission.mjs';
 import { withLock } from './shared-file.mjs';
+import { accountKind, providerRefusal } from './worker-providers.mjs';
 import { featureReviewPasses, REVIEW_CATEGORIES, reviewLaunchHistory, reviewRoundProblem } from './review-policy-data.mjs';
 import { readReviewReport, reviewBriefHash, reviewLaunchProblem, reviewTaskDirProblem } from './review-contract.mjs';
 import { acceptedSource, checkReviewGrowth } from './review-growth.mjs';
@@ -96,7 +97,10 @@ export const auditLaunch = ({ name, project, account, model, effort, vendor = 'c
     routeApprovalRef:typeof approvalRef==='string'?approvalRef:null,routed:expected??null };
   const mismatch=compareLaunch(expected,base,profiles);
   let admissionError;
-  try { assertExclusiveNewThread({ account: account ?? 'main', vendor, continuation, profiles, shared: rulesShared(), name }); }
+  const providerOff = providerRefusal('launch', account ?? (vendor === 'claude' ? 'claude' : 'main'),
+    vendor === 'claude' ? 'claude' : accountKind(account, profiles[account]));
+  if (providerOff) admissionError = Object.assign(Error(providerOff), { code: 'WORKER_PROVIDER_OFF', exitCode: 2 });
+  else try { assertExclusiveNewThread({ account: account ?? 'main', vendor, continuation, profiles, shared: rulesShared(), name }); }
   catch (error) { admissionError = error; }
   const unrouted = !continuation && (!decision || decision.executable === false);
   const incomplete = !continuation && vendor !== 'claude' && ['account', 'model', 'effort', 'sandbox']

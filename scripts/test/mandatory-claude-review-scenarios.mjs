@@ -148,7 +148,7 @@ try {
     codexAccounts: [{ name: 'trae', kind: 'trae', home: fixtureHome, healthy: true, live: true, models: [SOL, FLASH],
       windows: [], load: { [SOL]: { t: now, percent: 10 }, [FLASH]: { t: now, percent: 10 } } }], errors: {}, history: {} }));
   fs.writeFileSync(path.join(fixtureHome, 'queue-state.json'), JSON.stringify({ deepseek: { t: now, position: 0, state: 'ready' } }));
-  const env = { PATH: process.env.PATH, HOME: fixtureHome, TMPDIR: tmp, TMP: tmp, TEMP: tmp,
+  const env = { KIT_WORKER_PROVIDERS: 'null', PATH: process.env.PATH, HOME: fixtureHome, TMPDIR: tmp, TMP: tmp, TEMP: tmp,
     RULES_SHARED: shared, CODEX_ACCOUNTS: registry, QUOTA_CACHE: cache, ROUTE_APPROVAL_FILE: approvals,
     PERSONAL_FALLBACK_FILE: fallback, ROUTE_NOW: String(now), ROUTE_LOG: '0', QUOTA_LOG: '0', TRAE_PROBE: '0',
     ROUTE_LOG_FILE: path.join(tmp, 'routes.jsonl'), ORCHESTRATOR_OWNER: '' };
