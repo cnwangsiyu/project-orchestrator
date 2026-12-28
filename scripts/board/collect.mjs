@@ -356,7 +356,8 @@ function derive(blocks, now, aliases) {
       claims: Object.fromEntries(Object.entries(capacity).map(([p, r]) => [p, { count: r.claims, gate: r.gate }])) };
   });
   const notes = get('notes');
-  const running = [...get('workers'), ...get('claudeWorkers')];
+  // Finished Claude sessions are in the block only for the owner's reminder.
+  const running = [...get('workers'), ...get('claudeWorkers').filter(row => row.state !== 'finished')];
   const attempts = [...running, ...notes.failed].sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
   const rows = [...new Map(attempts.map((row) => [row.taskRef, row])).values()];
   const assigned = assignHolds(running, [...holds, ...devices.filter((r) => r.held)]);
@@ -400,7 +401,7 @@ export async function collect({ data = defaultBoardData, now = Date.now(), timeo
   const fetch = (id, workers) => block(id, sources[id], before.blocks?.[id], at, timeout, workers);
   const independent = Object.keys(sources).filter((id) => !['routes', 'notes'].includes(id) && !id.startsWith('tasks:'));
   const pending = Object.fromEntries(independent.map((id) => [id, fetch(id)]));
-  const active = [...(await pending.workers).data, ...(await pending.claudeWorkers).data];
+  const active = [...(await pending.workers).data, ...(await pending.claudeWorkers).data.filter(row => row.state !== 'finished')];
   pending.notes = fetch('notes', active);
   const routeWorkers = [...active, ...(await pending.notes).data.failed];
   const aliases = readBoardAliases(shared);

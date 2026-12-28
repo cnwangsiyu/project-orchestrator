@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const scratch = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'claude-workers-')));
@@ -14,10 +14,11 @@ const dataRoot = path.join(home, 'code/.claude-data/orchestrator'), projects = p
 Object.assign(process.env, { HOME: home, RULES_SHARED: shared, ORCH_DATA_ROOT: dataRoot });
 delete process.env.ORCH_ROOT; delete process.env.CLAUDE_CONFIG_DIR;
 const { addClaudeWorkers, claudeModelLabel, claudeTaskPath, claudeTaskRoots, claudeWorkers, classifyClaudeSession,
-  publishedClaudeState, readClaudeActivity, CLAUDE_STALE_MS } = await import('../lib/claude-workers.mjs');
+  publishedClaudeState, readClaudeActivity, claudeLinks, CLAUDE_STALE_MS } = await import('../lib/claude-workers.mjs');
 const { readBoardAliases } = await import('../lib/board-projects.mjs');
 const { workerStatus } = await import('../lib/board-reconcile.mjs');
-const { continuationReason, continuationIssues, readContinuation } = await import('../lib/continuation.mjs');
+const { continuationReason, continuationIssues, nudgeContinuation, readContinuation } = await import('../lib/continuation.mjs');
+const { linkTask, setTask, readBoard } = await import('../lib/task-board.mjs');
 const { statusMismatches } = await import('../lib/task-status.mjs');
 const { parseClaudeWorkers, parseWorkers } = await import('../board/sources.mjs');
 const { collect } = await import('../board/collect.mjs');
@@ -116,7 +117,7 @@ try {
   const running = await addClaudeWorkers({ threads: [codex, logged(busy, { owner: 'owner-1', task: 'W1622' }), logged(idle)],
     unresolved: [logged(gone), { ...logged(idle), thread: 'unlisted' }], byAccount: { trae: [codex] } },
   { shared, home, now, list: async () => JSON.stringify(all) });
-  assert.deepEqual(running.claudeWorkers, { state: 'ok' });
+  assert.deepEqual(running.claudeWorkers, { state: 'ok', finished: [] });
   assert.equal(running.threads.filter(row => row.thread === busy.sessionId).length, 1);
   assert.deepEqual((({ owner, task }) => [owner, task])(running.threads.find(row => row.thread === busy.sessionId)), ['owner-1', 'W1622']);
   assert.equal(running.threads.some(row => row.thread === idle.sessionId), false);
@@ -208,13 +209,102 @@ try {
   const bin = path.join(scratch, 'bin');
   await fs.mkdir(bin);
   const cli = async body => {
-    await fs.writeFile(path.join(bin, 'claude'), `#!/bin/sh\n[ "$*" = "agents --json" ] || exit 1\n${body}\n`, { mode: 0o755 });
+    await fs.writeFile(path.join(bin, 'claude'), `#!/bin/sh\n[ "$*" = "agents --json --all" ] || exit 1\n${body}\n`, { mode: 0o755 });
     return JSON.parse(execFileSync(process.execPath, [fileURLToPath(new URL('../quota.mjs', import.meta.url)), '--running', '--json'],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, PATH: `${bin}:/usr/bin:/bin` } }));
   };
   await fs.writeFile(path.join(scratch, 'agents.json'), JSON.stringify([busy, idle, main]));
   const viaCli = await cli(`cat '${path.join(scratch, 'agents.json')}'`);
-  assert.deepEqual([viaCli.claudeWorkers, viaCli.threads.map(row => row.task)], [{ state: 'ok' }, ['W1622-first-export']]);
+  assert.deepEqual([viaCli.claudeWorkers, viaCli.threads.map(row => row.task)], [{ state: 'ok', finished: [] }, ['W1622-first-export']]);
   assert.equal((await cli('exit 3')).claudeWorkers.state, 'unknown');
+
+  // T521: a session attached with board.mjs link counts by its id, whatever its directory or name.
+  const project = 'webview-links', file2 = path.join(shared, 'board/snapshot.json');
+  const full = session(`${home}/code/repo`, { name: 'unrelated-name', id: undefined });
+  const short = session(`${root}/${project}/tasks/other-directory`, { name: 'another-name' });
+  Object.assign(short, { id: 'abcdef12', sessionId: `abcdef12${short.sessionId.slice(8)}` });
+  const hubThread = session(`${home}/code/repo`, { name: 'hub-owned' });
+  const lead = session(`${home}/code/repo`, { name: 'Webview 主对话' });
+  for (const id of ['T521', 'T522', 'T523', 'T524', 'T525']) setTask(project, id, { state: 'running', next: 'fix it' }, now - 3600_000);
+  linkTask(project, 'T521', full.sessionId);
+  linkTask(project, 'T522', 'abcdef12');
+  linkTask(project, 'T523', hubThread.sessionId, 'trae');
+  linkTask(project, 'T524', lead.sessionId);
+  assert.equal((await claudeLinks(shared)).has(hubThread.sessionId), false, 'a link that names a hub account is not a Claude session');
+  let at = now - 10 * minute;
+  const sessions = () => [full, short, hubThread, lead];
+  for (const row of sessions()) await transcript(row, [said('claude-opus-5-6', at)]);
+  const publish = async (time = now) => {
+    const value = await addClaudeWorkers({ threads: [], unresolved: [], byAccount: {} }, { shared, home, now: time, list: async () => JSON.stringify(sessions()) });
+    const snapshot = { version: 1, blocks: { claudeWorkers: { stale: false, updatedAt: iso(time), data: parseClaudeWorkers(value, aliases) } } };
+    await fs.writeFile(file2, JSON.stringify(snapshot));
+    return value;
+  };
+  let value = await publish();
+  assert.deepEqual(value.threads.map(row => [row.project, row.task, row.name]).sort(), [[project, 'T521', 'unrelated-name'], [project, 'T522', 'another-name']]);
+  const linkState = id => workerStatus(value, readBoard(project).tasks.find(row => row.id === id), project, aliases);
+  assert.deepEqual(['T521', 'T522', 'T523', 'T524'].map(linkState), ['live', 'live', 'absent', 'absent']);
+  assert.deepEqual(statusMismatches({ board: readBoard(project), live: value.threads, claudeWorkers: value.claudeWorkers, queue: [], now })
+    .map(row => row.task ?? row.thread).sort(), ['T523', 'T524', 'T525'], 'status counts both linked sessions as live and linked');
+  const busyIssues = (await readContinuation(project, { shared, now })).issues.map(row => row.task);
+  assert.deepEqual(busyIssues, ['T523', 'T524', 'T525'], 'no reminder for a busy linked session');
+  for (const id of ['T523', 'T524', 'T525']) setTask(project, id, { state: 'done' }, now);
+  assert.equal(await nudgeContinuation(project, now), '');
+
+  // Each finish is reported once: not while busy, not again when the idle process exits, again after another turn.
+  const finishLine = /T521 — Claude worker unrelated-name finished; its result needs handling/;
+  Object.assign(full, { status: 'idle', state: 'done' });
+  value = await publish();
+  assert.equal(linkState('T521'), 'absent');
+  const [one, two] = await Promise.all([nudgeContinuation(project, now), nudgeContinuation(project, now)]);
+  assert.equal([one, two].filter(text => finishLine.test(text)).length, 1, 'concurrent hooks report one finish');
+  assert.doesNotMatch(one + two, /T522/);
+  assert.doesNotMatch(await nudgeContinuation(project, now + minute), finishLine);
+  Object.assign(full, { pid: undefined, status: undefined });
+  await publish();
+  assert.doesNotMatch(await nudgeContinuation(project, now + minute), finishLine, 'the exit of an idle process is the same finish');
+  Object.assign(full, { pid: 101, status: 'idle', startedAt: now });
+  await publish();
+  assert.doesNotMatch(await nudgeContinuation(project, now + minute), finishLine, 'so is a restart of the idle process');
+  await transcript(full, [said('claude-opus-5-6', at), said('claude-opus-5-6', at + 5 * minute)]);
+  await publish();
+  assert.match(await nudgeContinuation(project, now + minute), finishLine, 'a later turn is a new finish');
+
+  // A process that dies in the middle of a turn is reported after the restart grace.
+  Object.assign(short, { pid: undefined, status: undefined, state: 'working' });
+  await transcript(short, [said('claude-opus-5-6', now - minute)]);
+  await publish();
+  assert.doesNotMatch(await nudgeContinuation(project, now), /T522 — Claude worker/);
+  await transcript(short, [said('claude-opus-5-6', now - 6 * minute)]);
+  await publish();
+  assert.match(await nudgeContinuation(project, now), /T522 — Claude worker another-name \(session abcdef12\) exited before finishing its turn/);
+  // Closed tasks, old finishes and an unreadable census stay silent.
+  Object.assign(short, { state: 'done' });
+  await transcript(short, [said('claude-opus-5-6', now - 2 * minute)]);
+  await publish();
+  const quiet = JSON.parse(await fs.readFile(file2, 'utf8'));
+  quiet.blocks.claudeWorkers.stale = true;
+  await fs.writeFile(file2, JSON.stringify(quiet));
+  assert.doesNotMatch(await nudgeContinuation(project, now), /Claude worker another-name/);
+  await transcript(short, [said('claude-opus-5-6', now - 2 * CLAUDE_STALE_MS)]);
+  assert.deepEqual((await publish()).claudeWorkers.finished.map(row => row.task), ['T521']);
+  await transcript(short, [said('claude-opus-5-6', now - 2 * minute)]);
+  setTask(project, 'T522', { state: 'done' }, now);
+  await publish();
+  assert.doesNotMatch(await nudgeContinuation(project, now), /Claude worker another-name/);
+  setTask(project, 'T522', { state: 'blocked', blocker: 'resource:Claude session' }, now);
+
+  // The owner's real Stop hook prints it once.
+  const preload = path.join(scratch, 'relax-deadline.mjs');
+  await fs.writeFile(preload, `process.env.HOOK_DEADLINE_MS = '10000';
+const abortTimeout = AbortSignal.timeout.bind(AbortSignal);
+AbortSignal.timeout = ms => abortTimeout(ms === 40 ? 1000 : ms);`);
+  const stop = () => spawnSync(process.execPath, [`--import=${preload}`, fileURLToPath(new URL('../worker-inbox-hook.mjs', import.meta.url))],
+    { encoding: 'utf8', timeout: 15_000, input: JSON.stringify({ hook_event_name: 'Stop', session_id: 'claude-finish-owner', session_title: `${project} 主对话` }) });
+  await publish(Date.now());
+  const firstStop = stop(), secondStop = stop();
+  assert.equal(firstStop.status, 2, firstStop.stderr);
+  assert.match(firstStop.stderr, /T522 — Claude worker another-name \(session abcdef12\) finished; its result needs handling/);
+  assert.doesNotMatch(secondStop.stderr, /Claude worker another-name/);
   console.log('PASS claude workers');
 } finally { await fs.rm(scratch, { recursive: true, force: true }); }

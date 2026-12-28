@@ -13,7 +13,7 @@ import { foldQueue, queueOpen } from './user-queue.mjs';
 import { invalidBoardBlocker, ownerBoardBlocker } from './board-blocker.mjs';
 import { isNightMode, nightEndsAt } from './night-mode.mjs';
 import { morningBatch, nightQueueFile } from './night-queue.mjs';
-import { publishedClaudeState } from './claude-workers.mjs';
+import { CLAUDE_STALE_MS, publishedClaudeFinishes, publishedClaudeState } from './claude-workers.mjs';
 import { AGED_RESULT_MS, readWorkerItems, workerItemLine } from './worker-disposition.mjs';
 
 const HOUR = 3_600_000;
@@ -139,7 +139,7 @@ export async function readContinuation(project, { board, now = Date.now(), share
   signal?.throwIfAborted();
   const aliases = readBoardAliases(shared);
   project = aliases.resolve(project);
-  if (aliases.isRetired(project)) return { issues: [], morning: null, workerItems: [], nudges: {} };
+  if (aliases.isRetired(project)) return { issues: [], claudeFinishes: [], morning: null, workerItems: [], nudges: {} };
   const [boardSnapshot, nativeCards, queue, nudgeText, results, deferred, capacityText] = await Promise.all([
     snapshot ?? readBoardSnapshotAsync(project, { shared, file, withArchive: true, signal }),
     cardLog ?? readCardLog(data, now, signal), readOptional(path.join(shared, 'user-queue.jsonl'), signal),
@@ -155,7 +155,7 @@ export async function readContinuation(project, { board, now = Date.now(), share
   const claudeState = publishedClaudeState(observedCapacity, now);
   const claudeStateOf = task => claudeState(task, project, aliases);
   const issues = continuationIssues(board, { archive: boardSnapshot.archive, cardStates: nativeCards.cards, queueRows: jsonLines(queue), now, aliases, capacity: observedCapacity, workerStateOf, claudeStateOf });
-  return { issues, morning: morningBatch(project, jsonLines(deferred), nativeCards.cards, now, aliases), workerItems: results.filter(item => aliases.same(item.project, project)), nudges: nudgeText ? JSON.parse(nudgeText) : {} };
+  return { issues, claudeFinishes: publishedClaudeFinishes(observedCapacity, board, aliases, now), morning: morningBatch(project, jsonLines(deferred), nativeCards.cards, now, aliases), workerItems: results.filter(item => aliases.same(item.project, project)), nudges: nudgeText ? JSON.parse(nudgeText) : {} };
 }
 
 export const continuationActions = issues => issues.map(issue => ({ task: issue.task, action: taskAction(issue) }));
@@ -237,11 +237,38 @@ export async function nudgeContinuation(project, now = Date.now(), { owner, sign
   return [ownerReason, boardReason].filter(Boolean).join('\n\n');
 }
 
+// Claude workers write no inbox event, so the board reminder reports each finish, once.
+function claimClaudeFinishes(project, finishes, now) {
+  if (!finishes.length || projectRenameInProgress(project)) return '';
+  const file = path.join(sharedDir(), 'board', 'claude-finishes', `${project}.json`);
+  const seen = readJson(file, {});
+  if (finishes.every(row => Object.hasOwn(seen, row.key))) return '';
+  const release = acquireLock(file, { timeoutMs: 0 });
+  if (!release) return '';
+  try {
+    const prior = readJson(file, {}), fresh = finishes.filter(row => !Object.hasOwn(prior, row.key)).sort((a, b) => a.at - b.at).slice(0, 12);
+    if (!fresh.length) return '';
+    // Keep a receipt for longer than a finish can be reported.
+    atomicJson(file, Object.fromEntries([...Object.entries(prior).filter(([, at]) => now - at < 2 * CLAUDE_STALE_MS), ...fresh.map(row => [row.key, now])]));
+    return ['Claude workers finished. Handle each result, then update its board task.',
+      ...fresh.map(row => `- ${oneLine(row.task, 200)} — Claude worker ${oneLine(row.name, 200)}${row.session ? ` (session ${row.session})` : ''} ${row.exited
+        ? 'exited before finishing its turn; check its state and resume or replace it' : 'finished; its result needs handling'}`)].join('\n');
+  } finally { release(); }
+}
+
 async function nudgeBoard(project, now, signal) {
   project = readBoardAliases().resolve(project);
   const snapshot = await readContinuation(project, { now, signal, workerItems: [] });
   // A hook that stopped waiting must not spend a nudge on an unseen reminder.
   signal?.throwIfAborted();
+  let finished = '';
+  try { finished = claimClaudeFinishes(project, snapshot.claudeFinishes, now); } catch { /* Retry on the next reminder. */ }
+  let reminder = '';
+  try { reminder = nudgeIssues(project, snapshot, now); } catch (error) { if (!finished) throw error; }
+  return [finished, reminder].filter(Boolean).join('\n\n');
+}
+
+function nudgeIssues(project, snapshot, now) {
   const { morning } = snapshot;
   const due = snapshot.issues.filter(issue => !issue.diagnosticOnly);
   if (morning) due.push({ task: '@night-morning', revision: morning.id });

@@ -98,14 +98,14 @@ function worker(row, state, startedAt = row.startedAt, aliases = readBoardAliase
     runningTools: number(queue.runningTools ?? row.runningTools) ?? 0,
     taskDir: string(row.taskDir) || null, outFile: string(row.outFile) || null,
     finishedNotExited: object(row.finishedNotExited) ? row.finishedNotExited : null,
-    ...(row.basis === CLAUDE_SOURCE && { basis: row.basis, attention: string(row.attention) || null }),
+    ...(row.basis === CLAUDE_SOURCE && { basis: row.basis, attention: string(row.attention) || null, sessionShortId: string(row.sessionShortId) || null }),
   };
 }
 const claudeRow = row => row.basis === CLAUDE_SOURCE;
 export function parseClaudeWorkers(data, aliases = readBoardAliases()) {
   const { state, reason } = record(data?.claudeWorkers, 'Claude worker');
   if (state !== 'ok') throw boardError(`无法读取 Claude 会话（${reason ?? '原因未知'}）`);
-  return [...rows(data.threads, 'worker'), ...rows(data.unresolved, 'worker')]
+  return [...rows(data.threads, 'worker'), ...rows(data.unresolved, 'worker'), ...rows(data.claudeWorkers.finished ?? [], 'worker')]
     .filter(row => claudeRow(row) && !aliases.isRetired(row.project)).map(row => worker(row, row.state, undefined, aliases));
 }
 export function parseWorkers(data, aliases = readBoardAliases()) {

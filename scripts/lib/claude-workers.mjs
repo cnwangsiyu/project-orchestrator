@@ -1,4 +1,4 @@
-// Census of Claude background workers, read from `claude agents --json`. These sessions are started directly with
+// Census of Claude background workers, read from `claude agents --json --all`. These sessions are started directly with
 // `claude --bg`, so no hub or worker event knows about them. Only metadata is read: never message contents.
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -6,6 +6,7 @@ import { realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { readBoardAliases } from './board-projects.mjs';
 import { orchestratorRoster, orchestratorTitle } from './hook-context.mjs';
 import { nodeCliCommand, nodeCliEnv } from './node-cli-env.mjs';
 import { canonicalProject, projectDataRoot, projectShared, projectStateRoot, validProjectSlug } from './project-aliases.mjs';
@@ -16,6 +17,10 @@ export const CLAUDE_CENSUS_TIMEOUT_MS = 5000;
 // open question. After this long without activity it is an abandoned session, not a task.
 export const CLAUDE_STALE_MS = 3 * 86_400_000;
 const PUBLISHED_MAX_AGE_MS = 5 * 60_000;
+// The supervisor can restart a process that exited in the middle of a turn. Report the exit only if it stays gone.
+const EXIT_GRACE_MS = 5 * 60_000;
+const liveState = state => ['running', 'needs-attention'].includes(state);
+const closedTask = task => ['done', 'cancelled'].includes(task.state);
 const TRANSCRIPT_CHUNK = 256 * 1024, TRANSCRIPT_LIMIT = 8 * 1024 * 1024;
 const exec = promisify(execFile);
 const time = value => typeof value === 'number' ? value : Date.parse(value);
@@ -51,6 +56,20 @@ export function claudeTaskPath(cwd, roots = claudeTaskRoots()) {
     return { project: slug === '_shared' ? 'orchestrator' : slug, task, taskDir: path.join(root, slug, 'tasks', task) };
   }
   return null;
+}
+
+// Threads attached with `board.mjs link`, as full or 8-character session ids. A thread that belongs to a hub names its account.
+export async function claudeLinks(shared = projectShared()) {
+  const root = projectStateRoot(shared), aliases = readBoardAliases(shared), links = new Map();
+  await Promise.all((await fs.readdir(root).catch(() => [])).filter(validProjectSlug).map(async slug => {
+    let board;
+    try { board = JSON.parse(await fs.readFile(path.join(root, slug, 'board.json'), 'utf8')); } catch { return; }
+    for (const task of board?.tasks ?? []) for (const { thread, account } of task.links ?? []) if (!account || account === 'claude') {
+      const found = links.get(thread) ?? [];
+      links.set(thread, [...found, { project: aliases.resolve(slug), task: task.aliasOf ?? task.id }]);
+    }
+  }));
+  return links;
 }
 
 export function claudeModelLabel(model) {
@@ -105,13 +124,13 @@ export async function readClaudeActivity(file) {
 async function listAgents(signal) {
   // launchd jobs may not have the per-user install directory in PATH.
   const env = { ...process.env, PATH: [process.env.PATH, path.join(os.homedir(), '.local/bin')].filter(Boolean).join(path.delimiter) };
-  const { stdout } = await exec(nodeCliCommand('claude', env), ['agents', '--json'], { cwd: os.tmpdir(), env: nodeCliEnv(env), signal,
+  const { stdout } = await exec(nodeCliCommand('claude', env), ['agents', '--json', '--all'], { cwd: os.tmpdir(), env: nodeCliEnv(env), signal,
     timeout: CLAUDE_CENSUS_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 });
   return stdout;
 }
 
 // A failed or unreadable listing is `unknown`; callers must not read it as zero workers.
-export async function claudeWorkers({ shared = projectShared(), home = os.homedir(), now = Date.now(), signal, list = listAgents,
+export async function claudeWorkers({ shared = projectShared(), home = os.homedir(), now = Date.now(), signal, list = listAgents, links,
   roots = claudeTaskRoots({ shared, home }), projects = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), 'projects') } = {}) {
   let sessions;
   try {
@@ -120,37 +139,45 @@ export async function claudeWorkers({ shared = projectShared(), home = os.homedi
   } catch (error) {
     const reason = error?.killed || error?.name === 'AbortError' ? 'timed out' : error?.code === 'ENOENT' ? 'claude not found'
       : error instanceof SyntaxError || error?.message === 'unexpected output' ? 'output not recognized' : 'command failed';
-    return { state: 'unknown', reason: `claude agents: ${reason}`, threads: [], unresolved: [], sessions: new Map() };
+    return { state: 'unknown', reason: `claude agents: ${reason}`, threads: [], unresolved: [], finished: [], sessions: new Map() };
   }
-  const roster = await orchestratorRoster(shared), known = new Map();
+  const [roster, linked] = await Promise.all([orchestratorRoster(shared), links ?? claudeLinks(shared)]), known = new Map();
   const rows = (await Promise.all(sessions.map(async session => {
     if (session?.kind !== 'background' || typeof session.cwd !== 'string') return null;
     const state = classifyClaudeSession(session);
     if (session.sessionId) known.set(session.sessionId, state);
-    const place = orchestratorTitle(session.name, roster) ? null : claudeTaskPath(session.cwd, roots);
-    if (!place || state === 'finished') return null;
+    if (orchestratorTitle(session.name, roster)) return null;
+    // An explicit link names the task, wherever the session runs. Its own project wins if two boards link it.
+    const located = claudeTaskPath(session.cwd, roots);
+    const attached = [session.sessionId, session.sessionId?.slice(0, 8), session.id].map(id => linked.get(id)).find(Boolean);
+    const place = attached ? { ...located, ...(attached.find(row => row.project === canonicalProject(located?.project, shared)) ?? attached[0]) } : located;
+    if (!place) return null;
     const thread = session.sessionId ?? session.id;
     const file = await findTranscript(projects, session.cwd, session.sessionId);
+    // Most listed sessions finished long ago. Do not read their transcripts.
+    if (state === 'finished' && !(file && now - (await fs.stat(file)).mtimeMs <= CLAUDE_STALE_MS)) return null;
     const activity = file ? await readClaudeActivity(file).catch(() => null) : null;
     const startedAt = time(session.startedAt) || null;
-    const lastActivityAt = Math.max(startedAt ?? 0, activity?.lastActivityAt ?? 0) || null;
-    if (!session.pid && !(now - lastActivityAt <= CLAUDE_STALE_MS)) return null;
+    // startedAt is the process start. The supervisor can restart an idle session, which is not activity.
+    const lastActivityAt = activity?.lastActivityAt ?? startedAt;
+    if ((state === 'finished' || !session.pid) && !(now - lastActivityAt <= CLAUDE_STALE_MS)) return null;
     return { account: 'claude', thread, turn: null, owner: null, model: activity?.model ?? null, effort: activity?.effort ?? null,
       project: canonicalProject(place.project, shared), task: place.task, name: session.name ?? place.task, runId: null, followerCommand: 'claude',
-      pid: session.pid ?? null, startedAt, lastActivityAt, taskDir: place.taskDir, outFile: null, basis: CLAUDE_SOURCE, state,
+      pid: session.pid ?? null, startedAt, lastActivityAt, taskDir: place.taskDir ?? null, sessionShortId: session.id ?? null, outFile: null, basis: CLAUDE_SOURCE, state,
       ...(state === 'needs-attention' && { attention: claudeAttention(session) }) };
   }))).filter(Boolean).sort((a, b) => a.startedAt - b.startedAt);
-  const live = row => ['running', 'needs-attention'].includes(row.state);
-  return { state: 'ok', sessions: known, threads: rows.filter(live),
-    unresolved: rows.filter(row => !live(row)).map(row => ({ ...row,
+  const live = row => liveState(row.state);
+  return { state: 'ok', sessions: known, threads: rows.filter(live), finished: rows.filter(row => row.state === 'finished'),
+    unresolved: rows.filter(row => !live(row) && row.state !== 'finished').map(row => ({ ...row,
       reason: row.state === 'interrupted' ? 'Claude process gone before the turn finished' : 'Claude session state not recognized' })) };
 }
 
 // Add the Claude census to a hub census, in place. It replaces what the event log says about the same session.
 export async function addClaudeWorkers(running, options) {
-  const { state, reason, threads, unresolved, sessions } = await claudeWorkers(options);
+  const { state, reason, threads, unresolved, finished, sessions } = await claudeWorkers(options);
   running.claudeWorkers = { state, ...(reason && { reason }) };
   if (state !== 'ok') return running;
+  running.claudeWorkers.finished = finished;
   const logged = new Map([...running.threads, ...running.unresolved].filter(row => row.followerCommand === 'claude').map(row => [row.thread, row]));
   const merge = row => {
     const { owner, project, task, effort, runId } = logged.get(row.thread) ?? {};
@@ -172,12 +199,30 @@ export function claudeWorkerMatches(row, task, project, aliases) {
 }
 
 // Hooks have no time to start a CLI. They read the census in the board collector's last snapshot.
-export function publishedClaudeState(snapshot, now = Date.now()) {
+function publishedRows(snapshot, now) {
   const block = snapshot?.version === 1 ? snapshot.blocks?.claudeWorkers : null;
   const age = now - Date.parse(block?.updatedAt);
-  if (block?.stale !== false || !Array.isArray(block.data) || !(age >= 0 && age <= PUBLISHED_MAX_AGE_MS)) return () => 'unknown';
+  if (block?.stale !== false || !Array.isArray(block.data) || !(age >= 0 && age <= PUBLISHED_MAX_AGE_MS)) return null;
+  return block.data;
+}
+
+export function publishedClaudeState(snapshot, now = Date.now()) {
+  const rows = publishedRows(snapshot, now);
+  if (!rows) return () => 'unknown';
   return (task, project, aliases) => {
-    const row = block.data.find(worker => claudeWorkerMatches(worker, task, project, aliases));
-    return !row ? 'absent' : ['running', 'needs-attention'].includes(row.state) ? 'live' : 'unknown';
+    const states = rows.filter(row => row.state !== 'finished' && claudeWorkerMatches(row, task, project, aliases)).map(row => row.state);
+    return !states.length ? 'absent' : states.some(liveState) ? 'live' : 'unknown';
   };
+}
+
+// Finished or exited sessions whose board task is still open. The key changes only when the session takes another turn,
+// so the later exit of an idle process is the same finish.
+export function publishedClaudeFinishes(snapshot, { tasks, project }, aliases, now = Date.now()) {
+  return (publishedRows(snapshot, now) ?? []).flatMap(row => {
+    const at = Date.parse(row.lastActivityAt), age = now - at;
+    const exited = row.state === 'interrupted' && age > EXIT_GRACE_MS;
+    if (row.state !== 'finished' && !exited || !(age <= CLAUDE_STALE_MS)) return [];
+    const task = tasks.find(task => !task.aliasOf && !closedTask(task) && claudeWorkerMatches(row, task, project, aliases));
+    return task ? [{ key: `${row.id}:${at}`, at, task: task.id, name: row.name, session: row.sessionShortId, exited }] : [];
+  });
 }
