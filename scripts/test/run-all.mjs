@@ -210,7 +210,10 @@ function planWave(place, queue, limits, previous) {
       `${layout.parallel} worker(s) per slot; ${queue.length} suite(s) not started; ${layout.reason}`);
   }
   const waveSec = !previous || width > before ? firstWaveSec : Math.min(longestWaveSec, previous.waveSec * 2);
-  return { ...layout, waveSec, narrow: width * 2 < limit };
+  // Hold suites back only while width is the limit. Once the longest suite
+  // outlasts everything else, more workers cannot finish the run sooner.
+  const work = queue.map(estimate), total = work.reduce((sum, seconds) => sum + seconds, 0);
+  return { ...layout, waveSec, narrow: width * 2 < limit && total / width > Math.max(...work) };
 }
 
 // Remove the next wave from the queue. Every suite leaves the queue once.

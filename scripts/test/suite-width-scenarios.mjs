@@ -141,8 +141,11 @@ console.log('PASS probe retry, timeout, no capacity and expired facts are report
 
 const durations = JSON.parse(fs.readFileSync(path.join(root, 'scripts/test/suite-durations.json'), 'utf8'));
 const special = ['res-scenarios.mjs', 'queue-decision-scenarios.mjs'];
-const files = suiteRegistry(root).filter(suite => !suite.targeted && suiteTarget(suite.name) === 'devbox' &&
-  !special.includes(suite.name)).map(suite => suite.name).sort((a, b) => (durations[b] || 0) - (durations[a] || 0)).slice(0, 24);
+const measured = suiteRegistry(root).filter(suite => !suite.targeted && suiteTarget(suite.name) === 'devbox' &&
+  !special.includes(suite.name) && durations[suite.name]).map(suite => suite.name).sort((a, b) => durations[b] - durations[a]);
+// Four long suites and twenty of about 30 seconds: too much for one worker,
+// while eight workers finish the rest before the longest suite ends.
+const files = [...measured.slice(0, 4), ...measured.slice(4).sort((a, b) => Math.abs(durations[a] - 30) - Math.abs(durations[b] - 30)).slice(0, 20)];
 assert.equal(files.length, 24);
 function start(capacity, { names = files, args = [], env = {} } = {}) {
   const state = fs.mkdtempSync(path.join(tmp, 'run-')), report = path.join(state, 'report.json');
@@ -189,7 +192,7 @@ assert.equal(result.status, 0, result.stderr + result.stdout);
 once(result);
 assert.ok(result.widths.every(width => width === 1), 'no capacity never raises the request');
 assert.ok(result.calls.every(call => call.cores === 1));
-assert.ok(result.calls.length > 1 && result.calls.length <= 8, `waves grow without new capacity, used ${result.calls.length}`);
+assert.ok(result.calls.length > 1 && result.calls.length <= 10, `waves grow without new capacity, used ${result.calls.length}`);
 assert.match(result.stdout, /no live admitted width \(host gates: load\); queue a guarded one-worker reservation/);
 assert.ok(result.logged.every(([before, after]) => before === 1 && after === 1));
 assert.equal(result.logged[0][2], 'no more admitted capacity');
@@ -200,6 +203,11 @@ assert.equal(result.status, 0, result.stderr + result.stdout);
 once(result);
 assert.deepEqual(result.widths, [1], 'an operator cap is never widened');
 assert.deepEqual(result.logged, []);
+
+result = run([[8], [40]]);
+assert.equal(result.status, 0, result.stderr + result.stdout);
+once(result);
+assert.deepEqual(result.widths, [8], 'suites are not held back when the longest one decides the end');
 
 // Two hosts admit three workers each; later the run fits one wide slot.
 result = run([[3, 3], 'fail', [3, 3], [40]], landing);

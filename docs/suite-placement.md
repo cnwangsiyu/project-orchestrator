@@ -21,9 +21,9 @@ Both transports own their remote admission and cleanup. Neither takes a main
 mini lane. The ordinary Mini2 batch runs up to five suites at once in one lease.
 It reserves whole cores from the summed CPU of the suites that can overlap (one
 core when unknown), memory estimated from their RSS, and 2 GiB disk. These
-are admission weights, not caps. The iOS device fixture has a scoped
-420-second watchdog because focused runs take roughly 290 seconds; other
-fixture budgets and individual checks are unchanged. Concurrent landings use measured admission and
+are admission weights, not caps. Suites run about 10% slower side by side, so the
+long iOS fixtures have scoped watchdogs in `suite-registry.mjs` with headroom over
+the measured parallel times; individual checks are unchanged. Concurrent landings use measured admission and
 FIFO; a merely held slot is not a reason to skip an atomic claim.
 
 The Darwin device-kit suites use fixture phone identifiers and tool shims;
@@ -52,7 +52,8 @@ A run plans its width from live `res` admission, for devbox slots and for Mini2:
 - `facts-stale` means that no devbox run renewed the hardware facts for an hour.
   The runner renews them before it claims, so the plan uses the live headroom
   answer for that host instead of counting it as full.
-- When less than half of the useful width is admitted, the run hands out only part
+- When less than half of the useful width is admitted, and the remaining work would
+  take longer than its longest suite at that width, the run hands out only part
   of the queue: about 2 minutes of work at first, then up to 10 minutes while the
   width does not grow. After each wave it plans again for the suites that have not
   started. Sharded fail-fast runs already work in waves and plan again after each.
