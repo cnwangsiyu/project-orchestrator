@@ -73,9 +73,10 @@ evidence even if a large thread-list read times out. Account observations keep
 individual timestamps; quota and telemetry keep their own timestamps. Frozen
 ROUTE_NOW/snapshot fixtures perform no live acquisition. The adapter never opens
 credentials, exports TTADK tokens, starts hubs, clears restrictions or claims
-probes. --signing selects an ordinary full-access Codex company worker for
-registered own-test packages; workers check the existing package registry and
-identity allowlist at action time. Routing never reads signing material.
+probes. --signing selects an ordinary full-access Codex company worker, or a
+Claude writing worker while the provider switch allows Claude, for registered
+own-test packages; workers check the existing package registry and identity
+allowlist at action time. Routing never reads signing material.
 
 Run `node scripts/test/pipeline-invariants.mjs` for fixed audit cases, real CLI
 checks, 10,000 generated snapshots and 1,000 transition sequences. Development

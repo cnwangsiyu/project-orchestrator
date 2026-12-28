@@ -79,6 +79,35 @@ assert.match(route(task('image-gen'), fixture(ON)).pick.command, /no image-gener
 assert.match(route(task('computer-use'), fixture(ON)).pick.command, /First check that this session has a computer-use tool/);
 console.log('PASS switch on: every category launches Claude; simple tasks on sonnet, the rest on opus, never haiku');
 
+// Registered own-test signing: an opus writing worker in Bypass, only under the switch.
+const signs = (flags = {}, extra = {}) => ({ category: 'build-run', flags: { signing: true, ...flags }, extra: { sandbox: 'danger-full-access', ...extra } });
+const signing = ({ category, flags, extra }, raw) => route(task(category, flags, extra), raw);
+const claudeRefusals = view => view.plan.trace.candidates.filter(r => r.candidate.accountId === 'claude')
+  .map(r => r.predicates.find(p => p.ruleId === 'pSigning').reason);
+for (const flags of [{}, { stakes: 'low' }, { watcher: true }, { stakes: 'high' }, { background: true }]) {
+  const view = signing(signs(flags), fixture(ON)), label = `signing ${JSON.stringify(flags)}`;
+  claudeLaunch(view, 'opus', label);
+  assert.equal(view.signing, true, label);
+  for (const text of [/registered by manifest and hash in ~\/\.claude\/orchestrator\/_shared\/user-signing\/registry\.json/,
+    /user-signing\/identities\.json allowlist; check both at action time/, /mask the logs/, /Re-lock the keychain/, /write a receipt under user-signing\/receipts\//,
+    /Anything else is BLOCKED/]) assert.match(view.pick.command, text, label);
+}
+claudeLaunch(signing({ ...signs({ stakes: 'low' }), category: 'implement' }, fixture(ON)), 'opus', 'a simple edit that signs');
+claudeLaunch(signing(signs(), fixture({ ...ON, models: null })), 'opus', 'signing without a model map');
+assert.doesNotMatch(route(task('build-run'), fixture(ON)).pick.command, /own-test signing \(--signing\)/, 'other launches carry no signing scope');
+for (const [label, refused] of [['read-only sandbox', signs({ sandbox: 'read-only' })], ['workspace-write sandbox', signs({ sandbox: 'workspace-write' })],
+  ['no write intent', { ...signs(), category: 'analysis' }], ['review', { ...signs({ writes: true }), category: 'review' }]]) {
+  const view = signing(refused, fixture(ON));
+  assert.equal(view.kind, 'blocked', label); assert.ok(!view.pick?.command, label);
+  assert.ok(claudeRefusals(view).every(reason => reason?.code === 'SIGNING_FULL_ACCESS_REQUIRED'), label);
+}
+const signingOff = signing(signs(), fixture());
+assert.deepEqual(JSON.parse(JSON.stringify(signing(signs(), fixture(null)).plan)), JSON.parse(JSON.stringify(signingOff.plan)));
+assert.equal(signingOff.kind, 'launch'); assert.equal(signingOff.pick.vendor, 'codex'); assert.equal(signingOff.pick.sandbox, 'danger-full-access');
+assert.ok(claudeRefusals(signingOff).length && claudeRefusals(signingOff).every(reason => reason?.code === 'SIGNING_FULL_ACCESS_REQUIRED'
+  && /full-access Codex-family worker/.test(reason.text)));
+console.log('PASS signing: Claude opus with the scoped signing text under the switch; read-only and review tasks refused; switch off unchanged');
+
 // Earlier attempts, on Claude or on a lane that is now off, still lead to Claude.
 const attempt = (accountId, modelId, effort, failureKind = 'quality') => ({ previousAttempts: [{ id: 'a1', taskId: 'switch-task', role: 'primary',
   state: 'failed', actualStatus: 'KNOWN', actual: { accountId, modelId, effort }, failureKind }] });
@@ -204,6 +233,12 @@ async function routeCli() {
   assert.equal(view.executable, true, JSON.stringify(view.needsUserOK)); assert.equal(view.pick.model, 'opus');
   assert.doesNotMatch(view.why.join('\n'), /unreadable/, 'the usage line with "day 7 of 7" is read');
   assert.equal(view.plan.primary.personalFallback.approvalRef, 'standing:worker-providers-2026-12-28');
+  const sign = async (...extra) => JSON.parse((await h.run('route.mjs', ['build-run', '--signing', ...extra, ...args])).stdout);
+  const signed = await sign('--stakes', 'low');
+  assert.equal(signed.executable, true, JSON.stringify(signed.needsUserOK)); assert.equal(signed.pick.model, 'opus');
+  assert.match(signed.pick.command, /check both at action time/);
+  const narrowed = await sign('--sandbox', 'read-only');
+  assert.equal(narrowed.executable, false); assert.ok(narrowed.plan.reasons.some(r => r.code === 'SIGNING_FULL_ACCESS_REQUIRED'));
   const blind = home('route-unreadable');
   fs.writeFileSync(path.join(blind.dir, 'bin/claude'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   const unreadable = JSON.parse((await blind.run('route.mjs', ['analysis', '--project', 'p', '--name', 'w', '--cwd', blind.dir, '--json'])).stdout);
