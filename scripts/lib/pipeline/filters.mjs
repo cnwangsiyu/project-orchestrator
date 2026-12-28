@@ -349,6 +349,13 @@ export function pModelFit(t, s, c, context = {}) {
 export function pSigning(t, s, c) {
   if (!t.flags.signing) return pass('pSigning');
   const a = candidateParts(s,c).account;
+  if (switchedClaude(s, a)) {
+    // Bypass is Claude's full access and has no sandbox behind it, so the
+    // declared task must itself be a writing one. switchModels picks opus.
+    if (t.sandbox !== 'danger-full-access' || !t.writes || isReview(t))
+      return deny('pSigning','SIGNING_FULL_ACCESS_REQUIRED','Registered own-test signing on Claude uses a writing worker in Bypass mode; a read-only or review task cannot sign.',c);
+    return pass('pSigning');
+  }
   if (c.family === 'claude' || t.sandbox !== 'danger-full-access')
     return deny('pSigning','SIGNING_FULL_ACCESS_REQUIRED','Registered own-test signing uses an ordinary full-access Codex-family worker; quota permission follows its actual account.',c);
   // --signing declares the registered own-test workflow. The worker must check

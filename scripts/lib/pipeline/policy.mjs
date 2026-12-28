@@ -93,7 +93,9 @@ export const simpleTask = (t, { simple }) => t.tier !== 'hard' && t.stakes !== '
     || t.stakes === 'low' && simple.lowStakesEdits.includes(t.category));
 export function switchModels(t, a, s) {
   const providers = s?.workerProviders;
-  if (a?.kind !== 'claude' || !providers?.models) return null;
+  if (a?.kind !== 'claude' || !providers) return null;
+  if (t.flags.signing) return ['opus'];
+  if (!providers.models) return null;
   const { simple, ordinary, hard } = providers.models;
   return [...new Set(simpleTask(t, providers) ? [simple, ordinary] : [t.tier === 'hard' ? hard : ordinary])];
 }

@@ -388,7 +388,8 @@ export function presentRoute(plan, view, context) {
         ? `Allowed desktop apps: ${task.allowedApps.join(',')}. First check that this session has a computer-use tool; without one, report BLOCKED and do not substitute another method.`
         : task.category === 'image-gen' ? 'Claude has no image-generation model. Draw the image with code (SVG, HTML or a plotting library) when that meets the brief; otherwise report BLOCKED.' : '';
       if (unproven) notes.push(`${task.category}: ${unproven}`);
-      const claudePrompt = `${claudeWorkspacePreamble(cwd, review)} ${browserScope ? `Allowed browser origins (--browser-origins): ${task.allowedOrigins.join(',')}. ` : ''}${unproven ? `${unproven} ` : ''}${prompt}\n\n${reportInstruction(reportFile)}${review ? `\n\n${reviewInstructions}` : ''}`;
+      const signing = task.flags.signing ? `${WORKER_NOTES.claudeSigning} ` : '';
+      const claudePrompt = `${claudeWorkspacePreamble(cwd, review)} ${signing}${browserScope ? `Allowed browser origins (--browser-origins): ${task.allowedOrigins.join(',')}. ` : ''}${unproven ? `${unproven} ` : ''}${prompt}\n\n${reportInstruction(reportFile)}${review ? `\n\n${reviewInstructions}` : ''}`;
       const metadata = JSON.stringify({ name, model: c.modelId, effort: c.effort, project: task.project, owner, task: f.task ?? name, reportFile, replace: !!f.replace,
         ...(browserScope ? { browserOrigins: task.allowedOrigins, browserKind: task.browserKind, browserHost: task.browserHost, routeArgs } : {}) });
       if (browserScope) out.routeArgs = routeArgs;
