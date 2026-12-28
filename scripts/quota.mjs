@@ -12,7 +12,7 @@
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
-import { readState, readProfiles, analyze, leanLines, winState, weekly, fmt, fmtAgo, POLICY, SHARED } from './lib/state.mjs';
+import { readRoutingAccount, readState, readProfiles, analyze, leanLines, winState, weekly, fmt, fmtAgo, POLICY, SHARED } from './lib/state.mjs';
 import { PERSONAL_PRIORITY_FILE, personalPriorityWindow } from './lib/pipeline/personal-priority.mjs';
 import { probeHub } from './lib/hub-state.mjs';
 import { hubCodeWarning, readHubLiveCode } from './lib/hub-revision.mjs';
@@ -23,6 +23,7 @@ import { readQuotaRefreshState } from './lib/worker-quota-refresh.mjs';
 import { readEventHistory } from './lib/worker-events.mjs';
 import { probeBrowserRuntime } from './lib/browser-runtime.mjs';
 import { reportCompanyLoginToolProblems } from './lib/company-login-monitor.mjs';
+import { MODELHUB_LIMITS } from './lib/modelhub-rate.mjs';
 import { reportCodexLoginExpired } from './lib/codex-quota.mjs';
 
 const args = process.argv.slice(2);
@@ -97,6 +98,10 @@ const fmtTokens = (n) => {
   if (n >= 1e3) return `${+(n / 1e3).toFixed(1)}K`;
   return String(n);
 };
+const modelhub = Object.entries(profiles).filter(([, profile]) => profile.kind === 'modelhub').map(([name, profile]) => {
+  const status = readRoutingAccount(name, profile);
+  return { name, healthy: status.healthy, reason: status.reason, active: status.active, maxTurns: status.maxTurns, limits: MODELHUB_LIMITS, ...status.modelhub };
+});
 if (args.includes('--json')) {
   const { codex, claude } = st;
   console.log(JSON.stringify({
@@ -107,6 +112,7 @@ if (args.includes('--json')) {
     codexPick: codex.pick?.a.name ?? null, redeem: codex.redeem ? { account: codex.redeem.a.name, card: codex.redeem.cp.card?.id ?? null } : null,
     codexOut: codex.out, underused: codex.underused, frontLoad: codex.frontLoad, overspending: codex.overspending, lean,
     personalPriorityNotices: [],
+    modelhub,
     ttadk: codex.ttadk ? { name: codex.ttadk.name, healthy: codex.ttadk.healthy, reason: codex.ttadk.reason,
       loginState: codex.ttadk.companyLogin?.state ?? null, loginProblem: codex.ttadk.companyLoginProblem ?? null, quotaOut: codex.ttadk.quotaOut,
       usage: codex.ttadk.usage, usageError: codex.ttadk.usageError, burn: codex.ttadk.burn } : null,
@@ -139,6 +145,13 @@ for (const r of st.codex.rows) {
   if (r.a.resets) console.log(`  codex  ${tag}reset cards: ${r.a.resets.count}${r.a.resets.credits.length ? ` (expire ${r.a.resets.credits.map((c) => fmt(c.expiresAt)).join(', ')})` : ''}`);
 }
 if (!data.codexAccounts) console.log(`  codex  unavailable: ${data.errors.codex ?? 'unknown error'}`);
+for (const lane of modelhub) {
+  const { limits, lastMinute, today } = lane;
+  console.log(`  codex  ${lane.name} (ModelHub): ${lane.healthy ? 'healthy' : lane.reason}; ${lane.active}/${lane.maxTurns} turns running`);
+  if (limits) console.log(`    limits ${limits.qpm} QPM / ${fmtTokens(limits.tpm)} TPM; paced at ${limits.pacedQpm} QPM / ${fmtTokens(limits.pacedTpm)} TPM`);
+  if (lastMinute) console.log(`    last minute ${lastMinute.requests} requests, ${fmtTokens(lastMinute.input)} input tokens including cached`);
+  if (today) console.log(`    today (UTC) ${fmtTokens(today.input)} input, ${fmtTokens(today.cached)} cached, ${fmtTokens(today.output)} output tokens`);
+}
 const TTA = st.codex.ttadk;
 if (TTA) console.log(`  codex  ${TTA.name} (TTADK gateway): ${TTA.healthy ? 'healthy' : `unavailable — ${TTA.reason}`}; hub ${hubs.find(h => h.account === TTA.name)?.state ?? (TTA.live ? 'up' : 'down')}; ${TTA.active} turns running; browser ${TTA.browser ? 'ready' : 'not set up'}; web search ${TTA.search ? (TTA.searchLive ? 'ready (proxy up)' : 'ready (proxy starts on demand)') : 'not set up (rerun ttadk-setup)'}${TTA.ssoLeftH != null ? `; SSO ${Math.round(TTA.ssoLeftH)}h left` : ''}; models ${TTA.models.join(', ')}`);
 // TTADK's own daily quota (LLMBox dashboard API), when the token read worked; the lean warns at 80%.

@@ -120,7 +120,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     if (!object(p)) continue;
     const reset=a.quotaOut?.resetsAt??a.usage?.resetsAt;
     const deniedUntilReset=a.kind==='ttadk' && reset>now && (!!a.quotaOut || /quota|daily token/i.test(a.reason??''));
-    if ((parsed.flags.fresh || !deniedUntilReset) && (parsed.flags.fresh || refreshExclusions || a.stateUnknown || a.live !== true || !nonnegative(at) || now-at > 600000 || a.kind==='trae' && parsed.category==='browser')) {
+    if ((parsed.flags.fresh || !deniedUntilReset) && (parsed.flags.fresh || refreshExclusions || a.stateUnknown || a.live !== true || !nonnegative(at) || now-at > 600000 || p.kind==='modelhub' || a.kind==='trae' && parsed.category==='browser')) {
       try {
         const observed = readAccount(a.name, p);
         const problem = loginToolProblem(observed?.companyLoginProblem);
@@ -525,7 +525,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     const accountAt = isClaude ? data.claudeSeenAt ?? at : a.seenAt ?? at;
     const stamp = (value, sampledAt = accountAt, maxAgeMs = 600000) => ({...globalStamp(value,sampledAt,maxAgeMs),
       source:(isClaude?data.claudeObservationStale:a.observationStale)?'last-good-stale':'public-status-cache'});
-    const kind = isClaude ? 'claude' : a.kind ?? 'chatgpt', name = isClaude ? 'claude' : a.name, company = ['ttadk', 'trae'].includes(kind);
+    const kind = isClaude ? 'claude' : a.kind ?? 'chatgpt', name = isClaude ? 'claude' : a.name, company = ['ttadk', 'trae', 'modelhub'].includes(kind);
     if (kind === 'chatgpt' && codexLoginExpired(a)) Object.assign(a, expiredCodexQuota);
     const profile = profiles[name] ?? a, home = profile.home ?? a.home;
     const hub = profile.hub ?? (!registryInvalid && !registry?.main && name === 'main' ? MAIN_PROFILE.hub : null);
@@ -551,7 +551,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
       || Object.values(h.pools??{}).some((r)=>!object(r)) || Object.values(h.modelPauses??{}).some((r)=>!object(r));
     const currentLimit=kind==='ttadk'&&home?read(path.join(home,'quota-limit.json')):null;
     const personalLimit = kind === 'chatgpt' && personalAccounts.includes(name) ? activePersonalProviderDenial({ shared, account: name, personalAccounts, observation: { ...a, seenAt: accountAt }, now }) : null;
-    const quotaDenied = currentLimit?.resetsAt>now || !!(a.quotaOut && (!a.quotaOut.resetsAt || a.quotaOut.resetsAt>now)) || (!a.healthy && /quota|daily token/i.test(a.reason ?? ''));
+    const quotaDenied = (kind === 'modelhub' && a.active >= a.maxTurns) || currentLimit?.resetsAt>now || !!(a.quotaOut && (!a.quotaOut.resetsAt || a.quotaOut.resetsAt>now)) || (!a.healthy && /quota|daily token/i.test(a.reason ?? ''));
     const windows = array(isClaude ? data.claude : a.windows), badWindows = (isClaude ? data.claude : a.windows) !== undefined
       && (!Array.isArray(isClaude ? data.claude : a.windows) || windows.some((w)=>!object(w)));
     const spent = windows.some((w) => object(w)&&!w.scoped && (w.used >= 99 || (w.windowMins < 1440 && w.used >= 95)) && (!w.resetsAt || w.resetsAt > now));

@@ -115,7 +115,7 @@ export function createSnapshot(raw, options = {}) {
       if (!good) diag(`${prefix}.${key}`, 'OPTIONAL_QUOTA_UNKNOWN');
     }
     const issue = loginIssue(a.kind, id, a.companyLogin, decisionAt);
-    return { id, kind: ['ttadk', 'trae', 'cursor', 'chatgpt', 'claude'].includes(a.kind) ? a.kind : 'UNKNOWN',
+    return { id, kind: ['ttadk', 'trae', 'modelhub', 'cursor', 'chatgpt', 'claude'].includes(a.kind) ? a.kind : 'UNKNOWN',
       ...(issue ? { companyLogin: { state: issue.state, expiresAt: issue.expiresAt,
         since: issue.since, checkedAt: a.companyLogin.checkedAt } } : {}),
       company: ['ttadk', 'trae', 'cursor'].includes(a.kind), auth: obs(issue ? false : a.auth, `${prefix}.auth`, bool), transport: obs(a.transport, `${prefix}.transport`, bool),

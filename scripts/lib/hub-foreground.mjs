@@ -1,3 +1,4 @@
+import { proxyArgs, proxyUrl } from './responses-proxy-account.mjs';
 import { sharedCliEnv } from './worker-launch.mjs';
 import { spawn, execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -78,19 +79,19 @@ export const runHubForeground = async ({ account, profile, hub, script, entry = 
     if (configError) { failureReason = 'UNREGISTERED_ACCOUNT'; throw Error('account registration required'); }
     // Never duplicate a reachable hub. Remain alive in standby for an existing unmanaged one.
     const reachable = probe();
-    const proxy = profile?.kind === 'ttadk' && profile.searchPort ? `http://127.0.0.1:${profile.searchPort}/__health` : null;
+    const proxyBase = proxyUrl(profile);
+    const proxy = proxyBase && proxyBase + (profile.kind === 'modelhub' ? '/__modelhub/status' : '/__health');
     if (proxy && !(await health(proxy))) {
-      launch(process.execPath, [script.replace(/codex-worker\.mjs$/, 'ttadk-search-proxy.mjs'),
-        '--port', String(profile.searchPort), '--upstream', profile.upstream ?? 'https://llmbox-global.byteintl.net',
-        '--log', path.join(profile.home ?? process.env.CODEX_HOME ?? home, 'search-proxy.log')]);
+      launch(process.execPath, proxyArgs(script, profile));
       for (let i = 0; i < 20 && !stopped && !failed && !(await health(proxy)); i++) await new Promise((r) => setTimeout(r, 100));
-      if (!(await health(proxy))) { failureReason = 'PROXY_UNREACHABLE'; throw Error('TTADK proxy unavailable; login problems must be reported BLOCKED'); }
+      if (!(await health(proxy))) { failureReason = 'PROXY_UNREACHABLE'; throw Error('Responses proxy unavailable'); }
     }
     if (stopped) return 0;
     if (failed) throw Error('owned child failed');
     if (!reachable) {
       const env = { ...process.env, ...sharedCliEnv };
       if (profile?.kind === 'trae') delete env.CODEX_HOME;
+      if (profile?.kind === 'modelhub') delete env.MODELHUB_AK;
       startedAt = Date.now();
       startedTick = process.hrtime.bigint().toString();
       hubChild = launch(profile?.kind === 'trae' ? profile.bin ?? 'traex' : 'codex', ['app-server', '--listen', hub], env);

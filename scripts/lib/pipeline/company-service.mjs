@@ -29,6 +29,7 @@ export function normalCompanyRank(snapshot, row) {
   const rung = policyModel(id);
   if (account.kind === 'trae' && rung === 'sol') return id === 'gpt-6.2-sol' ? 0 : 1;
   if (account.kind === 'ttadk' && rung === 'sol') return 2;
+  if (account.kind === 'modelhub' && rung === 'sol') return 2.5;
   if (account.kind === 'cursor' && rung === 'sol') return 3;
   if (account.kind === 'trae' && id === 'gpt-5.6-sol') return 4;
   if (account.kind === 'trae' && rung === 'astra') return id === 'gpt-6.2-astra' ? 5 : 6;

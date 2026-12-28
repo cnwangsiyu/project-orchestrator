@@ -22,6 +22,7 @@ import {mcpStartupMonitor} from './lib/mcp-startup.mjs';
 //                       and --computer-use-apps <bundle ids>, --task <board task id> (defaults to --name)
 //                       turn takes --no-auto-handoff and --force-large for oversized threads.
 //   codex-worker browser-setup [--account NAME]                           (Chrome + Computer Use config for that home)
+//   codex-worker modelhub-setup [--home DIR] [--modelhub-env-path FILE] [--port N] [--search-port N] [--max-turns N]
 //   codex-worker ttadk-setup [--name ttadk] [--home DIR] [--port N] [--search-port N]   (the TTADK gateway as an account)
 //   codex-worker [--account ttadk] proxy                                   (start/check TTADK's local proxy: web search)
 //   codex-worker trae-setup [--name trae] [--port N] [--headless-playwright | --no-headless-playwright]
@@ -87,6 +88,9 @@ import { isPolicyBlock, policyBlockRecord, appendPolicyBlock, policyBlockAction 
 import { isModelNotFound, MODEL_NOT_FOUND, recordModelNotFound } from './lib/model-availability.mjs';
 import { runHubForeground, hubListReachable } from './lib/hub-foreground.mjs';
 import { runHubReload } from './lib/hub-reload.mjs';
+import { MODELHUB_MODEL, MODELHUB_TURNS, proxyArgs, proxyUrl } from './lib/responses-proxy-account.mjs';
+import { setupModelhub } from './lib/modelhub-setup.mjs';
+import { readHubRuntime } from './lib/hub-revision.mjs';
 import { admitHubTurn, hubDrainActive, terminalHubTurn } from './lib/hub-admission.mjs';
 import { hubCodeStatus } from './lib/hub-revision.mjs';
 import { enterCurrentWorker, reconcileHubDispatch } from './lib/hub-dispatch.mjs';
@@ -161,7 +165,7 @@ const writeAccounts = (reg) => {
 const argv = process.argv.slice(2);
 const commands = new Set(['hub', 'hub-reload', 'hub-reconcile', 'start', 'turn', 'wait', 'steer', 'note', 'ask', 'reply', 'interrupt', 'status',
   'mine', 'watch', 'ack', 'dispose', 'close-question', 'retire', 'rules-push', 'list', 'quota', 'usage', 'reset-credits', 'reset-credit-use', 'accounts',
-  'account-add', 'browser-setup', 'computer-use-setup', 'ttadk-setup', 'trae-setup', 'probe', 'note-failure',
+  'account-add', 'browser-setup', 'computer-use-setup', 'ttadk-setup', 'modelhub-setup', 'trae-setup', 'probe', 'note-failure',
   'proxy', 'search-proxy', 'browser-health','queue-choice']);
 const usage = `usage: codex-worker [--account NAME] <command> ...\ncommands: ${[...commands].join(' | ')}\nretire --thread ID | retire --run RUN_ID [--owner SESSION_ID] [--reason TEXT]; mine [--all]\ndispose <item-id> | --task NAME --project SLUG; use --owner <session-id> --as landed --sha <sha> | --as sent-back|cancelled|parked|handed-off [--reason TEXT (required for parked)]\nclose-question --question ID --reason TEXT [--owner SESSION_ID]\nBrowser start/turn: --browser-origins <comma list>; desktop: --computer-use-apps <bundle IDs>.\nClaude-in-Chrome: run node scripts/browser-identity.mjs serve --once on the target machine, give its URL/expected token in the brief, and prove the browser's machine in a new tab before task actions.\n`;
 // Help/usage errors must exit before tracker registration, account lookup, or hub access.
@@ -438,14 +442,15 @@ const PROF = account ? readAccounts()[account] ?? null : null;
 // TTADK web search: the account's provider points at a local proxy that adds Codex's hosted web_search tool to the
 // requests (ttadk-search-proxy.mjs says why), so every TTADK worker can search, as on ChatGPT accounts (user,
 // 2026-11-07). The proxy runs detached, like the hub; hub/start/turn/wait bring it up when it isn't running.
-const searchUrl = (prof) => `http://127.0.0.1:${prof.searchPort}`;
+const searchUrl = proxyUrl;
 const searchUp = (prof) => fetch(`${searchUrl(prof)}/__health`, { signal: AbortSignal.timeout(2000) }).then((r) => r.ok, () => false);
+const modelhubStatus = (prof) => fetch(`${proxyUrl(prof)}/__modelhub/status`, { signal: AbortSignal.timeout(2000) })
+  .then(response => response.ok ? response.json() : null).catch(() => null);
 const ensureSearchProxy = async (prof) => {
   if (!prof?.searchPort) return false;
   if (await searchUp(prof)) return true;
-  const logPath = path.join(prof.home, 'search-proxy.log');
-  const script = path.join(path.dirname(workerScript), 'ttadk-search-proxy.mjs');
-  spawn(process.execPath, [script, '--port', String(prof.searchPort), '--upstream', prof.upstream ?? 'https://llmbox-global.byteintl.net', '--log', logPath],
+  if (prof.kind === 'modelhub') return false; // The supervised hub owns the proxy.
+  spawn(process.execPath, proxyArgs(workerScript, prof),
     { detached: true, stdio: 'ignore', cwd: os.homedir() }).unref();
   for (let i = 0; i < 20; i++) { await new Promise((r) => setTimeout(r, 250)); if (await searchUp(prof)) return true; }
   return false;
@@ -566,7 +571,7 @@ if (cmd === 'turn' && opts.thread) {
   const hint = retirementHint(savedLaunch(account ?? 'main', opts.thread), Date.now(), null);
   if (hint) console.log(hint);
 }
-const contextPolicy = workerContextPolicy(PROF?.kind ?? 'chatgpt', opts.model);
+const contextPolicy = workerContextPolicy(PROF?.kind ?? 'chatgpt', opts.model ?? (PROF?.kind === 'modelhub' ? MODELHUB_MODEL : null));
 const threadHome = PROF?.home ?? process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex');
 let compactBeforeTurn;
 if (cmd === 'turn' && opts.thread && !opts['force-large']) {
@@ -1129,7 +1134,8 @@ const workerConfig = (config, env, thread = opts.thread) => {
   }
   return { ...config, ...workerShellConfig(), ...contextPolicy, ...resSandboxConfig,
     ...(toolProcessScope && { allow_login_shell: false }),
-    shell_environment_policy: { set: { ...base, ...toolProcessScope?.env } } };
+    shell_environment_policy: { set: { ...base, ...toolProcessScope?.env },
+      ...(PROF?.kind === 'modelhub' ? { exclude: ['MODELHUB_AK'] } : {}) } };
 };
 const reapTurnTools = (thread, turn) => reapProcessTurn(account ?? 'main', thread, turn.id, undefined,
   { completedAt: turn.completedAt });
@@ -1281,6 +1287,17 @@ ${END}
   console.log(`plugins installed: ${installed.join(', ') || 'none'}${failed.length ? `; FAILED: ${failed.join('; ')}` : ''}`);
   console.log(`browser use configured in ${cfg}${name ? ` (account ${name} marked browser-ready)` : ''}. Launch workers through the hub with --browser-origins <patterns> (and --computer-use-apps <bundle ids> for desktop apps); keep Chrome running.`);
   process.exit(failed.length ? 1 : 0);
+}
+if (cmd === 'modelhub-setup') {
+  try {
+    const registry = fs.existsSync(ACCOUNTS) ? readAccountRegistry(ACCOUNTS) : {};
+    registry.main ??= { home: path.join(os.homedir(), '.codex'), hub: 'ws://127.0.0.1:47321' };
+    registry.modelhub = await setupModelhub(opts, registry, os.homedir());
+    writeAccounts(registry);
+    console.log(`ModelHub account: ${registry.modelhub.home}, hub ${registry.modelhub.hub}, ${MODELHUB_MODEL}`);
+    console.log('Run with the ModelHub launchd template from render-hub-launchd.mjs or use --account modelhub hub --foreground.');
+    process.exit(0);
+  } catch (error) { die(`modelhub-setup: ${error.message}`, 1); }
 }
 // The TTADK company gateway as a Codex account (user, 2026-11-07: prefer it whenever it works). Its own CODEX_HOME whose
 // config points the model provider at the gateway, authenticated by `ttadk get_params --sso sso` (SSO, no key).
@@ -1631,7 +1648,7 @@ if (!opts['no-browser-preflight'] && PROF?.kind !== 'trae' && BU_ORIGINS.length 
 if (CU_APPS.length && (cmd === 'start' || cmd === 'turn') && screenLocked()) die("the screen is locked: Computer Use sees no windows while the Mac is locked (the ChatGPT app's Locked use is reserved to its own turns). Unlock it, or keep it unlocked while computer-use workers run.", 5);
 const hub = process.env.CODEX_HUB || 'ws://127.0.0.1:47321';
 const ready = () => fetch(hub.replace(/^ws/, 'http') + '/readyz', { signal: AbortSignal.timeout(2000) }).then((r) => r.ok, () => false);
-const proxied = PROF?.kind === 'ttadk' && !!PROF.searchPort;
+const proxied = !!proxyUrl(PROF);
 if (cmd === 'hub' && opts.foreground) {
   try {
     process.exit(await runHubForeground({ account, profile: PROF, hub, home: os.homedir(), entry: path.resolve(process.argv[1]),
@@ -1642,10 +1659,10 @@ const draining = () => hubDrainActive(os.homedir(), hub);
 if (['hub', 'start', 'turn', 'proxy', 'search-proxy'].includes(cmd) && draining())
   die('hub is draining for a code reload; retry once the hub is healthy', 1);
 if (cmd === 'proxy' || cmd === 'search-proxy') {
-  if (PROF?.kind !== 'ttadk') die('proxy is for a TTADK account (--account <name>, set up by ttadk-setup)');
-  if (!proxied) die(`account ${account} has no proxy yet: rerun ttadk-setup`, 1);
-  if (await ensureSearchProxy(PROF)) { console.log(`TTADK proxy up at ${searchUrl(PROF)}`); process.exit(0); }
-  die(`TTADK proxy did not start; see ${PROF.home}/search-proxy.log`, 1);
+  if (!proxied) die(`account ${account} has no Responses proxy`, 1);
+  if (await ensureSearchProxy(PROF)) { console.log(`Responses proxy up at ${searchUrl(PROF)}`); process.exit(0); }
+  const status = PROF.kind === 'modelhub' ? await modelhubStatus(PROF) : null;
+  die(status?.unavailable ?? `${account} proxy unavailable; see its hub supervisor status`, 1);
 }
 // Every model call of this account goes through the proxy: bring it up before work starts; exit 6 when that fails, so
 // the orchestrator re-routes without TTADK.
@@ -1657,12 +1674,21 @@ const failureExclusion = (flag, value, reason, thread, turn) => {
   catch { /* Keep the original failure visible even if its receipt cannot be saved. */ }
   return `--${flag} ${value} --exclude-reason ${ref ?? '<failure-receipt-id>'}`;
 };
-if (proxied && ['hub', 'start', 'turn', 'wait'].includes(cmd) && !draining() && !(await ensureSearchProxy(PROF))) {
-  console.log(`proxy-unavailable: TTADK's local proxy is not running (codex-worker --account ${account} proxy; log ${PROF.home}/search-proxy.log); re-route with route.mjs ... ${failureExclusion('exclude-account',account,'proxy-unavailable')}`);
-  process.exit(6);
+if (proxied && ['hub', 'start', 'turn', 'wait'].includes(cmd) && !draining()) {
+  const modelhub = PROF.kind === 'modelhub';
+  const status = modelhub ? await modelhubStatus(PROF) : null;
+  const issue = modelhub ? (cmd === 'wait' ? null : status?.unavailable
+    ?? (!status ? 'supervised ModelHub proxy unavailable' : status.pausedUntil > Date.now() ? 'ModelHub provider cooldown' : null))
+    : !await ensureSearchProxy(PROF) ? 'local Responses proxy unavailable' : null;
+  if (issue) {
+    console.log(`proxy-unavailable: ${issue} for ${account}; re-route with route.mjs ... ${failureExclusion('exclude-account', account, 'proxy-unavailable')}`);
+    process.exit(6);
+  }
 }
 const searchNote = async () => (proxied ? `; proxy up at ${searchUrl(PROF)} (web search)` : '');
 if (cmd === 'hub') {
+  if (PROF?.kind === 'modelhub' && !hubListReachable({ script: workerScript, account }))
+    die('ModelHub requires its supervised hub. Start hub --foreground or use launchd.', 1);
   if (hubListReachable({ script: workerScript, account })) {
     console.log(`hub up at ${hub}${await searchNote()}`); process.exit(0);
   }
@@ -1823,7 +1849,10 @@ const call = (method, params, options) => method === 'turn/start'
       admittedTurns.set(turnReceiptId(params.threadId, turnId), clear);
       try { recordProcessTurn(toolProcessScope, account ?? 'main', params.threadId, turnId); }
       catch { console.error('worker-process: exact turn receipt could not be written'); }
-    }, workerScript)
+    }, workerScript, PROF?.kind === 'modelhub' ? {
+    maxTurns: PROF.maxTurns ?? MODELHUB_TURNS,
+    runtime: () => readHubRuntime(os.homedir(), account),
+  } : null)
   : sendRPC(method, params, options);
 const sendRPC = (method, params, { audit = true, timeoutMs = 0 } = {}) => new Promise((resolve, reject) => {
   const id = ++nextId; setupPhase = method;

@@ -785,3 +785,24 @@ For paused mid-turn switches, confirm interruption with no tools running before 
 For a project-orchestrator kit change, `DONE` requires a passing `land.mjs --preflight`
 receipt for the final committed patch. Include the commit and receipt path in the
 worker report. See [worker preflight](landing.md#worker-preflight-and-priority-requests).
+
+### ModelHub
+
+Run `codex-worker modelhub-setup` to register the `modelhub` account in
+`~/.codex-modelhub`. It serves `gpt-6.2-sol` through the unified Responses API.
+Use the existing launchd renderer for the account or run
+`codex-worker --account modelhub hub --foreground`. The supervisor owns the
+loopback proxy and app-server.
+
+Provision a dedicated ModelHub worker credential as `MODELHUB_AK` in
+`~/.codex-modelhub/modelhub.env` with mode 600. Use `--modelhub-env-path` for another file inside the
+account home. Restart the supervisor after provisioning or rotating the
+credential. Only the proxy reads it. Codex calls the loopback proxy, which adds
+hosted web search and sends the credential to the upstream API.
+
+Routing uses ModelHub after eligible TRAE and TTADK Sol lanes. The default
+turn cap is three and can be configured with `--max-turns`. The provider limits
+are 40 QPM and 2.28M TPM. The shared proxy paces against 36 QPM and 2.05M input
+TPM, including cached input. It estimates input before dispatch and reconciles
+against gateway usage. `quota.mjs` reports health, active turns, minute usage
+and daily UTC input, cached and output tokens.

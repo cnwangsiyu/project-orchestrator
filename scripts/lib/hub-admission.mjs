@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { hubDirectory } from './hub-revision.mjs';
-import { readRegularFile, replaceRegularFile } from './shared-file.mjs';
+import { readRegularFile, replaceRegularFile, withLock } from './shared-file.mjs';
 import { processAlive } from './process-identity.mjs';
 import { pinKitTurn, settleKitTurn } from './kit-turn-pins.mjs';
 
@@ -72,7 +72,13 @@ export function readHubStarts(home, hub, startedTick) {
   });
 }
 
-export async function admitHubTurn(home, hub, threadId, submit, remember, script) {
+export function cappedHubTurnCount(home, hub, runtime) {
+  if (runtime?.hub !== hub || !runtime.childPid || !processAlive(runtime.pid) || !processAlive(runtime.childPid))
+    throw Error('ModelHub requires an owned, supervised app-server');
+  return readHubStarts(home, hub, runtime.startedTick).length;
+}
+
+export async function admitHubTurn(home, hub, threadId, submit, remember, script, capacity) {
   const location = admissionDir(home, hub);
   if (!location) return submit();
   fs.mkdirSync(location, { recursive: true, mode: 0o700 });
@@ -81,7 +87,15 @@ export async function admitHubTurn(home, hub, threadId, submit, remember, script
   // Publish before checking the flag. Either the start sees the flag, or the reloader
   // sees the receipt. Keep it through terminal confirmation, even after the start ack.
   const row = { tick: process.hrtime.bigint().toString(), threadId, script };
-  replaceRegularFile(receipt, JSON.stringify(row), { exclusive: true });
+  const publish = () => replaceRegularFile(receipt, JSON.stringify(row), { exclusive: true });
+  if (capacity) {
+    withLock(path.join(dir, 'turn-capacity'), () => {
+      if (!Number.isSafeInteger(capacity.maxTurns) || capacity.maxTurns <= 0
+        || cappedHubTurnCount(home, hub, capacity.runtime()) >= capacity.maxTurns)
+        throw Error('ModelHub has no free turn slots; reroute or retry after a turn finishes');
+      publish();
+    }, { ownerPid: true });
+  } else publish();
   let pin;
   let submitted = false;
   const clear = () => { pin?.clear(); remove(receipt); };

@@ -1,3 +1,6 @@
+import { MODELHUB_MODEL, MODELHUB_TURNS, proxyUrl } from './responses-proxy-account.mjs';
+import { readHubRuntime } from './hub-revision.mjs';
+import { cappedHubTurnCount } from './hub-admission.mjs';
 // state: read Claude's and every Codex account's usage, and derive the quota state that quota.mjs prints and route.mjs
 // routes on. All quota policy lives here (POLICY, analyze, leanLines), so both scripts and the docs agree.
 import { isNightMode } from './night-mode.mjs';
@@ -419,7 +422,31 @@ const chromePluginOf = (home) => {
 };
 // Router acquisition uses normal authenticated status interfaces only. It does
 // not export a token, lift restrictions, claim probes or persist profile changes.
+function readModelhub(name, profile) {
+  const base = proxyUrl(profile), home = os.homedir();
+  const maxTurns = profile.maxTurns ?? MODELHUB_TURNS;
+  const out = { name, kind: 'modelhub', home: profile.home, hub: profile.hub, models: [MODELHUB_MODEL],
+    search: true, searchLive: false, healthy: false, live: false, active: 0, maxTurns };
+  let status;
+  try {
+    status = JSON.parse(execFileSync('/usr/bin/curl', ['-fsS', '-m', '2', base + '/__modelhub/status'],
+      { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }));
+  } catch { return { ...out, reason: 'supervised ModelHub proxy is unavailable' }; }
+  Object.assign(out, { modelhub: status, searchLive: !status.unavailable, live: hubHealthy(profile.hub) });
+  if (out.live) {
+    try { out.active = cappedHubTurnCount(home, profile.hub, readHubRuntime(home, name)); }
+    catch { out.live = false; }
+  }
+  out.reason = status.unavailable || (!out.live ? 'supervised ModelHub hub is unavailable' : null)
+    || (status.pausedUntil > Date.now() ? 'ModelHub provider cooldown' : null)
+    || (out.active >= maxTurns ? 'ModelHub turn slots are full' : null);
+  out.healthy = out.reason === null;
+  if (status.pausedUntil > Date.now()) out.quotaOut = { resetsAt: status.pausedUntil };
+  return out;
+}
+
 export const readRoutingAccount = (name, prof) => {
+  if (prof.kind === 'modelhub') return readModelhub(name, prof);
   if (prof.kind === 'trae') return readTrae(name, prof, { routing: true });
   if (prof.kind === 'ttadk') return readTtadk(name, prof, { routing: true });
   return readPersonalCodexQuota(name, prof);
@@ -438,6 +465,10 @@ const readCodexAll = (reg, errors) => {
   const accounts = [], updates = {};
   // Provider calls can exceed the shared lock's 10 s wait / 30 s stale age. Read first; lock only the short merge.
   for (const [name, prof] of Object.entries(reg)) {
+    if (prof.kind === 'modelhub') {
+      accounts.push({ ...readModelhub(name, prof), seenAt: Date.now() });
+      continue;
+    }
     if (prof.kind === 'ttadk' || prof.kind === 'trae') {
       try {
         const t = prof.kind === 'ttadk' ? readTtadk(name, prof) : readTrae(name, prof);
@@ -855,7 +886,7 @@ export const analyze = (data) => {
     modelIds: tr.modelIds ?? {}, browser: false, traeBrowser: traeBrowserReady(), chromePlugin: null, search: true, searchLive: true } : null;
   if (trae) trae.usable = trae.healthy && trae.models.length > 0;
   const personalAccounts = configuredPersonalAccounts();
-  const rows = (data.codexAccounts ?? []).filter((a) => a.kind !== 'ttadk' && a.kind !== 'trae').map((account) => {
+  const rows = (data.codexAccounts ?? []).filter((a) => a.kind !== 'ttadk' && a.kind !== 'trae' && a.kind !== 'modelhub').map((account) => {
     const a = codexLoginExpired(account) ? { ...account, ...expiredCodexQuota } : account;
     const w = weekly(a.windows), s = winState(w, hist[`codex:${a.name}`]), w5 = shortWin(a.windows);
     const unconstrained = !!a.windows && !w; // read fine, but no limit window (or unlimited credits)

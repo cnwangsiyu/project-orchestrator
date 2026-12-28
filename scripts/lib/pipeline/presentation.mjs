@@ -239,6 +239,8 @@ export function presentRoute(plan, view, context) {
   const chosenBalance = seat?.estimate.balance;
   const walked = chosenBalance ? balanceCandidates.slice(0,balanceCandidates.findIndex(b=>b.model===c.modelId)+1) : balanceCandidates;
   const balance = balanceCandidates.length ? {...(chosenBalance ?? {}),selected:!!(chosenBalance?.freeNow||chosenBalance?.eligible),candidates:walked} : null;
+  if (c && candidateParts(snapshot, c).account.kind === 'modelhub')
+    why.push('ModelHub company Sol is available after eligible TRAE and TTADK Sol, ahead of personal quota and lower model rungs.');
   if(seat?.estimate.expiryOpportunity) { const hint=candidateParts(snapshot,c).account.kind==='ttadk'?'TTADK quota expiring unused: good time for existing qualified work':`TRAE ${c.modelId} priority bucket expiring unused at ${new Date(seat.estimate.expiryEvidence.resetsAt).toISOString()}; quality order preserved`; why.push(hint);quota.push(hint); }
   if(chosenBalance) {
     why.push(traeAdmissionText(chosenBalance));
@@ -396,7 +398,7 @@ export function presentRoute(plan, view, context) {
       out.command = command([process.execPath, `${root}/scripts/codex-worker.mjs`, ...args, prompt]);
       return out;
     }
-    const oneShot=['lookup','extract','draft','image-gen','second-opinion'].includes(task.category)&&!task.flags['task-dir']&&!task.needsRes&&!f['needs-device']&&!task.background&&!f.worker&&!f['needs-steering']&&!low&&!isAstra(c.modelId);
+    const oneShot=a.kind!=='modelhub'&&['lookup','extract','draft','image-gen','second-opinion'].includes(task.category)&&!task.flags['task-dir']&&!task.needsRes&&!f['needs-device']&&!task.background&&!f.worker&&!f['needs-steering']&&!low&&!isAstra(c.modelId);
     if(oneShot) {
       const bin=a.kind==='trae'?(profiles[an]?.bin??'traecli'):'codex';
       const readOnlyNetwork=task.flags.network&&task.sandbox==='read-only', profile=`route_read_only_${plan.planHash}`;

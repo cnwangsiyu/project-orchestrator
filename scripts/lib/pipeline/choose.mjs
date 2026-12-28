@@ -207,6 +207,13 @@ export function orderCandidates(task, snapshot, rows) {
     if (readyHubs.length) cohort = cohort.filter(r => parts(r).account.kind !== 'cursor');
     else if (!mandatoryClaude.length) cohort = readyCursor;
   }
+  if (!normalOrder && cohort.some(r => r.ok && parts(r).account.kind === 'modelhub'
+    && companyRowCanServe(snapshot, r))) {
+    const sol = cohort.filter(r => r.ok && companyRowCanServe(snapshot, r)
+      && policyModel(r.candidate.modelId) === SOL && ['trae', 'ttadk', 'modelhub'].includes(parts(r).account.kind));
+    const rank = Math.min(...sol.map(r => normalCompanyRank(snapshot, r)));
+    if (sol.length) cohort = sol.filter(r => normalCompanyRank(snapshot, r) === rank);
+  }
   const normalAstra = !normalOrder && task.tier === 'normal' && task.category !== 'image-read' ? cohort.filter(r => r.ok && ready(r)
     && parts(r).account.kind === 'trae' && isAstra(r.candidate.modelId)
     && r.estimate.balance?.admission?.highPriority === true) : [];

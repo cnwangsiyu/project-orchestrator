@@ -17,6 +17,7 @@ const windows = {
     [272000, 'gpt-5.4 gpt-5.5'],
     [262144, 'kimi-k2.5'],
   ]) },
+  modelhub: contexts([[1000000, 'gpt-6.2-sol']]),
   chatgpt: personal,
 };
 

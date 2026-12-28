@@ -1,4 +1,4 @@
-const fields = 'password|passphrase|passwd|pwd|pass|token|secret[_-]?access[_-]?key|secret|api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|credentials?|auth|username|ak|sk|x-(?:tos|amz)-(?:credential|signature|security-token)|signature';
+const fields = 'MODELHUB_AK|password|passphrase|passwd|pwd|pass|token|secret[_-]?access[_-]?key|secret|api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|credentials?|auth|username|ak|sk|x-(?:tos|amz)-(?:credential|signature|security-token)|signature';
 import { maskPrivateKeyBlocks } from './private-key-blocks.mjs';
 import { buildLogFindings } from './build-log-findings.mjs';
 import { xmlLogFindings } from './xml-log-findings.mjs';
@@ -268,7 +268,7 @@ export function maskPasswordStyleValues(text, preserveLines = false) {
   return { text: parts.join(''), masked };
 }
 
-const OPAQUE_KEYS = new Set(['encrypted_content']);
+const OPAQUE_KEYS = new Set(['modelhub_ak', 'encrypted_content']);
 
 function walkStrings(value, transform) {
   if (typeof value === 'string') return transform(value);
