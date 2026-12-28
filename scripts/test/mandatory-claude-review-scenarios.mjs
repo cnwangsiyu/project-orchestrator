@@ -41,7 +41,7 @@ const checkClaude = view => {
   assert.equal(view.pick.approvalRef, mandatoryClaudeApprovalRef);
   assert.equal(view.needsUserOK.length, 0); assert.ok(view.why.some(s => s.includes(mandatoryClaudeDecision)));
   assert.match(view.pick.command, /launch-audit\.mjs/); assert.match(view.pick.command, /launch-claude-worker\.mjs/);
-  assert.match(view.pick.command, /claude --bg --remote-control --permission-mode bypassPermissions/);
+  assert.match(view.pick.command, /claude --bg --settings '\{"remoteControlAtStartup":false\}' --permission-mode bypassPermissions/);
   assert.match(view.pick.command, /--model opus --effort medium/);
 };
 for (const reviewClass of ['A', 'B', 'C']) for (const authorFlag of ['author', 'against']) {

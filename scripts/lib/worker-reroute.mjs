@@ -1,6 +1,7 @@
 import { readProjectAliases } from './project-aliases.mjs';
 import { reviewInstructions } from './worker-outcome.mjs';
 import { reportInstruction } from './worker-report.mjs';
+import { claudeWorkerFlags } from './claude-launch.mjs';
 import { configuredPersonalAccounts, registeredProviderRefusal } from './personal-accounts.mjs';
 import { claudeWorkspacePreamble, savedLaunch } from './worker-launch.mjs';
 import { recordCutoverTerminal } from './attempt-reconciliation.mjs';
@@ -671,8 +672,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
     const reportFile = review ? path.join(taskDir, 'report.md') : null;
     const metadata={name:opts.name,model:pick.model,effort:pick.effort,project:routeFlag(args,'project'),owner:selection.owner,thread:randomUUID(),replace:true,
       ...(reportFile && { reportFile }) };
-    const claudeArgs=[JSON.stringify(metadata),'claude','--bg','--remote-control',
-      '--permission-mode','bypassPermissions','-n',opts.name,'--model',pick.model,'--effort',pick.effort];
+    const claudeArgs=[JSON.stringify(metadata),'claude',...claudeWorkerFlags,'-n',opts.name,'--model',pick.model,'--effort',pick.effort];
     const workspacePrompt = [claudeWorkspacePreamble(workspace, review), ...(review ? [reportInstruction(reportFile), reviewInstructions] : [])].join('\n\n');
     const cwd=taskDir;
     if(transaction)transaction.relaunchCommand=[...routeCommand,'--json'].map(shellQuote).join(' ')+'\n'

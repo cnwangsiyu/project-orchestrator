@@ -28,6 +28,7 @@ import { mainMiniHostname } from '../browser-host.mjs';
 import { nightEndsAt } from '../night-mode.mjs';
 import { singleVendor, claudeQuotaShort } from './filters.mjs';
 import { switchLine } from '../worker-providers.mjs';
+import { claudeWorkerFlags } from '../claude-launch.mjs';
 export const shellQuote = (v) => /^[a-zA-Z0-9_./:@-]+$/.test(String(v)) ? String(v) : `'${String(v).replaceAll("'", "'\\''")}'`;
 const command = (args) => args.map(shellQuote).join(' ');
 const browserReadOnly = 'Read-only by instruction: do not change the sites, apps, or source workspace. Create only task-owned verification state and requested reports or evidence.';
@@ -392,7 +393,7 @@ export function presentRoute(plan, view, context) {
         ...(browserScope ? { browserOrigins: task.allowedOrigins, browserKind: task.browserKind, browserHost: task.browserHost, routeArgs } : {}) });
       if (browserScope) out.routeArgs = routeArgs;
       out.command=`${audit} && cd ${shellQuote(taskDir)} && ${command([process.execPath,`${root}/scripts/launch-claude-worker.mjs`,metadata,
-        'claude','--bg','--remote-control',...(browserScope ? ['--chrome'] : []),'--permission-mode','bypassPermissions','-n',name,'--model',c.modelId,'--effort',c.effort,claudePrompt])}`;
+        'claude',...claudeWorkerFlags,...(browserScope ? ['--chrome'] : []),'-n',name,'--model',c.modelId,'--effort',c.effort,claudePrompt])}`;
       return out;
     }
     const args=['--account',an,'start','--cwd',cwd,'--model',launchModel,'--effort',c.effort,'--sandbox',launchSandbox,'--name',name,

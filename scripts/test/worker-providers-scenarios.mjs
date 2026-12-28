@@ -50,7 +50,7 @@ const claudeLaunch = (view, model, label) => {
   assert.equal(view.kind, 'launch', `${label}: ${JSON.stringify(view.plan.reasons ?? view.plan.reason)}`);
   assert.equal(view.pick.vendor, 'claude', label);
   if (model) assert.equal(view.pick.model, model, label);
-  assert.match(view.pick.command, /claude --bg --remote-control (?:--chrome )?--permission-mode bypassPermissions/, label);
+  assert.match(view.pick.command, /claude --bg --settings '\{"remoteControlAtStartup":false\}' --permission-mode bypassPermissions/, label);
   assert.match(view.pick.command, /\/fixture\/workspace/, label);
   assert.match(view.why.join('\n'), /Workers run on claude only since 2026-12-28 \(user decision\)/, label);
   assert.equal(view.needsUserOK.length, 0, label);
@@ -236,7 +236,12 @@ async function nightly() {
   const status = JSON.parse(fs.readFileSync(path.join(dir, `${day}.run/status.json`), 'utf8'));
   assert.deepEqual([status.worker?.account, status.worker?.model], ['claude', 'opus'], `${status.note}\n${r.stdout}\n${r.stderr}`);
   const launches = fs.readFileSync(path.join(h.dir, 'claude.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
-  assert.equal(launches.length, 1); assert.deepEqual(launches[0].slice(0, 4), ['--bg', '--remote-control', '--permission-mode', 'bypassPermissions']);
+  assert.equal(launches.length, 1); assert.deepEqual(launches[0].slice(0, 3), ['--bg', '--permission-mode', 'bypassPermissions']);
+  assert.ok(!launches[0].includes('--remote-control')); assert.equal(launches[0].filter(arg => arg === '--settings').length, 1);
+  const merged = JSON.parse(launches[0][launches[0].indexOf('--settings') + 1]);
+  assert.equal(merged.remoteControlAtStartup, false, 'the launcher keeps the override next to its own hooks'); assert.ok(merged.hooks.Stop && merged.env);
+  const reserved = await h.run('launch-claude-worker.mjs', ['{"name":"x"}', 'claude', '--bg', '--settings', '{"remoteControlAtStartup":false,"hooks":{}}', 'x']);
+  assert.equal(reserved.code, 2); assert.match(reserved.stderr, /reserves --settings/);
   assert.match(fs.readFileSync(path.join(dir, `${day}.md`), 'utf8'), /fixture analysis/);
   console.log('PASS nightly review: the scheduled job routes through the switch and launches Claude');
 }
