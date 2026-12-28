@@ -14,7 +14,7 @@ import { mini2SuiteSource, devboxSuitePlan, openSuiteHosts } from '../lib/suite-
 import { guardedSuiteCommand } from '../lib/suite-admission.mjs';
 import { heavyCommandAllowed } from '../lib/worker-process.mjs';
 import { suiteBroker, suiteCancellation } from '../lib/suite-lifecycle.mjs';
-import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts } from '../lib/suite-receipts.mjs';
+import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts, saveSuiteFailures, landingReceiptDirectory } from '../lib/suite-receipts.mjs';
 import { suiteCpuProfile, suiteMemoryGiB, saveSuiteUsage } from '../lib/suite-memory.mjs';
 import { FIXTURE_EPOCHS } from './fixtures/fixture-clock.mjs';
 const coordinator = path.dirname(path.dirname(path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)))));
@@ -22,7 +22,8 @@ const watchLand = process.env.SUITE_LAND_GATE === '1';
 const root = watchLand && process.connected && process.env.SUITE_GATE_SOURCE
   ? fs.realpathSync(process.env.SUITE_GATE_SOURCE) : coordinator;
 const base = path.join(root, 'scripts/test');
-const memoryHistory = path.join(process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared'), 'suite-memory');
+const sharedState = process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
+const memoryHistory = path.join(sharedState, 'suite-memory');
 const args = process.argv.slice(2), listFailing = args.includes('--list-failing'), stopOnFailure = args.includes('--stop-on-failure');
 const usage = 'usage: run-all.mjs [--list-suites] [--list-failing] [--stop-on-failure] [--no-claim] [--no-local-retry] [--priority] [--on local|devbox] [--files NAME,... | --changed [--base REF]] [--report FILE] [--shards N] [--parallel N] [--receipt-dir DIR] [--fixture-clock night|noon]';
 if (args.includes('--help') || args.includes('-h')) { console.log(usage); process.exit(0); }
@@ -129,7 +130,7 @@ if (explicitOn && !['local', 'devbox'].includes(explicitOn)) throw Error('SUITE_
 const location = process.env.SUITE_LOCATION || 'local';
 const originalSuites = suites;
 let remoteResults = [];
-let snapshots, receiptRevision, receiptRows;
+let snapshots, receiptRevision, receiptRows, receiptStore;
 let remoteHead, mini2Source;
 const remoteChild = Boolean(process.env.SUITE_REMOTE_CHILD);
 const requireOffload = !remoteChild && (!selected || suites.length > 3);
@@ -388,18 +389,61 @@ async function runRemoteGroups(place, groups, parallel, out, reason, mini2Mode) 
   return { results, missing };
 }
 
+// Every ordinary remote run records its passes where the landing gate looks, so
+// a worker's run on a commit is not repeated for the same inputs. Only an
+// explicit --receipt-dir also reads receipts: a plain run always executes.
+// The gate saves its own receipts, and a substituted transport proves nothing.
+function receiptPlan() {
+  if (remoteChild || chosenOn !== 'devbox' || !originalSuites.length) return null;
+  const clean = !git('status', '--porcelain', '--untracked-files=normal');
+  if (receiptDir) {
+    if (!clean) throw Error('suite receipt reuse requires a clean committed source');
+    return path.resolve(receiptDir);
+  }
+  if (watchLand) return null;
+  const refusal = fixtureClock ? 'fixture clock' : !clean ? 'uncommitted changes'
+    : process.env.SUITE_DEVBOX_RUN_BIN || process.env.SUITE_MINI2_RUN_BIN ? 'substituted transport' : null;
+  if (!refusal) return landingReceiptDirectory(path.resolve(sharedState));
+  console.log(`RECEIPTS NOT RECORDED: ${refusal}; the landing gate will run these suites again`);
+  return null;
+}
+
+function recordReceipts() {
+  if (!receiptRows || signal.aborted) return;
+  try {
+    if (git('rev-parse', 'HEAD') !== receiptRevision || git('status', '--porcelain', '--untracked-files=normal')) {
+      console.log('RECEIPTS NOT RECORDED: the checkout changed during the run');
+      return;
+    }
+    if (!receiptDir) {
+      fs.mkdirSync(receiptStore, { recursive: true, mode: 0o700 });
+      receiptStore = fs.realpathSync(receiptStore);
+    }
+    // Failures first: an interrupted save must not leave only the passes.
+    const failures = saveSuiteFailures(receiptStore, receiptRevision, snapshots, receiptRows);
+    const saved = saveSuiteReceipts(receiptStore, receiptRevision, snapshots, receiptRows);
+    console.log(`RECEIPTS RECORDED: ${saved.length} passing, ${failures} failed on ${receiptRevision}; ${receiptStore}`);
+  } catch (error) {
+    if (receiptDir) throw error;
+    // Recording is a side effect of a plain run; it cannot change its verdict.
+    console.warn(`WARNING: suite receipts not recorded: ${error.message}`);
+  }
+}
+
 async function runAll() {
-  if (receiptDir && !remoteChild && chosenOn === 'devbox') {
-    if (git('status', '--porcelain', '--untracked-files=normal')) throw Error('suite receipt reuse requires a clean committed source');
+  receiptStore = receiptPlan();
+  if (receiptStore) {
     receiptRevision = git('rev-parse', '--verify', 'HEAD');
     snapshots = suiteInputSnapshots(root, receiptRevision, originalSuites);
-    const reused = findSuiteReceipts(path.resolve(receiptDir), root, receiptRevision, snapshots);
+  }
+  if (receiptStore && receiptDir) {
+    const reused = findSuiteReceipts(receiptStore, root, receiptRevision, snapshots);
     remoteResults.push(...reused.values());
     for (const row of reused.values()) printResult(row, row.place);
     suites = suites.filter(suite => !reused.has(suite.name));
   }
   if (chosenOn === 'devbox' && suites.length) {
-    remoteHead = git('rev-parse', '--verify', 'HEAD');
+    remoteHead = receiptRevision ?? git('rev-parse', '--verify', 'HEAD');
     const places = [['devbox', suites.filter(suite => suiteTarget(suite.name) === 'devbox')],
       ...['shared', 'simulator'].map(mode => ['mini2', suites.filter(suite =>
         suiteTarget(suite.name) === 'mini2' && (suite.mini2Mode ?? 'shared') === mode), mode])];
@@ -569,8 +613,7 @@ try {
 } finally {
   try {
     await broker.close();
-    if (receiptRows && !signal.aborted && git('rev-parse', 'HEAD') === receiptRevision && !git('status', '--porcelain', '--untracked-files=normal'))
-      saveSuiteReceipts(path.resolve(receiptDir), receiptRevision, snapshots, receiptRows);
+    recordReceipts();
   }
   catch (error) {
     console.error(error.message);
