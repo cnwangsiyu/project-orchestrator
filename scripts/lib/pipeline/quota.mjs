@@ -20,7 +20,7 @@ export function personalBudget(windows, resets, history, now, claude=false) {
   if(claude) {
     const share=Math.min(1,left/hours),reserve=Math.max(2,Math.round(20/7*left/24)),cap=Math.round(95-15*share),spareLine=Math.round(cap-20*share);
     const room=Math.max(0,Math.min(95-reserve,cap)-w.used);
-    return {status:room<=0||projected>cap?'over':projected>spareLine?'near':'spare',expiring:left<24&&room>=25&&projected<cap,deadline,underused:false};
+    return {room,resetsAt:w.resetsAt,status:room<=0||projected>cap?'over':projected>spareLine?'near':'spare',expiring:left<24&&room>=25&&projected<cap,deadline,underused:false};
   }
   const card=credits.sort((a,b)=>a.expiresAt-b.expiresAt)[0], expH=card?(card.expiresAt-now)/3600000:null;
   const gain=w.used/100+left/hours-1, redeem=!!card&&(w.used>=99&&(left/hours>=.1||expH<left)||expH<=1&&gain>.05);

@@ -17,6 +17,7 @@ import { PERSONAL_PRIORITY_FILE, personalPriorityWindow } from './lib/pipeline/p
 import { probeHub } from './lib/hub-state.mjs';
 import { hubCodeWarning, readHubLiveCode } from './lib/hub-revision.mjs';
 import { runningWorkers } from './lib/running-workers.mjs';
+import { addClaudeWorkers } from './lib/claude-workers.mjs';
 import { notifyMonitorFailure } from './lib/monitor-notify.mjs';
 import { readQuotaWarnings, checkQuotaWarnings } from './lib/worker-quota-warnings.mjs';
 import { readQuotaRefreshState } from './lib/worker-quota-refresh.mjs';
@@ -24,6 +25,7 @@ import { readEventHistory } from './lib/worker-events.mjs';
 import { probeBrowserRuntime } from './lib/browser-runtime.mjs';
 import { reportCompanyLoginToolProblems } from './lib/company-login-monitor.mjs';
 import { reportCodexLoginExpired } from './lib/codex-quota.mjs';
+import { switchLine } from './lib/worker-providers.mjs';
 
 const args = process.argv.slice(2);
 if (args.includes('--help') || args.includes('-h')) {
@@ -32,6 +34,7 @@ if (args.includes('--help') || args.includes('-h')) {
 }
 let profiles = {}; try { profiles = readProfiles(); } catch {}
 const running = await runningWorkers({ profiles, reconcileHub: args.includes('--running') });
+if (args.includes('--running')) await addClaudeWorkers(running);
 running.truncated = readEventHistory().filter(row => row.event === 'truncated').map(({ account, thread, turn, name, status, reason, leases, continuation, t }) =>
   ({ account, thread, turn, name, status, reason, leases, continuation, t }));
 try { checkQuotaWarnings(); running.quotaWarnings = readQuotaWarnings(); running.quotaRefresh = readQuotaRefreshState(); }
@@ -42,9 +45,11 @@ if (args.includes('--running')) {
     const localTime = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
     const checkedAt = Date.now();
     for (const [account, threads] of Object.entries(running.byAccount)) {
-      console.log(`${account}: ${threads.length} turns running`);
-      for (const row of threads) console.log(`  ${row.followerCommand === 'exec' ? 'exec' : row.thread ?? '-'}${row.name ? ` name=${row.name}` : ''} owner=${row.owner ?? '?'} model=${row.model ?? '?'} effort=${row.effort ?? '?'} project=${row.project ?? '?'} task=${row.task ?? '?'} started=${new Date(row.startedAt).toISOString()}; last activity ${Math.max(0, Math.floor((checkedAt - row.lastActivityAt) / 60000))} min ago (${localTime.format(row.lastActivityAt)})${row.finishedNotExited ? `; FINISHED-NOT-EXITED ${Math.floor(row.finishedNotExited.inactiveMs / 60000)} min; cleanup: ${row.finishedNotExited.retireCommand}` : ''}${['queued', 'waiting'].includes(row.queue?.state) ? `; QUEUED position=${row.queue.position ?? '?'}${row.queue.modelQuotaLowPriority ? ' low-priority' : ''}` : ''}${row.queueStalled ? `; ${row.queueStalled}` : ''}`);
+      const waiting = threads.filter(row => row.attention).length;
+      console.log(`${account}: ${threads.length - waiting} turns running${waiting ? `, ${waiting} waiting for the user` : ''}`);
+      for (const row of threads) console.log(`  ${row.followerCommand === 'exec' ? 'exec' : row.thread ?? '-'}${row.name ? ` name=${row.name}` : ''} owner=${row.owner ?? '?'} model=${row.model ?? '?'} effort=${row.effort ?? '?'} project=${row.project ?? '?'} task=${row.task ?? '?'} started=${new Date(row.startedAt).toISOString()}; last activity ${Math.max(0, Math.floor((checkedAt - row.lastActivityAt) / 60000))} min ago (${localTime.format(row.lastActivityAt)})${row.finishedNotExited ? `; FINISHED-NOT-EXITED ${Math.floor(row.finishedNotExited.inactiveMs / 60000)} min; cleanup: ${row.finishedNotExited.retireCommand}` : ''}${['queued', 'waiting'].includes(row.queue?.state) ? `; QUEUED position=${row.queue.position ?? '?'}${row.queue.modelQuotaLowPriority ? ' low-priority' : ''}` : ''}${row.queueStalled ? `; ${row.queueStalled}` : ''}${row.attention ? `; NEEDS ATTENTION: ${row.attention}` : ''}`);
     }
+    if (running.claudeWorkers.state !== 'ok') console.error(`UNKNOWN claude: ${running.claudeWorkers.reason}`);
     for (const row of running.unresolved) console.error(`UNKNOWN ${row.account}/${row.thread}: ${row.reason}`);
     for (const bucket of Object.values(running.quotaWarnings?.buckets ?? {})) console.error(
       `quota-warning ${bucket.account}${bucket.model ? '/' + bucket.model : ''}: ${bucket.used}/${bucket.limit}; reset=${new Date(bucket.resetsAt).toISOString()}; sampled=${new Date(bucket.sampledAt).toISOString()}; notified=${JSON.stringify(bucket.notices)}`);
@@ -100,7 +105,7 @@ const fmtTokens = (n) => {
 if (args.includes('--json')) {
   const { codex, claude } = st;
   console.log(JSON.stringify({
-    checkedAt: new Date(data.checkedAt).toISOString(), errors: data.errors, stop: st.stop, policy: POLICY, hubs, running, browserReadiness,
+    checkedAt: new Date(data.checkedAt).toISOString(), errors: data.errors, stop: st.stop, workerProviders: st.workerProviders, policy: POLICY, hubs, running, browserReadiness,
     claude: { ...claude, windows: data.claude },
     codex: codex.rows.map((r) => ({ name: r.a.name, email: r.a.email ?? null, live: r.a.live, usageLive: r.a.usageLive, plan: r.a.plan ?? null,
       loginState: r.a.loginState ?? null, windows: r.a.windows, week: r.s, spent: r.spent, throttledUntil: r.throttledUntil, unconstrained: r.unconstrained, resets: r.a.resets, cardPlan: r.cp })),
@@ -120,6 +125,7 @@ if (args.includes('--json')) {
 const row = (vendor, tag, w, s, extra = '') => console.log(`  ${vendor.padEnd(7)}${`${tag}${w.label}`.padEnd(34)}${String(w.used).padStart(3)}% used  resets ${fmt(w.resetsAt)}`
   + `${s?.projected != null ? `  → ${s.projected}% at reset (${s.basis})` : ''}${w.scoped ? '  (one model only)' : ''}${extra}`);
 console.log(`quota (read ${fmt(data.checkedAt)}, ${Math.round((Date.now() - data.checkedAt) / 60000)}m ago)`);
+if (st.workerProviders) console.log(`  ${switchLine(st.workerProviders)}`);
 for (const runtime of Object.values(browserReadiness)) console.log(`  browser ${runtime.ready ? 'READY' : 'UNAVAILABLE'}: ${runtime.why}`);
 const cw = weekly(data.claude);
 for (const w of data.claude ?? []) row('claude', '', w, w === cw ? st.claude.week : winState(w, null));
@@ -167,6 +173,6 @@ for (const [family, q] of Object.entries(TRA?.queue ?? {})) console.log(`  trae 
 if (TRA && !Object.keys(TRA.load).length) console.log('  trae   load unknown (missing or older than 30m)');
 if (TRA && !Object.keys(TRA.queue).length) console.log('  trae   queue unknown (missing or older than 30m)');
 console.log(`budget: claude ${st.claude.status} (now: spare ≤${st.claude.spareLine}%, cap ${st.claude.cap}%, ${st.claude.reserve ?? '?'}% kept for orchestration until the reset); `
-  + `codex ${st.codex.exclusiveWait ? '→ wait for personal capacity' : st.codex.out ? 'out' : st.codex.rotate ? `→ rotate ${st.codex.rotate.map((r) => r.a.name).join('/')}` : st.codex.pick ? `→ ${st.codex.pick.a.name}` : st.codex.redeem ? `→ ask the user (card) before redeeming on ${st.codex.redeem.a.name}` : 'unreadable'}${st.codex.underused ? ', underused' : ''}${st.codex.overspending ? ', overspending' : ''}`
-  + `${st.codex.cardsHeld ? `, ${st.codex.cardsHeld} reset card(s)` : ''}`);
-for (const l of lean) console.log(`lean: ${l}`);
+  + `codex ${st.codex.off ? 'off' : st.codex.exclusiveWait ? '→ wait for personal capacity' : st.codex.out ? 'out' : st.codex.rotate ? `→ rotate ${st.codex.rotate.map((r) => r.a.name).join('/')}` : st.codex.pick ? `→ ${st.codex.pick.a.name}` : st.codex.redeem ? `→ ask the user (card) before redeeming on ${st.codex.redeem.a.name}` : 'unreadable'}${st.codex.underused ? ', underused' : ''}${st.codex.overspending ? ', overspending' : ''}`
+  + `${st.codex.cardsHeld && !st.codex.off ? `, ${st.codex.cardsHeld} reset card(s)` : ''}`);
+for (const l of st.workerProviders ? lean.slice(1) : lean) console.log(`lean: ${l}`);

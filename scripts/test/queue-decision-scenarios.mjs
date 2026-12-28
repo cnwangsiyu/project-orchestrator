@@ -27,7 +27,7 @@ const id=args[args.indexOf('--session-id')+1];
 if(id)fs.writeFileSync(file+'.agents',JSON.stringify([{kind:'background',sessionId:id,id:id.slice(0,8),state:'working',status:'busy'}]));
 `,{mode:0o755});
 const fixtureEnv={PATH:[bin,path.dirname(process.execPath),'/usr/bin','/bin','/usr/sbin','/sbin'].join(path.delimiter),
-  HOME:tmp,TMPDIR:tmp,TMP:tmp,TEMP:tmp,ORCHESTRATOR_OWNER:'',ORCH_ROOT:path.join(tmp,'boards'),QUEUE_CLAUDE_ARGS:path.join(tmp,'claude-args.log'),
+  KIT_WORKER_PROVIDERS:'null',HOME:tmp,TMPDIR:tmp,TMP:tmp,TEMP:tmp,ORCHESTRATOR_OWNER:'',ORCH_ROOT:path.join(tmp,'boards'),QUEUE_CLAUDE_ARGS:path.join(tmp,'claude-args.log'),
   ROUTE_APPROVAL_FILE:path.join(tmp,'route-approvals.json'),RULES_SHARED:tmp,RES_DIR:tmp,CODEX_ACCOUNTS:path.join(tmp,'accounts.json'),
   QUOTA_CACHE:path.join(tmp,'quota.json'),ROUTE_SNAPSHOT_FILE:path.join(tmp,'snapshot.json'),ROUTE_LOG_FILE:path.join(tmp,'routes.jsonl'),
   PERSONAL_FALLBACK_FILE:path.join(tmp,'policy.json'),ROUTE_NOW:String(now),TRAE_PROBE:'0',QUOTA_LOG:'0'};

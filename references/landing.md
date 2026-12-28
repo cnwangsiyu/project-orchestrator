@@ -135,7 +135,20 @@ are saved even when other suites leave the aggregate gate infrastructure-incompl
 native gate therefore reuses passing devbox suites and still dispatches the missing
 native checks; owner acceptance remains necessary for resource-busy native skips.
 
-The suite runner also supports this cache directly, using a clean committed source:
+A worker's own `run-all.mjs --on devbox` run fills the same cache, split runs included,
+so the gate does not repeat suites that passed on the same inputs. Commit first: the
+run prints `RECEIPTS RECORDED`, or `RECEIPTS NOT RECORDED` with the reason (uncommitted
+changes, a checkout edited during the run, a fixture clock, or a substituted transport).
+A plain run only records; it always executes its suites. Two rules keep reuse strict:
+
+- A definite failure on some inputs is kept in `kit-landings/receipts-failed`. Passing
+  receipts for those same inputs are then ignored until an input changes, so rerunning
+  a flaky suite until it passes does not make it reusable.
+- Markdown that a suite or its code can read is compared too. A receipt from another run
+  is refused after such a document changes. Only the recheck inside one landing ignores
+  Markdown-only upstream changes.
+
+The suite runner can also read the cache, using a clean committed source:
 
 ```sh
 node scripts/test/run-all.mjs --on devbox --files land-scenarios.mjs,landing-concurrency-scenarios.mjs,run-all-scenarios.mjs --shards 1 --parallel 3 --receipt-dir /absolute/task/receipts --report /absolute/task/suites.json

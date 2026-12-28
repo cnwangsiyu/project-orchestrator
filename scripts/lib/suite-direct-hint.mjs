@@ -31,6 +31,9 @@ function runningPids() {
   return p.status === 0 ? p.stdout.trim().split(/\s+/).map(Number) : [];
 }
 
+// Existing suites cover routing with every provider allowed. A suite about the
+// provider switch sets its own value.
+if (process.argv[1] && fixturePath.test(process.argv[1])) process.env.KIT_WORKER_PROVIDERS ??= 'null';
 const hint = directSuiteHint({ entry: process.argv[1], managed: process.env.SUITE_RUN_ALL_CHILD === '1',
   mainMini, pid: process.pid, runningPids });
 if (hint) console.warn(hint);

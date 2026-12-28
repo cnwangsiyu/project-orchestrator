@@ -13,6 +13,7 @@ import { projectForTitle } from '../lib/continuation-context.mjs';
 import { isNightMode } from '../lib/night-mode.mjs';
 import { readyCapacity } from '../lib/task-readiness.mjs';
 import { timeOf } from '../lib/task-storage.mjs';
+import { CLAUDE_SOURCE } from '../lib/claude-workers.mjs';
 import { QUEUE_NO_WORK_DEADLINE_MIN } from '../lib/pipeline/policy.mjs';
 
 const DAY = 86_400_000;
@@ -131,9 +132,19 @@ function queueNotAdvancing(task, since, now) {
     && advanced >= since && observed - advanced >= QUEUE_OBSERVATION_WINDOW_MS;
 }
 
+const claudeWaits = { 'permission prompt': '等待权限批准', 'input needed': '等待回答问题', 'sandbox request': '等待沙箱授权',
+  'worker request': '等待处理 worker 请求', 'dialog open': '有对话框等待处理', 'reply needed': '等待你回复' };
+
 export function taskStatus(task, quota, now) {
   if (task.state === 'failed') return { state: 'failed', stateReason: '任务失败', stateRank: 0 };
   if (task.state === 'interrupted') return { state: 'interrupted', stateReason: '任务中断，尚未重新发起', stateRank: 0 };
+  if (task.basis === CLAUDE_SOURCE) {
+    // Claude reports the state of the turn itself; the log-based checks below are for hub workers.
+    const quiet = now - Date.parse(task.lastActivityAt ?? task.startedAt);
+    if (task.state === 'needs-attention') return { state: task.state, stateReason: `${claudeWaits[task.attention] ?? claudeWaits['reply needed']}（${elapsed(quiet)}）`, stateRank: 0 };
+    if (task.state !== 'running') return { state: 'unknown', stateReason: '会话状态无法识别', stateRank: 0 };
+    return { state: 'running', stateReason: task.startedAt ? `运行 ${elapsed(now - Date.parse(task.startedAt))}` : '运行中', stateRank: 2 };
+  }
   const finished = task.finishedNotExited && completionAfterActivity(task, task.finishedNotExited.completedAt)
     ? task.finishedNotExited : finishedNotExited(task, { now });
   if (finished) return { state: 'finished-not-exited', stateReason: `已完成，会话未退出（${elapsed(finished.inactiveMs)}）`, stateRank: 1 };
@@ -178,7 +189,7 @@ function quotaEvents(history, current, now) {
 }
 
 const sourceLabels = {
-  workers: '任务状态', notes: '进展', routes: '路由', cards: '待确认事项', continuation: '项目跟进',
+  workers: '任务状态', claudeWorkers: 'Claude 任务状态', notes: '进展', routes: '路由', cards: '待确认事项', continuation: '项目跟进',
   reconciliation: '状态自动核对', sessionHealth: '主对话健康', releases: '发布与回归', activity: '最近事件', quotaHistory: '额度历史',
   audit: '开发机审计', hostMetrics: '调度器机器样本', hostSamples: '共享机器样本',
   devboxLeases: '开发机租约', localLeases: 'mini 租约', devices: '设备', quota: '额度',
@@ -345,7 +356,8 @@ function derive(blocks, now, aliases) {
       claims: Object.fromEntries(Object.entries(capacity).map(([p, r]) => [p, { count: r.claims, gate: r.gate }])) };
   });
   const notes = get('notes');
-  const running = get('workers');
+  // Finished Claude sessions are in the block only for the owner's reminder.
+  const running = [...get('workers'), ...get('claudeWorkers').filter(row => row.state !== 'finished')];
   const attempts = [...running, ...notes.failed].sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
   const rows = [...new Map(attempts.map((row) => [row.taskRef, row])).values()];
   const assigned = assignHolds(running, [...holds, ...devices.filter((r) => r.held)]);
@@ -389,7 +401,7 @@ export async function collect({ data = defaultBoardData, now = Date.now(), timeo
   const fetch = (id, workers) => block(id, sources[id], before.blocks?.[id], at, timeout, workers);
   const independent = Object.keys(sources).filter((id) => !['routes', 'notes'].includes(id) && !id.startsWith('tasks:'));
   const pending = Object.fromEntries(independent.map((id) => [id, fetch(id)]));
-  const active = (await pending.workers).data;
+  const active = [...(await pending.workers).data, ...(await pending.claudeWorkers).data.filter(row => row.state !== 'finished')];
   pending.notes = fetch('notes', active);
   const routeWorkers = [...active, ...(await pending.notes).data.failed];
   const aliases = readBoardAliases(shared);

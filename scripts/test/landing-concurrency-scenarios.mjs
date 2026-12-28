@@ -7,7 +7,8 @@ import { spawn, execFileSync, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { land, preflight, resolveLandingTasks, parseLandingOptions } from '../land.mjs';
 import { recordLandingPublication } from '../lib/landing-equivalence.mjs';
-import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts } from '../lib/suite-receipts.mjs';
+import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts, saveSuiteFailures, landingReceiptDirectory } from '../lib/suite-receipts.mjs';
+import { candidateSuites } from '../lib/suite-candidate.mjs';
 import { landingChainFile, followLandingChain } from '../lib/landing-chain.mjs';
 import { processIdentityActive } from '../lib/process-identity.mjs';
 import { isolateLandingBatch, registerLanding, landingBatchWarnings, claimLandingBatch, landingTurn, markLandingPublication } from '../lib/landing-batch.mjs';
@@ -212,6 +213,67 @@ try {
   const siblingCache = path.join(inputs.dir, 'sibling-receipts');
   saveSuiteReceipts(siblingCache, dependency, initial, [{ file: specs[0].name, place: 'devbox', pass: true, exit: 0, error: null, durationSec: 1 }]);
   assert.equal(findSuiteReceipts(siblingCache, tree, sibling, initial).size, 0, 'a sibling commit is not reusable');
+
+  // Receipts a worker's plain run-all left for its commit replace the gate's
+  // own run. Every other outcome, and every changed input, runs again.
+  const pass = (file, place = 'devbox') => ({ file, place, pass: true, exit: 0, error: null, durationSec: 1 });
+  const snapshot = (tree, revision, names) => suiteInputSnapshots(tree, revision,
+    candidateSuites(tree).registry.filter(suite => names.includes(suite.name)));
+  const reuse = fixture('worker-run'), reuseStore = landingReceiptDirectory(reuse.shared);
+  const both = ['alpha-scenarios.mjs', 'mini2-scenarios.mjs'];
+  const reuseWork = reuse.task('worker', 'scripts/alpha.mjs', 'export const value = 7;');
+  saveSuiteReceipts(reuseStore, reuseWork.sha, snapshot(reuseWork.tree, reuseWork.sha, both), [pass(both[0])]);
+  const reuseProof = JSON.parse(fs.readFileSync(await preflight({ task: reuseWork.tree }, { shared: reuse.shared })));
+  assert.equal(reuse.gates().length, 0, 'the preflight reuses the worker run of the same commit');
+  assert.equal(reuseProof.receipts.length, 1);
+  write(reuseWork.tree, 'scripts/test/alpha-scenarios.mjs', "import '../alpha.mjs';\n// changed suite\n");
+  commit(reuseWork.tree, 'change the suite');
+  await preflight({ task: reuseWork.tree }, { shared: reuse.shared });
+  assert.deepEqual(reuse.gates().map(gate => gate.names), [['alpha-scenarios.mjs']], 'a changed suite runs again');
+
+  const refused = fixture('refused-receipts'), refusedTree = refused.live, at = refused.previous;
+  const refusedSnapshots = snapshot(refusedTree, at, both);
+  const found = (directory, revision = at) => [...findSuiteReceipts(directory, refusedTree, revision,
+    snapshot(refusedTree, revision, both)).keys()].sort();
+  for (const [name, changes] of Object.entries({
+    failed: { pass: false, exit: 1 }, 'timed-out': { pass: false, exit: null, error: 'ETIMEDOUT' },
+    flake: { status: 'FLAKE' }, 'flaky-shard': { status: 'FLAKY-SHARD' }, local: { place: 'local' },
+    skipped: { pass: false, exit: null, status: 'NOT RUN', reason: 'prior-failure' },
+    unavailable: { pass: false, exit: null, status: 'INFRA RETRYABLE', reason: 'resource-busy' },
+    'claimed-pass': { exit: null },
+  })) {
+    const directory = path.join(refused.dir, `refused-${name}`);
+    assert.equal(saveSuiteReceipts(directory, at, refusedSnapshots, [{ ...pass(both[0]), ...changes }]).length, 0, name);
+    assert.deepEqual(found(directory), [], name);
+  }
+  // A failure on the same inputs makes every pass unusable, in either order.
+  for (const order of ['fail-first', 'pass-first']) {
+    const directory = path.join(refused.dir, order);
+    const steps = [() => saveSuiteFailures(directory, at, refusedSnapshots, [{ ...pass(both[0]), pass: false, exit: 1 }]),
+      () => saveSuiteReceipts(directory, at, refusedSnapshots, [pass(both[0]), pass(both[1], 'mini2')])];
+    for (const step of order === 'fail-first' ? steps : steps.toReversed()) step();
+    assert.deepEqual(found(directory), ['mini2-scenarios.mjs'], order);
+  }
+  // Skips and lost transports are not failures.
+  assert.equal(saveSuiteFailures(path.join(refused.dir, 'infra'), at, refusedSnapshots, [
+    { ...pass(both[0]), pass: false, exit: null, status: 'NOT RUN' },
+    { ...pass(both[0]), pass: false, exit: null, error: 'REMOTE_UNAVAILABLE' }]), 0);
+  // Prose a suite reads is an input when another run's receipt is reused.
+  const prose = path.join(refused.dir, 'prose');
+  saveSuiteReceipts(prose, at, refusedSnapshots, [pass(both[0]), pass(both[1], 'mini2')]);
+  assert.deepEqual(found(prose), both);
+  write(refusedTree, 'references/devices.md', 'changed guide\n');
+  assert.deepEqual(found(prose, commit(refusedTree, 'guide')), ['alpha-scenarios.mjs']);
+
+  // A gate failure is remembered too, so a later green rerun cannot hide it.
+  const failing = fixture('gate-failure'), failingStore = landingReceiptDirectory(failing.shared);
+  const failingWork = failing.task('worker', 'scripts/alpha.mjs', 'export const value = 8;');
+  write(failingWork.tree, 'bad-present.json', '{}'); const failingSha = commit(failingWork.tree, 'fail alpha');
+  await assert.rejects(preflight({ task: failingWork.tree, 'no-explain-failures': true }, { shared: failing.shared }), /run-all failed/);
+  const failingSnapshots = snapshot(failingWork.tree, failingSha, ['alpha-scenarios.mjs']);
+  saveSuiteReceipts(failingStore, failingSha, failingSnapshots, [pass('alpha-scenarios.mjs')]);
+  assert.equal(findSuiteReceipts(failingStore, failingWork.tree, failingSha, failingSnapshots).size, 0);
+  console.log('PASS worker receipts are reused only for passing runs with identical inputs');
 
   const priorityState = path.join(root, 'priority-state');
   const normal = registerLanding(priorityState, { taskId: 'normal' }, warningOptions);

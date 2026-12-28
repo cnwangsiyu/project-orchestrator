@@ -3,6 +3,7 @@ import { retiredBoardProject, sameBoardProject } from './lib/board-projects.mjs'
 import { isMain } from './lib/is-main.mjs';
 import { parseOptions, redact } from './lib/task-storage.mjs';
 import { workerFacts } from './lib/task-board.mjs';
+import { addClaudeWorkers } from './lib/claude-workers.mjs';
 import { readQueue } from './lib/user-queue.mjs';
 import { allStatusProjects, projectStatus, statusText, resourceStatus } from './lib/task-status.mjs';
 import { readFleet, fleetBoxLines } from './lib/fleet-report.mjs';
@@ -12,6 +13,7 @@ export async function main(argv = process.argv.slice(2)) {
   const { opts, pos } = parseOptions(argv, { values: ['project'], booleans: ['json'] });
   if (pos.length) throw Error('usage: status.mjs [--project p] [--json]');
   const facts = await workerFacts(), queue = readQueue();
+  await addClaudeWorkers(facts.live);
   const projects = opts.project ? (retiredBoardProject(opts.project) ? [] : [opts.project]) : allStatusProjects(facts, queue), pages = [];
   const resources = projects.length ? resourceStatus() : null;
   for (const project of projects) pages.push(await projectStatus(project, { facts, queue,

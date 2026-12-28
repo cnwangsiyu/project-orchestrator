@@ -86,11 +86,24 @@ export const PERSONAL = {
   'image-read':[['sonnet','medium'],['gpt-6.1-terra','medium'],['opus','high'],[SOL,'high']],
   'second-opinion':[[SOL,'high'],['opus','high']],
 };
-export const claudeBrowserPolicy = t => t.category === 'browser'
-  ? (t.browserKind === 'poll' ? ['haiku', 'low'] : ['sonnet', 'medium']) : null;
+// The provider switch carries its own task-size mapping. A failed simple task is
+// no longer simple, so its retry moves up to the ordinary model.
+export const simpleTask = (t, { simple }) => t.tier !== 'hard' && t.stakes !== 'high' && !t.qualityFailures && !adversarial(t)
+  && (simple.categories.includes(t.category) || simple.statusPolling && (t.browserKind === 'poll' || !!t.flags.watcher)
+    || t.stakes === 'low' && simple.lowStakesEdits.includes(t.category));
+export function switchModels(t, a, s) {
+  const providers = s?.workerProviders;
+  if (a?.kind !== 'claude' || !providers?.models) return null;
+  const { simple, ordinary, hard } = providers.models;
+  return [...new Set(simpleTask(t, providers) ? [simple, ordinary] : [t.tier === 'hard' ? hard : ordinary])];
+}
+export const claudeBrowserPolicy = (t, s = null) => t.category !== 'browser' ? null
+  : [switchModels(t, { kind: 'claude' }, s)?.[0] ?? (t.browserKind === 'poll' ? 'haiku' : 'sonnet'), t.browserKind === 'poll' ? 'low' : 'medium'];
 export function modelPreference(t,a,s = null) {
+  const mapped = switchModels(t, a, s);
+  if (mapped) return mapped;
   if (a.kind === 'cursor') return t.tier === 'hard' ? hardPreference(t) : [policyModel(CURSOR_MODELS[t.tier])];
-  const browser = claudeBrowserPolicy(t);
+  const browser = claudeBrowserPolicy(t, s);
   if (a.kind === 'claude' && browser) return [browser[0]];
   if(adversarial(t)) return ['kimi-k3','deepseek-v4.1-flash','opus'];
   if(company(a)) {
@@ -109,7 +122,7 @@ export function modelPreference(t,a,s = null) {
 }
 export function policyEffort(t,c,a,s) {
   if (mandatoryClaudeReview(t) && a.kind === 'claude' && c.modelId === 'opus') return 'medium';
-  const browser = claudeBrowserPolicy(t);
+  const browser = claudeBrowserPolicy(t, s);
   if (c.family === 'claude' && browser) return browser[1];
   if(['deepseek','kimi','gemini'].includes(c.family)) return 'high';
   if(c.family==='seed') return 'medium';
@@ -129,7 +142,7 @@ export function policyEffort(t,c,a,s) {
     const budget=known(a.budget), companyDevice=s.accounts.some(company), cheap=['lookup','extract','image-gen','draft'].includes(t.category);
     if(!companyDevice&&budget?.underused&&!cheap&&c.family==='gpt') notch(1);
     else if(budget?.overspending&&t.flags['auto-check']&&t.stakes!=='high') notch(-1);
-    if(!companyDevice&&c.family==='claude'&&budget?.expiring&&!cheap) notch(1);
+    if(!companyDevice&&!s.workerProviders&&c.family==='claude'&&budget?.expiring&&!cheap) notch(1);
   }
   if(t.qualityFailures&&t.tier==='hard'&&c.family==='gpt'&&EFFORTS.indexOf(e)<3) e='xhigh';
   return e;

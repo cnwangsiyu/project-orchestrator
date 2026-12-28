@@ -41,7 +41,7 @@ const checkClaude = view => {
   assert.equal(view.pick.approvalRef, mandatoryClaudeApprovalRef);
   assert.equal(view.needsUserOK.length, 0); assert.ok(view.why.some(s => s.includes(mandatoryClaudeDecision)));
   assert.match(view.pick.command, /launch-audit\.mjs/); assert.match(view.pick.command, /launch-claude-worker\.mjs/);
-  assert.match(view.pick.command, /claude --bg --remote-control --permission-mode bypassPermissions/);
+  assert.match(view.pick.command, /claude --bg --settings '\{"remoteControlAtStartup":false\}' --permission-mode bypassPermissions/);
   assert.match(view.pick.command, /--model opus --effort medium/);
 };
 for (const reviewClass of ['A', 'B', 'C']) for (const authorFlag of ['author', 'against']) {
@@ -148,7 +148,7 @@ try {
     codexAccounts: [{ name: 'trae', kind: 'trae', home: fixtureHome, healthy: true, live: true, models: [SOL, FLASH],
       windows: [], load: { [SOL]: { t: now, percent: 10 }, [FLASH]: { t: now, percent: 10 } } }], errors: {}, history: {} }));
   fs.writeFileSync(path.join(fixtureHome, 'queue-state.json'), JSON.stringify({ deepseek: { t: now, position: 0, state: 'ready' } }));
-  const env = { PATH: process.env.PATH, HOME: fixtureHome, TMPDIR: tmp, TMP: tmp, TEMP: tmp,
+  const env = { KIT_WORKER_PROVIDERS: 'null', PATH: process.env.PATH, HOME: fixtureHome, TMPDIR: tmp, TMP: tmp, TEMP: tmp,
     RULES_SHARED: shared, CODEX_ACCOUNTS: registry, QUOTA_CACHE: cache, ROUTE_APPROVAL_FILE: approvals,
     PERSONAL_FALLBACK_FILE: fallback, ROUTE_NOW: String(now), ROUTE_LOG: '0', QUOTA_LOG: '0', TRAE_PROBE: '0',
     ROUTE_LOG_FILE: path.join(tmp, 'routes.jsonl'), ORCHESTRATOR_OWNER: '' };

@@ -553,8 +553,8 @@ the nightly review compares dispatch reasons and recorded wall-clock time, inclu
   Haiku `low`. The router never chooses Opus for the `browser` category. Work needing judgment beyond page
   operations declares a different category. Re-run `route.mjs browser --browser-origins <sites>
   --exclude-account <failed>` when a worker has no browser tool or an account becomes unavailable; preserve
-  the poll kind when applicable. The router prints the complete Claude launch, including `--bg --remote-control
-  --chrome --model sonnet --effort medium` (Haiku `low` for polling) and the existing Bypass convention.
+  the poll kind when applicable. The router prints the complete Claude launch, including `--bg
+  --settings '{"remoteControlAtStartup":false}' --chrome --model sonnet --effort medium` (Haiku `low` for polling) and the existing Bypass convention.
   Orchestrators use that printed line and never choose a Claude browser model by hand.
   `--browser-origins` drives the OpenAI per-site approval path on TTADK/ChatGPT; on TRAE the same list is only stated
   to the worker (Playwright cannot express host globs and would block page subrequests), so it is not enforced there and

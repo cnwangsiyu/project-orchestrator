@@ -13,6 +13,7 @@ import { foldQueue, queueOpen } from './user-queue.mjs';
 import { invalidBoardBlocker, ownerBoardBlocker } from './board-blocker.mjs';
 import { isNightMode, nightEndsAt } from './night-mode.mjs';
 import { morningBatch, nightQueueFile } from './night-queue.mjs';
+import { CLAUDE_STALE_MS, publishedClaudeFinishes, publishedClaudeState } from './claude-workers.mjs';
 import { AGED_RESULT_MS, readWorkerItems, workerItemLine } from './worker-disposition.mjs';
 
 const HOUR = 3_600_000;
@@ -70,9 +71,9 @@ function dueCards(task, queue, sent, now) {
   return active.filter(due).map(item => item.id);
 }
 
-export function continuationIssues(board, { archive = [], cards = [], queueRows = [], now = Date.now(), cardStates = foldCardLog(cards, now), aliases = readBoardAliases(), capacity, workerStateOf } = {}) {
+export function continuationIssues(board, { archive = [], cards = [], queueRows = [], now = Date.now(), cardStates = foldCardLog(cards, now), aliases = readBoardAliases(), capacity, workerStateOf, claudeStateOf } = {}) {
   if (aliases.isRetired?.(board.project)) return [];
-  const readiness = boardReadiness(board, archive, now, workerStateOf);
+  const readiness = boardReadiness(board, archive, now, workerStateOf, claudeStateOf);
   const { same } = aliases;
   const queue = foldQueue(queueRows).filter(row => same(row.project, board.project));
   const sent = cardEvidence(cardStates, queueRows, now, board, same).filter(row => same(row.project, board.project));
@@ -123,7 +124,7 @@ export function continuationIssues(board, { archive = [], cards = [], queueRows 
         workers.map(({ eventAt, state, lastProgressAt }) => [eventAt, state, lastProgressAt]),
         ...(ownerActionSince ? [ownerActionSince] : []),
       ]);
-      issues.push({ task: task.id, ready, next, reconcileRunning, ownerActionSince, items, incomplete, revision, released,
+      issues.push({ task: task.id, ready, next, reconcileRunning, ...(reconcileRunning && claudeStateOf?.(task) === 'unknown' && { claudeUnknown: true }), ownerActionSince, items, incomplete, revision, released,
         invalidBlocker, diagnosticOnly, readySince, readyIdleMs, readyPool: task.readyPool, capacityFree, readyIdleWithCapacity });
     }
   }
@@ -138,7 +139,7 @@ export async function readContinuation(project, { board, now = Date.now(), share
   signal?.throwIfAborted();
   const aliases = readBoardAliases(shared);
   project = aliases.resolve(project);
-  if (aliases.isRetired(project)) return { issues: [], morning: null, workerItems: [], nudges: {} };
+  if (aliases.isRetired(project)) return { issues: [], claudeFinishes: [], morning: null, workerItems: [], nudges: {} };
   const [boardSnapshot, nativeCards, queue, nudgeText, results, deferred, capacityText] = await Promise.all([
     snapshot ?? readBoardSnapshotAsync(project, { shared, file, withArchive: true, signal }),
     cardLog ?? readCardLog(data, now, signal), readOptional(path.join(shared, 'user-queue.jsonl'), signal),
@@ -151,8 +152,10 @@ export async function readContinuation(project, { board, now = Date.now(), share
   board = { ...board, project };
   let observedCapacity = capacity;
   if (!observedCapacity && capacityText) { try { observedCapacity = JSON.parse(capacityText); } catch { /* Unknown capacity preserves ordinary reminders. */ } }
-  const issues = continuationIssues(board, { archive: boardSnapshot.archive, cardStates: nativeCards.cards, queueRows: jsonLines(queue), now, aliases, capacity: observedCapacity, workerStateOf });
-  return { issues, morning: morningBatch(project, jsonLines(deferred), nativeCards.cards, now, aliases), workerItems: results.filter(item => aliases.same(item.project, project)), nudges: nudgeText ? JSON.parse(nudgeText) : {} };
+  const claudeState = publishedClaudeState(observedCapacity, now);
+  const claudeStateOf = task => claudeState(task, project, aliases);
+  const issues = continuationIssues(board, { archive: boardSnapshot.archive, cardStates: nativeCards.cards, queueRows: jsonLines(queue), now, aliases, capacity: observedCapacity, workerStateOf, claudeStateOf });
+  return { issues, claudeFinishes: publishedClaudeFinishes(observedCapacity, board, aliases, now), morning: morningBatch(project, jsonLines(deferred), nativeCards.cards, now, aliases), workerItems: results.filter(item => aliases.same(item.project, project)), nudges: nudgeText ? JSON.parse(nudgeText) : {} };
 }
 
 export const continuationActions = issues => issues.map(issue => ({ task: issue.task, action: taskAction(issue) }));
@@ -185,7 +188,7 @@ function taskAction(issue) {
   if (issue.readyIdleWithCapacity) actions.push(`ready for ${Math.floor(issue.readyIdleMs / 60_000)} minutes with fresh free capacity; dispatch independent work in parallel`);
   const next = issue.next ? `: ${oneLine(issue.next, 240)}` : ' (record the exact next step on the board)';
   if (issue.ready) actions.push(`${issue.released ? 'unblocked: ' : ''}start it now${next}; dispatch if a worker is needed, or record a typed blocker`);
-  if (issue.reconcileRunning) actions.push(`marked running with no active linked worker: verify/attach the current run or update its state${issue.next ? next : ''}`);
+  if (issue.reconcileRunning) actions.push(`marked running with no active linked worker${issue.claudeUnknown ? ' found; Claude worker status UNKNOWN' : ''}: verify/attach the current run or update its state${issue.next ? next : ''}`);
   if (issue.ownerActionSince) actions.push(`waiting on orchestrator action for over 2 hours; review/dispose or advance the follow-up${next}`);
   if (issue.items.length) actions.push(`send a Chinese AskUserQuestion card now (default action and start time) for ${issue.items.map(id => id ?? 'this task').join(', ')} and log it with project/task and the queue id when applicable`);
   if (issue.parkedReasonMissing) actions.push('record why it is parked in the board note');
@@ -234,11 +237,38 @@ export async function nudgeContinuation(project, now = Date.now(), { owner, sign
   return [ownerReason, boardReason].filter(Boolean).join('\n\n');
 }
 
+// Claude workers write no inbox event, so the board reminder reports each finish, once.
+function claimClaudeFinishes(project, finishes, now) {
+  if (!finishes.length || projectRenameInProgress(project)) return '';
+  const file = path.join(sharedDir(), 'board', 'claude-finishes', `${project}.json`);
+  const seen = readJson(file, {});
+  if (finishes.every(row => Object.hasOwn(seen, row.key))) return '';
+  const release = acquireLock(file, { timeoutMs: 0 });
+  if (!release) return '';
+  try {
+    const prior = readJson(file, {}), fresh = finishes.filter(row => !Object.hasOwn(prior, row.key)).sort((a, b) => a.at - b.at).slice(0, 12);
+    if (!fresh.length) return '';
+    // Keep a receipt for longer than a finish can be reported.
+    atomicJson(file, Object.fromEntries([...Object.entries(prior).filter(([, at]) => now - at < 2 * CLAUDE_STALE_MS), ...fresh.map(row => [row.key, now])]));
+    return ['Claude workers finished. Handle each result, then update its board task.',
+      ...fresh.map(row => `- ${oneLine(row.task, 200)} — Claude worker ${oneLine(row.name, 200)}${row.session ? ` (session ${row.session})` : ''} ${row.exited
+        ? 'exited before finishing its turn; check its state and resume or replace it' : 'finished; its result needs handling'}`)].join('\n');
+  } finally { release(); }
+}
+
 async function nudgeBoard(project, now, signal) {
   project = readBoardAliases().resolve(project);
   const snapshot = await readContinuation(project, { now, signal, workerItems: [] });
   // A hook that stopped waiting must not spend a nudge on an unseen reminder.
   signal?.throwIfAborted();
+  let finished = '';
+  try { finished = claimClaudeFinishes(project, snapshot.claudeFinishes, now); } catch { /* Retry on the next reminder. */ }
+  let reminder = '';
+  try { reminder = nudgeIssues(project, snapshot, now); } catch (error) { if (!finished) throw error; }
+  return [finished, reminder].filter(Boolean).join('\n\n');
+}
+
+function nudgeIssues(project, snapshot, now) {
   const { morning } = snapshot;
   const due = snapshot.issues.filter(issue => !issue.diagnosticOnly);
   if (morning) due.push({ task: '@night-morning', revision: morning.id });

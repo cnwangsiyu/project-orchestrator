@@ -268,7 +268,7 @@ syncBuiltinESMExports();
     {name:'ttadk',kind:'ttadk',home:safeDir,models:[SOL],healthy:true,live:true,browser:true,windows:[],seenAt:at,
       usage:{used:20000000,limit:500000000,resetsAt:at+12*3600000}}]};
   fs.writeFileSync(safeCache,JSON.stringify(good));
-  const safeEnv={RULES_SHARED:safeDir,CODEX_ACCOUNTS:safeRegistry,QUOTA_CACHE:safeCache,ROUTE_LOG_FILE:path.join(safeDir,'routes.jsonl')};
+  const safeEnv={KIT_WORKER_PROVIDERS:'null',RULES_SHARED:safeDir,CODEX_ACCOUNTS:safeRegistry,QUOTA_CACHE:safeCache,ROUTE_LOG_FILE:path.join(safeDir,'routes.jsonl')};
   const acquire=(args,readAccount=()=>({name:'ttadk',kind:'ttadk',healthy:false,live:false,models:[],statusReadFailed:true}))=>acquireRoute(parseTaskSpec(args,{taskId:'fixture',requestId:'last-good-fixture',sandboxCeiling:'danger-full-access'}),{env:safeEnv,root:new URL('../../',import.meta.url).pathname,
     readAccount,
     readBrowserRuntime:name=>({ready:true,why:`${name} fixture browser runtime ready`,checkedAt:Date.now()}),

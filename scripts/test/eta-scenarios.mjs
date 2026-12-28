@@ -24,7 +24,7 @@ fs.writeFileSync(clock, `Date.now = () => ${now};\n`);
 const profiles = path.join(tmp, 'profiles.json'); fs.writeFileSync(profiles, '{}');
 const bin = path.join(tmp, 'bin'); fs.mkdirSync(bin);
 for (const cli of ['codex', 'claude']) fs.writeFileSync(path.join(bin, cli), '#!/bin/sh\nprintf \'{"models":[]}\\n\'\n', {mode:0o755});
-const env = {HOME:home, RULES_SHARED:tmp, RES_DIR:path.join(tmp,'res'), PATH:`${bin}:${process.env.PATH}`, CODEX_ACCOUNTS:profiles,
+const env = {KIT_WORKER_PROVIDERS:'null', HOME:home, RULES_SHARED:tmp, RES_DIR:path.join(tmp,'res'), PATH:`${bin}:${process.env.PATH}`, CODEX_ACCOUNTS:profiles,
   QUOTA_CACHE:cache, ROUTE_NOW:String(now), ROUTE_LOG:'0', ROUTE_LOG_FILE:outcomes, QUOTA_LOG:'0', QUOTA_LOG_FILE:path.join(tmp,'no-quota-history'),
   TRAE_PROBE:'0', ROUTE_RR:path.join(tmp,'rotation')};
 const bucket = (depleted=true) => ({depleted, used:depleted?80:1, limit:80, remaining:depleted?0:79, resetsAt:now+360*min});

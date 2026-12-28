@@ -42,7 +42,7 @@ if (args[0]?.endsWith('/route.mjs')) {
   const workerArgs=['--account',account,'start','--cwd',value('--cwd'),'--sandbox',sandbox,'--effort',effort,'--model',model,'--name',name,
     '--fixture-routed','true','--log',path.join(taskDir,'codex.jsonl'),'--out',path.join(taskDir,'codex-last.md'),
     ...(args.includes('--user-ok')?['--user-ok',value('--user-ok')]:[]),'Read '+path.join(taskDir,'brief.md')+' and follow it.'];
-  const launch=vendor==='claude'?['claude','--bg','--remote-control','--permission-mode','bypassPermissions','-n',name,'--model',model,'--effort',effort,
+  const launch=vendor==='claude'?['claude','--bg','--settings','{"remoteControlAtStartup":false}','--permission-mode','bypassPermissions','-n',name,'--model',model,'--effort',effort,
     '--fixture-routed','--fixture-brief',path.join(taskDir,'brief.md'),'Read the fixture brief.']:['node',${JSON.stringify(path.join(root,'scripts/codex-worker.mjs'))},...workerArgs];
   const needsUserOK=args[1]!=='claude-tools'&&(scenario==='gate'||(scenario==='personal'||process.env.NIGHTLY_MODE==='claude')&&!args.includes('--user-ok'))?['approval required']:[];
   console.log(JSON.stringify({kind:needsUserOK.length||scenario==='kind-blocked'?'blocked':'launch',pick:{vendor,model,effort,account,sandbox,workerArgs,command:launch.map(q).join(' ')},needsUserOK}));

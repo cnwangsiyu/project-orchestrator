@@ -4,5 +4,17 @@
     "start": "23:00",
     "end": "07:00",
     "tz": "America/Los_Angeles"
+  },
+  "workerProviders": {
+    "allow": ["claude"],
+    "since": "2026-12-28",
+    "reviewOn": "2027-01-04",
+    "reason": "user decision",
+    "models": { "simple": "sonnet", "ordinary": "opus", "hard": "opus" },
+    "simple": {
+      "categories": ["lookup", "extract"],
+      "statusPolling": true,
+      "lowStakesEdits": ["implement", "docs", "draft"]
+    }
   }
 }
