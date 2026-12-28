@@ -45,7 +45,7 @@
   "device-kit-android-ui-text-scenarios.mjs": 90.0,
   "device-kit-debug-dialog-scenarios.mjs": 69.7,
   "device-kit-ios-account-scenarios.mjs": 52.5,
-  "device-kit-ios-scenarios.mjs": 66.5,
+  "device-kit-ios-scenarios.mjs": 392.8,
   "device-kit-owned-url-scenarios.mjs": 17.4,
   "eta-scenarios.mjs": 4,
   "final-idle-scenarios.mjs": 0.3,
@@ -67,7 +67,7 @@
   "mask-detector-scenarios.mjs": 1.3,
   "masking-scope-scenarios.mjs": 2.1,
   "mcp-startup-scenarios.mjs": 0.1,
-  "mini2-scenarios.mjs": 142.5,
+  "mini2-scenarios.mjs": 187.8,
   "mini2-lease-sweep-scenarios.mjs": 0.4,
   "monitor-tail-scenarios.mjs": 0.6,
   "nightly-audit-scenarios.mjs": 2.2,
@@ -131,5 +131,14 @@
   "worker-rules-push-scenarios.mjs": 15.7,
   "worker-talkback-relay-scenarios.mjs": 7.9,
   "worker-talkback-scenarios.mjs": 15.2,
-  "xml-log-redaction-scenarios.mjs": 0.9
+  "xml-log-redaction-scenarios.mjs": 0.9,
+  "device-kit-ios-alert-scenarios.mjs": 585.0,
+  "device-kit-ios-borrower-replacement-scenarios.mjs": 330.7,
+  "device-kit-ios-interaction-scenarios.mjs": 118.5,
+  "device-kit-ios-springboard-lag-scenarios.mjs": 60.7,
+  "device-kit-ios-tap-scenarios.mjs": 430.2,
+  "device-kit-one-shot-scenarios.mjs": 211.1,
+  "device-kit-permission-scenarios.mjs": 195.5,
+  "device-kit-read-concurrency-scenarios.mjs": 185.2,
+  "worker-process-scenarios.mjs": 26.7
 }

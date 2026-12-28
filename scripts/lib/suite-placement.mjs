@@ -9,6 +9,9 @@ import { suitePlacements } from './suite-registry.mjs';
 export const suiteTarget = name => suitePlacements[name]?.place ?? 'devbox';
 
 export const MAX_SUITE_WORKERS = 48;
+// The longest native suite takes a fifth of the whole native batch, so more
+// workers would only take mini2 cores from other tasks.
+export const MAX_MINI2_WORKERS = 5;
 
 export function suiteCpuReason(cpu) {
   if (!cpu?.measured) return '1 core per suite (CPU history unavailable)';
@@ -111,6 +114,20 @@ export function openSuiteHosts(res, cores, memGiB = '0.000000001', retry) {
   const gates = [...new Set(devboxes.map(row => row.reason === 'open' ? capacity.value?.[row.machine.slice(7)]?.gate : row.reason))]
     .filter(gate => gate && gate !== 'headroom');
   return { slots, ...(gates.length ? { detail: `host gates: ${gates.join(', ')}` } : {}) };
+}
+
+// Mini2 runs one batch in one lease. Ask its controller about the exact cost,
+// including FIFO, for each proposed worker count.
+export function openMini2Slot(res, cores, memGiB, retry) {
+  const placed = queryRes(res, ['place', '--pin', 'mini2', '--need', 'cmake-native', '--profile', 'light',
+    '--cores', String(cores), '--mem-gib', String(Math.max(0.25, Number(memGiB))), '--disk-gib', '2',
+    '--project', 'project-orchestrator', '--json'], text => {
+    const row = JSON.parse(text).candidates.find(row => row.machine === 'mini2');
+    if (!row) throw Error('missing mini2');
+    return row;
+  }, retry);
+  if (placed.failure) return { failure: placed.failure };
+  return placed.value.reason === 'open' ? { slots: 1 } : { slots: 0, detail: `mini2 gate: ${placed.value.reason}` };
 }
 
 // Count simultaneous reservations, not just distinct hosts. This lets a

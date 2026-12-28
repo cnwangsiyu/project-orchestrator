@@ -25,6 +25,12 @@ fs.writeFileSync(res, `#!${process.execPath}
 import fs from 'node:fs';
 const [action, ...args] = process.argv.slice(2), flag = name => Number(args[args.indexOf(name) + 1]);
 const state = process.env.WIDTH_STATE, read = file => fs.existsSync(state + '/' + file) ? fs.readFileSync(state + '/' + file, 'utf8').trim().split('\\n') : [];
+if (args.includes('mini2')) {
+  // WIDTH_MINI2 lists the free native cores, one entry per native wave.
+  const free = JSON.parse(process.env.WIDTH_MINI2 ?? '[10]'), cores = free[Math.min(read('native').length, free.length - 1)];
+  console.log(JSON.stringify({ candidates: [{ machine: 'mini2', eligible: true, reason: flag('--cores') <= cores ? 'open' : 'load' }] }));
+  process.exit(0);
+}
 const phases = JSON.parse(process.env.WIDTH_CAPACITY), phase = Math.min(read('calls').length, phases.length - 1);
 fs.appendFileSync(state + '/queries', JSON.stringify({ phase, action, cores: flag('--cores') }) + '\\n');
 let hosts = phases[phase], reason = 'open';
@@ -58,6 +64,11 @@ fs.appendFileSync(state + '/calls', JSON.stringify({ shards, parallel, groups, c
 const call = fs.readFileSync(state + '/calls', 'utf8').trim().split('\\n').length;
 if (groups.length !== shards) throw Error('unexpected shard count');
 if (call === Number(process.env.WIDTH_DOWN_AT)) process.exit(1);
+// With both placements in one run, finish only after the native part started.
+if (process.env.WIDTH_OVERLAP) for (const until = Date.now() + 30_000; !fs.existsSync(state + '/native');) {
+  if (Date.now() > until) throw Error('the native part did not start alongside');
+  await new Promise(resolve => setTimeout(resolve, 20));
+}
 fs.mkdirSync(out);
 if (call === Number(process.env.WIDTH_HANG_AT)) {
   fs.writeFileSync(out + '/run.json', JSON.stringify({ runId: '00000000-0000-4000-8000-00000000000' + call }));
@@ -76,6 +87,21 @@ if (call === Number(process.env.WIDTH_HANG_AT)) {
   fs.writeFileSync(out + '/summary.json', JSON.stringify({ shards: summary }));
   process.exitCode = summary.some(row => row.exit) ? 1 : 0;
 }
+`);
+
+const native = path.join(tmp, 'mini2-run.mjs');
+fs.writeFileSync(native, `
+import fs from 'node:fs';
+const args = process.argv.slice(2), flag = name => args[args.indexOf(name) + 1], state = process.env.WIDTH_STATE, out = flag('--out');
+const names = args.at(-1).match(/'--files' '([^']+)'/)[1].split(','), parallel = Number(args.at(-1).match(/'--parallel' '(\\d+)'/)?.[1] ?? 1);
+fs.appendFileSync(state + '/native', JSON.stringify({ names, parallel, cores: Number(flag('--cores')), memory: Number(flag('--mem-gib')),
+  isolated: args.includes('--isolated-simulators') }) + '\\n');
+fs.mkdirSync(out);
+const bad = (process.env.WIDTH_FAIL ?? '').split(',');
+const rows = names.map(file => ({ file, pass: !bad.includes(file), exit: bad.includes(file) ? 1 : 0, error: null, durationSec: 1 }));
+fs.writeFileSync(out + '/build.log', 'SUITE_RESULT_JSON=' + Buffer.from(JSON.stringify(rows)).toString('base64') + '\\n');
+fs.writeFileSync(out + '/summary.json', JSON.stringify({ clean: true }));
+process.exitCode = rows.some(row => !row.pass) ? 1 : 0;
 `);
 
 // Capacity answers: a failed query, no room and expired facts are different.
@@ -123,14 +149,14 @@ function start(capacity, { names = files, args = [], env = {} } = {}) {
   const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('SUITE_')));
   return { state, report, argv: [runner, '--on', 'devbox', '--no-local-retry', '--files', names.join(','), '--report', report, ...args],
     options: { cwd: root, encoding: 'utf8', timeout: 120_000, env: { ...inherited, TMPDIR: state, RULES_SHARED: path.join(state, 'shared'),
-      SUITE_RES_BIN: res, SUITE_DEVBOX_RUN_BIN: devbox, WIDTH_STATE: state, WIDTH_CAPACITY: JSON.stringify(capacity), ...env } } };
+      SUITE_RES_BIN: res, SUITE_DEVBOX_RUN_BIN: devbox, SUITE_MINI2_RUN_BIN: native, WIDTH_STATE: state, WIDTH_CAPACITY: JSON.stringify(capacity), ...env } } };
 }
 function run(capacity, options) {
   const { state, report, argv, options: spawnOptions } = start(capacity, options);
   const r = spawnSync(process.execPath, argv, spawnOptions);
   const calls = lines(path.join(state, 'calls')).map(JSON.parse);
-  return { ...r, calls, started: calls.flatMap(call => call.groups.flat()), widths: calls.map(call => call.shards * call.parallel),
-    logged: [...r.stdout.matchAll(/^SUITES WIDTH (\d+) -> (\d+)(?: \(unchanged\))?: ([^;]+);/gm)].map(match => [Number(match[1]), Number(match[2]), match[3]]),
+  return { ...r, calls, native: lines(path.join(state, 'native')).map(JSON.parse), started: calls.flatMap(call => call.groups.flat()), widths: calls.map(call => call.shards * call.parallel),
+    logged: [...r.stdout.matchAll(/^SUITES WIDTH \[(?:devbox|mini2)\] (\d+) -> (\d+)(?: \(unchanged\))?: ([^;]+);/gm)].map(match => [Number(match[1]), Number(match[2]), match[3]]),
     rows: fs.existsSync(report) ? JSON.parse(fs.readFileSync(report, 'utf8')).results : null };
 }
 const once = (result, names = files) => {
@@ -219,6 +245,44 @@ assert.ok(['build', 'rest'].every(part => result.started.includes(`res-scenarios
 assert.deepEqual(result.rows.map(row => row.file).sort(), [...files.slice(0, 6), ...special].sort());
 assert.ok(result.rows.every(row => row.pass));
 console.log('PASS split suites keep one verdict across waves');
+
+// The native batch runs beside the devbox batch, in one lease that reserves
+// the measured CPU and memory of every worker.
+const nativeSuites = suiteRegistry(root).filter(suite => !suite.targeted && suiteTarget(suite.name) === 'mini2').map(suite => suite.name);
+const everything = [...files, ...nativeSuites];
+result = run([[40]], { ...landing, names: everything, env: { ...landing.env, WIDTH_OVERLAP: '1' } });
+assert.equal(result.status, 0, result.stderr + result.stdout);
+assert.deepEqual(result.native.map(({ parallel, cores, memory, isolated }) => ({ parallel, cores, memory, isolated })),
+  [{ parallel: 5, cores: 5, memory: 0.25, isolated: false }]);
+assert.deepEqual(result.native[0].names.toSorted(), nativeSuites.toSorted());
+assert.equal(result.native[0].names[0], nativeSuites.toSorted((a, b) => durations[b] - durations[a])[0], 'the longest native suite starts first');
+assert.deepEqual(result.rows.map(row => row.file).sort(), everything.toSorted());
+
+result = run([[40]], { ...landing, names: nativeSuites, env: { ...landing.env, WIDTH_MINI2: '[0, 3, 10]' } });
+assert.equal(result.status, 0, result.stderr + result.stdout);
+assert.deepEqual(result.native.map(call => [call.parallel, call.cores]).slice(0, 2), [[1, 1], [3, 3]]);
+assert.deepEqual(result.native.flatMap(call => call.names).sort(), nativeSuites.toSorted(), 'each native suite starts once');
+assert.match(result.stdout, /Mini2 fixture plan: up to 1 worker\(s\).*no live admitted width \(mini2 gate: load\)/);
+
+result = run([[40]], { names: nativeSuites, args: ['--shards', '1', '--parallel', '2'] });
+assert.equal(result.status, 0, result.stderr + result.stdout);
+assert.ok(result.native.every(call => call.parallel <= 2), 'an operator cap also limits native workers');
+
+const simulator = suiteRegistry(root).filter(suite => suite.mini2Mode === 'simulator').map(suite => suite.name);
+result = run([[40]], { ...landing, names: [...nativeSuites, ...simulator] });
+assert.equal(result.status, 0, result.stderr + result.stdout);
+assert.deepEqual(result.native.filter(call => call.isolated).map(call => [call.names, call.parallel]), [[simulator, 1]],
+  'a simulator suite keeps its own serial lease');
+assert.ok(result.native.filter(call => !call.isolated).every(call => !call.names.some(name => simulator.includes(name))));
+
+result = run([[3, 3]], { ...landing, names: everything, env: { ...landing.env, WIDTH_OVERLAP: '1', WIDTH_FAIL: nativeSuites[0] } });
+assert.equal(result.status, 1, result.stderr + result.stdout);
+assert.deepEqual(result.rows.map(row => row.file).sort(), everything.toSorted());
+assert.equal(result.rows.find(row => row.file === nativeSuites[0]).exit, 1);
+assert.ok(result.calls.length < 4, 'a native failure stops later devbox waves');
+assert.deepEqual(result.rows.filter(row => row.place === 'devbox' && row.pass).map(row => row.file).sort(), result.started.toSorted());
+assert.ok(result.rows.filter(row => row.place === 'devbox' && !row.pass).every(row => row.status === 'NOT RUN'));
+console.log('PASS native suites share one measured lease beside the devbox part and fail fast together');
 
 {
   const { state, argv, options } = start([[1], [3, 3]], { ...landing, env: { ...landing.env, WIDTH_HANG_AT: '2' } });
