@@ -24,7 +24,7 @@ async function route({ readyAt, staleProbe = false, queued = false, freshWaiter 
   flags = [], overrides = {}, only = [SOL,FLASH,TERRA], ttReady = false, reroute = false, remaining = 0, guard = false,
   planQuota = null, category = 'implement' } = {}) {
   const home = fs.mkdtempSync(path.join(tmp,'trae-')), hub = 'ws://127.0.0.1:1';
-  const env = { RULES_SHARED:home, CODEX_ACCOUNTS:path.join(home,'accounts.json'), QUOTA_CACHE:path.join(home,'quota.json'),
+  const env = { KIT_WORKER_PROVIDERS:'null', RULES_SHARED:home, CODEX_ACCOUNTS:path.join(home,'accounts.json'), QUOTA_CACHE:path.join(home,'quota.json'),
     PERSONAL_FALLBACK_FILE:path.join(home,'fallback.json'), ...overrides };
   const daily = { [SOL]:{used:80-remaining,limit:80,remaining,depleted:remaining===0,resetsAt} };
   const profiles = {trae:{kind:'trae',home,hub,modelIds:{[SOL]:SOL}}};

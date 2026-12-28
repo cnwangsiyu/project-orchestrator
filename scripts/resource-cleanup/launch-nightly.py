@@ -61,7 +61,7 @@ def main():
             else:
                 with rendered.open("x") as out:
                     out.write(prompt)
-            command = ["claude", "--bg", "--remote-control", "--permission-mode", "bypassPermissions", "-n", name,
+            command = ["claude", "--bg", "--settings", '{"remoteControlAtStartup":false}', "--permission-mode", "bypassPermissions", "-n", name,
                        "--model", "sonnet", "--effort", "medium", prompt]
             note("starting " + name)
             p = subprocess.run(command, cwd=health, stdin=subprocess.DEVNULL,

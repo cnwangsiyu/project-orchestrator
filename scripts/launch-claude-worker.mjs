@@ -12,8 +12,9 @@ import { serveIdentity } from './browser-identity.mjs';
 import { loadDigest, rulesShared, workerInstructions } from './lib/global-rules.mjs';
 import { appendEvent, launcherIdentity, resolveOwner, saveWorkerContext } from './lib/worker-events.mjs';
 import { acquireWorkerStart } from './lib/worker-start-guard.mjs';
+import { takeWorkerSettings, WORKER_SESSION_SETTINGS } from './lib/claude-launch.mjs';
 
-const [metadata, command, ...args] = process.argv.slice(2);
+const [metadata, command, ...givenArgs] = process.argv.slice(2);
 if (metadata === '--help' || metadata === '-h') {
   console.log('Usage: launch-claude-worker.mjs METADATA_JSON COMMAND [ARGS...] | --stop SESSION_ID');
   process.exit(0);
@@ -43,6 +44,7 @@ if (metadata === '--stop') {
     throw Error('Claude stop was not confirmed by agent readback');
   } catch (error) { console.error(`launch-claude-worker: ${error.message}`); process.exit(1); }
 }
+let args = givenArgs;
 const { name, model, effort, project, task, reportFile, browserOrigins, browserHost, owner: explicitOwner, thread = randomUUID() } = JSON.parse(metadata);
 if (browserOrigins !== undefined && (!Array.isArray(browserOrigins) || !browserOrigins.length
   || browserOrigins.some(origin => typeof origin !== 'string' || !origin.trim()) || !args.includes('--chrome'))) {
@@ -53,11 +55,12 @@ if (browserHost !== undefined && (!browserOrigins || !isBrowserHostMachine(brows
   console.error(`BLOCKED: host-bound Claude browser launch must run on the main mini (${mainMiniHostname}) with explicit browser origins.\nWORKER-RESULT: blocked-environment`);
   process.exit(2);
 }
-const launchArgs = args.slice(0, -1);
-if (launchArgs.some(arg => arg === '--settings' || arg.startsWith('--settings='))) {
-  console.error('Claude worker launcher reserves --settings for worker-scoped hooks. Use project settings for other hooks.');
+const workerArgs = takeWorkerSettings(args.slice(0, -1));
+if (!workerArgs) {
+  console.error('Claude worker launcher reserves --settings for worker-scoped hooks and the Remote Control override. Use project settings for other hooks.');
   process.exit(2);
 }
+args = [...workerArgs, ...args.slice(-1)];
 const owner = resolveOwner(explicitOwner);
 try {
   const start = await acquireWorkerStart({ name, project, replace: !!JSON.parse(metadata).replace });
@@ -92,7 +95,7 @@ const hook = [{ hooks: [{ type: 'command', timeout: 20, command: 'exec ' + [proc
 // installing hooks in user settings or enrolling existing Claude sessions.
 const shellEnv = Object.fromEntries(['BASH_ENV', 'ZDOTDIR', 'KIT_WORKER_NODE', 'KIT_WORKER_PYTHON', 'KIT_WORKER_HYGIENE',
   'KIT_WORKER_CLAUDE', 'KIT_WORKER_SHELL_ACTIVE', 'KIT_WORKER_PROCESS_SCOPE'].map(name => [name, scope.env[name]]));
-const settings = JSON.stringify({ env: shellEnv, hooks: { Stop: hook, SessionEnd: hook } });
+const settings = JSON.stringify({ ...WORKER_SESSION_SETTINGS, env: shellEnv, hooks: { Stop: hook, SessionEnd: hook } });
 const options = { encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL', env: scope.env };
 const childArgs = [...args, '--settings', settings, '--session-id', thread, '--append-system-prompt', workerInstructions(digest, { vendor: 'claude' }), prompt];
 let child;

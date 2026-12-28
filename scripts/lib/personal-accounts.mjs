@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { accountKind, providerRefusal } from './worker-providers.mjs';
 
 const legacy = ['main', 'b'];
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -24,4 +25,11 @@ export function personalAccountIds(profiles) {
 export function configuredPersonalAccounts(file = accountRegistryPath()) {
   try { return personalAccountIds(readAccountRegistry(file)); }
   catch { return personalAccountIds(null); }
+}
+
+// Refusal text when the provider switch forbids new work on this Codex-side account.
+export function registeredProviderRefusal(action, account = 'main', env = process.env) {
+  let profile;
+  try { profile = readAccountRegistry(accountRegistryPath(env), { strict: false })[account]; } catch {}
+  return providerRefusal(action, account, accountKind(account, profile), env);
 }

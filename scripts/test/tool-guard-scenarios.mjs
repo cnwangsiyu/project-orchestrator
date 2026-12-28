@@ -70,8 +70,16 @@ try {
   bash('node /kit/scripts/codex-worker.mjs --account trae watch', 'block', 'H5');
   for (const c of ['nohup codex-worker watch','(codex-worker watch) &','codex-worker watch & wait','{ codex-worker watch; } &','codex-worker watch && true &']) bash(c, 'block', 'H5', { background: true });
   bash('codex-worker watch', 'allow', undefined, { background: true }); bash('codex-worker note "watch"', 'allow');
-  for (const c of ['claude --bg','claude --bg --permission-mode bypassPermissions','claude --bg --remote-control', `node scripts/launch-claude-worker.mjs '{}' claude --bg prompt`]) bash(c, 'block', 'H5');
-  for (const c of ['claude','claude --help','claude mcp add --bg','claude plugin list','claude --bg --remote-control --permission-mode=bypassPermissions prompt','node scripts/launch-claude-worker.mjs --stop session']) bash(c, 'allow');
+  const off = `--settings '{"remoteControlAtStartup":false}'`, bypass = '--permission-mode bypassPermissions';
+  for (const c of ['claude --bg', `claude --bg ${bypass}`, 'claude --bg --remote-control', `claude --bg ${off}`, `claude --bg --remote-control ${bypass}`,
+    `claude --bg --remote-control ${off} ${bypass} prompt`, `claude --bg --remote-control=x ${off} ${bypass} prompt`, `claude --bg --settings settings.json ${bypass} prompt`,
+    `claude --bg --settings '{"remoteControlAtStartup":true}' ${bypass} prompt`, `claude --bg -n worker --remote-control ${bypass} '主对话 asks'`,
+    `claude --bg --remote-control -n 'P 主对话'`, `node scripts/launch-claude-worker.mjs '{}' claude --bg prompt`,
+    `node scripts/launch-claude-worker.mjs '{}' claude --bg --remote-control ${bypass} -n 'P 主对话' prompt`]) bash(c, 'block', 'H5');
+  for (const c of [`claude --bg ${off} ${bypass} prompt`, `claude --bg --settings='{"remoteControlAtStartup":false}' --dangerously-skip-permissions prompt`,
+    `node scripts/launch-claude-worker.mjs '{}' claude --bg ${off} ${bypass} -n w prompt`, `claude --bg --remote-control ${bypass} -n 'P 主对话' prompt`,
+    `claude --bg ${bypass} --name='P 主对话' prompt`]) bash(c, 'allow');
+  for (const c of ['claude','claude --help','claude mcp add --bg','claude plugin list','node scripts/launch-claude-worker.mjs --stop session']) bash(c, 'allow');
   for (const [rule, cmd] of Object.entries({ H1: suites, H2: 'git push origin main', H3: 'pkill example', H5: 'claude --bg' })) bash(cmd, 'allow', undefined, {}, { ...config, [rule]: false });
   for (const [body, reason, args] of [
     ['', 'input-empty'],

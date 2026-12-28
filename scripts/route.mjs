@@ -22,6 +22,7 @@ import { approvalMismatchHints, mismatchHintText } from './lib/approval-diagnost
 import { candidateAudit } from './lib/route-audit.mjs';
 import { checkExclusionEvidence, describeExclusions, exclusionCounterfactuals, assertExclusionsJustified } from './lib/route-exclusions.mjs';
 import { shellQuote } from './lib/pipeline/presentation.mjs';
+import { providerAllowed, readWorkerProviders, switchLine } from './lib/worker-providers.mjs';
 import { launchContract, validateTaskContract, assertBriefTuple, assertArtifactContract, readBriefContract, contractError } from './lib/launch-contract.mjs';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -46,7 +47,9 @@ try {
   let task = parseTaskSpec(process.argv.slice(2), taskContext());
   if (task.kind === 'table') {
     const table = task.categories.map(category => ({ category, engine: 'candidate-pipeline', note: ['implement','implement-hard','debug','science'].includes(category)?WORKER_NOTES.routeImpact:WORKER_NOTES.routeTuple }));
-    for (const row of table) {
+    const providers = readWorkerProviders();
+    if (providers) for (const row of table) row.note += ` ${switchLine(providers)}`;
+    else for (const row of table) {
       if (CURSOR_CATEGORIES.includes(row.category))
         row.note += ' Cursor CLI company lane (GPT-6.2 Sol / Astra / 6.1 Terra), one-shot only, after TRAE/TTADK, before personal.';
       else if (needsGitWrite(row.category, {})) row.note += ` ${CURSOR_GIT_WRITE_UNAVAILABLE}`;

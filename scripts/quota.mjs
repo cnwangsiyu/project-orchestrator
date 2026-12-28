@@ -25,6 +25,7 @@ import { readEventHistory } from './lib/worker-events.mjs';
 import { probeBrowserRuntime } from './lib/browser-runtime.mjs';
 import { reportCompanyLoginToolProblems } from './lib/company-login-monitor.mjs';
 import { reportCodexLoginExpired } from './lib/codex-quota.mjs';
+import { switchLine } from './lib/worker-providers.mjs';
 
 const args = process.argv.slice(2);
 if (args.includes('--help') || args.includes('-h')) {
@@ -104,7 +105,7 @@ const fmtTokens = (n) => {
 if (args.includes('--json')) {
   const { codex, claude } = st;
   console.log(JSON.stringify({
-    checkedAt: new Date(data.checkedAt).toISOString(), errors: data.errors, stop: st.stop, policy: POLICY, hubs, running, browserReadiness,
+    checkedAt: new Date(data.checkedAt).toISOString(), errors: data.errors, stop: st.stop, workerProviders: st.workerProviders, policy: POLICY, hubs, running, browserReadiness,
     claude: { ...claude, windows: data.claude },
     codex: codex.rows.map((r) => ({ name: r.a.name, email: r.a.email ?? null, live: r.a.live, usageLive: r.a.usageLive, plan: r.a.plan ?? null,
       loginState: r.a.loginState ?? null, windows: r.a.windows, week: r.s, spent: r.spent, throttledUntil: r.throttledUntil, unconstrained: r.unconstrained, resets: r.a.resets, cardPlan: r.cp })),
@@ -124,6 +125,7 @@ if (args.includes('--json')) {
 const row = (vendor, tag, w, s, extra = '') => console.log(`  ${vendor.padEnd(7)}${`${tag}${w.label}`.padEnd(34)}${String(w.used).padStart(3)}% used  resets ${fmt(w.resetsAt)}`
   + `${s?.projected != null ? `  → ${s.projected}% at reset (${s.basis})` : ''}${w.scoped ? '  (one model only)' : ''}${extra}`);
 console.log(`quota (read ${fmt(data.checkedAt)}, ${Math.round((Date.now() - data.checkedAt) / 60000)}m ago)`);
+if (st.workerProviders) console.log(`  ${switchLine(st.workerProviders)}`);
 for (const runtime of Object.values(browserReadiness)) console.log(`  browser ${runtime.ready ? 'READY' : 'UNAVAILABLE'}: ${runtime.why}`);
 const cw = weekly(data.claude);
 for (const w of data.claude ?? []) row('claude', '', w, w === cw ? st.claude.week : winState(w, null));
@@ -171,6 +173,6 @@ for (const [family, q] of Object.entries(TRA?.queue ?? {})) console.log(`  trae 
 if (TRA && !Object.keys(TRA.load).length) console.log('  trae   load unknown (missing or older than 30m)');
 if (TRA && !Object.keys(TRA.queue).length) console.log('  trae   queue unknown (missing or older than 30m)');
 console.log(`budget: claude ${st.claude.status} (now: spare ≤${st.claude.spareLine}%, cap ${st.claude.cap}%, ${st.claude.reserve ?? '?'}% kept for orchestration until the reset); `
-  + `codex ${st.codex.exclusiveWait ? '→ wait for personal capacity' : st.codex.out ? 'out' : st.codex.rotate ? `→ rotate ${st.codex.rotate.map((r) => r.a.name).join('/')}` : st.codex.pick ? `→ ${st.codex.pick.a.name}` : st.codex.redeem ? `→ ask the user (card) before redeeming on ${st.codex.redeem.a.name}` : 'unreadable'}${st.codex.underused ? ', underused' : ''}${st.codex.overspending ? ', overspending' : ''}`
-  + `${st.codex.cardsHeld ? `, ${st.codex.cardsHeld} reset card(s)` : ''}`);
-for (const l of lean) console.log(`lean: ${l}`);
+  + `codex ${st.codex.off ? 'off' : st.codex.exclusiveWait ? '→ wait for personal capacity' : st.codex.out ? 'out' : st.codex.rotate ? `→ rotate ${st.codex.rotate.map((r) => r.a.name).join('/')}` : st.codex.pick ? `→ ${st.codex.pick.a.name}` : st.codex.redeem ? `→ ask the user (card) before redeeming on ${st.codex.redeem.a.name}` : 'unreadable'}${st.codex.underused ? ', underused' : ''}${st.codex.overspending ? ', overspending' : ''}`
+  + `${st.codex.cardsHeld && !st.codex.off ? `, ${st.codex.cardsHeld} reset card(s)` : ''}`);
+for (const l of st.workerProviders ? lean.slice(1) : lean) console.log(`lean: ${l}`);
