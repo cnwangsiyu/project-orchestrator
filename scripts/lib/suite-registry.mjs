@@ -117,7 +117,7 @@ export function landingSuites(registry, files, root) {
   for (const file of files) {
     if (/\.md$/i.test(file)) continue;
     if (file === 'scripts/test/run-all.mjs' || file === 'scripts/landing-cli.json' || /^scripts\/lib\/suite-/.test(file)) {
-      add(s => s.name === 'run-all-scenarios.mjs' || s.name === 'landing-concurrency-scenarios.mjs' || s.name === 'land-scenarios.mjs');
+      add(s => ['run-all-scenarios.mjs', 'suite-width-scenarios.mjs', 'landing-concurrency-scenarios.mjs', 'land-scenarios.mjs'].includes(s.name));
       continue;
     }
     const exact = registry.find(s => s.source === file);

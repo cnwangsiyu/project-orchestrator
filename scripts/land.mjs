@@ -360,7 +360,8 @@ async function runGate(root, live, run, base, tip, opts, round, signal, plan, ev
   const env = { ...process.env };
   delete env.KIT_LAND;
   for (const name of Object.keys(env)) if (name.startsWith('SUITE_') && name !== 'SUITE_CLAIM_TIMEOUT_MIN') delete env[name];
-  const r = pending.length ? await executeGate(root, argv.slice(1), env, signal) : { status: 0 };
+  const gateEnv = { ...env, SUITE_WIDEN: '1' }; // The planned width is a first estimate, not a cap.
+  const r = pending.length ? await executeGate(root, argv.slice(1), gateEnv, signal) : { status: 0 };
   signal.throwIfAborted();
   if (r.error?.code === 'ETIMEDOUT') throw retryableGate(`run-all timed out; receipt: ${report}`);
   const executed = pending.length ? readGateRows(report) : [];
@@ -395,7 +396,7 @@ async function runGate(root, live, run, base, tip, opts, round, signal, plan, ev
       continuationArgs[continuationArgs.indexOf('--files') + 1] = skipped.join(',');
       continuationArgs[continuationArgs.indexOf('--report') + 1] = continuationReport;
       result('SUITES', 'CONTINUE', `${skipped.join(', ')}; receipt: ${continuationReport}`);
-      const continued = await executeGate(root, continuationArgs, env, signal);
+      const continued = await executeGate(root, continuationArgs, gateEnv, signal);
       signal.throwIfAborted();
       const remaining = readGateRows(continuationReport);
       const missing = new Set(skipped);
