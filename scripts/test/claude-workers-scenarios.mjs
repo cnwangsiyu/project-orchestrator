@@ -1,0 +1,220 @@
+import '../lib/suite-direct-hint.mjs';
+import '../lib/suite-entry.mjs';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const scratch = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'claude-workers-')));
+const home = path.join(scratch, 'home'), root = path.join(home, '.claude/orchestrator'), shared = path.join(root, '_shared');
+const dataRoot = path.join(home, 'code/.claude-data/orchestrator'), projects = path.join(home, '.claude/projects');
+Object.assign(process.env, { HOME: home, RULES_SHARED: shared, ORCH_DATA_ROOT: dataRoot });
+delete process.env.ORCH_ROOT; delete process.env.CLAUDE_CONFIG_DIR;
+const { addClaudeWorkers, claudeModelLabel, claudeTaskPath, claudeTaskRoots, claudeWorkers, classifyClaudeSession,
+  publishedClaudeState, readClaudeActivity, CLAUDE_STALE_MS } = await import('../lib/claude-workers.mjs');
+const { readBoardAliases } = await import('../lib/board-projects.mjs');
+const { workerStatus } = await import('../lib/board-reconcile.mjs');
+const { continuationReason, continuationIssues, readContinuation } = await import('../lib/continuation.mjs');
+const { statusMismatches } = await import('../lib/task-status.mjs');
+const { parseClaudeWorkers, parseWorkers } = await import('../board/sources.mjs');
+const { collect } = await import('../board/collect.mjs');
+
+const now = Date.now(), minute = 60_000, iso = at => new Date(at).toISOString();
+const uuid = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+let sequence = 0;
+const session = (cwd, fields = {}) => ({ pid: 100, id: 'abcd1234', cwd, kind: 'background', startedAt: now - 30 * minute,
+  sessionId: uuid(++sequence), name: path.basename(cwd), status: 'busy', state: 'working', ...fields });
+const transcript = async (row, records, dir = row.cwd.replace(/[^a-zA-Z0-9]/g, '-')) => {
+  const file = path.join(projects, dir, `${row.sessionId}.jsonl`);
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, records.map(record => JSON.stringify(record)).join('\n') + '\n');
+  return file;
+};
+const said = (model, at, extra = {}) => ({ type: 'assistant', isSidechain: false, effort: 'medium', timestamp: iso(at),
+  message: { model, content: [{ type: 'text', text: 'SECRET-BODY' }] }, ...extra });
+const census = (sessions, options = {}) => claudeWorkers({ shared, home, now, list: async () => JSON.stringify(sessions), ...options });
+
+try {
+  await Promise.all([shared, dataRoot, path.join(root, 'video-agent'), path.join(dataRoot, 'lynx-view')].map(dir => fs.mkdir(dir, { recursive: true })));
+  await fs.symlink(path.join(dataRoot, 'lynx-view'), path.join(root, 'lynx-view'));
+  await fs.writeFile(path.join(shared, 'orchestrators.txt'), 'Named orchestrator\n');
+
+  // Values seen in `claude agents --json`, plus the documented prompt waits.
+  for (const [fields, expected] of [
+    [{ pid: 1, status: 'busy', state: 'working' }, 'running'],
+    [{ pid: 1, status: 'idle', state: 'working' }, 'running'], // Between steps it drives itself.
+    [{ pid: 1, status: 'busy', state: 'done' }, 'running'], // A background command is still running.
+    [{ pid: 1, status: 'busy', state: 'blocked' }, 'needs-attention'],
+    [{ pid: 1, status: 'waiting', state: 'working', waitingFor: 'permission prompt' }, 'needs-attention'],
+    [{ state: 'blocked' }, 'needs-attention'],
+    [{ pid: 1, status: 'idle', state: 'done' }, 'finished'],
+    [{ state: 'stopped' }, 'finished'], [{ state: 'failed' }, 'finished'],
+    [{ state: 'working' }, 'interrupted'],
+    [{ pid: 1, status: 'new-value', state: 'new-value' }, 'unknown'],
+  ]) assert.equal(classifyClaudeSession(fields), expected, JSON.stringify(fields));
+
+  const roots = claudeTaskRoots({ shared, home });
+  const place = cwd => { const found = claudeTaskPath(cwd, roots); return found && [found.project, found.task]; };
+  for (const base of [root, dataRoot]) {
+    assert.deepEqual(place(`${base}/video-agent/tasks/W1622-first`), ['video-agent', 'W1622-first']);
+    assert.deepEqual(place(`${base}/video-agent/tasks/W1622-first/worktree/scripts`), ['video-agent', 'W1622-first']);
+    assert.deepEqual(place(`${base}/lynx-view/tasks/T9`), ['lynx-view', 'T9']);
+    assert.deepEqual(place(`${base}/_shared/tasks/R-one/worktree`), ['orchestrator', 'R-one']);
+  }
+  for (const cwd of [home, root, `${root}/video-agent`, `${root}/video-agent/tasks`, `${root}/_shared/routing-review`,
+    `${root}/../elsewhere/tasks/W1`, `${home}/code/repo/tasks/W1`, 'relative/tasks/W1', undefined]) assert.equal(place(cwd), null, String(cwd));
+
+  for (const [id, label] of [['claude-opus-5-6', 'Opus 5.6'], ['claude-haiku-4-5-20251001', 'Haiku 4.5'], ['claude-fable-5', 'Fable 5'],
+    ['claude-sonnet-5-5[1m]', 'Sonnet 5.5'], ['gpt-6.2-sol', 'gpt-6.2-sol'], [null, '']]) assert.equal(claudeModelLabel(id), label);
+
+  const busy = session(`${dataRoot}/video-agent/tasks/W1622-first-export`);
+  const nested = session(`${root}/_shared/tasks/R-one/worktree`, { name: 'R-one' });
+  const asking = session(`${root}/video-agent/tasks/W1700-ask`, { status: 'waiting', waitingFor: 'permission prompt' });
+  const parkedQuestion = session(`${root}/video-agent/tasks/W1701-question`, { pid: undefined, status: undefined, state: 'blocked', startedAt: now - 5 * 3600_000 });
+  const abandoned = session(`${root}/video-agent/tasks/W671-old`, { pid: undefined, status: undefined, state: 'blocked', startedAt: now - 2 * CLAUDE_STALE_MS });
+  const idle = session(`${root}/video-agent/tasks/W1096-old`, { status: 'idle', state: 'done', startedAt: now - 30 * 86_400_000 });
+  const gone = session(`${root}/video-agent/tasks/W1702-gone`, { pid: undefined, status: undefined });
+  const main = session(`${root}/video-agent/tasks/W1-main`, { name: 'Video Agent Kit 主对话' });
+  const named = session(`${root}/video-agent/tasks/W2-main`, { name: 'Named orchestrator' });
+  const interactive = session(`${root}/video-agent/tasks/W1703-terminal`, { kind: 'interactive' });
+  const elsewhere = session(`${home}/code/repo`);
+  const all = [busy, nested, asking, parkedQuestion, abandoned, idle, gone, main, named, interactive, elsewhere];
+
+  // The last main-thread model wins, across a chunk boundary and past subagent and synthetic rows.
+  const file = await transcript(busy, [said('claude-sonnet-5-5', now - 20 * minute), said('claude-opus-5-6', now - 9 * minute),
+    said('claude-haiku-5-5', now - 8 * minute, { isSidechain: true }), said('<synthetic>', now - 7 * minute),
+    { type: 'user', isSidechain: false, timestamp: iso(now - 6 * minute), message: { content: 'x'.repeat(700_000) } }, { type: 'custom-title' }]);
+  assert.deepEqual(await readClaudeActivity(file), { model: 'claude-opus-5-6', effort: 'medium', lastActivityAt: now - 6 * minute });
+  // A session that later moved keeps its transcript under the original directory.
+  await transcript(nested, [said('claude-opus-5-6', now - minute)], 'original-directory');
+
+  const found = await census(all);
+  assert.equal(found.state, 'ok');
+  assert.deepEqual(found.threads.map(row => [row.task, row.project, row.state, row.attention]).sort(), [
+    ['R-one', 'orchestrator', 'running', undefined], ['W1622-first-export', 'video-agent', 'running', undefined],
+    ['W1700-ask', 'video-agent', 'needs-attention', 'permission prompt'], ['W1701-question', 'video-agent', 'needs-attention', 'reply needed'],
+  ]);
+  assert.deepEqual(found.unresolved.map(row => [row.task, row.state]), [['W1702-gone', 'interrupted']]);
+  const first = found.threads.find(row => row.task === 'W1622-first-export');
+  assert.deepEqual([first.model, first.effort, first.startedAt, first.lastActivityAt], ['claude-opus-5-6', 'medium', busy.startedAt, now - 6 * minute]);
+  assert.equal(found.threads.find(row => row.task === 'R-one').model, 'claude-opus-5-6');
+  assert.doesNotMatch(JSON.stringify(found), /SECRET-BODY/);
+
+  // Failure is unknown, never an empty census.
+  const failure = async list => (await census([], { list })).reason;
+  assert.match(await failure(async () => { throw Object.assign(Error('x'), { code: 'ENOENT' }); }), /not found/);
+  assert.match(await failure(async () => { throw Object.assign(Error('x'), { killed: true }); }), /timed out/);
+  assert.match(await failure(async () => 'not json'), /not recognized/);
+  assert.match(await failure(async () => '{}'), /not recognized/);
+
+  // The census replaces event-log rows for the same session, and drops one whose turn has finished.
+  const logged = (row, extra) => ({ account: 'claude', followerCommand: 'claude', thread: row.sessionId, project: 'video-agent', task: 'from-log', ...extra });
+  const codex = { account: 'trae', thread: 'hub', followerCommand: null };
+  const running = await addClaudeWorkers({ threads: [codex, logged(busy, { owner: 'owner-1', task: 'W1622' }), logged(idle)],
+    unresolved: [logged(gone), { ...logged(idle), thread: 'unlisted' }], byAccount: { trae: [codex] } },
+  { shared, home, now, list: async () => JSON.stringify(all) });
+  assert.deepEqual(running.claudeWorkers, { state: 'ok' });
+  assert.equal(running.threads.filter(row => row.thread === busy.sessionId).length, 1);
+  assert.deepEqual((({ owner, task }) => [owner, task])(running.threads.find(row => row.thread === busy.sessionId)), ['owner-1', 'W1622']);
+  assert.equal(running.threads.some(row => row.thread === idle.sessionId), false);
+  assert.deepEqual(running.unresolved.map(row => row.thread), ['unlisted', gone.sessionId]);
+  assert.deepEqual([running.byAccount.trae.length, running.byAccount.claude.length], [1, 4]);
+  const blind = await addClaudeWorkers({ threads: [codex], unresolved: [], byAccount: { trae: [codex] } },
+    { shared, home, now, list: async () => { throw Error('broken'); } });
+  assert.deepEqual([blind.claudeWorkers.state, blind.threads], ['unknown', [codex]]);
+
+  // Link check: full id, bare ticket, waiting worker; other tasks and projects stay absent, a failed census is unknown.
+  const aliases = readBoardAliases(shared), live = { threads: found.threads, unresolved: found.unresolved, claudeWorkers: { state: 'ok' } };
+  const linked = (id, project = 'video-agent', data = live) => workerStatus(data, { id }, project, aliases);
+  assert.deepEqual(['W1622-first-export', 'W1622', 'W1700-ask', 'W162', 'W1622-other', 'W1096-old', 'W1702-gone'].map(id => linked(id)),
+    ['live', 'live', 'live', 'absent', 'absent', 'absent', 'unknown']);
+  assert.equal(linked('W1622', 'lynx-view'), 'absent');
+  assert.equal(linked('R-one', 'project-orchestrator'), 'live', 'shared tasks match board aliases of the rules project');
+  assert.equal(linked('anything', 'video-agent', { threads: [], unresolved: [], claudeWorkers: { state: 'unknown' } }), 'unknown');
+
+  const task = (id, state = 'running') => ({ id, title: id, state, next: 'go on', blocker: '', deps: [], auto: { workers: [] },
+    stateUpdatedAt: iso(now - 2 * 3600_000), updatedAt: iso(now - 2 * 3600_000) });
+  const board = { project: 'video-agent', schemaVersion: 1, tasks: [task('W1622'), task('W1800-ghost'), task('W1700-ask', 'queued'), task('W1801-ready', 'queued')] };
+  const mismatches = statusMismatches({ board, live: found.threads.filter(row => row.project === 'video-agent' && row.task !== 'W1701-question'),
+    claudeWorkers: { state: 'ok' }, queue: [], now });
+  assert.deepEqual(mismatches.map(row => row.task ?? row.thread), ['W1800-ghost']);
+
+  // The Stop hook reads the published census instead of starting the CLI.
+  const block = (fields = {}) => ({ version: 1, blocks: { claudeWorkers: { stale: false, updatedAt: iso(now), data: parseClaudeWorkers(live, aliases), ...fields } } });
+  const issues = snapshot => {
+    const state = publishedClaudeState(snapshot, now);
+    return continuationIssues(board, { now, aliases, claudeStateOf: row => state(row, 'video-agent', aliases) });
+  };
+  assert.deepEqual(issues(block()).map(row => [row.task, row.reconcileRunning, row.ready]), [['W1800-ghost', true, false], ['W1801-ready', false, true]]);
+  assert.match(continuationReason(issues(block())), /W1800-ghost — marked running with no active linked worker: verify/);
+  for (const snapshot of [null, {}, block({ stale: true }), block({ updatedAt: iso(now - 6 * minute) }), block({ updatedAt: iso(now + minute) })]) {
+    assert.match(continuationReason(issues(snapshot)), /W1622 — marked running with no active linked worker found; Claude worker status UNKNOWN: verify/);
+  }
+  await fs.writeFile(path.join(root, 'video-agent/board.json'), JSON.stringify(board));
+  await fs.mkdir(path.join(shared, 'board'), { recursive: true });
+  await fs.writeFile(path.join(shared, 'board/snapshot.json'), JSON.stringify(block()));
+  assert.deepEqual((await readContinuation('video-agent', { shared, now })).issues.map(row => row.task), ['W1800-ghost', 'W1801-ready']);
+
+  // Collector: rows, counts and history with a good census, then a failed one.
+  const data = path.join(scratch, 'data');
+  let output = JSON.stringify({ ...live, threads: [...live.threads, { account: 'trae', thread: 'hub', runId: 'hub', project: 'video-agent', task: 'W1900',
+    name: 'W1900', model: 'gpt-6.2-sol', startedAt: now - minute, lastActivityAt: now }] });
+  let censusCalls = 0;
+  const command = async (bin, args) => {
+    if (args.includes('--running')) { censusCalls++; if (output) return output; }
+    throw Error('fixture: unavailable');
+  };
+  const run = at => collect({ data, shared, home, now: at, command, labels: { local: '主 mini', 'mini2-exec-1': 'mini2' },
+    sourcePaths: { vakRoot: scratch, nightlyRoot: scratch, productionReleases: path.join(scratch, 'none'), kitRepo: scratch }, quotaSource: async () => ({ items: [], hubs: [] }) });
+  const good = await run(now);
+  assert.equal(censusCalls, 1, 'every consumer shares one census per refresh');
+  const shown = Object.fromEntries(good.tasks.map(row => [row.task, row]));
+  assert.deepEqual(Object.keys(shown).sort(), ['R-one', 'W1622-first-export', 'W1700-ask', 'W1701-question', 'W1702-gone', 'W1900']);
+  assert.deepEqual((({ state, account, model, effort, startedAt, lastActivityAt }) => ({ state, account, model, effort, startedAt, lastActivityAt }))(shown['W1622-first-export']),
+    { state: 'running', account: 'claude', model: 'Opus 5.6', effort: 'medium', startedAt: iso(busy.startedAt), lastActivityAt: iso(now - 6 * minute) });
+  assert.equal(shown['W1622-first-export'].title, 'W1622', 'the task board title, found by ticket');
+  assert.equal(shown['R-one'].title, 'R-one', 'the session name without a board row');
+  assert.deepEqual([shown['W1700-ask'].state, shown['W1702-gone'].state], ['needs-attention', 'interrupted']);
+  assert.match(shown['W1700-ask'].stateReason, /等待权限批准/);
+  assert.match(shown['W1701-question'].stateReason, /等待你回复/);
+  assert.deepEqual(good.continuation.find(row => row.project === 'video-agent').items.map(row => row.task).filter(id => id === 'W1622'), []);
+  const archived = (await fs.readFile(path.join(data, 'history', `${iso(now).slice(0, 10)}.compact.ndjson`), 'utf8')).trim().split('\n').map(line => JSON.parse(line)).at(-1);
+  assert.equal(archived.tasks.filter(row => row.account === 'claude').length, 5, 'the slider replays Claude rows');
+  assert.deepEqual(archived.blocks.claudeWorkers, { updatedAt: iso(now), stale: false });
+
+  const sample = JSON.parse(output);
+  output = JSON.stringify({ ...sample, threads: sample.threads.filter(row => row.account !== 'claude'), unresolved: [], claudeWorkers: { state: 'unknown', reason: 'claude agents: timed out' } });
+  const failed = await run(now + 1000);
+  assert.deepEqual([failed.blocks.claudeWorkers.stale, failed.blocks.workers.stale], [true, false], 'hub workers stay current');
+  assert.match(failed.blocks.claudeWorkers.error, /timed out/);
+  assert.equal(failed.tasks.filter(row => row.account === 'claude').length, 5, 'the last good rows stay visible');
+  await fs.rm(path.join(data, 'snapshot.json'));
+  const cold = await run(now + 2000);
+  assert.equal(cold.blocks.claudeWorkers.updatedAt, null);
+  assert.equal(parseWorkers(live, aliases).length, 0, 'Claude rows are not counted twice');
+
+  // Page text for each case.
+  const html = await fs.readFile(fileURLToPath(new URL('../board/page.html', import.meta.url)), 'utf8');
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const label = vm.runInNewContext(`${script.match(/function queueLabel[\s\S]*?\n}\n/)[0]}${script.match(/function status\(task\)[\s\S]*?\n}\n/)[0]}status`);
+  assert.deepEqual([...label({ state: 'needs-attention', stateRank: 0 })], ['warn', '等你', 0]);
+  assert.deepEqual([...label({ state: 'running', stateRank: 2 })], ['ok', '运行中', 2]);
+  assert.equal(label({ state: 'unknown' })[1], '状态未知');
+
+  // The quota CLI uses the same census, through a `claude` found only in PATH.
+  const bin = path.join(scratch, 'bin');
+  await fs.mkdir(bin);
+  const cli = async body => {
+    await fs.writeFile(path.join(bin, 'claude'), `#!/bin/sh\n[ "$*" = "agents --json" ] || exit 1\n${body}\n`, { mode: 0o755 });
+    return JSON.parse(execFileSync(process.execPath, [fileURLToPath(new URL('../quota.mjs', import.meta.url)), '--running', '--json'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, PATH: `${bin}:/usr/bin:/bin` } }));
+  };
+  await fs.writeFile(path.join(scratch, 'agents.json'), JSON.stringify([busy, idle, main]));
+  const viaCli = await cli(`cat '${path.join(scratch, 'agents.json')}'`);
+  assert.deepEqual([viaCli.claudeWorkers, viaCli.threads.map(row => row.task)], [{ state: 'ok' }, ['W1622-first-export']]);
+  assert.equal((await cli('exit 3')).claudeWorkers.state, 'unknown');
+  console.log('PASS claude workers');
+} finally { await fs.rm(scratch, { recursive: true, force: true }); }

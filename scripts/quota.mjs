@@ -17,6 +17,7 @@ import { PERSONAL_PRIORITY_FILE, personalPriorityWindow } from './lib/pipeline/p
 import { probeHub } from './lib/hub-state.mjs';
 import { hubCodeWarning, readHubLiveCode } from './lib/hub-revision.mjs';
 import { runningWorkers } from './lib/running-workers.mjs';
+import { addClaudeWorkers } from './lib/claude-workers.mjs';
 import { notifyMonitorFailure } from './lib/monitor-notify.mjs';
 import { readQuotaWarnings, checkQuotaWarnings } from './lib/worker-quota-warnings.mjs';
 import { readQuotaRefreshState } from './lib/worker-quota-refresh.mjs';
@@ -32,6 +33,7 @@ if (args.includes('--help') || args.includes('-h')) {
 }
 let profiles = {}; try { profiles = readProfiles(); } catch {}
 const running = await runningWorkers({ profiles, reconcileHub: args.includes('--running') });
+if (args.includes('--running')) await addClaudeWorkers(running);
 running.truncated = readEventHistory().filter(row => row.event === 'truncated').map(({ account, thread, turn, name, status, reason, leases, continuation, t }) =>
   ({ account, thread, turn, name, status, reason, leases, continuation, t }));
 try { checkQuotaWarnings(); running.quotaWarnings = readQuotaWarnings(); running.quotaRefresh = readQuotaRefreshState(); }
@@ -42,9 +44,11 @@ if (args.includes('--running')) {
     const localTime = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
     const checkedAt = Date.now();
     for (const [account, threads] of Object.entries(running.byAccount)) {
-      console.log(`${account}: ${threads.length} turns running`);
-      for (const row of threads) console.log(`  ${row.followerCommand === 'exec' ? 'exec' : row.thread ?? '-'}${row.name ? ` name=${row.name}` : ''} owner=${row.owner ?? '?'} model=${row.model ?? '?'} effort=${row.effort ?? '?'} project=${row.project ?? '?'} task=${row.task ?? '?'} started=${new Date(row.startedAt).toISOString()}; last activity ${Math.max(0, Math.floor((checkedAt - row.lastActivityAt) / 60000))} min ago (${localTime.format(row.lastActivityAt)})${row.finishedNotExited ? `; FINISHED-NOT-EXITED ${Math.floor(row.finishedNotExited.inactiveMs / 60000)} min; cleanup: ${row.finishedNotExited.retireCommand}` : ''}${['queued', 'waiting'].includes(row.queue?.state) ? `; QUEUED position=${row.queue.position ?? '?'}${row.queue.modelQuotaLowPriority ? ' low-priority' : ''}` : ''}${row.queueStalled ? `; ${row.queueStalled}` : ''}`);
+      const waiting = threads.filter(row => row.attention).length;
+      console.log(`${account}: ${threads.length - waiting} turns running${waiting ? `, ${waiting} waiting for the user` : ''}`);
+      for (const row of threads) console.log(`  ${row.followerCommand === 'exec' ? 'exec' : row.thread ?? '-'}${row.name ? ` name=${row.name}` : ''} owner=${row.owner ?? '?'} model=${row.model ?? '?'} effort=${row.effort ?? '?'} project=${row.project ?? '?'} task=${row.task ?? '?'} started=${new Date(row.startedAt).toISOString()}; last activity ${Math.max(0, Math.floor((checkedAt - row.lastActivityAt) / 60000))} min ago (${localTime.format(row.lastActivityAt)})${row.finishedNotExited ? `; FINISHED-NOT-EXITED ${Math.floor(row.finishedNotExited.inactiveMs / 60000)} min; cleanup: ${row.finishedNotExited.retireCommand}` : ''}${['queued', 'waiting'].includes(row.queue?.state) ? `; QUEUED position=${row.queue.position ?? '?'}${row.queue.modelQuotaLowPriority ? ' low-priority' : ''}` : ''}${row.queueStalled ? `; ${row.queueStalled}` : ''}${row.attention ? `; NEEDS ATTENTION: ${row.attention}` : ''}`);
     }
+    if (running.claudeWorkers.state !== 'ok') console.error(`UNKNOWN claude: ${running.claudeWorkers.reason}`);
     for (const row of running.unresolved) console.error(`UNKNOWN ${row.account}/${row.thread}: ${row.reason}`);
     for (const bucket of Object.values(running.quotaWarnings?.buckets ?? {})) console.error(
       `quota-warning ${bucket.account}${bucket.model ? '/' + bucket.model : ''}: ${bucket.used}/${bucket.limit}; reset=${new Date(bucket.resetsAt).toISOString()}; sampled=${new Date(bucket.sampledAt).toISOString()}; notified=${JSON.stringify(bucket.notices)}`);

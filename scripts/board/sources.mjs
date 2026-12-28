@@ -26,6 +26,7 @@ import { pendingWorkerItems, readWorkerItems } from '../lib/worker-disposition.m
 import { readEvents, readInboxAsync, validOwner } from '../lib/worker-events.mjs';
 import { readHookHeartbeat, lastHookAttempt, lastSuccessfulHeartbeat } from '../lib/hook-heartbeat.mjs';
 import { reconcileBoard, workerStatus } from '../lib/board-reconcile.mjs';
+import { CLAUDE_SOURCE, claudeModelLabel } from '../lib/claude-workers.mjs';
 import { maskLogText } from '../lib/nightly-audit.mjs';
 import { freshLoadWatch, publicOffender, readLoadWatch } from '../lib/unclaimed-load.mjs';
 
@@ -88,7 +89,7 @@ function worker(row, state, startedAt = row.startedAt, aliases = readBoardAliase
     id: key(account, row.runId ?? row.thread ?? name), taskRef: taskKey({ project, task }, aliases), routeRef: nameKey({ project, name }, aliases),
     project, task, name, owner: !string(row.owner) ? null : /^[\w-]{30,}$/.test(row.owner) ?
       (aliases.setting(projects, project) !== undefined ? `${aliases.setting(projects, project)} 主对话` : '负责会话') : row.owner,
-    account, model: string(row.actualModel) || string(row.model), effort: string(row.effort), state,
+    account, model: claudeModelLabel(string(row.actualModel) || string(row.model)), effort: string(row.effort), state,
     startedAt: iso(startedAt), lastActivityAt: iso(row.lastActivityAt), queueSince: iso(queue.since ?? queue.queuedAt ?? queue.at),
     queuePosition: number(queue.position), queueState: string(queue.state),
     queueObservedAt: iso(queue.at), queueLastAdvanceAt: iso(queue.lastAdvanceAt),
@@ -97,10 +98,18 @@ function worker(row, state, startedAt = row.startedAt, aliases = readBoardAliase
     runningTools: number(queue.runningTools ?? row.runningTools) ?? 0,
     taskDir: string(row.taskDir) || null, outFile: string(row.outFile) || null,
     finishedNotExited: object(row.finishedNotExited) ? row.finishedNotExited : null,
+    ...(row.basis === CLAUDE_SOURCE && { basis: row.basis, attention: string(row.attention) || null }),
   };
 }
+const claudeRow = row => row.basis === CLAUDE_SOURCE;
+export function parseClaudeWorkers(data, aliases = readBoardAliases()) {
+  const { state, reason } = record(data?.claudeWorkers, 'Claude worker');
+  if (state !== 'ok') throw boardError(`无法读取 Claude 会话（${reason ?? '原因未知'}）`);
+  return [...rows(data.threads, 'worker'), ...rows(data.unresolved, 'worker')]
+    .filter(row => claudeRow(row) && !aliases.isRetired(row.project)).map(row => worker(row, row.state, undefined, aliases));
+}
 export function parseWorkers(data, aliases = readBoardAliases()) {
-  return rows(data?.threads, 'worker').filter(row => !aliases.isRetired(row.project)).map((row) => worker(row,
+  return rows(data?.threads, 'worker').filter(row => !claudeRow(row) && !aliases.isRetired(row.project)).map((row) => worker(row,
     ['queued', 'waiting'].includes(row.queue?.state) ? 'queued' : 'running', undefined, aliases));
 }
 
@@ -644,6 +653,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       }));
     },
     workers: (signal) => workerCensus(signal).then(data => parseWorkers(data, aliases)),
+    claudeWorkers: (signal) => workerCensus(signal).then(data => parseClaudeWorkers(data, aliases)),
     quota: (signal) => quotaSource(signal, now),
     companyLogins: () => companyLoginBanner(shared, now),
     unclaimedLoad: () => {
@@ -794,11 +804,11 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
     const { board } = await readBoardSnapshotAsync(project, { shared, root, signal });
     const entries = new Map(board.tasks.map(r => [r.id, r]));
     const briefRoot = path.join(aliases.directory(project, slug => path.join(home, 'code/.claude-data/orchestrator', slug)), 'tasks');
-    return Object.fromEntries(await Promise.all(target.map(async ({ task, taskRef }) => {
+    return Object.fromEntries(await Promise.all(target.map(async ({ task, taskRef, basis }) => {
       const item = entries.get(task) ?? entries.get(ticket(task));
       let title = string(item?.title);
       // A worker-supplied task id is never allowed to name an arbitrary file.
-      if (!title && /^[\w-]{1,130}$/.test(task)) {
+      if (!title && basis !== CLAUDE_SOURCE && /^[\w-]{1,130}$/.test(task)) {
         for (const root of [briefRoot, path.join(dir, 'tasks'), ...(project === 'orchestrator' ? [path.join(shared, 'tasks')] : [])]) {
           try {
             const file = await fs.open(path.join(root, task, 'brief.md'), 'r');

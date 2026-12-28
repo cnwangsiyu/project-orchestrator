@@ -13,6 +13,7 @@ import { foldQueue, queueOpen } from './user-queue.mjs';
 import { invalidBoardBlocker, ownerBoardBlocker } from './board-blocker.mjs';
 import { isNightMode, nightEndsAt } from './night-mode.mjs';
 import { morningBatch, nightQueueFile } from './night-queue.mjs';
+import { publishedClaudeState } from './claude-workers.mjs';
 import { AGED_RESULT_MS, readWorkerItems, workerItemLine } from './worker-disposition.mjs';
 
 const HOUR = 3_600_000;
@@ -70,9 +71,9 @@ function dueCards(task, queue, sent, now) {
   return active.filter(due).map(item => item.id);
 }
 
-export function continuationIssues(board, { archive = [], cards = [], queueRows = [], now = Date.now(), cardStates = foldCardLog(cards, now), aliases = readBoardAliases(), capacity, workerStateOf } = {}) {
+export function continuationIssues(board, { archive = [], cards = [], queueRows = [], now = Date.now(), cardStates = foldCardLog(cards, now), aliases = readBoardAliases(), capacity, workerStateOf, claudeStateOf } = {}) {
   if (aliases.isRetired?.(board.project)) return [];
-  const readiness = boardReadiness(board, archive, now, workerStateOf);
+  const readiness = boardReadiness(board, archive, now, workerStateOf, claudeStateOf);
   const { same } = aliases;
   const queue = foldQueue(queueRows).filter(row => same(row.project, board.project));
   const sent = cardEvidence(cardStates, queueRows, now, board, same).filter(row => same(row.project, board.project));
@@ -123,7 +124,7 @@ export function continuationIssues(board, { archive = [], cards = [], queueRows 
         workers.map(({ eventAt, state, lastProgressAt }) => [eventAt, state, lastProgressAt]),
         ...(ownerActionSince ? [ownerActionSince] : []),
       ]);
-      issues.push({ task: task.id, ready, next, reconcileRunning, ownerActionSince, items, incomplete, revision, released,
+      issues.push({ task: task.id, ready, next, reconcileRunning, ...(reconcileRunning && claudeStateOf?.(task) === 'unknown' && { claudeUnknown: true }), ownerActionSince, items, incomplete, revision, released,
         invalidBlocker, diagnosticOnly, readySince, readyIdleMs, readyPool: task.readyPool, capacityFree, readyIdleWithCapacity });
     }
   }
@@ -151,7 +152,9 @@ export async function readContinuation(project, { board, now = Date.now(), share
   board = { ...board, project };
   let observedCapacity = capacity;
   if (!observedCapacity && capacityText) { try { observedCapacity = JSON.parse(capacityText); } catch { /* Unknown capacity preserves ordinary reminders. */ } }
-  const issues = continuationIssues(board, { archive: boardSnapshot.archive, cardStates: nativeCards.cards, queueRows: jsonLines(queue), now, aliases, capacity: observedCapacity, workerStateOf });
+  const claudeState = publishedClaudeState(observedCapacity, now);
+  const claudeStateOf = task => claudeState(task, project, aliases);
+  const issues = continuationIssues(board, { archive: boardSnapshot.archive, cardStates: nativeCards.cards, queueRows: jsonLines(queue), now, aliases, capacity: observedCapacity, workerStateOf, claudeStateOf });
   return { issues, morning: morningBatch(project, jsonLines(deferred), nativeCards.cards, now, aliases), workerItems: results.filter(item => aliases.same(item.project, project)), nudges: nudgeText ? JSON.parse(nudgeText) : {} };
 }
 
@@ -185,7 +188,7 @@ function taskAction(issue) {
   if (issue.readyIdleWithCapacity) actions.push(`ready for ${Math.floor(issue.readyIdleMs / 60_000)} minutes with fresh free capacity; dispatch independent work in parallel`);
   const next = issue.next ? `: ${oneLine(issue.next, 240)}` : ' (record the exact next step on the board)';
   if (issue.ready) actions.push(`${issue.released ? 'unblocked: ' : ''}start it now${next}; dispatch if a worker is needed, or record a typed blocker`);
-  if (issue.reconcileRunning) actions.push(`marked running with no active linked worker: verify/attach the current run or update its state${issue.next ? next : ''}`);
+  if (issue.reconcileRunning) actions.push(`marked running with no active linked worker${issue.claudeUnknown ? ' found; Claude worker status UNKNOWN' : ''}: verify/attach the current run or update its state${issue.next ? next : ''}`);
   if (issue.ownerActionSince) actions.push(`waiting on orchestrator action for over 2 hours; review/dispose or advance the follow-up${next}`);
   if (issue.items.length) actions.push(`send a Chinese AskUserQuestion card now (default action and start time) for ${issue.items.map(id => id ?? 'this task').join(', ')} and log it with project/task and the queue id when applicable`);
   if (issue.parkedReasonMissing) actions.push('record why it is parked in the board note');
