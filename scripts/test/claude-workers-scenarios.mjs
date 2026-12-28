@@ -154,6 +154,20 @@ try {
   for (const snapshot of [null, {}, block({ stale: true }), block({ updatedAt: iso(now - 6 * minute) }), block({ updatedAt: iso(now + minute) })]) {
     assert.match(continuationReason(issues(snapshot)), /W1622 — marked running with no active linked worker found; Claude worker status UNKNOWN: verify/);
   }
+  // A task that has just become running: only a census taken after the change can show that its worker is absent.
+  const censusAfter = (id, seconds, { stale = false, changedAt = now - 2 * minute, state = 'running' } = {}) => {
+    const row = { ...task(id, state), stateUpdatedAt: iso(changedAt) };
+    const claudeState = publishedClaudeState(block({ stale, updatedAt: iso(changedAt + seconds * 1000) }), now);
+    return continuationIssues({ ...board, tasks: [row] }, { now, aliases, claudeStateOf: value => claudeState(value, 'video-agent', aliases) });
+  };
+  assert.deepEqual(censusAfter('W1800-ghost', -14), [], 'a census from before the change proves nothing');
+  assert.deepEqual(censusAfter('W1800-ghost', 16), [], 'the new session may not be listed yet');
+  assert.deepEqual(censusAfter('W1702-gone', -14), [], 'nor does an earlier session that ended');
+  assert.deepEqual(censusAfter('W1622', 90), [], 'the later census lists the worker');
+  assert.match(continuationReason(censusAfter('W1800-ghost', 90)), /W1800-ghost — marked running with no active linked worker: verify/);
+  for (const late of [censusAfter('W1800-ghost', -14, { stale: true }), censusAfter('W1800-ghost', -14, { changedAt: now - 5 * minute })])
+    assert.match(continuationReason(late), /W1800-ghost — marked running with no active linked worker found; Claude worker status UNKNOWN: verify/);
+  assert.equal(censusAfter('W1801-ready', -14, { state: 'queued' })[0].ready, true, 'other states do not wait for a census');
   await fs.writeFile(path.join(root, 'video-agent/board.json'), JSON.stringify(board));
   await fs.mkdir(path.join(shared, 'board'), { recursive: true });
   await fs.writeFile(path.join(shared, 'board/snapshot.json'), JSON.stringify(block()));

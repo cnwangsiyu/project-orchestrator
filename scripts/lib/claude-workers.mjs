@@ -19,6 +19,8 @@ export const CLAUDE_STALE_MS = 3 * 86_400_000;
 const PUBLISHED_MAX_AGE_MS = 5 * 60_000;
 // The supervisor can restart a process that exited in the middle of a turn. Report the exit only if it stays gone.
 const EXIT_GRACE_MS = 5 * 60_000;
+// A new session needs a moment to appear in `claude agents`, and the board can say running just before the launch.
+const APPEAR_GRACE_MS = 60_000;
 const liveState = state => ['running', 'needs-attention'].includes(state);
 const closedTask = task => ['done', 'cancelled'].includes(task.state);
 const TRANSCRIPT_CHUNK = 256 * 1024, TRANSCRIPT_LIMIT = 8 * 1024 * 1024;
@@ -203,22 +205,26 @@ function publishedRows(snapshot, now) {
   const block = snapshot?.version === 1 ? snapshot.blocks?.claudeWorkers : null;
   const age = now - Date.parse(block?.updatedAt);
   if (block?.stale !== false || !Array.isArray(block.data) || !(age >= 0 && age <= PUBLISHED_MAX_AGE_MS)) return null;
-  return block.data;
+  return { data: block.data, at: now - age };
 }
 
 export function publishedClaudeState(snapshot, now = Date.now()) {
-  const rows = publishedRows(snapshot, now);
-  if (!rows) return () => 'unknown';
+  const census = publishedRows(snapshot, now);
+  if (!census) return () => 'unknown';
   return (task, project, aliases) => {
-    const states = rows.filter(row => row.state !== 'finished' && claudeWorkerMatches(row, task, project, aliases)).map(row => row.state);
-    return !states.length ? 'absent' : states.some(liveState) ? 'live' : 'unknown';
+    const states = census.data.filter(row => row.state !== 'finished' && claudeWorkerMatches(row, task, project, aliases)).map(row => row.state);
+    if (states.some(liveState)) return 'live';
+    // This census is too old to show the worker of a task that has just become running. The next one decides.
+    const changedAt = task.state === 'running' ? Date.parse(task.stateUpdatedAt) : NaN;
+    if (changedAt <= now && census.at < changedAt + APPEAR_GRACE_MS) return 'pending';
+    return states.length ? 'unknown' : 'absent';
   };
 }
 
 // Finished or exited sessions whose board task is still open. The key changes only when the session takes another turn,
 // so the later exit of an idle process is the same finish.
 export function publishedClaudeFinishes(snapshot, { tasks, project }, aliases, now = Date.now()) {
-  return (publishedRows(snapshot, now) ?? []).flatMap(row => {
+  return (publishedRows(snapshot, now)?.data ?? []).flatMap(row => {
     const at = Date.parse(row.lastActivityAt), age = now - at;
     const exited = row.state === 'interrupted' && age > EXIT_GRACE_MS;
     if (row.state !== 'finished' && !exited || !(age <= CLAUDE_STALE_MS)) return [];

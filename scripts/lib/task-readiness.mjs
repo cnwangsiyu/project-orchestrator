@@ -26,7 +26,7 @@ export function boardReadiness(board, archive = [], now = Date.now(), workerStat
   };
   return new Map(board.tasks.map(task => {
     const workerState = workerStateOf?.(task);
-    const active = workerStateOf ? workerState !== 'absent' : (task.auto?.workers ?? []).some(worker => worker.state === 'running') || claudeStateOf?.(task) === 'live';
+    const active = workerStateOf ? workerState !== 'absent' : (task.auto?.workers ?? []).some(worker => worker.state === 'running') || ['live', 'pending'].includes(claudeStateOf?.(task));
     const blocker = typedBlocker(task.blocker, { legacy: true });
     const waiting = task.state === 'waiting-user' || blocker?.type === 'user';
     const missingDeps = (task.deps ?? []).filter(id => !done(id));

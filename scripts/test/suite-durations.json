@@ -87,6 +87,7 @@
   "private-key-redaction-scenarios.mjs": 2.4,
   "properties-log-redaction-scenarios.mjs": 2.5,
   "queue-decision-scenarios.mjs": 227.9,
+  "queue-rewake-release-scenarios.mjs": 9,
   "queue-stall-watch-scenarios.mjs": 16.6,
   "quota-monitor-scenarios.mjs": 0.4,
   "redaction-opaque-scenarios.mjs": 0.1,
