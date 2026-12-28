@@ -3,7 +3,7 @@ import { writeJson } from './shared-file.mjs';
 
 export const MODELHUB_LIMITS = Object.freeze({ qpm: 40, tpm: 2280000, pacedQpm: 36, pacedTpm: 2050000 });
 const minute = 60000;
-export const MODELHUB_WAIT_MS = 10000;
+export const MODELHUB_WAIT_MS = 60000;
 export const retryAfterMs = (value, now) => {
   if (!value) return 0;
   const seconds = Number(value);

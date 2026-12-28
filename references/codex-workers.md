@@ -794,11 +794,12 @@ Use the existing launchd renderer for the account or run
 `codex-worker --account modelhub hub --foreground`. The supervisor owns the
 loopback proxy and app-server.
 
-Provision a dedicated ModelHub worker credential as `MODELHUB_AK` in
-`~/.codex-modelhub/modelhub.env` with mode 600. Use `--modelhub-env-path` for another file inside the
-account home. Restart the supervisor after provisioning or rotating the
-credential. Only the proxy reads it. Codex calls the loopback proxy, which adds
-hosted web search and sends the credential to the upstream API.
+The proxy reads `MODELHUB_AK` in place from the file given by `--modelhub-env-path`
+(mode 600, owned by this user). The user approved sharing VAK's ModelHub key with
+this lane on 2026-12-28, so the account points at VAK's `llm.env`; do not copy the
+key anywhere else. Restart the supervisor after the key rotates. Only the proxy
+reads it. Codex calls the loopback proxy, which adds hosted web search and sends
+the credential to the upstream API.
 
 Routing uses ModelHub after eligible TRAE and TTADK Sol lanes. The default
 turn cap is three and can be configured with `--max-turns`. The provider limits

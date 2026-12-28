@@ -54,10 +54,11 @@ const noteQuota = (text) => {
 let modelhubAk, rate, unavailable;
 if (modelhub) {
   try {
-    const localHome = fs.realpathSync(path.dirname(opt.log));
+    // The owner may share one key file with another project; read it in place, never copy it.
     const file = fs.realpathSync(opt['modelhub-env-path']);
-    if (!file.startsWith(localHome + path.sep) || (fs.statSync(file).mode & 0o077))
-      throw Error('ModelHub configuration file must be private and inside its account home');
+    const info = fs.statSync(file);
+    if ((info.mode & 0o077) || info.uid !== process.getuid())
+      throw Error('ModelHub configuration file must be private to this user');
     modelhubAk = parseEnv(readRegularFile(file).toString('utf8')).MODELHUB_AK?.trim();
     if (!modelhubAk || /[\r\n]/.test(modelhubAk) || fixtureUpstream && !modelhubAk.startsWith('fixture-'))
       unavailable = 'ModelHub credential is missing or invalid';
@@ -155,15 +156,15 @@ async function handle(req, res) {
 }
 
 async function forwardModelhub(req, res, body, payload, signal) {
-  // Reserve a conservative byte count for text and tools. Keep a separate
-  // reservation for inline images, whose encoded bytes aren't the model input.
+  // Estimate text and tools at three bytes per token (slightly high for code and
+  // JSON); finish() replaces it with real usage. Inline images are reserved apart.
   let images = 0;
   const text = JSON.stringify(payload, (name, value) => {
     if (name !== 'image_url' || typeof value !== 'string') return value;
     images++;
     return '';
   });
-  const input = Buffer.byteLength(text) + images * 16384;
+  const input = Math.ceil(Buffer.byteLength(text) / 3) + images * 16384;
   const session = req.headers.session_id ?? req.headers['x-codex-thread-id'];
   const worker = typeof session === 'string' ? createHash('sha256').update(session).digest('hex').slice(0, 16) : null;
   const deadline = Date.now() + MODELHUB_WAIT_MS;

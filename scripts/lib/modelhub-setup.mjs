@@ -18,7 +18,6 @@ export async function setupModelhub(opts, registry, userHome) {
   if (Object.entries(registry).some(([name, profile]) => name !== 'modelhub' && path.resolve(profile.home) === home)
     || home === path.join(userHome, '.codex')) throw Error('ModelHub needs a dedicated account home');
   const envFile = path.resolve(opts['modelhub-env-path'] ?? prev?.envFile ?? path.join(home, 'modelhub.env'));
-  if (!envFile.startsWith(home + path.sep)) throw Error('ModelHub credential file must be inside its dedicated account home');
   const maxTurns = Number(opts['max-turns'] ?? prev?.maxTurns ?? MODELHUB_TURNS);
   if (!Number.isSafeInteger(maxTurns) || maxTurns < 1) throw Error('--max-turns must be a positive integer');
   const reserved = new Set([47321]);

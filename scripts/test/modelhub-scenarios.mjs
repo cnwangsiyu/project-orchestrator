@@ -60,11 +60,11 @@ const upstream = http.createServer(async (req, res) => {
       + event('response.completed', { response }));
   }
   if (behavior === '429') {
-    res.writeHead(429, { 'retry-after': '20' });
+    res.writeHead(429, { 'retry-after': '90' });
     return res.end('{}');
   }
   if (behavior === 'code') {
-    res.setHeader('retry-after', '20');
+    res.setHeader('retry-after', '90');
     return res.end(JSON.stringify({ error: { code: -2004 } }));
   }
   res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -76,8 +76,12 @@ const upstream = http.createServer(async (req, res) => {
 upstream.listen(0, '127.0.0.1');
 await once(upstream, 'listening');
 try {
-  cli('codex-worker.mjs', ['modelhub-setup']);
+  // The key file may be shared with another project outside the account home.
+  const sharedKey = path.join(dir, 'shared', 'llm.env');
+  fs.mkdirSync(path.dirname(sharedKey));
+  cli('codex-worker.mjs', ['modelhub-setup', '--modelhub-env-path', sharedKey]);
   const profile = read(registry).modelhub;
+  assert.equal(profile.envFile, sharedKey);
   const firstConfig = fs.readFileSync(path.join(profile.home, 'config.toml'), 'utf8');
   cli('codex-worker.mjs', ['modelhub-setup']);
   assert.deepEqual(read(registry).modelhub, profile);
@@ -106,7 +110,10 @@ try {
   assert.match((await startProxy()).unavailable, /missing or unreadable/);
   assert.equal((await fetch(base + '/__health')).status, 503);
   await stopProxy();
-  fs.writeFileSync(profile.envFile, 'MODELHUB_AK=' + fixtureValue + '\n', { mode: 0o600 });
+  fs.writeFileSync(profile.envFile, 'MODELHUB_AK=' + fixtureValue + '\n', { mode: 0o644 });
+  assert.match((await startProxy()).unavailable, /missing or unreadable/, 'a key file others can read is refused');
+  await stopProxy();
+  fs.chmodSync(profile.envFile, 0o600);
   assert.equal((await startProxy()).unavailable, undefined);
   const request = (session, model = MODELHUB_MODEL) => fetch(base + '/responses', {
     method: 'POST', headers: { 'content-type': 'application/json', session_id: session, authorization: 'Bearer ignored' },
@@ -146,7 +153,7 @@ try {
   behavior = '429';
   const limited = await request('first');
   assert.equal(limited.status, 429);
-  assert.equal(limited.headers.get('retry-after'), '20');
+  assert.equal(limited.headers.get('retry-after'), '90');
   assert.ok(!JSON.stringify(tally).includes(fixtureValue));
   assert.ok(!fs.readFileSync(path.join(profile.home, 'modelhub-rate.json'), 'utf8').includes(fixtureValue));
   assert.ok(!fs.readFileSync(path.join(profile.home, 'search-proxy.log'), 'utf8').includes(fixtureValue));
@@ -158,7 +165,7 @@ try {
   behavior = 'code';
   const providerLimit = await request('first');
   assert.equal(providerLimit.status, 429);
-  assert.equal(providerLimit.headers.get('retry-after'), '20');
+  assert.equal(providerLimit.headers.get('retry-after'), '90');
 
   let now = 1800000000000;
   const rate = modelhubRate(path.join(dir, 'rate-fixture.json'), () => now);
