@@ -6,19 +6,30 @@ import { isMain } from './lib/is-main.mjs';
 
 const defaultDir = path.join(os.homedir(), '.claude/projects/-Users-bytedance/memory');
 const link = /\[([^\]]+)\]\((?:\.\/)?([\w.-]+\.md)\)/g;
-const staleWord = /\b(?:superseded|retired|tonight[ -]only|only tonight|one-off.*\bnight\b|pending)\b/i;
+// "Pending" is a stale label only next to a date; titles such as "Poll pending items" are rules.
+const staleWord = /\b(?:superseded|retired|tonight[ -]only|only tonight|one-off.*\bnight\b|pending(?=\s+(?:since\s+|until\s+|on\s+|for\s+)?(?:20\d\d-)?\d\d?-\d\d?\b))\b/i;
+// A note whose description or a line of its body opens with the marker, not one that mentions it in passing.
+const supersededLine = /^(?:description:)?[\s>*#_"'-]*(?:(?:superseded|retired|obsolete)\b|已废弃|已作废|作废|已失效|已被.{1,12}取代)/i;
+// Claude Code loads the first 200 lines or 25 KB of MEMORY.md, whichever comes first, and drops the rest.
+export const INDEX_MAX_LINES = 200;
+export const INDEX_MAX_BYTES = 25_000;
 const dateRe = /\b(?:(20\d\d)-)?(\d\d?)-(\d\d?)\b/g;
 const labels = /\b(queue|handoff|timeout|memory|disk|PPE|prod(?:uction)?|release|review|deploy|login|SSO|warning|notice|reset|expiry|retirement)\b/gi;
 const duration = /\b(every|each|at most|within|after|over|above|under|max(?:imum)?|once per|per)?\s*(\d+(?:\.\d+)?|one|two|three)?\s*(?:releases?\s+per\s+)?(min(?:ute)?s?|h(?:rs?)?|hours?|days?|GiB|GB|TB|%)(?=$|[^\w])/gi;
 const wordCount = { one: 1, two: 2, three: 3 };
 
-function dates(text, year) {
-  return [...text.matchAll(dateRe)].flatMap(match => {
-    const date = `${match[1] || year}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}`;
-    const at = Date.parse(`${date}T00:00:00Z`);
-    return Number.isFinite(at) && new Date(at).toISOString().startsWith(date) ? [{ date, at }] : [];
-  });
+const calendarDay = (year, month, day) => {
+  const date = `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`, at = Date.parse(`${date}T00:00:00Z`);
+  return Number.isFinite(at) && new Date(at).toISOString().startsWith(date) ? { date, at } : null;
+};
+// A date without a year means the nearest one: in January, "12-22" is last month.
+export function nearestDay(year, month, day, now) {
+  if (year) return calendarDay(year, month, day);
+  const current = new Date(now).getUTCFullYear();
+  return [current - 1, current, current + 1].map(y => calendarDay(y, month, day)).filter(Boolean)
+    .sort((a, b) => Math.abs(a.at - now) - Math.abs(b.at - now))[0] ?? null;
 }
+const dates = (text, now) => [...text.matchAll(dateRe)].flatMap(match => nearestDay(match[1], match[2], match[3], now) ?? []);
 
 function titleWords(title) {
   return new Set((title.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
@@ -32,7 +43,7 @@ function nearTitle(a, b) {
   return common >= 3 && (common / new Set([...left, ...right]).size >= 0.7 || common === Math.min(left.size, right.size));
 }
 
-function comparableFacts(text, year) {
+function comparableFacts(text, now) {
   const facts = new Map();
   const add = (key, value) => {
     const values = facts.get(key) ?? new Set();
@@ -59,7 +70,7 @@ function comparableFacts(text, year) {
     for (const match of line.matchAll(/\b(expires?(?:\s+(?:on|at))?|valid until|deadline(?:\s+is)?|starts?(?:\s+on)?|ends?(?:\s+on)?)\s+(\d{4}-\d\d-\d\d)\b/gi)) {
       const label = subject(match.index);
       const type = match[1].toLowerCase().split(' ')[0].replace(/s$/, '');
-      const date = dates(match[2], year)[0];
+      const date = dates(match[2], now)[0];
       if (label && date) add(`${label} ${type} (date)`, date.date);
     }
   }
@@ -67,42 +78,71 @@ function comparableFacts(text, year) {
 }
 
 export function checkMemoryIndex(dir, { now = Date.now() } = {}) {
-  const index = 'MEMORY.md', year = new Date(now).getUTCFullYear();
+  const index = 'MEMORY.md';
   const files = new Set(fs.readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile() && entry.name.endsWith('.md')).map(entry => entry.name));
   if (!files.delete(index)) throw Error(`${index} is not a regular file in ${dir}`);
   const lines = fs.readFileSync(path.join(dir, index), 'utf8').split(/\r?\n/);
+  const texts = new Map(), read = file => {
+    if (!texts.has(file)) texts.set(file, fs.readFileSync(path.join(dir, file), 'utf8'));
+    return texts.get(file);
+  };
+  const bodyFactsOf = file => comparableFacts(read(file).replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, ''), now);
   const findings = [], entries = [], indexed = new Set();
-  const add = (code, line, file, message) => findings.push({ code, line, file, message });
+  const add = (code, line, file, message, extra) => findings.push({ code, line, file, message, ...extra });
   for (const [i, line] of lines.entries()) for (const match of line.matchAll(link)) {
     const [, title, file] = match, number = i + 1;
     const description = line.slice(match.index + match[0].length).replace(/^\s*[—:–-]\s*/, '').trim();
     indexed.add(file);
     const entry = { title, file, number };
-    if (!files.has(file)) { add('missing-file', number, file, 'indexed file is missing or not a regular Markdown file'); continue; }
+    if (!files.has(file)) { add('missing-file', number, file, 'indexed file is missing or not a regular file'); continue; }
     entries.push(entry);
     const marker = `${title} ${description}`.match(staleWord);
     if (marker) {
-      const dated = dates(description, year);
+      const dated = dates(description, now);
       const past = dated.find(({ at }) => at + 86_400_000 <= now);
       if (past || !dated.length && /superseded|retired/i.test(marker[0])) {
         add('stale-description', number, file, `description says ${marker[0].replace(/^one-off.*night$/i, 'one-off night')}${past ? ` (${past.date})` : ''}`);
       }
     }
-    const indexFacts = comparableFacts(description, year);
+    const indexFacts = comparableFacts(description, now);
     if (!indexFacts.size) continue;
-    const body = fs.readFileSync(path.join(dir, file), 'utf8').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
-    const bodyFacts = comparableFacts(body, year);
+    const bodyFacts = bodyFactsOf(file);
     for (const [subject, values] of indexFacts) {
       const other = bodyFacts.get(subject);
       const [expected] = values;
       if (values.size !== 1 || !other?.size || other.size === 1 && other.has(expected)) continue;
       if (other.size > 1 && !subject.includes(' cadence ')) continue;
-      add('index-body-drift', number, file, `${subject}: index ${expected}; body ${[...other].join(' / ')}${other.size > 1 ? ' (check which body clause is current)' : ''}`);
+      add('index-body-drift', number, file, `${subject}: index ${expected}; body ${[...other].join(' / ')}${other.size > 1 ? ' (which is current?)' : ''}`);
     }
   }
   for (const file of [...files].sort()) if (!indexed.has(file)) add('unindexed-file', null, file, 'Markdown file is not linked from MEMORY.md');
   for (const [i, entry] of entries.entries()) for (const other of entries.slice(i + 1)) {
-    if (entry.file !== other.file && nearTitle(entry.title, other.title)) add('near-title', other.number, other.file, `review near-duplicate title on line ${entry.number} (${entry.file})`);
+    if (entry.file === other.file || !nearTitle(entry.title, other.title)) continue;
+    add('near-title', other.number, other.file, `review near-duplicate title on line ${entry.number} (${entry.file})`, { otherFile: entry.file });
+    const left = bodyFactsOf(entry.file), right = bodyFactsOf(other.file);
+    for (const [subject, values] of left) {
+      const against = right.get(subject);
+      if (values.size !== 1 || against?.size !== 1 || against.has([...values][0])) continue;
+      add('entry-conflict', other.number, other.file, `${subject}: ${[...against][0]} here; ${[...values][0]} in ${entry.file}`, { otherFile: entry.file });
+    }
+  }
+  for (const file of [...files].sort()) {
+    const body = read(file).split(/\r?\n/);
+    const marked = body.findIndex(line => supersededLine.test(line));
+    // The index already says so: stale-description covers that entry.
+    if (marked >= 0 && !findings.some(row => row.code === 'stale-description' && row.file === file))
+      add('superseded-entry', null, file, `line ${marked + 1} marks this note, or the text above it, superseded`, { bodyLine: marked + 1 });
+    for (const [n, line] of body.entries()) for (const [, , target] of line.matchAll(link))
+      if (target !== index && !files.has(target)) add('missing-link', null, file, `line ${n + 1} links to missing ${target}`, { bodyLine: n + 1 });
+  }
+  let bytes = 0, cut = lines.length;
+  for (const [i, line] of lines.entries()) {
+    bytes += Buffer.byteLength(line) + (i < lines.length - 1 ? 1 : 0);
+    if (i >= INDEX_MAX_LINES && line || bytes > INDEX_MAX_BYTES) { cut = i; break; }
+  }
+  if (cut < lines.length) {
+    const lost = new Set(lines.slice(cut).flatMap(line => [...line.matchAll(link)].map(match => match[2]))).size;
+    add('index-truncated', cut + 1, index, `index is over the load limit (${INDEX_MAX_LINES} lines or ${INDEX_MAX_BYTES} bytes); ${lost} entries from here on are not fully loaded`);
   }
   return findings.sort((a, b) => (a.line ?? Infinity) - (b.line ?? Infinity) || a.file.localeCompare(b.file) || a.code.localeCompare(b.code));
 }
