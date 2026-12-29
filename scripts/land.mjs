@@ -856,6 +856,8 @@ export async function preflight(opts, { signal = new AbortController().signal,
   const tip = integrate(integration, base, sha);
   const changed = delta(integration, base, tip);
   result('INTEGRATE', 'OK', `${tip} on ${base}; ${integration}`);
+  // Cheap and certain, so before the suites. The gate repeats it on its own tip.
+  git(integration, 'diff', '--check', base, tip, '--');
   smoke(integration, changed, run, 'SMOKE_PRECHECK', base);
   checkLandingRules(integration, changed, shared, landingRulesMode(shared));
   const gateOpts = { ...opts, shared, subjects: [sha] };

@@ -10,4 +10,3 @@ def nested_usage(store):
     used = sum(json.loads((path/'source.json').read_text())['bytes'] for path in kept)
     return {'path': str(store), 'entries': len(kept), 'entryLimit': NESTED_ENTRIES, 'bytes': used, 'byteLimit': NESTED_BYTES,
             'overHalf': 2*len(kept) > NESTED_ENTRIES or 2*used > NESTED_BYTES}
-
