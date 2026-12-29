@@ -28,7 +28,7 @@ export function renderBrief(kind, task, text = fs.readFileSync(source, 'utf8')) 
     : isReview ? `- If this review permits kit fixtures: ${get('kit-suite')}\n- [List allowed checks, or state no test execution.]`
     : isDevice ? '- [Sequence of checks and stop conditions; list any allowed fixtures.]'
     : '- [How to distinguish verified from unverified claims. No test execution unless explicitly scoped here.]';
-  return `# ${task}\n<!-- brief-kind: ${kind} -->\n\n## Objective\n[What to deliver, and why.]\n\n## Scope\n${scope}\n- ${get(isKit ? 'git-commit' : 'git-readonly')}\n${isDevice ? `- ${get('device-lease')}\n` : ''}\n## Required reading\n1. [Absolute path or pinned artifact.]\n\n## Verification\n${verification}\n- ${get('pid-stops')}\n\n## Handoff\nWrite report.md with exact commands, results and limitations; first line DONE or BLOCKED. Include the concrete model, effort and account.\n`;
+  return `# ${task}\n<!-- brief-kind: ${kind} -->\n\n## Objective\n[What to deliver, and why.]\n\n## Scope\n${scope}\n- ${get(isKit ? 'git-commit' : 'git-readonly')}\n${isDevice ? `- ${get('device-lease')}\n` : ''}\n## Required reading\n1. [Absolute path or pinned artifact.]\n\n## Verification\n${verification}\n- ${get('pid-stops')}\n\n## Handoff\nWrite report.md with exact commands, results and limitations; first line DONE or BLOCKED. Include the concrete model, effort and account.\n${get('worker-ending')}\n`;
 }
 
 function main(argv) {
