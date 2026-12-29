@@ -536,7 +536,8 @@ function followUpItems(project, issues, tasks, results, nudges, aliases, now) {
 }
 
 export function makeSources({ data, shared = sharedDirectory(), home = os.homedir(), command = run, labels, now,
-  sampleFile = path.join(shared, 'host-samples/latest.json'), sourcePaths = {}, quotaSource = makeQuotaSource({ shared, command }), routeFeed = makeRouteFeed() }) {
+  sampleFile = path.join(shared, 'host-samples/latest.json'), sourcePaths = {}, quotaSource = makeQuotaSource({ shared, command }), routeFeed = makeRouteFeed(),
+  cpuSource = null }) {
   const aliases = readBoardAliases(shared);
   const idsForTabs = [...new Set(Object.keys(projects).map(aliases.resolve))];
   const root = path.join(home, '.claude/orchestrator');
@@ -661,6 +662,17 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
       if (!sample) return { host: labels.local, state: 'unconfigured', offenders: [] };
       if (!freshLoadWatch(sample, now)) throw boardError('未登记进程采样已过期');
       return { host: labels.local, at: iso(sample.at), state: 'ok', offenders: sample.offenders.map(publicOffender).map(projectRow) };
+    },
+    // Only the collector loop keeps a sampler: a difference needs its previous sample.
+    cpuUse: async (signal) => {
+      if (!cpuSource) return { state: 'unconfigured' };
+      const sessions = workerCensus(signal).then(data => data.claudeWorkers?.processes).catch(() => null);
+      const resolveTask = row => {
+        const project = aliases.resolve(string(row.project) || 'general');
+        return { project, task: boardTaskId(project, string(row.task), aliases) };
+      };
+      try { return await cpuSource({ now, sessions, resolveTask }); }
+      catch { throw boardError('读取进程列表失败'); }
     },
     devices: async (signal) => (await getStatus(signal)).filter((row) => row.kind === 'device' && Object.hasOwn(deviceNames, row.id))
       .map((row) => row.policy === 'open' ? { ...row, label: deviceNames[row.id] } : { label: '不可用', state: 'unavailable' }),

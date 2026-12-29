@@ -398,6 +398,25 @@ try {
   const staleLoad = await collect({ ...options, prune: false });
   assert.equal(staleLoad.machines.find(m => m.name === '主 mini').unclaimedLoad.state, 'stale');
   assert.deepEqual(staleLoad.machines.find(m => m.name === '主 mini').unclaimedLoad.offenders, offenders);
+  // The CPU sample belongs to the main mini's card. A failure keeps the last result and says since when.
+  assert.ok(first.machines.every(m => !m.cpuUse), 'a one-shot collection without a sampler shows no empty section');
+  const cpuSample = { state: 'ok', at: new Date(now).toISOString(), cores: 14, load1: 28.2, load5: 27, windowSec: 30, busyCores: 13,
+    missing: null, sessionsKnown: 'current', top: [{ kind: 'worker', project, task: 'W746', cores: 3.3, exitedCores: 1, names: ['Chrome', 'node'] }],
+    rest: { count: 9, cores: 1.2 }, unattributedCores: 0.4 };
+  const cpuOf = board => board.machines.find(m => m.name === '主 mini').cpuUse;
+  let resolved;
+  const sampled = await collect({ ...options, prune: false, cpuSource: async ({ sessions, resolveTask }) => {
+    await sessions;
+    resolved = resolveTask({ project: 'vak', task: 'W746' });
+    return cpuSample;
+  } });
+  assert.deepEqual(cpuOf(sampled), cpuSample);
+  assert.deepEqual(resolved, { project, task: 'W746' }, 'a renamed project joins the same row');
+  assert.equal(sampled.machines.filter(m => m.cpuUse).length, 1);
+  const cpuFailed = await collect({ ...options, now: now + 30_000, prune: false, cpuSource: () => Promise.reject(Error('private detail')) });
+  assert.deepEqual(cpuOf(cpuFailed), { ...cpuSample, state: 'stale', failedSince: cpuFailed.at });
+  assert.equal(cpuFailed.blocks.cpuUse.error, '读取进程列表失败');
+  await collect({ ...options, prune: false });
   await fs.unlink(watchFile);
   assert.equal(first.sessionHealth[0].health.level, 'bad');
   assert.equal(first.health.level, 'bad');
@@ -919,7 +938,7 @@ try {
       if (!noticeNodes.has(id)) noticeNodes.set(id, { replaceChildren(...children) { this.children = children; } });
       return noticeNodes.get(id);
     },
-    createElement: tag => ({ tag, dataset: {}, children: [], append(...children) { this.children.push(...children); },
+    createElement: tag => ({ tag, dataset: {}, children: [], setAttribute() {}, append(...children) { this.children.push(...children); },
       get textContent() { return this.children.map(child => child.textContent ?? child).join(''); } }),
   };
   const context = vm.createContext({ checkedAt: fallback.quota.checkedAt, document, now, followUpRows: first.continuation });
@@ -946,6 +965,25 @@ try {
   context.fixtureMachine.unclaimedLoad.offenders = [idleOffender];
   assert.match(vm.runInContext('renderMachines([fixtureMachine])[0].textContent', context),
     /未登记的重负载进程未发现长时间未退出的残留进程.*PID 8766/);
+  const cpuCard = (cpuUse, extra = {}) => {
+    context.fixtureMachine = { name: '主 mini', cores: 14, load5: 28.2, claims: {}, holders: [], faults: [],
+      unclaimedLoad: { state: 'ok', offenders: [] }, cpuUse, ...extra };
+    return vm.runInContext('renderMachines([fixtureMachine])[0].textContent', context);
+  };
+  const busyCard = cpuCard(cpuSample);
+  assert.match(busyCard, /CPU 占用 13\/14 核CPU 确实繁忙.*W746 · 3\.3 核 · Chrome、node、已退出进程 1 核其余 9 项共 1\.2 核 · 内核和无法归属的进程 0\.4 核 · 30 秒平均/);
+  assert.match(busyCard, /没有单个进程连续 30 分钟占用半核以上。当前负载来自哪里见上方「CPU 占用」/);
+  assert.doesNotMatch(busyCard, /未发现/, 'high load is never answered with a bare "none found"');
+  assert.match(cpuCard({ ...cpuSample, busyCores: 2 }), /CPU 还空闲 12 核：负载高不是因为 CPU 不够，可能在等磁盘或锁/);
+  assert.match(cpuCard({ ...cpuSample, busyCores: 2, load1: 5 }), /负载正在回落（近 1 分钟 5）/);
+  assert.match(cpuCard({ ...cpuSample, state: 'stale', failedSince: cpuSample.at }), /采样失败（自 .+），以下是 .+ 的结果.*W746/);
+  const noSample = cpuCard({ state: 'stale', failedSince: cpuSample.at });
+  assert.match(noSample, /采样失败（自 .+），暂时不知道是谁在占用 CPU.*当前负载来源未知/);
+  assert.doesNotMatch(noSample, /未发现/);
+  assert.match(cpuCard({ ...cpuSample, missing: 'exited', sessionsKnown: 'unknown' }), /数字偏低.*没读到 Claude 会话列表/);
+  const calm = cpuCard({ ...cpuSample, load1: 3, load5: 4, busyCores: 4, top: [...cpuSample.top, { ...cpuSample.top[0], task: 'W999' }] }, { load5: 4 });
+  assert.match(calm, /CPU 占用 4\/14 核最多 · .*W746 · 3\.3 核.*未登记的重负载进程未发现/);
+  assert.doesNotMatch(calm, /W999|其余/, 'a normal load needs one line');
   for (const [board, expected] of [
     [staleStatus, '显示上次成功数据 · 12 秒前'], [olderStatus, '显示上次成功数据 · 2 分前'],
     [coldStatus, '暂无数据'], [recoveredStatus, null],
