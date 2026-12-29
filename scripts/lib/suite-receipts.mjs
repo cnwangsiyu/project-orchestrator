@@ -26,8 +26,6 @@ const nameTables = new Set([driver, 'scripts/lib/suite-registry.mjs', 'scripts/l
 // Computed paths in runner and transport modules that were read by hand. Any
 // other computed path makes every production file an input of each suite.
 const reviewedReferences = new Set([
-  // The two directories are compared with a worker's write roots, never read.
-  'scripts/lib/res-device-status-broker.mjs: new URL(dir, import.meta.url)',
   // The file list is literal, in the statement above.
   'scripts/mini2-run.mjs: path.join(here, file)',
   // A local `root` below RES_DIR, not the kit root of the same name.
