@@ -184,12 +184,11 @@ const readWire=require(${JSON.stringify(wireFixture)}), d=op==='upload'?{}:readW
 event(op,{host,target,multiplexed:args.includes('ControlMaster=auto'),slot:d.slot,workspace:d.workspace,control:d.control,treeRoot:d.treeRoot,treeState:d.treeState,offset:d.offset,length:d.length,forceStage:d.forceStage,reuseAllowed:d.reuseAllowed,env:op==='run'?d.env:undefined,nice:op==='run'?d.command.startsWith('nice -n 10 bash -c'):undefined,cpus:d.cpus});
 if(c.assertLegacyWire&&op!=='upload'){
  if(Object.hasOwn(d,'treeConfig'))throw Error('disabled configuration changed SSH payload');
- const quote=v=>"'"+v.replaceAll("'","'\\''")+"'";
- if(!command.includes('python3 -c '+quote(c.legacyScripts[op])+' '))throw Error('disabled configuration changed SSH script: '+op);
+ if(readWire(command).script!==c.legacyScripts[op])throw Error('disabled configuration changed SSH script: '+op);
 }
 if(op==='tree-place'&&c.treeFree){
  const setup="original_statvfs=os.statvfs\ndef fixture_statvfs(p):\n    free="+JSON.stringify(c.treeFree)+"\n    name='primary' if str(p)==d['root'] else 'secondary'\n    return __import__('types').SimpleNamespace(f_bavail=free[name]*1073741824,f_frsize=1)\nos.statvfs=fixture_statvfs\ntree_disk_sample=lambda roots:{}\ntree_filesystem=lambda root:str(root)\n";
- const source=command.replace('print(json.dumps(tree_place(d)))',()=>setup.replaceAll("'","'\\''")+'print(json.dumps(tree_place(d)))');
+ const source=readWire(command).rewrite(script=>script.replace('print(json.dumps(tree_place(d)))',()=>setup+'print(json.dumps(tree_place(d)))'));
  const result=cp.spawnSync('/bin/bash',['-c',source],{encoding:'utf8'});process.stdout.write(result.stdout);process.stderr.write(result.stderr);process.exit(result.status);
 }
 if(c.muxMessage&&op===(c.muxOperation||'checkout')){
@@ -310,7 +309,7 @@ if(op==='run') {
  if(c.workerHarness&&d.command.startsWith('# devbox-run:unit-workers')) {
   // Keep the real transport, admission, scheduler and receipts. Replace only
   // the Linux namespace runner on machines where fixtures run without cgroups.
-  const {script:python,encoded,data}=readWire(d.command);
+  const {script:python,data,rewrite}=readWire(d.command);
   event('worker-envelope',{workers:data.workers,cpu:data.cpu,memory:data.memory,units:data.units});
   const fixture="\ndef fixture(data):\n    durations=json.loads("+JSON.stringify(JSON.stringify(c.workerDurations||{}))+")\n    def invoke(data, unit, index):\n        start=time.monotonic()\n        code=subprocess.run(['bash','-c',data['command'].replace('{units}',shlex.quote(unit))],cwd=data['workspace']).returncode\n        return dict(unit=unit,exit=code,durationSec=durations.get(unit,time.monotonic()-start))\n    sys.exit(run_workers(data, invoke))\n";
   const source=python.replace(/\n(?:run|fixture)\(d\)\n$/,fixture+'fixture(d)\n');
@@ -322,7 +321,7 @@ if(op==='run') {
       : data.serialReason
         ? python
         : source.replace('\nfixture(d)\n', "\nd['execution']=dict(mode='sandboxed',width=d['workers'],limits='soft')\nfixture(d)\n");
-  cmd="python3 -c '"+entry.replaceAll("'","'\\''")+"' '"+encoded+"'";
+  cmd=rewrite(()=>entry);
  }
  if(c.failHost===host)cmd='exit 7';
  const child=cp.spawn('/bin/bash',['-c',cmd],{cwd:d.workspace,env:{...process.env,...d.env},detached:true,stdio:c.cancelledSshDrops?'ignore':['ignore','inherit','inherit']});
@@ -365,7 +364,7 @@ if(op==='cleanup'){
 }
 if(op==='artifacts'&&c.badArtifact)process.exit(66);
 if(op==='artifacts'&&(c.lowArtifactDisk||c.artifactDirectFault)){
- const source=c.lowArtifactDisk?command.replaceAll('disk=os.statvfs(root)','disk=__import__("types").SimpleNamespace(f_bavail=53*1073741824,f_frsize=1)'):command;
+ const source=c.lowArtifactDisk?readWire(command).rewrite(script=>script.replaceAll('disk=os.statvfs(root)','disk=__import__("types").SimpleNamespace(f_bavail=53*1073741824,f_frsize=1)')):command;
  const result=cp.spawnSync('/bin/bash',['-c',source],{maxBuffer:128*1024*1024});
  process.stderr.write(result.stderr);
  if(result.status)process.exit(result.status);

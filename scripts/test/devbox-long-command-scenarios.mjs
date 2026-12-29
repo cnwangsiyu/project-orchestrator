@@ -32,6 +32,9 @@ assert.throws(() => remoteCommand('run', echo, { text: randomBytes(200_000).toSt
 // Every fake ssh reads both forms through one fixture; a private copy breaks as soon as its operation grows past the limit.
 for (const [command, op, data] of [[plain, 'probe', { text: "it's", code: 3 }], [long, 'probe', { text, code: 7 }]]) {
   const read = readWire(command); assert.deepEqual([read.op, read.script, read.data], [op, echo, data]);
+  assert.equal(readWire(read.rewrite(script => script)).script, echo);
+  result = shell(read.rewrite(script => script.replace("return d['text']", "return 'it' + \"'s edited\"")));
+  assert.equal(result.stderr, ''); assert.equal(result.stdout, "it's edited 2 True __main__\n"); assert.equal(result.status, data.code);
 }
 assert.equal(readWire(readWire(run).data.command).script, remoteScripts.units);
 const here = new URL('./', import.meta.url), ownParser = "'([A-Za-z0-9+/=]" + "+)'$/";
