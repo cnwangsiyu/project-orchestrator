@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { RES_TEST_BUDGET_MS, RES_SUITE_TIMEOUTS } from '../res/test/run.mjs';
 import { candidateSuites } from '../lib/suite-candidate.mjs';
 import { redactLogFile } from '../lib/log-redaction.mjs';
-import { mini2SuiteSource, devboxSuitePlan, openSuiteHosts } from '../lib/suite-placement.mjs';
+import { mini2SuiteSource, devboxSuitePlan, openSuiteHosts, openMini2Slot, suiteWidthLimit, MAX_MINI2_WORKERS } from '../lib/suite-placement.mjs';
 import { guardedSuiteCommand } from '../lib/suite-admission.mjs';
 import { heavyCommandAllowed } from '../lib/worker-process.mjs';
 import { suiteBroker, suiteCancellation } from '../lib/suite-lifecycle.mjs';
@@ -48,6 +48,12 @@ const positiveLimit = (at, flag) => {
 };
 const requestedShards = positiveLimit(shardsAt, '--shards');
 const requestedParallel = positiveLimit(parallelAt, '--parallel');
+// Explicit widths are operator caps. A landing gate passes its first estimate
+// instead, and lets this runner widen past it.
+const widthLimits = process.env.SUITE_WIDEN === '1' ? {} : { shards: requestedShards, parallel: requestedParallel };
+const limitsFor = (place, mini2Mode) => place === 'devbox' ? widthLimits
+  // A simulator batch owns its simulator set and stays serial.
+  : { shards: 1, parallel: mini2Mode === 'simulator' ? 1 : Math.min(MAX_MINI2_WORKERS, suiteWidthLimit(MAX_MINI2_WORKERS, widthLimits)) };
 if (filesAt >= 0 && (!selected?.length || selected.some(name => !name))) throw Error('--files needs comma-separated suite names');
 if (changed && selected) throw Error('--changed and --files are mutually exclusive');
 if (baseAt >= 0 && (!changed || !baseRef || baseRef.startsWith('-'))) throw Error('--base needs a commit or ref and requires --changed');
@@ -72,6 +78,7 @@ const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1', SUITE_RUN_ALL_CHILD:
 // Only the explicit option sets the fixture policy time for a suite.
 if (fixtureClock) env.SUITE_FIXTURE_CLOCK = fixtureClock;
 else delete env.SUITE_FIXTURE_CLOCK;
+delete env.SUITE_WIDEN;
 // Clear caller overrides rather than inventing a new default route-log name:
 // suites must be able to exercise their own RULES_SHARED defaults.
 for (const key of Object.keys(env)) if (key.startsWith('CODEX_WORKER_') || ['CODEX_THREAD_ID', 'TRAECLI_THREAD_ID', 'CODEX_HOME', 'CODEX_HUB', 'RULES_DIGEST',
@@ -171,19 +178,58 @@ const execute = (exe, argv, options) => new Promise(resolve => {
       error: error && !Number.isInteger(error.code) ? error : null, stdout, stderr }));
 });
 
-function devboxLayout(names) {
-  const count = names.length;
-  const cpu = suiteCpuProfile(memoryHistory, 'devbox', names);
-  // Recheck explicit widths too: res partitioning and newer measurements can
-  // make the gate's earlier per-slot estimate too large. Cache only this probe
-  // round so later layouts see current reservations and host headroom.
-  const suiteHostCounts = new Map();
-  return devboxSuitePlan(count, (cores, parallel) => {
-    const memory = suiteMemoryGiB(memoryHistory, 'devbox', names, parallel);
-    const key = `${cores}:${memory}`;
-    if (!suiteHostCounts.has(key)) suiteHostCounts.set(key, openSuiteHosts(res, cores, memory));
-    return suiteHostCounts.get(key);
-  }, cpu, { shards: requestedShards, parallel: requestedParallel });
+// Ask res again for every layout: partitioning, newer measurements and other
+// holders all change what an earlier estimate allowed.
+const suiteLayout = (place, names, limits) => devboxSuitePlan(names.length, (cores, parallel) => {
+  const memory = suiteMemoryGiB(memoryHistory, place, names, parallel);
+  return place === 'devbox' ? openSuiteHosts(res, cores, memory) : openMini2Slot(res, Math.ceil(cores), memory);
+}, suiteCpuProfile(memoryHistory, place, names), limits);
+
+// A remote command owns its whole suite list, so a narrow run hands out only a
+// few minutes of work at a time. Between waves nothing is held: the next claim
+// goes through normal res admission and FIFO.
+const firstWaveSec = 120, longestWaveSec = 600;
+const estimate = name => durations[name] || 10;
+
+function planWave(place, queue, limits, previous) {
+  const limit = suiteWidthLimit(queue.length, limits);
+  // A single native worker needs no width; its runner already queues for it.
+  let layout = place === 'mini2' && limit === 1 ? { shards: 1, parallel: 1, reason: 'one worker' } : suiteLayout(place, queue, limits);
+  if (layout.probeFailed && previous && previous.shards * previous.parallel > layout.shards * layout.parallel) {
+    // Unknown is not "less". Request the last admitted layout; res still decides.
+    const parallel = Math.min(previous.parallel, queue.length);
+    layout = { ...layout, parallel, shards: Math.min(previous.shards, Math.floor(limit / parallel)) || 1,
+      reason: `capacity probe failed (${layout.probeFailed}); request the last layout again` };
+  }
+  const width = layout.shards * layout.parallel;
+  const before = previous && previous.shards * previous.parallel;
+  if (previous && (width !== before || width < limit)) {
+    const why = layout.probeFailed ? 'capacity probe failed' : width > before ? 'more capacity admitted'
+      : width === before ? 'no more admitted capacity' : width === limit ? 'fewer suites remain' : 'less capacity admitted';
+    console.log(`SUITES WIDTH [${place}] ${before} -> ${width}${width === before ? ' (unchanged)' : ''}: ${why}; ${layout.shards} slot(s), ` +
+      `${layout.parallel} worker(s) per slot; ${queue.length} suite(s) not started; ${layout.reason}`);
+  }
+  const waveSec = !previous || width > before ? firstWaveSec : Math.min(longestWaveSec, previous.waveSec * 2);
+  // Hold suites back only while width is the limit. Once the longest suite
+  // outlasts everything else, more workers cannot finish the run sooner.
+  const work = queue.map(estimate), total = work.reduce((sum, seconds) => sum + seconds, 0);
+  return { ...layout, waveSec, narrow: width * 2 < limit && total / width > Math.max(...work) };
+}
+
+// Remove the next wave from the queue. Every suite leaves the queue once.
+function takeWave(queue, { shards, parallel, narrow, waveSec }) {
+  const width = shards * parallel;
+  // There is no shared queue across devboxes. In fail-fast mode dispatch at
+  // most one suite per worker, then check all receipts before the next wave.
+  if (stopOnFailure && shards > 1) return queue.splice(0, width);
+  if (!narrow) return queue.splice(0);
+  // Suites longer than this wave wait for a wider one, unless nothing else is left.
+  const wave = [];
+  let left = waveSec * width;
+  for (const name of queue) if (estimate(name) <= Math.min(waveSec, left)) { wave.push(name); left -= estimate(name); }
+  if (!wave.length) wave.push(queue[0]);
+  for (const name of wave) queue.splice(queue.indexOf(name), 1);
+  return wave;
 }
 
 const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -217,38 +263,47 @@ function readRemoteBatch(place, names, output, status) {
   return rows.map(result => ({ ...result, place }));
 }
 
+let failedFast = false;
 async function runRemote(place, remoteSuites, mini2Mode = 'shared') {
-  const names = remoteSuites.map(suite => suite.name);
-  let { shards, parallel, reason } = place === 'devbox' ? devboxLayout(names) : { shards: 1, parallel: 1 };
-  const splitRes = shards * parallel > 1 && names.includes(resName);
+  const names = remoteSuites.map(suite => suite.name), limits = limitsFor(place, mini2Mode);
+  // Split by the width this run may reach, not only by its first layout.
+  const splitRes = place === 'devbox' && suiteWidthLimit(names.length, limits) > 1 && names.includes(resName);
   const split = new Map();
   if (splitRes) split.set(resName, Object.keys(resParts));
   // Each part has private state and a bounded workload. Every contract and
   // episode still runs; follower batches do not repeat the contract checks.
   if (names.includes(queueName)) split.set(queueName, queueParts);
-  const units = names.flatMap(name => split.get(name) ?? [name]);
-  if (place === 'devbox') ({ shards, parallel, reason } = devboxLayout(units));
-  // There is no shared queue across devboxes. In fail-fast mode dispatch only
-  // at most one suite per worker in each wave, then check all receipts
-  // before dispatching again. A single slot can refill its own queue directly.
-  const multiFailFast = stopOnFailure && shards > 1;
-  const queue = ordered(units);
-  const waveSize = multiFailFast ? shards * parallel : units.length;
+  const queue = ordered(names.flatMap(name => split.get(name) ?? [name]));
   const results = new Map();
   const missing = new Set();
-  for (let offset = 0; offset < queue.length; offset += waveSize) {
-    const wave = queue.slice(offset, offset + waveSize);
-    const slots = multiFailFast ? Math.min(shards, Math.ceil(wave.length / parallel)) : shards;
+  let plan;
+  for (let number = 1; queue.length; number++) {
+    if (!failedFast) plan = planWave(place, queue, limits, plan);
+    await sleep(0); // Deliver a cancellation that arrived during the synchronous probe.
+    signal.throwIfAborted();
+    if (failedFast) {
+      // Either placement can stop the other one's next wave.
+      for (const file of queue.splice(0)) results.set(file, notRunResult(file, place));
+      break;
+    }
+    const { shards, parallel, reason } = plan;
+    const wave = takeWave(queue, plan);
+    const slots = Math.min(shards, Math.ceil(wave.length / (stopOnFailure ? parallel : 1)));
     // Round-robin counts in a wave ensure no shard has more suites than workers.
-    const groups = slots === 1 ? [wave] : assignUnits(wave, slots, multiFailFast ? {} : Object.fromEntries(
+    const groups = slots === 1 ? [wave] : assignUnits(wave, slots, stopOnFailure ? {} : Object.fromEntries(
       wave.map(name => [name, { durationSec: durations[name] }]))).groups;
-    const out = path.join(tmp, place + '-run' + (mini2Mode === 'shared' ? '' : `-${mini2Mode}`) + (offset ? `-${offset / waveSize + 1}` : ''));
+    const out = path.join(tmp, place + '-run' + (mini2Mode === 'shared' ? '' : `-${mini2Mode}`) + (number > 1 ? `-${number}` : ''));
     const batch = await runRemoteGroups(place, groups, parallel, out, reason, mini2Mode);
     for (const [file, row] of batch.results) results.set(file, row);
     for (const file of batch.missing) missing.add(file);
-    if (stopOnFailure && [...batch.results.values()].some(isFailure)) {
-      for (const file of queue.slice(offset + waveSize)) results.set(file, notRunResult(file, place));
-      break;
+    if (stopOnFailure && [...batch.results.values()].some(isFailure)) failedFast = true;
+    else if (batch.unavailable) {
+      // The transport is down for every slot. Do not queue again for the rest.
+      const [lost] = batch.results.values();
+      for (const file of queue.splice(0)) {
+        if (lost) results.set(file, { ...lost, file });
+        else missing.add(file);
+      }
     }
   }
   for (const [name, partNames] of split) if (partNames.every(name => results.has(name))) {
@@ -270,10 +325,10 @@ async function runRemote(place, remoteSuites, mini2Mode = 'shared') {
 const mini2Contention = new Set(['held', 'held-or-pending', 'fifo', 'mini2-not-idle', 'exclusive-mini2-run',
   'simulator-boot-exclusive', 'cleanup-pending', 'dynamic-leases-draining', 'load', 'load5', 'memory', 'disk', 'pressure']);
 
-async function runMini2(names, out, command, mode) {
+async function runMini2(names, parallel, out, command, mode) {
   const isolated = mode === 'simulator';
-  // The Mini2 controller admits whole cores; reserve, but do not cap, this serial batch.
-  const cores = Math.ceil(suiteCpuProfile(memoryHistory, 'mini2', names).cores(1));
+  // The Mini2 controller admits whole cores; reserve, but do not cap, this batch.
+  const cores = Math.ceil(suiteCpuProfile(memoryHistory, 'mini2', names).cores(parallel));
   const timeout = Number(process.env.SUITE_MINI2_ADMISSION_TIMEOUT_MS ?? 30 * 60_000);
   if (!Number.isFinite(timeout) || timeout < 0 || timeout > 60 * 60_000) throw Error('invalid Mini2 admission timeout');
   const deadline = performance.now() + timeout;
@@ -289,7 +344,7 @@ async function runMini2(names, out, command, mode) {
     console.log(`mini2 fixture evidence: ${attemptOut}`);
     const run = await broker.run(process.execPath, [bin, '--project', 'project-orchestrator', '--task', 'full-suite', '--by', by,
       '--repo', source.repo, '--ref', source.ref, '--allowlist', source.allowlist, '--out', attemptOut,
-      '--profile', 'light', '--need', 'cmake-native', '--cores', String(cores), '--mem-gib', suiteMemoryGiB(memoryHistory, 'mini2', names), '--disk-gib', isolated ? '16' : '2',
+      '--profile', 'light', '--need', 'cmake-native', '--cores', String(cores), '--mem-gib', suiteMemoryGiB(memoryHistory, 'mini2', names, parallel), '--disk-gib', isolated ? '16' : '2',
       '--timeout', '120', '--claim-timeout', String(Math.max(0, deadline - performance.now()) / 60_000),
       ...(priority ? ['--priority'] : []), ...(isolated ? ['--isolated-simulators'] : []),
       '--watch-pid', String(process.pid), '--', command],
@@ -338,7 +393,11 @@ async function runRemoteGroups(place, groups, parallel, out, reason, mini2Mode) 
       console.log(`${place} fixture evidence: ${out}`);
       run = await broker.run(process.execPath, transportArgs,
         { cwd: root, timeout: 3 * 60 * 60 * 1000, maxBuffer: 32 * 2 ** 20 }, { place, out });
-    } else ({ out, run } = await runMini2(names, out, command, mini2Mode));
+    } else {
+      const workers = Math.min(parallel, names.length);
+      console.log(`Mini2 fixture plan: up to ${workers} worker(s) for ${names.length} suite(s); ${reason}`);
+      ({ out, run } = await runMini2(names, workers, out, command, mini2Mode));
+    }
   } catch (error) {
     run = { error, status: null };
   }
@@ -353,6 +412,7 @@ async function runRemoteGroups(place, groups, parallel, out, reason, mini2Mode) 
   const receipts = place === 'devbox' && fs.existsSync(details) ? JSON.parse(fs.readFileSync(details, 'utf8')).shards ?? [] : [];
   const results = new Map();
   const missing = new Set();
+  let unavailable = true;
   for (const [index, group] of groups.entries()) {
     const receipt = receipts.find(row => row.shard === index + 1);
     const output = shards > 1 ? readLog(path.join(out, `shard-${index + 1}.log`))
@@ -360,6 +420,7 @@ async function runRemoteGroups(place, groups, parallel, out, reason, mini2Mode) 
     const status = shards > 1 ? receipt?.exit ?? null : run.status;
     const reserveInfra = place === 'devbox' && receipt?.exit === 75 && receipt.outcome === 'infra' && receipt.reason === 'employee_disk_reserve';
     const rows = reserveInfra ? null : readRemoteBatch(place, group, output, status);
+    if (rows || reserveInfra) unavailable = false;
     if (reserveInfra) {
       for (const file of group) results.set(file, { file, place, pass: false, status: infraStatus, reason: receipt.reason,
         exit: null, error: null, durationSec: 0, log: null });
@@ -386,7 +447,7 @@ async function runRemoteGroups(place, groups, parallel, out, reason, mini2Mode) 
   if (shards > 1 && run.status !== 0 && receipts.length === shards && receipts.every(row => row.exit === 0)) {
     throw Error(`${place} suite transport failed after passing results (exit ${run.status})`);
   }
-  return { results, missing };
+  return { results, missing, unavailable };
 }
 
 // Every ordinary remote run records its passes where the landing gate looks, so
@@ -447,20 +508,9 @@ async function runAll() {
     const places = [['devbox', suites.filter(suite => suiteTarget(suite.name) === 'devbox')],
       ...['shared', 'simulator'].map(mode => ['mini2', suites.filter(suite =>
         suiteTarget(suite.name) === 'mini2' && (suite.mini2Mode ?? 'shared') === mode), mode])];
-    let batches;
-    if (stopOnFailure) {
-      batches = [];
-      let definitiveFailure = false;
-      for (const [place, batch, mode] of places.filter(([, batch]) => batch.length)) {
-        if (definitiveFailure) {
-          batches.push({ status: 'fulfilled', value: { finished: batch.map(suite => notRunResult(suite.name, place)), fallback: [] } });
-          continue;
-        }
-        const value = await runRemote(place, batch, mode);
-        definitiveFailure = value.finished.some(isFailure);
-        batches.push({ status: 'fulfilled', value });
-      }
-    } else batches = await Promise.allSettled(places.filter(([, batch]) => batch.length)
+    // The placements use different machines. In fail-fast mode a failure stops
+    // every wave that has not started; a running command still finishes.
+    const batches = await Promise.allSettled(places.filter(([, batch]) => batch.length)
       .map(([place, batch, mode]) => runRemote(place, batch, mode)));
     suites = [];
     for (const batch of batches) {

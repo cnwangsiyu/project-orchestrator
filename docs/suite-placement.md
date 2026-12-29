@@ -18,11 +18,12 @@ test-specific shims still take precedence; the caller environment is unchanged.
 | `mini2-scenarios.mjs` | mini2 | Includes actual Darwin sandbox, TCP/DNS isolation and nested-sandbox checks. |
 
 Both transports own their remote admission and cleanup. Neither takes a main
-mini lane. The ordinary Mini2 batch reserves whole cores from measured suite CPU (one
-core when unknown), memory estimated from suite RSS, and 2 GiB disk. These
-are admission weights, not caps. The serial iOS device fixture has a scoped
-420-second watchdog because focused runs take roughly 290 seconds; other
-fixture budgets and individual checks are unchanged. Concurrent landings use measured admission and
+mini lane. The ordinary Mini2 batch runs up to five suites at once in one lease.
+It reserves whole cores from the summed CPU of the suites that can overlap (one
+core when unknown), memory estimated from their RSS, and 2 GiB disk. These
+are admission weights, not caps. Suites run about 10% slower side by side, so the
+long iOS fixtures have scoped watchdogs in `suite-registry.mjs` with headroom over
+the measured parallel times; individual checks are unchanged. Concurrent landings use measured admission and
 FIFO; a merely held slot is not a reason to skip an atomic claim.
 
 The Darwin device-kit suites use fixture phone identifiers and tool shims;
@@ -34,6 +35,35 @@ landings. A standalone machine-wide performance test can request
 `mini2-isolated-sim-scenarios.mjs` declares `mini2Mode: 'simulator'` and boots
 one blank device in a separate, capacity-admitted private simulator lease;
 it is not part of the routine landing gate.
+
+Each native suite has its own home, temporary directory and tool shims, and
+listens only on ports the system assigns, so the ordinary suites can overlap.
+The devbox and Mini2 parts start together. In fail-fast mode a failure in either
+part stops every wave that has not started; a command that is already running
+finishes and returns its lease. The simulator batch stays serial in its own lease.
+
+## Width and widening
+
+A run plans its width from live `res` admission, for devbox slots and for Mini2:
+
+- A failed or timed-out query is tried up to three times within 30 seconds. If it
+  still fails, the log says `capacity probe failed` with the cause. `no live
+  admitted width` means that `res` answered and no request fits; it names the gates.
+- `facts-stale` means that no devbox run renewed the hardware facts for an hour.
+  The runner renews them before it claims, so the plan uses the live headroom
+  answer for that host instead of counting it as full.
+- When less than half of the useful width is admitted, and the remaining work would
+  take longer than its longest suite at that width, the run hands out only part
+  of the queue: about 2 minutes of work at first, then up to 10 minutes while the
+  width does not grow. After each wave it plans again for the suites that have not
+  started. Sharded fail-fast runs already work in waves and plan again after each.
+- Nothing is held between waves. The next claim goes through normal admission and
+  FIFO, and a suite that has started is never restarted or moved.
+- If a later probe fails, the run requests its last layout again.
+- `SUITES WIDTH [devbox] 1 -> 24: more capacity admitted; ...` records each change
+  and its reason. Repeated narrow plans are marked `(unchanged)`.
+- `--shards` and `--parallel` are caps for a direct run. The landing gate passes
+  its first estimate and sets `SUITE_WIDEN=1`, which lets the runner go past it.
 
 Mini2 receives an immutable tracked-source projection at the same pinned HEAD
 as the Linux batch. It excludes only the unrelated `devbox-run-scenarios.mjs`
