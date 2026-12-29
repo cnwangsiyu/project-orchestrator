@@ -3,6 +3,7 @@
 import { readProjectAliases } from './project-aliases.mjs';
 import { accountRegistryPath, personalAccountIds, readAccountRegistry } from './personal-accounts.mjs';
 import fs from 'node:fs';
+import { readRecords } from './route-log.mjs';
 import { reviewLaunchHistory } from './review-policy-data.mjs';
 import { activeModelCooldowns } from './model-availability.mjs';
 import os from 'node:os';
@@ -193,7 +194,7 @@ export function acquireRoute(parsed, { env = process.env, now = Number(env.ROUTE
     return { state: issue.state, checkedAt: latest.checkedAt, expiresAt: issue.expiresAt,
       since: loginIssue(kind, name, saved, now)?.state === issue.state ? saved.since ?? issue.since : issue.since };
   };
-  const rows = lines(routeLog), quotaHistory = lines(env.QUOTA_LOG_FILE || path.join(shared, 'quota-log.jsonl'));
+  const rows = readRecords(routeLog), quotaHistory = lines(env.QUOTA_LOG_FILE || path.join(shared, 'quota-log.jsonl'));
   const priorityQuotaData = readPriorityQuotaData(shared, quotaHistory, now, { routeRows: rows });
   const priorityQuotaPolicy = read(path.join(root, 'scripts/resource-policy.json'), {})?.traePriorityHeadroom ?? {};
   // A continuation reports a cumulative thread total. Keep the latest finished

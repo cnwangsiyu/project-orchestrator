@@ -180,7 +180,7 @@ export async function collect({ registry = null, budgetMs = 1750, cpuBudgetMs = 
   if (!load) failProbe('load', 'unavailable');
   return { schema: 1, t, at: new Date(t).toISOString(), host: os.hostname(), cores: os.availableParallelism?.() ?? os.cpus().length,
     complete: processComplete && [...failedProbes].every((label) => label === 'ccache') && heavyLocks.complete,
-    processComplete, cwdComplete: !failedProbes.has('cwd'), attributionComplete: registry.complete, failedProbes: [...failedProbes], errors, attributionErrors: registry.errors,
+    processComplete, cwdComplete: !failedProbes.has('cwd'), attributionComplete: registry.complete, failedProbes: [...failedProbes], errors, attributionErrors: registry.errors, routeHistory: registry.routeHistory ?? null,
     durationMs: Math.round(performance.now() - start), load, cpu, cpuTicks,
     cpuAttribution: { exitedChildren: usage !== null, claudeSessions: sessions !== null },
     memory: { totalBytes, availableBytes, availableBasis: validLevel ? 'memorystatus-level' : vm ? 'free+inactive+speculative (estimate)' : 'unknown', pageHeadroomBytes: vm?.pageHeadroomBytes ?? null,

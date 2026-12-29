@@ -19,7 +19,7 @@ import { taskLaunchPaths } from './lib/launch-paths.mjs';
 import { validateResTaskDir } from './lib/worker-launch.mjs';
 import { deviceRouteWarning } from './lib/brief-lint.mjs';
 import { approvalMismatchHints, mismatchHintText } from './lib/approval-diagnostics.mjs';
-import { candidateAudit } from './lib/route-audit.mjs';
+import { readRecords } from './lib/route-log.mjs';
 import { checkExclusionEvidence, describeExclusions, exclusionCounterfactuals, assertExclusionsJustified } from './lib/route-exclusions.mjs';
 import { shellQuote } from './lib/pipeline/presentation.mjs';
 import { providerAllowed, readWorkerProviders, switchLine } from './lib/worker-providers.mjs';
@@ -38,7 +38,7 @@ if (process.argv[2] === 'void') {
   if (!/^route:[0-9a-f]{8,}$/.test(routeId ?? '') || !why) { console.error('usage: route.mjs void <route:id> --reason "<why it was never launched>"'); process.exit(2); }
   const shared = process.env.RULES_SHARED || path.join(process.env.HOME, '.claude/orchestrator/_shared');
   const log = process.env.ROUTE_LOG_FILE || path.join(shared, 'route-log.jsonl');
-  const known = fs.readFileSync(log, 'utf8').split('\n').some((l) => l.includes(`"routeId":"${routeId}"`));
+  const known = readRecords(log).some((row) => row.routeId === routeId);
   if (!known) { console.error(`route: unknown ${routeId}`); process.exit(1); }
   fs.appendFileSync(log, JSON.stringify({ kind: 'void', routeId, reason: why, t: Date.now() }) + '\n');
   console.log(`voided ${routeId}`); process.exit(0);
@@ -154,8 +154,7 @@ try {
         astraApprovalRef:out.pick?.astraApprovalRef??null,
         reviewClass:plan.task.reviewClass,reviewReason:plan.task.reviewReason,reviewScope:plan.task.reviewScope,userRequestedReview:plan.task.userRequestedReview,artifactRevision:plan.task.artifactRevision,reviewBriefHash:reviewHash,reviewResumeOf:retry?.auditId,reviewOverride:task.flags['review-override']??null,reviewRequired:task.flags['review-required']??null,profileOverride:task.flags['profile-override']??null,
         company:out.pick?.company?out.pick.account:null,owner:owner??null,quota:out.quotaSummary,balance:out.balance,
-        workEstimateMin: plan.primary?.estimate.workMin ?? null,
-        candidates:candidateAudit(plan,context.snapshot)};
+        workEstimateMin: plan.primary?.estimate.workMin ?? null};
       try { fs.mkdirSync(path.dirname(context.routeLog),{recursive:true}); fs.appendFileSync(context.routeLog,JSON.stringify(rec)+'\n'); recorded = true; }
       catch(e) { console.error(`route log write failed: ${e.code??e.message}`); }
     }

@@ -209,6 +209,7 @@
   "review-data-scenarios.mjs": 4.7,
   "review-policy-scenarios.mjs": 5.0,
   "rollout-redaction-scenarios.mjs": 8.5,
+  "route-log-scenarios.mjs": 1.5,
   "route-scenarios.mjs": 330.1,
   "router-tail-scenarios.mjs": 64.3,
   "routing-fixes-1204-scenarios.mjs": 43.6,
