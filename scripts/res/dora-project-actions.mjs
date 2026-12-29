@@ -12,7 +12,7 @@ import { maskLogText } from '../lib/nightly-audit.mjs';
 import { androidCommandRejected, androidLauncherComponent, androidPackageProcesses, androidResolvedComponent, platform, shellQuote } from './device-platform.mjs';
 import { androidRegionFallbacks, androidRegionLog, expectedRegion, regionOptions, regionSummary } from './device-region.mjs';
 import { ownedUrlScheme } from './device-url.mjs';
-import { command, DoraError, need, safeMessage } from './dora-common.mjs';
+import { command, DoraError, need, safeMessage, together } from './dora-common.mjs';
 import { readAndroidAnrEvents, readAndroidAnrTrace } from './dora-android-anr.mjs';
 import { defaultLogMiB } from './dora-log-retention.mjs';
 import { exclusiveAppUid, mergeLogRows, startEarlyLogcat, uidLogcatArgs, uidLogRow } from './dora-android-logcat.mjs';
@@ -135,70 +135,118 @@ async function probe(stage, run) {
 }
 
 const windowTransportMs = 10_000;
+// Two equal readings this far apart show that a target is not moving.
+const unmovedMs = 300;
+// dumpsys can report a service timeout after emitting a partial dump.
+const dumpExpired = ({ stdout, stderr }) => [stdout, stderr]
+  .some(output => /^\s*(?:\*{3} SERVICE 'window' )?DUMP TIMEOUT\b/m.test(output.toString()));
 const splitWindowsTransportMs = 25_000;
 
 export function projectActions({ profile, context, board, dir, stage, approveInstall, ops, readApproval, ui: injectedUi }) {
-  const raw = async (args, timeout, operation = false, beforeDispatch, onDispatch) => {
-    const { code, output, stderr } = await ops.device(args, timeout, { packageReply: true, operation, beforeDispatch, onDispatch });
+  const raw = async (args, timeout, operation = false, beforeDispatch, onDispatch, options) => {
+    const { code, output, stderr } = await ops.device(args, timeout, { packageReply: true, operation, beforeDispatch, onDispatch, ...options });
     return { code, stdout: output, stderr };
   };
-  const shell = (args, timeout, operation, beforeDispatch, onDispatch) =>
-    raw(['shell', args.map(shellQuote).join(' ')], timeout, operation, beforeDispatch, onDispatch);
-  const ui = injectedUi ?? platform({ platform: 'android' }, 'private', async (exe, args) => {
+  const shell = (args, timeout, operation, beforeDispatch, onDispatch, options) =>
+    raw(['shell', args.map(shellQuote).join(' ')], timeout, operation, beforeDispatch, onDispatch, options);
+  // The shared window guard, answered by `read` instead of a named ADB device.
+  const windowGuard = read => injectedUi ?? platform({ platform: 'android' }, 'private', async (exe, args) => {
     const kind = /^'dumpsys' 'window' '(-a|displays|windows)'$/.exec(args[3])?.[1];
     need(exe === 'adb' && args[0] === '-s' && args[1] === 'private' && args[2] === 'shell' && kind,
       'unexpected Dora UI transport');
-    return probe(`window-geometry:${kind}`, async () => {
+    return read(kind);
+  });
+  const liveGuard = windowGuard(kind => probe(`window-geometry:${kind}`, async () => {
       try {
         // One UI's split window list can outlast the usual ADB wall-clock cap.
         // Allow more time for its reply, not for the WindowManager service.
         const result = await shell(['dumpsys', '-t', '5', 'window', kind],
-          kind === 'windows' ? splitWindowsTransportMs : windowTransportMs);
-        // dumpsys can report a service timeout after emitting a partial dump.
-        const expired = /^\s*(?:\*{3} SERVICE 'window' )?DUMP TIMEOUT\b/m;
-        return { ...result, timedOut: expired.test(result.stdout.toString()) || expired.test(result.stderr.toString()) };
+          kind === 'windows' ? splitWindowsTransportMs : windowTransportMs, false, undefined, undefined, { stage: 'window-geometry' });
+        return { ...result, timedOut: dumpExpired(result) };
       } catch (error) {
         // The broad -a probe on One UI can exceed even the transport cap.
         // The shared window guard already has a checked split-read fallback.
         if (kind !== '-a' || !(error instanceof DoraError) || error.code !== 'TIMEOUT') throw error;
         return { code: 1, timedOut: true };
       }
+    }));
+  // Answer the guard's split reads (displays, windows, displays) from one
+  // ops.inputWindow reply. Those three alone are its complete check; `-a` is only
+  // another way to get them and is refused here, as when it times out.
+  const readGuard = reads => {
+    let displays = reads.displays;
+    return windowGuard(async kind => {
+      if (kind === '-a') return { code: 1, timedOut: true };
+      const result = kind === 'windows' ? reads.windows : displays;
+      if (kind === 'displays') displays = reads.displaysAfter;
+      return { ...result, timedOut: dumpExpired(result) };
     });
-  });
-  const uiautomatorDump = () => probe('uiautomator-dump', () => ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], 18_000));
-  const readView = async (bundle, mode, selection, sameWindow, retry) => {
-    const window = await probe('uiautomator-foreground-before', () => ops.foreground(bundle, true, sameWindow));
-    const view = await observeHierarchy(uiautomatorDump, data => {
-      const parsed = spawnSync('python3', ['-I', '-B', parser, bundle, mode, JSON.stringify(selection)],
-        { input: data, timeout: 15_000, maxBuffer: 32 * 1024 * 1024 });
-      if (parsed.status !== 0) {
-        const outcome = parsed.error?.code === 'ETIMEDOUT' ? 'TIMEOUT' : hierarchyFailure(data);
-        failProbe('Dora UIAutomator hierarchy could not be verified', {
-          stage: 'uiautomator-parse', outcome, ...(parsed.status !== null && { exit: parsed.status }), ...hierarchyShape(data),
-        });
-      }
-      return JSON.parse(parsed.stdout);
-    }, retry);
-    need(view.ownedRoot === true, 'Dora hierarchy is not owned by the approved app');
-    await probe('uiautomator-foreground-after', () => ops.foreground(bundle, true, window));
-    return { ...view, window };
   };
-  const stable = async (bundle, mode, selection, first, retry) => {
-    need(first.target, 'Dora UI selector did not resolve to a unique safe node');
-    await delay(300);
-    const after = await readView(bundle, mode, selection, first.window, retry);
-    need(equal(after.target, first.target), 'Dora UI target changed before input');
-    const [l, t, r, b] = after.target.bounds;
-    const point = [Math.floor((l + r) / 2), Math.floor((t + b) / 2)];
-    const issue = await ui.uiPoint(bundle, first.window, point);
-    if (issue) failProbe(`Dora input window refused: ${issue.code}${issue.reason ? ` (${issue.reason})` : ''}`, {
+  // Directly before input: the same app window has focus, the screen is on and
+  // unlocked, and nothing covers any of the points.
+  const requireInputWindow = async (bundle, sameWindow, points, refusal) => {
+    const reads = await probe('window-before-input', () => ops.inputWindow(bundle, sameWindow));
+    const check = async (guard, window) => {
+      for (const point of points) {
+        const issue = await guard().uiPoint(bundle, window, point);
+        if (issue) return issue;
+      }
+    };
+    let issue = await check(() => readGuard(reads), reads.window);
+    if (issue?.code === 'UI_WINDOW_UNVERIFIED') {
+      // Not a finding, only missing data: ask the phone again the long way, then prove the focus again.
+      issue = await check(() => liveGuard, reads.window);
+      if (!issue) await probe('window-before-input', () => ops.foreground(bundle, true, reads.window));
+    }
+    if (issue) failProbe(refusal ?? `Dora input window refused: ${issue.code}${issue.reason ? ` (${issue.reason})` : ''}`, {
       stage: 'window-geometry', outcome: issue.code, ...(issue.reason && { reason: issue.reason }),
       ...(issue.coveringWindow && { coveringWindow: issue.coveringWindow }),
     });
-    return point;
+    return reads.window;
   };
-  const input = async (args, beforeDispatch, onDispatch) => {
-    const result = await probe(`input-${args[0]}`, () => shell(['input', ...args], 8000, true, beforeDispatch, onDispatch));
+  const uiautomatorDump = () => probe('uiautomator-dump', () => ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], 18_000, { stage: 'hierarchy' }));
+  const parseView = (bundle, mode, selection, data) => {
+    const parsed = spawnSync('python3', ['-I', '-B', parser, bundle, mode, JSON.stringify(selection)],
+      { input: data, timeout: 15_000, maxBuffer: 32 * 1024 * 1024 });
+    if (parsed.status !== 0) {
+      const outcome = parsed.error?.code === 'ETIMEDOUT' ? 'TIMEOUT' : hierarchyFailure(data);
+      failProbe('Dora UIAutomator hierarchy could not be verified', {
+        stage: 'uiautomator-parse', outcome, ...(parsed.status !== null && { exit: parsed.status }), ...hierarchyShape(data),
+      });
+    }
+    return JSON.parse(parsed.stdout);
+  };
+  // The hierarchy after a focus read. The caller's next focus read closes the
+  // bracket; nothing is sent in between, so one read serves both sides.
+  const openView = async (bundle, mode, selection, sameWindow, retry) => {
+    const window = await probe('uiautomator-foreground-before', () => ops.foreground(bundle, true, sameWindow));
+    const view = await observeHierarchy(uiautomatorDump, data => parseView(bundle, mode, selection, data), retry);
+    need(view.ownedRoot === true, 'Dora hierarchy is not owned by the approved app');
+    return { ...view, window, at: performance.now() };
+  };
+  const readView = async (bundle, mode, selection, sameWindow, retry) => {
+    const view = await openView(bundle, mode, selection, sameWindow, retry);
+    await probe('uiautomator-foreground-after', () => ops.foreground(bundle, true, view.window));
+    return view;
+  };
+  // Two consecutive equal readings of the target in one window. A page that was
+  // still settling gets one more reading; the last two must always agree.
+  const stable = async (bundle, mode, selection, first, retry) => {
+    need(first.target, 'Dora UI selector did not resolve to a unique safe node');
+    let before = first;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await delay(Math.max(0, unmovedMs - (performance.now() - before.at)));
+      const after = await openView(bundle, mode, selection, first.window, retry);
+      if (after.target && equal(after.target, before.target)) {
+        const [l, t, r, b] = after.target.bounds;
+        return { target: after.target, window: first.window, point: [Math.floor((l + r) / 2), Math.floor((t + b) / 2)] };
+      }
+      before = after;
+    }
+    throw new DoraError('Dora UI target changed before input');
+  };
+  const input = async (args, beforeDispatch, onDispatch, alongside) => {
+    const result = await probe(`input-${args[0]}`, () => shell(['input', ...args], 8000, true, beforeDispatch, onDispatch, { alongside, stage: 'input' }));
     need(!androidCommandRejected(result), 'Dora Android input was rejected');
   };
   const processes = async bundle => {
@@ -216,26 +264,39 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
       run.processFailure = safeMessage(error);
     }
   };
-  const windowOf = async (bundle, names, expected) => {
-    const window = await ops.foreground(bundle, true, expected?.window, names);
+  const windowOf = async (bundle, names, expected) => sameFocus(await ops.foreground(bundle, true, expected?.window, names), expected);
+  const sameFocus = (window, expected) => {
     const result = typeof window === 'string' ? { window, foreground: true } : { ...window, foreground: false };
     if (!result.window || expected && (result.window !== expected.window || result.anrProcess !== expected.anrProcess)) {
       failProbe('Dora screenshot focus changed', { stage: 'screenshot-focus', outcome: result.window ? 'WINDOW_CHANGED' : 'NO_FOCUSED_WINDOW' });
     }
     return result;
   };
-  const shot = async (bundle, out, window, native = false, anrNames, recheck, beforeCapture) => {
-    const current = await windowOf(bundle, anrNames, window && { window, foreground: true });
-    const beforeDispatch = beforeCapture ? async () => { await recheck?.(); await beforeCapture(); } : recheck;
-    const png = native ? await probe('dora-native-screen', async () => { await beforeCapture?.(); return ops.nativeScreen(); })
-      : await probe('screencap', () => ops.device(['exec-out', 'screencap', '-p'], 15_000, { operation: true, beforeDispatch }));
-    await windowOf(bundle, anrNames, current);
-    const capture = capturePng(png);
+  const capture = async (bundle, native = false, anrNames, recheck, beforeCapture) => {
+    let current, png;
+    if (native) {
+      current = await windowOf(bundle, anrNames);
+      png = await probe('dora-native-screen', async () => { await beforeCapture?.(); return ops.nativeScreen(); });
+      await windowOf(bundle, anrNames, current);
+    } else {
+      await recheck?.();
+      await beforeCapture?.();
+      const screen = await probe('screencap', () => ops.captureScreen(bundle, undefined, anrNames));
+      current = sameFocus(screen.before);
+      sameFocus(screen.after, current);
+      png = screen.png;
+    }
+    return { png, details: { ...capturePng(png), window: current.window, ...(current.anrProcess && { anrProcess: current.anrProcess }) } };
+  };
+  // Write only after a lease check that follows the capture.
+  const keepCapture = async (out, { png, details }, recheck) => {
     await ops.checkpoint();
     await recheck?.();
     writeNew(out, png);
-    return { out, ...capture, window: current.window, ...(current.anrProcess && { anrProcess: current.anrProcess }) };
+    return { out, ...details };
   };
+  const shot = async (bundle, out, native, anrNames, recheck, beforeCapture) =>
+    keepCapture(out, await capture(bundle, native, anrNames, recheck, beforeCapture), recheck);
   const hasTime = ms => { try { ops.assertBudget(ms); return true; } catch { return false; } };
   // Follow the app's focus after input. Only the observation repeats, never the input.
   // Another app's window or a system dialog fails at once.
@@ -425,7 +486,7 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
       const candidates = [first, newest].filter((process, index, all) => process && all.findIndex(p => p?.pid === process.pid) === index);
       const anrNames = [...new Set([...run.seen.values()].map(process => process.name))];
       const evidence = {
-        screenshot: await evidenceRead(() => shot(bundle, screenshot, undefined, false, anrNames, recheck), recheck),
+        screenshot: await evidenceRead(() => shot(bundle, screenshot, false, anrNames, recheck), recheck),
         logcat: await evidenceRead(() => captureLogs(bundle, run, log, undefined, 12_000, recheck), recheck),
         anr: [],
       };
@@ -479,9 +540,10 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     need(opts.transport === undefined || opts.transport === 'native', 'unsupported Dora Android transport');
     const native = opts.transport === 'native';
     const mark = status => { sent.status = status; };
-    const dispatch = async (args, before) => {
-      if (native) await probe(`dora-native-${args[0]}`, () => ops.nativeInput(args, before, mark));
-      else await input(args, before, () => mark('UNKNOWN'));
+    // checkWindow is the last read before the input. ADB runs it beside the lease check.
+    const dispatch = async (args, checkWindow, before) => {
+      if (native) await probe(`dora-native-${args[0]}`, () => ops.nativeInput(args, async () => { await checkWindow(); await before?.(); }, mark));
+      else await input(args, before, () => mark('UNKNOWN'), checkWindow);
       mark('SENT');
       // The page can have changed, so its observation has its own single retry.
       retry.available = hasTime(30_000);
@@ -556,7 +618,10 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
       : launchCapture ? 100_000 + observeMs + (logOut ? 120_000 : 0) + (anrOut ? 40_000 : 0)
       : ['tap', 'text'].includes(action) ? 155_000 + splitWindowsTransportMs - windowTransportMs
       : action === 'ui-dump' ? 90_000 : action === 'logs' ? 170_000 : 65_000);
-    const app = await ops.verify(bundle);
+    // A selector tap opens its first hierarchy bracket while the app is verified.
+    // This read is only used if verify passes; a refusal is repeated and reported below.
+    const opening = selector && ops.foreground(bundle, true).then(window => ({ window }), error => ({ error }));
+    const [app, opened] = await together(ops.verify(bundle), opening);
     const { markerException } = app;
     const recheckMarker = markerException ? async () => {
       need(cardId === markerException, 'Dora marker exception requires the same --approved-card used at install');
@@ -572,8 +637,11 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
       { ...request, textField: opts['element-id'] ? 'id:' + opts['element-id'] : undefined }, readApproval);
     const decision = await recheck();
     const labels = decision.selectors.map(parseUiSelector);
-    if (['tap', 'swipe'].includes(action)) await androidAlerts(ops, bundle, name, retry);
-    let result;
+    const seen = {};
+    const promptsBefore = ['tap', 'swipe'].includes(action) ? await androidAlerts(ops, bundle, name, retry, { seen }) : [];
+    // `finishTap` captures the page last, when prompts are handled. `proven`: the last remote step was a lease check.
+    let result, finishTap, proven = false;
+    const focusAfterInput = () => afterInput(() => probe('foreground-after-input', () => ops.foreground(bundle, true)));
     if (action === 'region') {
       const run = runs.get(bundle);
       const available = async () => { await ops.checkpoint(); await recheck(); await recheckMarker?.(); };
@@ -650,19 +718,27 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
       const view = await readView(bundle, 'ui-dump', { labels }, undefined, retry);
       await ops.checkpoint();
       writeNew(out, view.dump + '\n');
+      proven = true;
       result = { out, foreground: true };
     } else if (action === 'swipe' || action === 'tap' && opts.x !== undefined) {
       const coordinates = action === 'tap' ? [opts.x, opts.y] : ['from-x', 'from-y', 'to-x', 'to-y'].map(field => opts[field]);
       need(coordinates.every(value => /^\d{1,5}$/.test(value ?? '')), 'Dora requires bounded coordinates');
-      const window = await probe('foreground-before-input', () => ops.foreground(bundle, true));
-      for (let i = 0; i < coordinates.length; i += 2) {
-        need(!await ui.uiPoint(bundle, window, coordinates.slice(i, i + 2).map(Number)), 'Dora input point is outside the owned app');
-      }
+      const points = [];
+      for (let i = 0; i < coordinates.length; i += 2) points.push(coordinates.slice(i, i + 2).map(Number));
       const duration = opts['duration-ms'] ?? '300';
       need(/^\d{1,4}$/.test(duration) && Number(duration) > 0 && Number(duration) <= 5000, 'invalid swipe duration');
-      await dispatch([action, ...coordinates, ...(action === 'swipe' ? [duration] : [])]);
-      const after = await afterInput(() => probe('foreground-after-input', () => ops.foreground(bundle, true)));
-      result = { window: after, windowChanged: after !== window, ...(!native && { [action === 'tap' ? 'tapped' : 'swiped']: true }), ...delivery, foreground: true };
+      let window;
+      await dispatch([action, ...coordinates, ...(action === 'swipe' ? [duration] : [])], async () => {
+        window = await requireInputWindow(bundle, undefined, points, 'Dora input point is outside the owned app');
+      });
+      // Refuse another app or a system dialog before any prompt is handled.
+      await focusAfterInput();
+      result = { ...(!native && { [action === 'tap' ? 'tapped' : 'swiped']: true }), ...delivery, foreground: true };
+      finishTap = async () => {
+        // Look again after the prompt check: a slow page may only now have opened.
+        const [, after] = await together(ops.checkpoint(), focusAfterInput());
+        return { window: after, windowChanged: after !== window };
+      };
     } else if (action === 'tap' || action === 'text') {
       const fixtureProbe = action === 'tap' && isFixture(profile, bundle, app.sha256, cardId) && selector === 'text:Dora Trial Fixture';
       const mode = action === 'text' ? 'ui-field' : fixtureProbe ? 'ui-fixture-tap' : 'ui-tap';
@@ -674,31 +750,46 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
       if (action === 'text') need(field && !sensitive.test(field), 'Dora refuses account data entry fields');
       const target = fixtureProbe ? ['text', 'Dora Trial Fixture\nR-DORA-A93C', null] : parseUiSelector(field || selector);
       const selection = { target, labels };
-      const first = await readView(bundle, mode, selection, undefined, retry);
-      const point = await stable(bundle, mode, selection, first, retry);
-      await ops.foreground(bundle, true, first.window);
+      let first;
+      if (action === 'tap' && opened?.window && !promptsBefore.length && seen.hierarchy) {
+        // Nothing was sent since the prompt check read this hierarchy inside the
+        // opened focus bracket, so it can be the first of the two readings.
+        try {
+          const view = parseView(bundle, mode, selection, seen.hierarchy);
+          if (view.ownedRoot === true && view.target) first = { ...view, window: opened.window, at: seen.at };
+        } catch (error) { if (!(error instanceof DoraError)) throw error; }
+      }
+      // Also when the target was not there yet: read the page again.
+      first ??= await openView(bundle, mode, selection, undefined, retry);
+      const { target: found, point } = await stable(bundle, mode, selection, first, retry);
+      const checkWindow = () => requireInputWindow(bundle, first.window, [point]);
       const beforeDispatch = async () => {
         const current = await recheck();
         if (field && current.scope.textField) need(current.scope.textField === field, 'Dora text field changed before input');
       };
       if (action === 'tap') {
-        await dispatch(['tap', ...point], beforeDispatch);
-        // The control can open another page of this app: capture whichever of its
-        // windows now has focus, not the one that was tapped.
-        const capture = await afterInput(() => probe('post-tap-screenshot', () => shot(bundle,
-          evidencePath(dir, path.join(dir, `dora-tap-${randomUUID()}.png`)), undefined, native)));
-        result = { ...(!native && { tapped: true }), ...delivery, foreground: true, window: capture.window,
-          windowChanged: capture.window !== first.window, bounds: first.target.bounds, capture };
+        await dispatch(['tap', ...point], checkWindow, beforeDispatch);
+        // Refuse another app or a system dialog before any prompt is handled.
+        await focusAfterInput();
+        result = { ...(!native && { tapped: true }), ...delivery, foreground: true, bounds: found.bounds };
+        finishTap = async () => {
+          // The control can open another page of this app: capture whichever of its
+          // windows now has focus, not the one that was tapped.
+          const taken = await afterInput(() => probe('post-tap-screenshot', () => capture(bundle, native)));
+          const saved = await keepCapture(evidencePath(dir, path.join(dir, `dora-tap-${randomUUID()}.png`)), taken);
+          return { window: saved.window, windowChanged: saved.window !== first.window, capture: saved };
+        };
       } else {
-        await dispatch(['text', native ? opts.value : opts.value.replaceAll(' ', '%s')], beforeDispatch);
+        await dispatch(['text', native ? opts.value : opts.value.replaceAll(' ', '%s')], checkWindow, beforeDispatch);
         const after = await readView(bundle, mode, selection, first.window, retry);
-        const [l, t, r, b] = first.target.bounds, [l2, t2, r2, b2] = after.target?.bounds ?? [];
-        need(after.target && equal(after.target.node, first.target.node) && l === l2 && t === t2 && b === b2 && r2 <= r && r2 > l2,
+        const [l, t, r, b] = found.bounds, [l2, t2, r2, b2] = after.target?.bounds ?? [];
+        need(after.target && equal(after.target.node, found.node) && l === l2 && t === t2 && b === b2 && r2 <= r && r2 > l2,
           'Dora editable field could not be reverified after input');
-        result = { textSent: true, ...delivery, foreground: true, submitted: false, bounds: first.target.bounds, afterBounds: after.target.bounds };
+        result = { textSent: true, ...delivery, foreground: true, submitted: false, bounds: found.bounds, afterBounds: after.target.bounds };
       }
     } else if (action === 'screenshot') {
-      result = { ...await shot(bundle, out, undefined, native, undefined, undefined, () => ops.markLogPhase?.(bundle, action)), ...(native && { transport: 'native' }), foreground: true };
+      result = { ...await shot(bundle, out, native, undefined, undefined, () => ops.markLogPhase?.(bundle, action)), ...(native && { transport: 'native' }), foreground: true };
+      proven = true;
     } else if (action === 'keyevent') {
       const before = await ops.foreground(bundle, true);
       if (opts.key === 'POWER') ops.markPower(await ops.screenState());
@@ -735,18 +826,27 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
     if (['tap', 'swipe'].includes(action)) {
       try { result.alerts = await androidAlerts(ops, bundle, name, retry); }
       catch (error) {
-        // The page was already captured; point to it so the caller need not repeat the tap.
-        if (error instanceof DoraError && result.capture) error.doraEvidence = { ...error.doraEvidence, capture: result.capture };
+        // Show the page anyway, so the caller need not repeat the tap.
+        if (error instanceof DoraError && !error.endsLease) {
+          try { error.doraEvidence = { ...error.doraEvidence, ...await finishTap() }; } catch { /* Keep the first failure. */ }
+        }
         throw error;
       }
+      Object.assign(result, await finishTap());
+      proven = true;
     }
-    await ops.checkpoint();
+    if (!proven) await ops.checkpoint();
     return writeReceipt({ ...base(action, bundle, cardId), ...result, ...(markerException && { markerException }) });
   };
   return async (action, opts, urls = []) => {
     const sent = { status: 'NOT_SENT' };
     if (!inputActions.has(action)) return perform(action, opts, urls, sent);
-    try { return { ...await perform(action, opts, urls, sent), inputStatus: sent.status }; }
-    catch (error) { throw withInputStatus(error, sent.status); }
+    const endTrace = ops.startTrace?.();
+    try { return { ...await perform(action, opts, urls, sent), inputStatus: sent.status, ...(endTrace && { timings: endTrace() }) }; }
+    catch (error) {
+      const failure = withInputStatus(error, sent.status);
+      if (endTrace) failure.doraEvidence.timings = endTrace();
+      throw failure;
+    }
   };
 }

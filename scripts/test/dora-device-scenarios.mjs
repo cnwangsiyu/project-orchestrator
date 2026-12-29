@@ -6,14 +6,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { command, DoraError, quotaError } from '../res/dora-common.mjs';
 import { createLogStream } from '../res/dora-android-log-stream.mjs';
 import { requestProjectLease, serveProjectLease } from '../res/dora-project.mjs';
 import { projectActions } from '../res/dora-project-actions.mjs';
-import { androidInstallTimeoutFor, doraCli, runDoraLease } from '../res/dora-device.mjs';
+import { androidInstallTimeoutFor, doraCli, phoneScript, phoneSections, runDoraLease } from '../res/dora-device.mjs';
 import { androidTransferTimeoutFor, stagedPackageTimeoutFor } from '../res/dora-android-transfer.mjs';
 import { leaseProfiles, profiles } from '../res/device-host.mjs';
+import { answerPhoneScript, isPhoneScript } from './fixtures/dora-phone.mjs';
 import { androidLauncherComponent, androidResolvedComponent } from '../res/device-platform.mjs';
 // T386: TikTok exposes several MAIN/LAUNCHER entries; resolve-activity returns the chooser, query-activities lists the app's own.
 assert.equal(androidResolvedComponent('priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false\nandroid/com.android.internal.app.ResolverActivity\n', 'com.zhiliaoapp.musically'), null);
@@ -140,6 +142,8 @@ async function scenario(options = {}) {
       }
       assert.deepEqual(args.slice(0, 2), ['-t', '1']);
       const command = args.slice(2);
+      if (isPhoneScript(command)) return answerPhoneScript(command[1], (single, exec) =>
+        this.run(['-t', '1', ...(exec ? ['exec-out', ...single.split(' ')] : ['shell', single])], 12_000));
       if (options.projectLease && command[0] === 'install' && command.at(-1) === '/task/second.apk') {
         assert.deepEqual(command, ['install', '-g', '--user', '0', '/task/second.apk']);
         add('installSecond');
@@ -186,7 +190,7 @@ async function scenario(options = {}) {
       const boundedDump = command[1]?.startsWith("'dumpsys' '-t' '5' ");
       if (boundedDump) assert.equal(_timeout, 12_000);
       const shell = command[1]?.replaceAll("'", '').replace(/^dumpsys -t 5 /, 'dumpsys ');
-      const page = options.page?.(command, shell);
+      const page = await options.page?.(command, shell);
       if (options.stolen) generation = 'other-generation';
       if (page !== undefined) return packageReply ? reply({ stdout: page }) : answer(page);
       if (options.stream && shell === 'date +%s.%N') return answer(streamClock);
@@ -487,6 +491,18 @@ for (const stream of ['explicit', 'release', 'expiry']) {
   ]);
 }
 
+// Several reads in one remote shell: every section survives a real shell, and a cut-off reply is refused.
+for (const PATH of ['/usr/bin:/bin', '/bin']) { // The second has no gzip.
+  const commands = [['open', "printf 'no newline'"], ['binary', "printf '\\000\\377\\n'"], ['failed', '(echo hidden >&2; exit 7)'],
+    ['forged', "printf '\\nother-mark 0 1.0\\n'"], ['path', "p=$(printf 'package:/a b'); r=$?; printf '%s\\n' \"$p\"; (exit $r)"], ['use', 'printf %s "${p#package:}"']];
+  const reply = spawnSync('/bin/sh', ['-c', phoneScript('mark-1', commands)], { env: { PATH } });
+  const sections = phoneSections(reply.stdout, 'mark-1', commands);
+  assert.deepEqual(Object.entries(sections).map(([name, { output, code }]) => [name, output.toString('latin1'), code]), [
+    ['open', 'no newline', 0], ['binary', '\0\xff\n', 0], ['failed', '', 7], ['forged', '\nother-mark 0 1.0\n', 0], ['path', 'package:/a b\n', 0], ['use', '/a b', 0]]);
+  assert.equal(phoneSections(reply.stdout.subarray(0, -9), 'mark-1', commands), undefined);
+  assert.equal(phoneSections(reply.stdout, 'mark-2', commands), undefined);
+}
+
 // T494: taps on a real controller, real foreground checks and a fake phone.
 {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dora-tap-page-')));
@@ -503,7 +519,19 @@ for (const stream of ['explicit', 'release', 'expiry']) {
     const options = { projectLease: true, page(command, shell) {
       if (command[0] === 'exec-out') return state.brokenScreen ? Buffer.from('not a PNG') : undefined;
       if (command[1] === '-tt') { state.reads++; return state.dumps.shift() ?? tree; }
+      if (options.geometry && shell === 'dumpsys window windows') {
+        const [component, id] = windows[state.page], [owner] = component.split('/');
+        const row = (index, name, pkg, type) => `  Window #${index} Window{${name}}:\n    mDisplayId=0\n    mOwnerUid=10123 package=${pkg}\n    mAttrs={ty=${type}}\n    Frames: frame=[0,0][300,600]\n    isVisible=true\n`;
+        const list = 'WINDOW MANAGER WINDOWS (dumpsys window windows)\n' + (state.cover ? row(0, 'ee u0 Overlay', 'com.example.overlay', 'APPLICATION_OVERLAY') : '')
+          + row(state.cover ? 1 : 0, `${id} u0 ${component}`, owner, 'BASE_APPLICATION') + '  mTopFocusedDisplayId=0';
+        const change = state.duringWindows?.(options);
+        return change?.then ? change.then(() => list) : list;
+      }
       const [component, id] = windows[state.page];
+      if (options.geometry && shell === 'dumpsys window displays') {
+        return `WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)\n  Display: mDisplayId=0\n  mCurrentFocus=Window{${id} u0 ${component}}\n  InsetsState\n`
+          + '    mDisplayFrame=Rect(0, 0 - 300, 600)\n      InsetsSource id=1 type=statusBars frame=[0,0][300,12] visible=true flags=[]';
+      }
       if (shell === 'dumpsys window displays') return state.unfocused-- > 0 ? 'mCurrentFocus=null\nmFocusedApp=null' : `mCurrentFocus=Window{${id} u0 ${component}}`;
       if (shell === 'dumpsys activity activities') return `topResumedActivity=ActivityRecord{123 u0 ${component} t1}`;
       if (shell?.startsWith('input ')) {
@@ -515,7 +543,7 @@ for (const stream of ['explicit', 'release', 'expiry']) {
         return '';
       }
     }, async control(ops) {
-      const execute = projectActions({ profile, context, board: dir, dir, ops, ui: { uiPoint: async () => null } });
+      const execute = projectActions({ profile, context, board: dir, dir, ops, ...(!options.geometry && { ui: { uiPoint: async () => null } }) });
       return serveProjectLease({ socketFile, context, ops, execute, assertRunning() {}, publish: ready.resolve, finalized: finalized.promise });
     }, ...extra };
     const done = scenario(options);
@@ -523,7 +551,7 @@ for (const stream of ['explicit', 'release', 'expiry']) {
     await ready.promise;
     const request = (verb, opts = {}) => requestProjectLease(socketFile, { context, options: { verb, generation: context.generation, ...opts } });
     const act = (verb, opts, changes = {}) => {
-      Object.assign(state, { page: 'entry', opens: 'settings', dumps: [], dumpsAfter: undefined, reads: 0, taps: 0, unfocused: 0, brokenScreen: false, lostReply: false }, changes);
+      Object.assign(state, { page: 'entry', opens: 'settings', dumps: [], dumpsAfter: undefined, reads: 0, taps: 0, unfocused: 0, brokenScreen: false, lostReply: false, cover: false, duringWindows: undefined }, changes);
       return request(verb, { bundle, ...opts });
     };
     return { state, request, act, done, options };
@@ -590,6 +618,59 @@ for (const stream of ['explicit', 'release', 'expiry']) {
     assert.equal(released.status, 'PASS');
     assert.equal(result.packages[0].cleanup, 'ABSENCE_VERIFIED');
     assert.equal(calls.filter(call => call === 'install').length, 1);
+
+    // The real window guard, and the cost of each input in remote round trips.
+    for (const pixelPolicy of [false, true]) {
+      const guarded = await open({ geometry: true, pixelPolicy });
+      const { state: phone, act: send } = guarded;
+      const swipe = { 'from-x': '65', 'from-y': '300', 'to-x': '65', 'to-y': '100' };
+      if (pixelPolicy) assert.equal((await send('tap', byPoint)).status, 'PASS'); // Learns that this phone needs the owner reads.
+      for (const [verb, opts, phoneTrips, stages] of [
+        ['tap', byText, 10, ['foreground', 'app-identity', 'lease-check', 'hierarchy', 'foreground', 'hierarchy',
+          'lease-check', 'input-window', 'input', 'lease-check', 'foreground', 'hierarchy', 'screen-capture', 'lease-check']],
+        ['tap', byPoint, 7, ['app-identity', 'lease-check', 'hierarchy', 'lease-check', 'input-window', 'input', 'lease-check',
+          'foreground', 'hierarchy', 'lease-check', 'foreground']],
+        ['swipe', swipe, 7, ['app-identity', 'lease-check', 'hierarchy', 'lease-check', 'input-window', 'input', 'lease-check',
+          'foreground', 'hierarchy', 'lease-check', 'foreground']],
+      ]) {
+        const reply = await send(verb, opts);
+        assert.deepEqual([reply.status, reply.inputStatus, reply.window, reply.windowChanged], ['PASS', 'SENT', 'b2', true], reply.failure);
+        assert.deepEqual(reply.timings.roundTrips, { provider: 8, phone: phoneTrips }, verb);
+        assert.deepEqual(reply.timings.stages.map(row => row.stage).sort(), [...stages].sort());
+        const at = stage => reply.timings.stages.findIndex(row => row.stage === stage);
+        assert(at('input-window') < at('input') && reply.timings.stages.every(row => row.ms >= 0 && row.startMs >= 0));
+        assert.equal(reply.timings.stages[at('input-window')].onPhoneMs.windows, 1000);
+      }
+      for (const opts of [byText, byPoint]) {
+        const refused = async (outcome, changes) => {
+          const details = kept(await send('tap', opts, changes), 'NOT_SENT');
+          assert.equal(details.outcome, outcome);
+          assert(details.timings.stages.length > 0);
+          assert.equal(phone.taps, 0, outcome);
+          return details;
+        };
+        assert.equal((await refused('UI_TARGET_OCCLUDED', { cover: true })).coveringWindow.package, 'com.example.overlay');
+        // Focus moves while the windows are being read, after the focus read passed.
+        await refused('FOREGROUND_MISMATCH', { duringWindows() { phone.page = 'foreign'; } });
+        await refused('FOREGROUND_MISMATCH', { duringWindows() { phone.page = 'permission'; } });
+      }
+      const moved = y => tree.replace('[30,30][100,100]', `[30,${y}][100,${y + 70}]`);
+      const settled = await send('tap', byText, { dumps: [tree, moved(40), moved(40)] });
+      assert.deepEqual([settled.status, settled.bounds, phone.taps], ['PASS', [30, 40, 100, 110], 1]);
+      kept(await send('tap', byText, { dumps: [tree, moved(40), moved(50)] }), 'NOT_SENT');
+      assert.equal(phone.taps, 0, 'a target that keeps moving is refused');
+      // The lease check before input is repeated when the window read outlasted it.
+      const { now } = performance;
+      const outlast = async () => { await delay(50); performance.now = () => now.call(performance) + 5000; };
+      const slow = await send('tap', byPoint, { duringWindows: outlast });
+      performance.now = now;
+      assert.deepEqual([slow.status, slow.timings.roundTrips.provider], ['PASS', 10]);
+      // Ownership lost during that read: nothing is sent and the lease ends.
+      const lost = await send('tap', byText, { duringWindows: async options => { await outlast(); options.stolen = true; } });
+      performance.now = now;
+      assert.deepEqual([lost.inputStatus, lost.leaseState, phone.taps], ['NOT_SENT', 'ENDED', 0]);
+      await guarded.done;
+    }
 
     // Lost ownership, transport or app identity still ends the lease and says what happened to the input.
     for (const [loss, inputStatus, change] of [

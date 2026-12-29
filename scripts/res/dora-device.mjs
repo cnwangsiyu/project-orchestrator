@@ -5,6 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { gunzipSync } from 'node:zlib';
 import { createHash, randomUUID } from 'node:crypto';
 import { androidStageAbsent, androidTransferTimeoutFor, removeAndroidStage, stagedPackageTimeoutFor, transferAndroidApk, usesParallelTransfer } from './dora-android-transfer.mjs';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +17,7 @@ import { doraUsage } from './dora-usage.mjs';
 import { nativeAndroidInput, nativeAndroidScreen } from './dora-official.mjs';
 import { createLogStream } from './dora-android-log-stream.mjs';
 import { launchMainLogSize, parseMainLogSize, readMainLogSize } from './dora-android-logcat.mjs';
-import { command, checked, dora, detail, findOccupied, matchGeneration, settleOccupy, DoraError, need, safeMessage, epoch } from './dora-common.mjs';
+import { command, checked, dora, detail, findOccupied, matchGeneration, settleOccupy, DoraError, need, safeMessage, epoch, together } from './dora-common.mjs';
 
 // ADB push plus package install over the private Dora transport scales with the APK:
 // 60 s base plus 1 s per MiB (a 300 MB TikTok APK gets ~6 min), capped at 20 minutes.
@@ -201,8 +202,45 @@ function packageOutcome({ code, output, stderr }, install) {
   return (install ? stdout.at(-1) === 'Success' : text(output) === 'Success') ? 'SUCCESS_LINE' : 'UNRECOGNIZED_REPLY';
 }
 
+const boundedDumpsys = args => ['dumpsys', '-t', '5', ...args].map(shellQuote).join(' ');
+const dumpOutcome = output => /DUMP TIMEOUT|dump timed out/i.test(output) ? 'TIMEOUT'
+  : /Permission Denial|Can't find service/i.test(output) ? 'COMMAND_UNVERIFIED' : 'PASS';
+const focusDumps = { windowFocus: ['window', 'displays'], resumedActivity: ['activity', 'activities'],
+  power: ['power'], keyguard: ['window', 'policy'] };
+// The lease proof before input may be at most this old when the input leaves.
+const leaseProofMs = 3000;
+
+// Several read-only commands in one remote shell, so they cost one round trip.
+// The random mark ends every section and carries its exit code and the phone
+// clock: phone text cannot forge a section and a cut-off reply has too few.
+// gzip is lossless and shortens window dumps, which are slow to transfer.
+export function phoneScript(mark, commands) {
+  return `m() { printf '\\n%s %s %s\\n' ${mark} "$1" "$(date +%s.%N)"; }; { m 0; ${
+    commands.map(([, command]) => `${command}; m $?; `).join('')
+  }} 2>/dev/null | if command -v gzip >/dev/null 2>&1; then gzip -1 -c; else cat; fi`;
+}
+
+export function phoneSections(data, mark, commands) {
+  let raw = data;
+  if (data[0] === 0x1f && data[1] === 0x8b) {
+    try { raw = gunzipSync(data, { maxOutputLength: 128 * 2 ** 20 }); } catch { return; }
+  }
+  const head = Buffer.from(`\n${mark} `), sections = {};
+  let from = 0, clock;
+  for (const name of [undefined, ...commands.map(([key]) => key)]) {
+    const start = raw.indexOf(head, from), end = start < 0 ? -1 : raw.indexOf('\n', start + head.length);
+    const tail = end >= 0 && /^(\d{1,3}) (\S+)$/.exec(raw.toString('latin1', start + head.length, end));
+    if (!tail) return;
+    const now = Number(tail[2]), ms = Math.round((now - clock) * 1000);
+    if (name) sections[name] = { output: raw.subarray(from, start), code: Number(tail[1]), ...(ms >= 0 && { ms }) };
+    clock = now;
+    from = end + 1;
+  }
+  return sections;
+}
+
 export async function runDoraLease({ profile, serial, model, sdk, seconds, fixture, screenshot, log, allowedVendor, session }, {
-  call = dora, startAdb = privateAdb, assertRunning = () => {}, now = Date.now, guard, authorize = () => {},
+  call: provider = dora, startAdb = privateAdb, assertRunning = () => {}, now = Date.now, guard, authorize = () => {},
 } = {}) {
   const receipt = { status: 'FAILED', kind: profile.kind, serial, model, sdk, idc: deviceIdc(session?.idc), idcSelection: session?.idcSelection, leaseVerified: false, timingsMs: {}, cleanup: {},
     ...(session?.inventoryDrift && { inventoryDrift: session.inventoryDrift }),
@@ -219,11 +257,29 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
   const ownedInstalls = new Map(), ownedStages = new Set();
   let uncertainStagedInstall = false;
   let hardDeadline, providerDeadline;
+  // Durations and remote round trips of one action, for its receipt. No phone content.
+  let trace;
+  const startTrace = () => {
+    const own = { from: performance.now(), stages: [], provider: 0, phone: 0 };
+    trace = own;
+    return () => {
+      if (trace === own) trace = undefined;
+      return { totalMs: Math.round(performance.now() - own.from), roundTrips: { provider: own.provider, phone: own.phone }, stages: own.stages };
+    };
+  };
+  const span = async (stage, run) => {
+    if (!trace || trace.stages.length >= 100) return run({});
+    const start = performance.now(), row = { stage, startMs: Math.round(start - trace.from) };
+    trace.stages.push(row);
+    try { return await run(row); } finally { row.ms = Math.round(performance.now() - start); }
+  };
+  const call = (...args) => { if (trace) trace.provider++; return provider(...args); };
   const get = async () => detail(await call('get', '--serial', serial), serial);
   const owned = async (device) => {
-    device ??= await get();
     session?.checkCandidate({ serial, model });
-    const row = await findOccupied(call, serial);
+    // Neither read uses the other's result; both must agree on the generation.
+    const [current, row] = await together(device ?? get(), findOccupied(call, serial));
+    device = current;
     need(matchGeneration(device, row, sessionId), 'Dora lease generation or current occupancy changed');
     need((session ? epoch(device.session.to_release_at) === providerDeadline : epoch(device.session.to_release_at) >= deadline) && device.online
       && device.device.os === 1 && device.device.device_type === 1 && device.device.model === model
@@ -254,10 +310,15 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       && (!transport || selector === transport), 'private ADB transport is missing, changed or not exclusive');
     transport = selector;
   };
-  const device = async (args, timeout = 8000, { beforeDispatch, onDispatch, packageReply = false, operation = false, stream } = {}) => {
+  const device = async (args, timeout = 8000, { beforeDispatch, onDispatch, alongside, packageReply = false, operation = false, stream, stage } = {}) => {
     if (!cleaningUp) assertRunning();
     withinLease();
-    if (session && operation) await dispatchCheckpoint('before-dispatch');
+    if (session && operation) {
+      let provenAt;
+      // The last window read can share the time of the lease check: both only read.
+      await together(dispatchCheckpoint('before-dispatch').then(() => { provenAt = performance.now(); }), alongside?.());
+      if (performance.now() - provenAt > leaseProofMs) await dispatchCheckpoint('before-dispatch');
+    }
     need(transport, 'private ADB transport was not verified');
     if (beforeDispatch) {
       await beforeDispatch();
@@ -269,7 +330,9 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     // A live controller can renew its lease. For this reader use the absolute
     // lease cap; normal release/expiry aborts it before any device cleanup.
     const limit = stream?.leaseLong ? hardDeadline - now() : Math.min(timeout, deadline - now() - 4000);
-    const result = await adb.run(['-t', transport, ...args], limit, { packageReply, ...(stream && { stream }) });
+    if (trace) trace.phone++;
+    const send = () => adb.run(['-t', transport, ...args], limit, { packageReply, ...(stream && { stream }) });
+    const result = await (stage ? span(stage, send) : send());
     if (session && operation) await dispatchCheckpoint('after-dispatch');
     return result;
   };
@@ -282,7 +345,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       throw error;
     }
   };
-  const checkpoint = (cleaning = false) => endsLeaseOnFailure(async () => { await gate(cleaning); await verifyTransport(); });
+  const checkpoint = (cleaning = false) => endsLeaseOnFailure(() => span('lease-check', async () => { await gate(cleaning); await verifyTransport(); }));
   const dispatchCheckpoint = async phase => {
     try { await checkpoint(); }
     catch (error) {
@@ -333,6 +396,17 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       throw error;
     }
   };
+  const readPhone = (stage, commands, timeout) => span(stage, async row => {
+    const mark = randomUUID();
+    const data = await device(['exec-out', phoneScript(mark, commands)], timeout);
+    const sections = phoneSections(data, mark, commands);
+    if (!sections) throw Object.assign(new DoraError('Dora phone reply is incomplete'), {
+      doraEvidence: { stage: 'phone-read', outcome: 'INCOMPLETE_REPLY', bytes: data.length } });
+    // Compare with the stage's own duration to tell a slow phone from a slow link.
+    row.onPhoneMs = Object.fromEntries(Object.entries(sections).map(([name, section]) => [name, section.ms ?? null]));
+    row.bytes = data.length;
+    return sections;
+  });
   const shell = async (...args) => text(await device(['shell', args.map(shellQuote).join(' ')]));
   const startLogStream = async ({ bundle, uid, dir, filter, byteLimit }) => {
     need(!logStream, 'Dora lease already has a logcat stream');
@@ -364,33 +438,34 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     return result;
   };
   let lastUserInventory;
-  const checkedUsers = async () => {
+  const checkUsers = async (list, currentUser) => {
     lastUserInventory = [];
     try {
-      const { users, complete } = androidUsers(await shell('cmd', 'user', 'list', '-v', '--all'), sdk);
+      const { users, complete } = androidUsers(await list(), sdk);
       lastUserInventory = users.map(({ id, type, flags }) => ({ id, ...(type && { type }), flags }));
       need(complete, 'Dora Android user inventory is unverified');
       need(users.some(({ id }) => id === 0) && users.every(({ id, profile, full }) =>
         id === 0 ? !profile && (full || sdk < 33) : profile && !full), 'Dora Android has a full or unverified secondary user');
-      need(await shell('am', 'get-current-user') === '0', 'Dora Android user 0 is not active');
+      need(await currentUser() === '0', 'Dora Android user 0 is not active');
       return users.map(({ id }) => id);
     } catch (error) {
       receipt.userInventory = lastUserInventory;
       throw error;
     }
   };
-  const present = async (id, bundle) => {
-    const rows = (await shell('pm', 'list', 'packages', '-u', '--user', String(id), bundle)).split(/\r?\n/).filter(Boolean);
+  const checkedUsers = () => checkUsers(() => shell('cmd', 'user', 'list', '-v', '--all'), () => shell('am', 'get-current-user'));
+  const listed = (output, bundle) => {
+    const rows = output.split(/\r?\n/).filter(Boolean);
     need(rows.every(line => /^package:[A-Za-z0-9_.]+$/.test(line)), 'Android package inventory unverified');
     return rows.includes(`package:${bundle}`);
   };
+  const present = async (id, bundle) => listed(await shell('pm', 'list', 'packages', '-u', '--user', String(id), bundle), bundle);
   const absentForAll = async (bundle) => {
     for (const id of await checkedUsers()) if (await present(id, bundle)) return false;
     return true;
   };
-  const installedOnlyForUser0 = async (bundle) => {
-    const ids = await checkedUsers();
-    need(await present(0, bundle), 'fixture presence after install is unverified');
+  const onlyForUser0 = async (ids, inUser0, bundle) => {
+    need(inUser0, 'fixture presence after install is unverified');
     if (ids.length === 1) return;
     // `-u` also lists globally known packages. Read the exact package's installed
     // bits to distinguish a hidden install from an uninstalled profile entry.
@@ -398,11 +473,40 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     need(states.size === ids.length && ids.every(id => states.has(id)) && states.get(0), 'fixture per-user install state is unverified');
     need(ids.every(id => id === 0 || !states.get(id)), 'fixture was installed outside Android user 0');
   };
-  const verifyApk = async (bundle, sha256) => {
-    const apk = (await shell('pm', 'path', '--user', '0', bundle)).match(/^package:(\/data\/app\/[A-Za-z0-9_./=+~-]+\/base\.apk)$/)?.[1];
+  const installedOnlyForUser0 = async bundle => {
+    const ids = await checkedUsers();
+    await onlyForUser0(ids, await present(0, bundle), bundle);
+  };
+  const apkPath = output => {
+    const apk = output.match(/^package:(\/data\/app\/[A-Za-z0-9_./=+~-]+\/base\.apk)$/)?.[1];
     need(apk, 'installed fixture is missing or not a single base APK');
-    const gotHash = (await shell('sha256sum', apk)).match(/^([a-f0-9]{64})\s+\//)?.[1];
-    need(gotHash === sha256, 'installed fixture SHA-256 differs from the signed APK');
+    return apk;
+  };
+  const checkApkHash = (output, sha256) => need(output.match(/^([a-f0-9]{64})\s+\//)?.[1] === sha256,
+    'installed fixture SHA-256 differs from the signed APK');
+  const verifyApk = async (bundle, sha256) => {
+    const apk = apkPath(await shell('pm', 'path', '--user', '0', bundle));
+    checkApkHash(await shell('sha256sum', apk), sha256);
+  };
+  // The checks of installedOnlyForUser0 and verifyApk with one round trip.
+  // Install and clean-up keep the single commands: they must not depend on this.
+  const verifyIdentity = async (bundle, sha256) => {
+    const quoted = shellQuote(bundle);
+    const reads = await readPhone('app-identity', [
+      ['users', 'cmd user list -v --all'], ['currentUser', 'am get-current-user'],
+      ['packages', `pm list packages -u --user 0 ${quoted}`],
+      ['path', `p=$(pm path --user 0 ${quoted}); r=$?; printf '%s\\n' "$p"; (exit $r)`],
+      ['hash', 'sha256sum "${p#package:}"'],
+    ], 20_000);
+    const read = name => {
+      need(reads[name].code === 0, `Dora app identity read failed: ${name}`);
+      return text(reads[name].output);
+    };
+    const ids = await checkUsers(() => read('users'), () => read('currentUser'));
+    await onlyForUser0(ids, listed(read('packages'), bundle), bundle);
+    const apk = apkPath(read('path')), hashed = read('hash');
+    checkApkHash(hashed, sha256);
+    need(hashed.endsWith(` ${apk}`), 'installed fixture SHA-256 was read from another file');
   };
   const dump = async (name, ...args) => {
     const start = performance.now();
@@ -410,28 +514,31 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     try {
       // Bound both the Android service dump and the ADB/network wait. The
       // display summary includes focus fields omitted by `window windows`.
-      output = text(await device(['shell', ['dumpsys', '-t', '5', ...args].map(shellQuote).join(' ')], 12_000));
-      outcome = /DUMP TIMEOUT|dump timed out/i.test(output) ? 'TIMEOUT'
-        : /Permission Denial|Can't find service/i.test(output) ? 'COMMAND_UNVERIFIED' : 'PASS';
+      output = text(await device(['shell', boundedDumpsys(args)], 12_000));
+      outcome = dumpOutcome(output);
     } catch (error) {
       outcome = error.code === 'TIMEOUT' ? 'TIMEOUT' : 'COMMAND_UNVERIFIED';
     }
     (receipt.probes ??= {})[name] = { outcome, durationMs: Math.round(performance.now() - start) };
     return { output: outcome === 'PASS' ? output : '', outcome };
   };
-  const screenState = async () => {
-    const power = await dump('power', 'power');
-    const policy = await dump('keyguard', 'window', 'policy');
+  const screenState = async () => screenFrom(await dump('power', 'power'), await dump('keyguard', 'window', 'policy'));
+  // Set once a phone reports no keyguard user: later focus reads then carry the
+  // two follow-up reads below in the same round trip.
+  let keyguardUserUnset = false;
+  const screenFrom = async (power, policy, owner) => {
     const state = androidScreen(power.output, policy.output, { keyguardDetails: true, keyguardMonitor: true });
     if (state.keyguardUser === ANDROID_USER_NULL && state.keyguardMonitor && state.secure === false
       && state.locked === false && state.screen !== UNKNOWN) {
       // An unset delegate user is not proof of who owns the keyguard.
       // An explicitly disabled user-0 lockscreen also rules out a stale secure=false.
+      keyguardUserUnset = true;
       const start = performance.now();
       let verified = false;
       try {
-        verified = await shell('am', 'get-current-user') === '0'
-          && await shell('cmd', 'lock_settings', 'get-disabled', '--user', '0') === 'true';
+        verified = owner ? owner.currentUser === '0' && owner.lockDisabled === 'true'
+          : await shell('am', 'get-current-user') === '0'
+            && await shell('cmd', 'lock_settings', 'get-disabled', '--user', '0') === 'true';
       } catch { /* A failed read cannot qualify the sentinel. */ }
       (receipt.probes ??= {}).keyguardUser0 = {
         outcome: verified ? 'PASS' : 'UNVERIFIED', durationMs: Math.round(performance.now() - start),
@@ -467,14 +574,60 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     receipt.screenBeforeLaunch = await screenState();
     need(unlocked(receipt.screenBeforeLaunch), 'Dora screen is off, locked or unverified; no unlock allowed');
   };
-  const foreground = async (bundle, strictWindow = false, sameWindow, anrNames) => {
-    const window = await dump('windowFocus', 'window', 'displays');
-    const activity = await dump('resumedActivity', 'activity', 'activities');
+  const focusCommands = (suffix = '') => [
+    ...Object.entries(focusDumps).map(([name, args]) => [name + suffix, boundedDumpsys(args)]),
+    ...(keyguardUserUnset ? [[`currentUser${suffix}`, 'am get-current-user'],
+      [`lockDisabled${suffix}`, 'cmd lock_settings get-disabled --user 0']] : []),
+  ];
+  // The four focus dumps of one readPhone call, with the outcome rules of dump().
+  const focusOf = (sections, suffix = '') => {
+    const reads = Object.fromEntries(Object.keys(focusDumps).map(name => {
+      const { output, code, ms } = sections[name + suffix];
+      const body = text(output), outcome = code === 0 ? dumpOutcome(body) : 'COMMAND_UNVERIFIED';
+      (receipt.probes ??= {})[name] = { outcome, ...(ms !== undefined && { onPhoneMs: ms }) };
+      return [name, { output: outcome === 'PASS' ? body : '', outcome }];
+    }));
+    const value = name => {
+      const section = sections[name + suffix];
+      return section.code === 0 ? text(section.output) : undefined;
+    };
+    if (sections[`currentUser${suffix}`]) reads.keyguardOwner = { currentUser: value('currentUser'), lockDisabled: value('lockDisabled') };
+    return reads;
+  };
+  const readFocus = async () => {
+    try { return focusOf(await readPhone('foreground', focusCommands(), 25_000)); }
+    catch (error) {
+      const outcome = error.code === 'TIMEOUT' ? 'TIMEOUT' : 'COMMAND_UNVERIFIED';
+      return Object.fromEntries(Object.keys(focusDumps).map(name => {
+        (receipt.probes ??= {})[name] = { outcome };
+        return [name, { output: '', outcome }];
+      }));
+    }
+  };
+  const foreground = async (bundle, ...expected) => checkFocus(await readFocus(), bundle, ...expected);
+  // The last read before input: focus, then every window with its geometry, then
+  // the displays again, so that a change during the read is seen.
+  const inputWindow = async (bundle, sameWindow) => {
+    const sections = await readPhone('input-window', [...focusCommands(),
+      ['windows', boundedDumpsys(['window', 'windows'])], ['displaysAfter', boundedDumpsys(['window', 'displays'])]], 45_000);
+    const window = await checkFocus(focusOf(sections), bundle, true, sameWindow);
+    const reply = ({ output, code }) => ({ code, stdout: output, stderr: Buffer.alloc(0) });
+    return { window, displays: reply(sections.windowFocus), windows: reply(sections.windows), displaysAfter: reply(sections.displaysAfter) };
+  };
+  // The screen between two focus reads. The caller compares both.
+  const captureScreen = async (bundle, sameWindow, anrNames) => {
+    const sections = await readPhone('screen-capture', [...focusCommands(), ['screencap', 'screencap -p'], ...focusCommands('After')], 45_000);
+    const before = await checkFocus(focusOf(sections), bundle, true, sameWindow, anrNames);
+    const after = () => checkFocus(focusOf(sections, 'After'), bundle, true, before?.window ?? before, anrNames);
+    need(sections.screencap.code === 0, 'Dora screenshot command failed');
+    return { before, png: sections.screencap.output, after: await after() };
+  };
+  const checkFocus = async ({ windowFocus: window, resumedActivity: activity, power, keyguard, keyguardOwner }, bundle, strictWindow = false, sameWindow, anrNames) => {
     const { foreground: inFront, focus } = androidLaunchFocus(window.output, activity.output, bundle);
     // Keep only component names, never raw dumps, window titles or activity extras.
     const component = owner => owner ? { packageName: owner.packageName, activity: owner.activity } : null;
     receipt.foregroundEvidence = {
-      screen: await screenState(),
+      screen: await screenFrom(power, keyguard, keyguardOwner),
       mCurrentFocus: component(focus.mCurrentFocus),
       mFocusedApp: component(focus.mFocusedApp),
       topResumedActivity: component(focus.topResumedActivity),
@@ -617,10 +770,8 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       const verify = bundle => endsLeaseOnFailure(async () => {
         const app = ownedInstalls.get(bundle);
         need(app?.verified, 'package was not verified as installed by this Dora lease');
-        await checkpoint();
         await session.guard(bundle);
-        await installedOnlyForUser0(bundle);
-        await verifyApk(bundle, app.sha256);
+        await together(checkpoint(), verifyIdentity(bundle, app.sha256));
         return app;
       });
       const install = async (options, recheck) => {
@@ -771,7 +922,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       };
       await session.serve({ serial, model, sdk, idc: receipt.idc, idcSelection: receipt.idcSelection, deadline: () => deadline, remaining, reserve, assertBudget, checkpoint,
         ...(receipt.inventoryDrift && { inventoryDrift: receipt.inventoryDrift }),
-        checkedUsers, assertAbsent, recover, verify, install, renew, prepareScreen, foreground, shell, device, dump, screenState,
+        checkedUsers, assertAbsent, recover, verify, install, renew, prepareScreen, foreground, inputWindow, captureScreen, startTrace, shell, device, dump, screenState,
         nativeInput, nativeScreen, resizeMainLog, restoreMainLog, startLogStream, stopLogStream, markLogPhase, hasMarkerException: () => [...ownedInstalls.values()].some(app => app.markerException),
         markPower: state => { screenBeforeWake ??= state; screenChanged = true; } });
       receipt.status = 'PASS';
