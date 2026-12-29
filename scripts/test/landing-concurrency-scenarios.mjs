@@ -214,9 +214,70 @@ try {
   saveSuiteReceipts(siblingCache, dependency, initial, [{ file: specs[0].name, place: 'devbox', pass: true, exit: 0, error: null, durationSec: 1 }]);
   assert.equal(findSuiteReceipts(siblingCache, tree, sibling, initial).size, 0, 'a sibling commit is not reusable');
 
+  const pass = (file, place = 'devbox') => ({ file, place, pass: true, exit: 0, error: null, durationSec: 1 });
+  // Every suite depends on what its runner and transport load, also through
+  // URLs, path helpers, Python and extensionless scripts.
+  const loads = fixture('runtime-inputs'), loadsTree = loads.live;
+  const runtimeFiles = {
+    'scripts/test/run-all.mjs': "import '../transport.mjs';\n",
+    'scripts/transport.mjs': `import fs from 'node:fs';
+import path from 'node:path';
+const here = path.dirname(new URL(import.meta.url).pathname);
+fs.readFileSync(new URL('./lib/wire.py', import.meta.url), 'utf8');
+fs.readFileSync(path.join(here, 'lib/joined.py'), 'utf8');
+fs.readFileSync(new URL('../references/policy.md', import.meta.url), 'utf8');
+path.join(here, 'tool');
+new URL('./shims/', import.meta.url);
+`,
+    'scripts/lib/wire.py': "from pathlib import Path\nimport wire_helper\nPath(__file__).with_name('costs.json').read_text()\n",
+    'scripts/lib/wire_helper.py': "from runpy import run_path\nfrom pathlib import Path\nrun_path(str(Path(__file__).with_name('nested.py')))\n",
+    'scripts/lib/nested.py': 'VALUE = 1\n', 'scripts/lib/costs.json': '{}\n', 'scripts/lib/joined.py': 'VALUE = 1\n',
+    'scripts/tool': '#!/bin/sh\nexec python3 "$(dirname "$0")/lib/tool-helper.py"\n', 'scripts/lib/tool-helper.py': 'VALUE = 1\n',
+    'scripts/shims/wrapped': '#!/bin/sh\n',
+    'scripts/lib/unrelated.py': 'VALUE = 1\n', 'references/policy.md': 'policy\n', 'references/unrelated.md': 'prose\n',
+  };
+  for (const [file, content] of Object.entries(runtimeFiles)) write(loadsTree, file, content);
+  fs.chmodSync(path.join(loadsTree, 'scripts/tool'), 0o755);
+  let loadsRevision = commit(loadsTree, 'runtime inputs');
+  const reusable = (file, content) => {
+    const directory = fs.mkdtempSync(path.join(loads.dir, 'receipts-'));
+    const before = suiteInputSnapshots(loadsTree, loadsRevision, specs);
+    assert.deepEqual(before.unresolved, []);
+    saveSuiteReceipts(directory, loadsRevision, before, specs.map(suite => pass(suite.name)));
+    assert.equal(findSuiteReceipts(directory, loadsTree, loadsRevision, before).size, specs.length);
+    write(loadsTree, file, content); loadsRevision = commit(loadsTree, `change ${file}`);
+    return findSuiteReceipts(directory, loadsTree, loadsRevision, suiteInputSnapshots(loadsTree, loadsRevision, specs)).size;
+  };
+  for (const file of ['scripts/lib/wire.py', 'scripts/lib/wire_helper.py', 'scripts/lib/nested.py', 'scripts/lib/costs.json', 'scripts/lib/joined.py',
+    'scripts/tool', 'scripts/lib/tool-helper.py', 'scripts/shims/wrapped', 'references/policy.md'])
+    assert.equal(reusable(file, runtimeFiles[file] + '\n'), 0, `${file} is an input of every suite`);
+  for (const file of ['scripts/lib/unrelated.py', 'references/unrelated.md'])
+    assert.equal(reusable(file, runtimeFiles[file] + '\n'), specs.length, `${file} is not an input`);
+  // A path that cannot be read from the source is reported, and until it is
+  // resolved every production file is an input.
+  for (const [file, line, reference] of [
+    ['scripts/transport.mjs', "fs.readFileSync(new URL(process.argv[2], import.meta.url));", 'new URL(process.argv[2], import.meta.url)'],
+    ['scripts/transport.mjs', 'fs.readFileSync(path.join(here, process.argv[2]));', 'path.join(here, process.argv[2])'],
+    ['scripts/transport.mjs', 'await import(process.argv[2]);', 'import(process.argv[2])'],
+    ['scripts/lib/wire.py', 'Path(__file__).with_name(NAME).read_text()', 'Path(__file__).with_name(NAME).read_text()'],
+    ['scripts/lib/wire.py', 'HERE = Path(__file__).parent\n(HERE / NAME).read_text()', '(HERE / NAME).read_text()'],
+    ['scripts/tool', '. "$(dirname "$0")/$1"', 'dirname "$0")/$1"'],
+  ]) {
+    write(loadsTree, file, runtimeFiles[file] + line + '\n'); const revision = commit(loadsTree, 'computed path');
+    const snapshots = suiteInputSnapshots(loadsTree, revision, specs);
+    assert.deepEqual(snapshots.unresolved, [`${file}: ${reference}`]);
+    for (const snapshot of snapshots.values()) assert.ok(snapshot.inputs.some(([name]) => name === 'scripts/lib/unrelated.py'), reference);
+    write(loadsTree, file, runtimeFiles[file]); loadsRevision = commit(loadsTree, 'remove the computed path');
+  }
+  // The kit itself must stay fully resolved, or no receipt survives a change.
+  const kit = path.resolve(import.meta.dirname, '../..');
+  const kitSnapshots = suiteInputSnapshots(kit, 'HEAD', candidateSuites(kit).registry);
+  assert.deepEqual(kitSnapshots.unresolved, []);
+  for (const [name, { inputs }] of kitSnapshots) assert.ok(inputs.some(([file]) => file === 'scripts/lib/devbox_nested_usage.py'), name);
+  console.log('PASS files loaded by the runner and transport are inputs of every suite; computed paths fail closed');
+
   // Receipts a worker's plain run-all left for its commit replace the gate's
   // own run. Every other outcome, and every changed input, runs again.
-  const pass = (file, place = 'devbox') => ({ file, place, pass: true, exit: 0, error: null, durationSec: 1 });
   const snapshot = (tree, revision, names) => suiteInputSnapshots(tree, revision,
     candidateSuites(tree).registry.filter(suite => names.includes(suite.name)));
   const reuse = fixture('worker-run'), reuseStore = landingReceiptDirectory(reuse.shared);

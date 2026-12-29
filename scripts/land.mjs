@@ -329,6 +329,7 @@ function planGate(root, run, base, tip, opts, evidence) {
   const expected = list ?? registry.filter(s => !s.targeted).map(s => s.name);
   const receipts = path.join(path.dirname(run), 'receipts');
   const snapshots = suiteInputSnapshots(root, tip, registry.filter(suite => expected.includes(suite.name)));
+  for (const reference of snapshots.unresolved) result('SUITES', 'UNRESOLVED', `${reference}; every production file is an input of each suite`);
   for (const name of expected) if (!snapshots.has(name)) throw Error(`unknown suite ${name}; see run-all.mjs --list-suites`);
   const reused = new Map();
   for (const [name, snapshot] of snapshots) {
