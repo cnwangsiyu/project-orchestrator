@@ -117,6 +117,12 @@ export function suiteRegistry(root, resTimeouts = {}) {
   return suites;
 }
 
+// Devbox and res code drive each other and their suites pin the shared
+// contracts, so a change to either runs both families. On 2026-12-18 two such
+// changes broke devbox suites which their own gates had not selected.
+const resourceCode = /^scripts\/(?:res\/|(?:lib\/)?devbox)/;
+const resourceSuite = /^(?:devbox-.*-scenarios\.mjs|res-scenarios\.mjs|res:.*)$/;
+
 // Tests named by the diff are always run. For source changes, include suites
 // in that tool's family, falling back to the whole gate for cross-cutting code
 // or when there is no useful name match. This is deliberately not a proof of
@@ -126,20 +132,18 @@ export function landingSuites(registry, files, root) {
   const add = predicate => registry.filter(predicate).forEach(s => named.add(s.name));
   for (const file of files) {
     if (/\.md$/i.test(file)) continue;
+    // Targeted entries stay out, as in the full gate: res-scenarios runs each res one.
+    if (resourceCode.test(file)) add(s => !s.targeted && resourceSuite.test(s.name));
     if (file === 'scripts/test/run-all.mjs' || file === 'scripts/landing-cli.json' || /^scripts\/lib\/suite-/.test(file)) {
       add(s => ['run-all-scenarios.mjs', 'suite-width-scenarios.mjs', 'landing-concurrency-scenarios.mjs', 'land-scenarios.mjs'].includes(s.name));
       continue;
     }
     const exact = registry.find(s => s.source === file);
     if (exact) { named.add(exact.name); continue; }
-    if (file.startsWith('scripts/res/test/')) {
-      add(s => s.name === 'res-scenarios.mjs' || s.name.startsWith('res:test_') || s.name === 'res:output-shapes.mjs');
-      continue;
-    }
+    if (file.startsWith('scripts/res/test/')) continue;
     if (file.startsWith('scripts/test/') || file.startsWith('scripts/hooks/') || file.startsWith('templates/')) return null;
     if (file.startsWith('scripts/resource-cleanup/')) { named.add('cleanup-python'); continue; }
     if (file.startsWith('scripts/res/')) {
-      add(s => s.name === 'res-scenarios.mjs' || s.name.startsWith('res:test_') || s.name === 'res:output-shapes.mjs');
       const stem = path.basename(file).replace(/\.[^.]+$/, '');
       add(s => s.name.startsWith(`${stem}-`) || (/^scripts\/res\/(?:res|mini2_control\.py|dynamic_capacity\.py)$/.test(file) && s.name === 'mini2-scenarios.mjs'));
       continue;

@@ -12,7 +12,8 @@ import { suiteTarget } from '../lib/suite-placement.mjs';
 import { candidateSuites } from '../lib/suite-candidate.mjs';
 import { runLandingGate } from '../lib/suite-lifecycle.mjs';
 import { selectChangedSuites } from '../lib/suite-selection.mjs';
-import { suiteRegistry } from '../lib/suite-registry.mjs';
+import { landingSuites, suiteRegistry } from '../lib/suite-registry.mjs';
+import { RES_SUITE_TIMEOUTS } from '../res/test/run.mjs';
 import { suiteInputSnapshots, findSuiteReceipts, landingReceiptDirectory } from '../lib/suite-receipts.mjs';
 import { saveSuiteUsage, suiteMemoryGiB, suiteMemory, suiteCpuProfile } from '../lib/suite-memory.mjs';
 
@@ -604,6 +605,24 @@ assert.deepEqual(selectChangedSuites(selection, names, ['scripts/lib/inner.mjs',
   'scripts/res/test/test_local_control.py']), names.slice(0, 4));
 assert.deepEqual(selectChangedSuites(selection, names, ['references/external.md']), ['external-scenarios.mjs']);
 assert.deepEqual(selectChangedSuites(selection, names, ['README.md']), []);
+{
+  const kitRegistry = suiteRegistry(root, RES_SUITE_TIMEOUTS), sweep = kitRegistry.filter(suite => !suite.targeted).map(suite => suite.name);
+  const family = sweep.filter(name => /^(?:devbox-.*-scenarios\.mjs|res-scenarios\.mjs|res:.*)$/.test(name));
+  for (const name of ['devbox-reservation-scenarios.mjs', 'devbox-tree-scenarios.mjs', 'res-scenarios.mjs', 'res:test_placement.py']) assert.ok(family.includes(name), name);
+  const missing = files => { const selected = landingSuites(kitRegistry, files, root); return selected && family.filter(name => !selected.includes(name)); };
+  // The changed code of the two landings that broke main on 2026-12-18:
+  // 56b788ac broke devbox-reservation and 96aad0ff broke devbox-tree.
+  assert.deepEqual(missing(['scripts/board/page.html', 'scripts/board/sources.mjs', 'scripts/lib/unclaimed-load.mjs', 'scripts/res/res',
+    'scripts/res/test/dynamic-leases.mjs', 'scripts/res/test/warm-placement.mjs', 'scripts/test/board-scenarios.mjs', 'scripts/test/unclaimed-load-watch-scenarios.mjs']), []);
+  assert.deepEqual(missing(['scripts/devbox-run.mjs', 'scripts/res/devbox_disk.py', 'scripts/res/host-sampler.py', 'scripts/res/host_probe.py', 'scripts/res/host_records.py',
+    'scripts/res/res', 'scripts/res/test/test_dynamic_fix.py', 'scripts/test/devbox-run-scenarios.mjs']), []);
+  for (const file of ['scripts/devbox-run.mjs', 'scripts/lib/devbox-trees.mjs', 'scripts/lib/devbox_nested_usage.py', 'scripts/res/placement.py',
+    'scripts/res/test/build.mjs', 'scripts/res/test/fixtures/ps']) assert.deepEqual(missing([file]), [], file);
+  // Everything else keeps its own, smaller selection.
+  assert.deepEqual(landingSuites(kitRegistry, ['scripts/res/README.md'], root), ['pipeline-invariants.mjs']);
+  assert.deepEqual(landingSuites(kitRegistry, ['scripts/test/devbox-tree-scenarios.mjs'], root), ['devbox-tree-scenarios.mjs']);
+  assert.deepEqual(landingSuites(kitRegistry, ['scripts/lib/suite-receipts.mjs'], root).filter(name => family.includes(name)), []);
+}
 assert.match(run(['--changed', '--files', 'resource-scenarios.mjs']).stderr, /mutually exclusive/);
 assert.match(run(['--base', 'main']).stderr, /requires --changed/);
 assert.match(run(['--on', 'local']).stderr, /must be offloaded/);

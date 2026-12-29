@@ -294,6 +294,22 @@ export function findSuiteReceipts(directory, root, revision, snapshots, subjects
   return reused;
 }
 
+// The newest commit on base's first-parent line where the suite has a recorded
+// pass, and the commits after it, newest first. Reads receipts; runs nothing.
+export function lastRecordedPass(directory, root, base, suite) {
+  const passed = new Set();
+  for (const name of fs.existsSync(directory) ? fs.readdirSync(directory) : []) {
+    if (!receiptName.test(name)) continue;
+    try {
+      const receipt = JSON.parse(readRegularFile(path.join(directory, name)));
+      if (receipt.suite === suite && passingRemoteRow(receipt.result)) passed.add(receipt.revision);
+    } catch { /* An unreadable receipt proves nothing. */ }
+  }
+  const line = git(root, 'rev-list', '--first-parent', '--max-count=50', base).split('\n');
+  const at = line.findIndex(sha => passed.has(sha));
+  return at < 0 ? null : { revision: line[at], since: line.slice(0, at) };
+}
+
 export function saveSuiteReceipts(directory, revision, snapshots, rows, subjects = []) {
   const files = [];
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
