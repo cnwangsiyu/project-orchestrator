@@ -20,7 +20,7 @@ import uuid
 from host_records import decision, evidence, completion, label
 from host_samples import shared, basis
 from dynamic_capacity import headroom, reservation_totals, smaller_bypass, json_safe, numeric_metric, iso_timestamp
-from sim_boot_cost import sim_boot, sim_boot_active, sim_admission_cost, sim_begin, sim_complete, sim_effective_cost
+from sim_boot_cost import sim_boot, sim_boot_active, sim_admission_cost, sim_begin, sim_complete, sim_effective_cost, sim_boot_kind, sim_default_notice, SIM_BOOT_POLICY
 from mini2_control import atomic, guard, read, root_dir, process_start
 
 ID = re.compile(r"(?:heavy-build(?:-[2-9][0-9]*|-[1-9][0-9]+)?|heavy-lane-[1-9][0-9]*)\Z")
@@ -344,6 +344,24 @@ def cpu_summary(details):
     return " ("+summary+" holders="+json.dumps(json_safe(details.get("holders",[])),separators=(",",":"))+")"
 
 
+def boot_blockers(root,now):
+    """Name each lease whose simulator boot closes this host, and what ends that."""
+    rows=[]
+    for hold,lease in claims(root):
+        try: active=sim_boot_active(lease,now)
+        except ValueError: continue
+        if not active: continue
+        boot=lease["simBoot"]
+        started=boot["startedAt"]
+        phase="not started" if started is None else f"started {now-started:.0f} s ago"
+        steps=["it runs res sim-boot-start"] if started is None else []
+        steps.append("it runs res sim-boot-complete" if boot["kind"]=="cold" else
+                     f"{SIM_BOOT_POLICY['warm']['seconds']} s have passed since the start")
+        rows.append(f"{hold.name[:-2]} (by {label(lease.get('by'))}) holds a {boot['kind']} simulator boot, {phase};"
+                    f" the host stays exclusive until {' and '.join(steps)}, or it returns the lease")
+    return "".join("; "+row for row in rows)
+
+
 def log(root,event,id,by,detail=""):
     with (root/"log.tsv").open("a") as file:
         file.write(datetime.datetime.now().strftime("%Y-%m-%d %H:%M")+"\t"+event+"\t"+id+"\t"+by+"\t"+detail+"\n")
@@ -423,6 +441,7 @@ def acquire(root,args):
     if not args.profile and args.resource!="local-light" and all(v is None for v in (args.cores,args.mem_gib,args.disk_gib)):
         print(f"res local: undeclared claim cost: {args.action} by={args.by} project={args.project} task={args.task or '-'}; using heavy",
               file=sys.stderr)
+    sim_default_notice("res local",getattr(args,"sim_boot",None),args.need)
     build=args.action in ("take-build","wait-build") or args.resource.startswith("heavy-build")
     checkout=checkout_identity(args)
     queue=root/"local-waiters"; queue.mkdir(parents=True,exist_ok=True)
@@ -462,7 +481,7 @@ def acquire(root,args):
                 continue
             profile,cost=cost_for(args,cfg,sample)
             declared=cost
-            kind=getattr(args,"sim_boot",None) if getattr(args,"sim_boot",None) is not None else ("warm" if "xcode-ios-sim-compile" in args.need.split(",") else "none")
+            kind=sim_boot_kind(getattr(args,"sim_boot",None),args.need)
             boot=None if kind=="none" else sim_boot(kind,sample["cores"])
             if boot is not None: cost=sim_admission_cost(declared,boot)
             with guard(root,"local-capacity.guard"):
@@ -545,15 +564,16 @@ def acquire(root,args):
                     elif args.action=="wait-pool": print("slot="+lane_id)
                     else: print("lane="+lane_id)
                     return
+                blockers=boot_blockers(root,now) if reason=="simulator-boot-exclusive" else ""
                 if time.monotonic()>=deadline:
-                    raise ValueError("local admission busy: "+reason+cpu_summary(details))
+                    raise ValueError("local admission busy: "+reason+cpu_summary(details)+blockers)
             if announced!=reason:
                 announced=reason
-                print("res local: waiting: "+reason+cpu_summary(details),file=sys.stderr,flush=True)
+                print("res local: waiting: "+reason+cpu_summary(details)+blockers,file=sys.stderr,flush=True)
             if not hinted and args.action in ("wait-lane","wait-build"):
                 hinted=True
                 from placement import local_hint
-                local_hint(root,args.need,profile,args.project,args.cores,args.mem_gib,args.disk_gib,deadline=deadline)
+                local_hint(root,args.need,profile,args.project,args.cores,args.mem_gib,args.disk_gib,deadline=deadline,sim_boot=getattr(args,"sim_boot",None))
             if placed and time.monotonic()<deadline:
                 from placement import reconsider
                 reconsider(deadline=deadline)

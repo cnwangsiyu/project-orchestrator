@@ -675,6 +675,23 @@ class SimulatorBootAdmissionTests(unittest.TestCase):
                 self.assertEqual(details["window"]["peakLoad5"],peak)
                 self.assertEqual(details["chargedCores"],load1)
 
+    def test_only_a_defaulted_simulator_request_announces_the_new_default(self):
+        def notice(**request):
+            output=io.StringIO()
+            with contextlib.redirect_stderr(output): value=self.take(cores=1,mem_gib=1,disk_gib=2,**request)
+            self.release(value)
+            return value["lease"],output.getvalue()
+        lease,text=notice(need=m.SIM_CAP)
+        self.assertEqual(lease["simBoot"]["kind"],"warm")
+        self.assertNotIn("refuseSimBoot",lease)
+        self.assertEqual(text.count("the default will change to none"),1); self.assertEqual(len(text.splitlines()),1)
+        for setting in ("none","warm","cold"):
+            lease,text=notice(need=m.SIM_CAP,sim_boot=setting)
+            self.assertEqual((lease.get("simBoot",{}).get("kind","none"),text),(setting,""))
+            self.assertEqual(lease.get("refuseSimBoot",False),setting=="none")
+        lease,text=notice()
+        self.assertEqual(("refuseSimBoot" in lease,text),(False,""))
+
     def test_quiet_boot_owns_the_host_alone(self):
         value=self.boot()
         self.assertEqual(value["lease"]["loadBasis"],"load1-quiet-boot")
@@ -735,7 +752,8 @@ class SimulatorBootAdmissionTests(unittest.TestCase):
     def test_waiter_prints_reason_and_numbers_when_the_reason_changes(self):
         self.set(load1=4.6)
         value,lines,seen=self.wait([dict(load1=5),dict(availableGiB=10),dict()])
-        self.assertEqual(lines,[
+        self.assertIn("the default will change to none",lines[0])
+        self.assertEqual(lines[1:],[
             "mini2: waiting: load, needs 8 cores for a simulator boot, 2.6 in use, limit 10"
             " (an empty host admits a boot when one-minute load is below 4, now 4.6); compile only? use --sim-boot none",
             "mini2: waiting: memory, needs 8 GiB, 10 GiB available, floor 4 GiB"])

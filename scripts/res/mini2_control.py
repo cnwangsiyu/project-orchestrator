@@ -22,7 +22,7 @@ import uuid
 from host_records import decision, evidence, completion
 from host_samples import shared, basis, valid
 from dynamic_capacity import headroom, reservation_totals, smaller_bypass, json_safe, numeric_metric, iso_timestamp, decaying_load1
-from sim_boot_cost import SIM_BOOT_POLICY, sim_boot, sim_boot_active, sim_quiet, sim_admission_cost, sim_begin, sim_complete
+from sim_boot_cost import SIM_BOOT_POLICY, sim_boot, sim_boot_active, sim_quiet, sim_admission_cost, sim_begin, sim_complete, sim_boot_kind, sim_default_notice
 from xml.parsers.expat import ExpatError
 
 HOST = "Bytedances-Mac-mini.local"
@@ -771,7 +771,8 @@ def acquire(root, args):
     def check_cancel():
         if cancel_file and Path(cancel_file).exists(): raise ValueError("mini2 admission cancelled")
     if priority and idle_only: raise ValueError("--priority and --idle-only are mutually exclusive")
-    kind=getattr(args,"sim_boot",None) if getattr(args,"sim_boot",None) is not None else ("warm" if SIM_CAP in args.need.split(",") else "none")
+    setting = getattr(args, "sim_boot", None)
+    kind = sim_boot_kind(setting, args.need)
     sim_limit = 1 if SIM_CAP in args.need.split(",") and kind!='none' else 0
     isolated = getattr(args, "isolated_simulators", False)
     if isolated and (not sim_limit or kind != "cold" or idle_only):
@@ -793,6 +794,7 @@ def acquire(root, args):
                          and q.get("by") == args.by and qualification_file.stat().st_mode & 0o077 == 0
                          and fresh(q.get("at"), time.time(), 7200))
         if not qualification: raise ValueError("qualification is absent or expired")
+    sim_default_notice("mini2", setting, args.need)
     queue = root/"mini2-waiters"
     queue.mkdir(parents=True, exist_ok=True)
     ticket = queue/(str(time.time_ns())+"-"+str(uuid.uuid4())+".json")
@@ -893,6 +895,8 @@ def acquire(root, args):
                         if idle_only: values["idleOnly"] = True
                         if sim_limit: values["maxBootedSimulators"] = sim_limit
                         if isolated: values["isolatedSimulators"] = True
+                        # The request answered for its simulator use, so the runner can hold it to that.
+                        if kind == "none" and (setting is not None or SIM_CAP in required): values["refuseSimBoot"] = True
                         values["alertOwner"] = cfg["owner"]
                         if boot is not None: values["simBoot"]=boot
                         if details.get("loadBasis"): values["loadBasis"] = details["loadBasis"]
@@ -914,7 +918,7 @@ def acquire(root, args):
                         seconds=f"{sample_age:.0f}s" if sample_age is not None else "unknown"
                         diagnostic=f" (sample_age={seconds}, refresh_error={refresh_error or 'no-fresh-sample'})"
                     raise ValueError("mini2 admission closed: "+reason+diagnostic)
-                line=waiting_line(root,reason,cost,args.need,kind,getattr(args,"sim_boot",None) is None,details)
+                line=waiting_line(root,reason,cost,args.need,kind,setting is None,details)
                 queued=read(ticket)
                 if queued.get("waiting") != line: atomic(ticket,{**queued,"waitReason":reason,"waiting":line})
             if announced != reason:

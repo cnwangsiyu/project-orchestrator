@@ -132,7 +132,7 @@ function addBuildSetting(opts, assignment) {
 
 // The controller reports a queued claim while it waits; show it then, not after the claim ends.
 export function showWaiting(line) {
-  if (!line.startsWith('mini2: waiting: ')) return false;
+  if (!/^mini2: (?:waiting|notice): /.test(line)) return false;
   console.error('mini2-run: ' + line.slice('mini2: '.length));
   return true;
 }
@@ -260,7 +260,7 @@ export async function main(argv) {
     return reconcileRun(candidate.out,by,{candidate,manual:true,noArtifacts:flags.length===1});
   }
   const opts = args(argv);
-  if (opts.help) { console.log('mini2-run.mjs (--repo PATH --allowlist JSON [--ref worktree] | --snapshot JSON --snapshot-sha256 HEX) --project NAME --task NAME --by HOLDER --out DIR [--artifact FILE] [--build-setting NAME=VALUE]... [--watch-pid PID] [--idle-only | [--priority] [--isolated-simulators]] [--qualification FILE] -- COMMAND'); return 0; }
+  if (opts.help) { console.log('mini2-run.mjs (--repo PATH --allowlist JSON [--ref worktree] | --snapshot JSON --snapshot-sha256 HEX) --project NAME --task NAME --by HOLDER --out DIR [--artifact FILE] [--build-setting NAME=VALUE]... [--need CAP,CAP] [--sim-boot none|warm|cold] [--watch-pid PID] [--idle-only | [--priority] [--isolated-simulators]] [--qualification FILE] -- COMMAND'); return 0; }
   const maskScope = prepareRunOutput(opts.out, { prefix: 'mini2-run-output-' });
   opts.out = maskScope.directory;
   const temp = fs.mkdtempSync(path.join(opts.out, 'snapshot-'));
@@ -344,6 +344,7 @@ export async function main(argv) {
       if (held.pid !== process.ppid || held.by !== opts.by || !sameProject(held.project, opts.project, shared()) ||
           held.task !== opts.task || held.dispatch !== 'unbound' || held.slot !== opts.parentLease ||
           held.weights[2] !== +opts.diskGiB) throw Error('placed lease ownership or cost mismatch');
+      if (opts.simBoot!==undefined && (held.simBoot?.kind ?? 'none')!==opts.simBoot) throw Error('placed lease was not priced for --sim-boot '+opts.simBoot);
       lease = held;
     } else {
       if (state.cancel) throw Error('cancelled before admission');
@@ -358,6 +359,7 @@ export async function main(argv) {
     const data = { runId, slot: lease.slot, dynamic: lease.dynamic, limits: lease.limits, cores: lease.weights[0],
       ...(lease.simBoot ? {simBoot:lease.simBoot,simBootStartsOnExecute:!!opts.simBoot && opts.simBoot!=='none'} : {}),
       ...(lease.maxBootedSimulators ? {maxBootedSimulators:lease.maxBootedSimulators} : {}),
+      ...(lease.refuseSimBoot ? {refuseSimBoot:true} : {}),
       ...(lease.idleOnly ? {idleOnly:true} : {}),
       ...(lease.isolatedSimulators ? {isolatedSimulators:true} : {}),
       ...(lease.loadBasis ? {loadBasis:lease.loadBasis} : {}),
@@ -409,6 +411,7 @@ export async function main(argv) {
       throw Error('mini2 build settings receipt mismatch');
     }
     printNestedSandboxHint(terminal.receipt);
+    printSimBootHint(terminal.receipt, lease);
     if (opts.snapshot && (!terminal.receipt.offline ||
         Object.entries(evidence.snapshot).some(([key, value]) => terminal.receipt.snapshot?.[key] !== value))) {
       throw Error('mini2 snapshot or network isolation receipt mismatch');
@@ -602,6 +605,7 @@ export async function reconcileRun(directory, by, { candidate, manual=false, noA
   }
   const terminal=collected.receipt;
   printNestedSandboxHint(terminal);
+  printSimBootHint(terminal, intent.lease);
   const log=path.join(out,'build.log');
   try { await runRemote('fetch',{runId:intent.runId,file:'build.log'},{outputFile:log,outputScope:scope}); }
   finally { if(fs.existsSync(log)) redactLogFile(log,{force:true,scope}); }
@@ -792,6 +796,16 @@ function printNestedSandboxHint(receipt) {
   if (receipt.nestedSandboxDenied) {
     console.error('mini2 snapshot: macOS blocked a nested sandbox. For an Xcode script phase, set ENABLE_USER_SCRIPT_SANDBOXING=NO if the project permits it.');
   }
+}
+
+// heavy-build.sh claims with its own purpose text, so a later reconcile names the right setting too.
+export function printSimBootHint(receipt, lease) {
+  if (!receipt.simBootRefused) return;
+  const heavy=lease?.purpose?.startsWith('full-package build');
+  const setting=kind => heavy ? 'HEAVY_BUILD_SIM_BOOT='+kind : '--sim-boot '+kind;
+  console.error(`${heavy ? 'heavy-build' : 'mini2-run'}: stopped a simulator boot that the request did not declare. ` +
+    `Set ${setting('cold')} if the run creates its simulator, or ${setting('warm')} if it boots an existing one` +
+    `${heavy ? ' (with HEAVY_BUILD_NEED=xcode-ios-sim-compile)' : ' (with --need xcode-ios-sim-compile)'}.`);
 }
 
 async function returnReconciled(out,scope,slot,by,intent,summary,receipt,runControl,extra={},action='return') {

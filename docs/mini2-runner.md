@@ -64,7 +64,9 @@ prior boot spikes do not justify a cheaper cold CPU price; see
 
 `xcode-ios-sim-compile --sim-boot none` is for compile-only work. For
 compatibility, the capability alone still selects the legacy shared-set
-lease. Legacy/default-set and retained project simulator runs remain host
+lease. A run whose tests use Xcode's XCTest destinations cannot use the
+private set; it takes the legacy lease with `--sim-boot cold` if it creates its
+simulator. Legacy/default-set and retained project simulator runs remain host
 exclusive through cleanup because they use shared identifiers and an
 exclusive host lock. The warm/cold prices still apply there; a warm-price
 expiry does not unlock shared state. The main mini policy is unchanged.
