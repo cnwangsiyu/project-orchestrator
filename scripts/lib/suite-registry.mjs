@@ -55,7 +55,7 @@ export function suiteRegistry(root, resTimeouts = {}) {
       ...(f === 'device-kit-ios-alert-scenarios.mjs' ? { timeout: 960_000 } : {}),
       // 170s beside two other suites on the loaded main mini.
       ...(f === 'device-kit-ios-location-alert-scenarios.mjs' ? { timeout: 420_000 } : {}),
-      // 129s alone on Mini2; the real WDA timeouts it waits for leave little headroom under load.
+      // 162s alone on Mini2; the real WDA timeouts it waits for leave little headroom under load.
       ...(f === 'device-kit-ios-alert-busy-scenarios.mjs' ? { timeout: 420_000 } : {}),
       // The native-focus matrix cold-starts and cleans up a dedicated runner per case.
       // It took 430s alone and 475s in the parallel native batch.
