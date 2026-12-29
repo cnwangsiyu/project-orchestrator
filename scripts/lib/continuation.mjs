@@ -241,22 +241,31 @@ const claudeNoticeLine = (row, project) => {
   const worker = `Claude worker ${oneLine(row.name, 200)}${row.session ? ` (session ${row.session})` : ''}`, task = oneLine(row.task, 200);
   if (row.kind === 'open') return `- ${task} — closed on the board, but ${worker} is still open and idle${
     row.question ? `; it waits for an answer: ${row.question}` : ''} | if nothing is left for it, run: claude stop ${row.session}`;
-  const what = row.kind === 'waiting' ? `waits for your answer: ${row.question}`
+  const idleMinutes = Math.floor(row.idleMs / 60_000);
+  const what = row.kind === 'idle' ? `has been idle for ${Math.floor(idleMinutes / 60)} h ${idleMinutes % 60} min in an unfinished task${
+    row.said ? `; it last said: ${row.said}` : ''} | resume it, or set the task to blocked or parked with the reason`
+    : row.kind === 'waiting' ? `waits for your answer: ${row.question}`
     : row.kind === 'exited' ? 'exited before finishing its turn; check its state and resume or replace it' : 'finished; its result needs handling';
-  return `- ${task} — ${worker} ${what}${row.listed ? '' : ` | not on the board; add it: board.mjs set ${task} --project ${project} --state review --next "<next step>"`}`;
+  return `- ${task} — ${worker} ${what}${row.listed ? '' : ` | not on the board; add it: board.mjs set ${task} --project ${project} --state ${row.kind === 'idle' ? 'running' : 'review'} --next "<next step>"`}`;
 };
 
-// Claude workers write no inbox event, so the board reminder reports each finish, question and left-open session, once.
+// Claude workers write no inbox event, so the board reminder reports each finish, question,
+// left-open session and long idle period, once.
 async function claimClaudeFinishes(project, finishes, now, signal) {
+  // This reminder can start a turn in a sleeping orchestrator session. An idle worker can wait for the end of night mode.
+  if (isNightMode(now)) finishes = finishes.filter(row => row.kind !== 'idle');
   if (!finishes.length || projectRenameInProgress(project)) return '';
   const file = path.join(sharedDir(), 'board', 'claude-finishes', `${project}.json`);
   const seen = readJson(file, {});
-  // Only a new question or left-open session costs a read of the worker's job state. The board snapshot never holds the question.
+  // Only a new question, left-open session or idle period costs a read of the worker's job state. The board snapshot never holds the worker's words.
   const unseen = (await Promise.all(finishes.filter(row => !Object.hasOwn(seen, row.key)).map(async row => {
-    if (!['waiting', 'open'].includes(row.kind)) return row;
+    if (!['waiting', 'open', 'idle'].includes(row.kind)) return row;
     const job = await readClaudeJob(row.session);
     if (job?.state === 'stopped') return null;
     if (row.kind === 'open' && !row.waiting) return row;
+    // Skip a worker that has started, asked or finished since the census. Its next state has its own notice.
+    if (row.kind === 'idle') return job && (job.state !== 'working' || job.tempo !== 'idle') ? null
+      : { ...row, idleMs: now - row.at, said: typeof job?.detail === 'string' ? oneLine(job.detail, 200) : '' };
     // The worker has moved on since the census, or its own background job still runs.
     if (job?.tempo && job.tempo !== 'blocked') return null;
     return { ...row, question: oneLine([job?.needs, job?.needsAsk?.text].find(text => typeof text === 'string' && text.trim()) ?? row.attention ?? 'reply needed', 200) };
@@ -269,7 +278,7 @@ async function claimClaudeFinishes(project, finishes, now, signal) {
     if (!fresh.length) return '';
     // Keep a receipt for longer than a finish can be reported.
     atomicJson(file, Object.fromEntries([...Object.entries(prior).filter(([, at]) => now - at < 2 * CLAUDE_STALE_MS), ...fresh.map(row => [row.key, now])]));
-    return ['Claude workers finished, wait for you, or were left open. Handle each one, then update its board task.',
+    return ['Claude workers finished, wait for you, went idle, or were left open. Handle each one, then update its board task.',
       ...fresh.map(row => claudeNoticeLine(row, project))].join('\n');
   } finally { release(); }
 }
