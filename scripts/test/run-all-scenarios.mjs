@@ -494,10 +494,10 @@ for (const name of ['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenar
   assert.equal(suiteTarget(name), 'mini2', `${name} exercises the native Darwin device tools`);
 }
 const nativeRegistry = suiteRegistry(root);
-assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-scenarios.mjs').timeout, 420_000);
+assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-scenarios.mjs').timeout, 600_000);
 assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-android-replacement-scenarios.mjs').timeout, 600_000);
-assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-alert-scenarios.mjs').timeout, 660_000,
-  'the expanded iOS alert and stop replays need headroom over 420s on Mini2');
+assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-alert-scenarios.mjs').timeout, 960_000,
+  'the expanded iOS alert and stop replays need headroom over 658s in the parallel Mini2 batch');
 const queueSuite = 'queue-decision-scenarios.mjs';
 const queueSplits = ['contracts-notices', 'contracts-recovery', 'part-1', 'part-2', 'part-3', 'part-4'];
 for (const name of [queueSuite, ...['contracts', ...queueSplits].map(part => `${queueSuite}:${part}`)]) {

@@ -43,17 +43,22 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // The native suite passes alone in 186-188s, but shared Mini2 load hit
       // the 300s outer watchdog before the snapshot and isolation checks finished.
       ...(f === 'mini2-scenarios.mjs' ? { timeout: 600_000 } : {}),
-      // This serial device-tool fixture takes 287–290s even in focused runs.
-      // Leave headroom for shared Mini2 without extending its individual checks.
-      ...(f === 'device-kit-ios-scenarios.mjs' ? { timeout: 420_000 } : {}),
+      // This serial device-tool fixture takes 393s alone on Mini2 and passed 420s
+      // beside four other native suites. Its individual checks stay bounded.
+      ...(f === 'device-kit-ios-scenarios.mjs' ? { timeout: 600_000 } : {}),
+      // 211s alone and 232s in the parallel native batch.
+      ...(f === 'device-kit-one-shot-scenarios.mjs' ? { timeout: 420_000 } : {}),
       // The serial permission/OCR and clearance matrix can exceed nine minutes
-      // on shared Mini2. The individual native and WDA read budgets stay bounded.
-      ...(f === 'device-kit-ios-alert-scenarios.mjs' ? { timeout: 660_000 } : {}),
+      // on shared Mini2, and took 658s in the parallel native batch.
+      // The individual native and WDA read budgets stay bounded.
+      ...(f === 'device-kit-ios-alert-scenarios.mjs' ? { timeout: 960_000 } : {}),
       // The native-focus matrix cold-starts and cleans up a dedicated runner per case.
-      ...(f === 'device-kit-ios-tap-scenarios.mjs' ? { timeout: 480_000 } : {}),
+      // It took 430s alone and 475s in the parallel native batch.
+      ...(f === 'device-kit-ios-tap-scenarios.mjs' ? { timeout: 720_000 } : {}),
       // The additional recorder permission probes hit the 300s Mini2 watchdog.
       // Keep the serial proof and refusal checks and their individual deadlines.
-      ...(f === 'device-kit-ios-borrower-replacement-scenarios.mjs' ? { timeout: 420_000 } : {}),
+      // 331s alone and 380s in the parallel native batch.
+      ...(f === 'device-kit-ios-borrower-replacement-scenarios.mjs' ? { timeout: 600_000 } : {}),
       // The serial startup/foreground matrix cold-starts a runner per refusal.
       // Leave headroom on shared devboxes without extending individual reads.
       ...(f === 'device-kit-wda-start-scenarios.mjs' ? { timeout: 960_000 } : {}),
@@ -117,7 +122,7 @@ export function landingSuites(registry, files, root) {
   for (const file of files) {
     if (/\.md$/i.test(file)) continue;
     if (file === 'scripts/test/run-all.mjs' || file === 'scripts/landing-cli.json' || /^scripts\/lib\/suite-/.test(file)) {
-      add(s => s.name === 'run-all-scenarios.mjs' || s.name === 'landing-concurrency-scenarios.mjs' || s.name === 'land-scenarios.mjs');
+      add(s => ['run-all-scenarios.mjs', 'suite-width-scenarios.mjs', 'landing-concurrency-scenarios.mjs', 'land-scenarios.mjs'].includes(s.name));
       continue;
     }
     const exact = registry.find(s => s.source === file);
