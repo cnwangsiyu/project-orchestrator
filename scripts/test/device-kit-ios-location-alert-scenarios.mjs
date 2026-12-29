@@ -22,6 +22,7 @@ withDeviceFixture(({ lease, register, registryPath, update, pass, blocked, calls
   const always = prompt(upgrade, 'Keep Only While Using', 'Change to Always Allow');
   const base = [id, ...app, '--wda-session', 'FWDA'];
   const posts = () => calls().filter(row => row.tool === 'wda' && /\/click$|^\/alert\/accept$/.test(row.args[1]));
+  const tracking = prompt('Allow “TikTok M-Staff” to track your activity across other companies’ apps and websites?', 'Ask App Not to Track', 'Allow');
   const accept = (...args) => ['alert', ...base, ...(args.length ? args : ['--accept'])];
   update({ coreVersion: version, wdaTap: true, iosPID: 9729, coreLaunchReadback: 9729, wdaBundle: runner, wdaRunnerPid: 201,
     wdaDefault: 'auto', wdaActiveAppInfo: springboard, wdaSystemAlerts: [] });
@@ -42,6 +43,18 @@ withDeviceFixture(({ lease, register, registryPath, update, pass, blocked, calls
   grants(prompt(upgradeZh, '保持仅使用期间', '更改为始终允许'), '更改为始终允许');
   grants(prompt('“TikTok M-Staff” Would Like to Access Your Contacts', 'Don’t Allow', 'Allow Full Access'), 'Allow Full Access', 'contacts');
   grants(prompt('“TikTok M-Staff” Would Like to Access Your Calendar', 'Allow Full Access', 'Don’t Allow'), 'Allow Full Access', 'calendar');
+
+  // T492: the exact photo library prompt. A caller may refuse its own app's permission by name.
+  const photos = { ...prompt('“TikTok M-Staff” Would Like to Access Your Photo Library', 'Limit Access…', 'Allow Full Access', 'Don’t Allow'),
+    message: 'To upload photos or videos from your device, apply effects to your photos, and download posts, allow access to your photos.\n3,248 Photos, 548 Videos\nPhotos may contain data associated with location, depth information, captions, and audio.' };
+  grants(photos, 'Allow Full Access', 'photos');
+  grants(photos, 'Don’t Allow', 'photos', ['--button', 'Don’t Allow']);
+  grants(first, 'Don’t Allow', 'location', ['--button', 'Don’t Allow']);
+  // --dismiss picks the prompt's own denial, whatever its wording or position.
+  grants(photos, 'Don’t Allow', 'photos', ['--dismiss']);
+  grants(first, 'Don’t Allow', 'location', ['--dismiss']);
+  grants(prompt(titleZh, '允许一次', '使用App时允许', '不允许'), '不允许', 'location', ['--dismiss']);
+  grants(tracking, 'Ask App Not to Track', 'tracking', ['--dismiss']);
 
   // Turning Precise on leaves the prompt up. One command sends one click and
   // reports the prompt that remains; the next command sends the grant.
@@ -70,12 +83,23 @@ withDeviceFixture(({ lease, register, registryPath, update, pass, blocked, calls
   refused(prompt(title, 'Precise: On', 'Don’t Allow'));
   for (const text of ['Confirm Subscription', 'Delete this account?', 'Enter your verification code']) refused({ ...first, message: text });
   for (const button of ['Allow Once', 'Precise: On']) refused(first, '--button', button);
+  refused({ ...photos, title: photos.title.replace('TikTok M-Staff', 'TikTok') }, '--button', 'Don’t Allow');
+  refused({ ...photos, title: 'Delete this draft?' }, '--button', 'Don’t Allow');
+  refused({ ...photos, buttons: [...photos.buttons, 'Don’t Allow'] }, '--button', 'Don’t Allow');
+  refused(photos, '--button', 'Limit Access…');
+  refused({ ...photos, title: photos.title.replace('TikTok M-Staff', 'TikTok') }, '--dismiss');
+  refused({ ...photos, title: 'Delete this draft?' }, '--dismiss');
+  refused({ ...photos, title: 'Confirm privacy choices' }, '--dismiss');
+  refused({ ...photos, buttons: [...photos.buttons, 'Don’t Allow'] }, '--dismiss');
+  refused({ ...photos, buttons: ['Limit Access…', 'Allow Full Access'] }, '--dismiss');
 
   // verify-developer and tap share the route, and continue to a later prompt.
   update({ wdaSystemAlerts: [prompt(title, 'Precise: Off', ...first.buttons.slice(1)), first, always] });
-  assert.deepEqual(pass('verify-developer', ...base).alerts.map(row => row.button),
-    ['Precise: Off', 'Allow While Using App', 'Change to Always Allow']);
+  const verified = pass('verify-developer', ...base).alerts;
+  assert.deepEqual(verified.map(row => row.button), ['Precise: Off', 'Allow While Using App', 'Change to Always Allow']);
+  assert.equal(verified.at(-1).clearance.source, 'wda-apps-list');
   update({ wdaSystemAlerts: [first] });
-  assert.deepEqual(pass('tap', ...base, '--element-id', 'fixture.record').alerts.map(row => row.button), ['Allow While Using App']);
+  const tapped = pass('tap', ...base, '--element-id', 'fixture.record').alerts;
+  assert.deepEqual(tapped.map(row => [row.button, row.clearance.source]), [['Allow While Using App', 'wda-apps-list']]);
   console.log('PASS iPhone 11 location prompts: broadest grant, Always upgrade, Precise, refusals and shared routes');
 }, { bundle: 'com.zhiliaoapp.musically.ep', label: 'TikTok M-Staff', nativeFocus: true });

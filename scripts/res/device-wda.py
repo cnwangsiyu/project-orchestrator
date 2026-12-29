@@ -29,6 +29,8 @@ if '__file__' in globals():
         exact_location_title = _alert_policy['exact_location_title']
         broad_grants = _alert_policy['broad_grants']
         precise_off = _alert_policy['precise_off']
+        permission_denials = _alert_policy['permission_denials']
+        tracking_denials = _alert_policy['tracking_denials']
     if 'owned_tree' not in globals():
         _tree_policy = run_path(str(Path(__file__).resolve().with_name('device-interaction.py')))
         owned_tree = _tree_policy['owned_tree']
@@ -1203,6 +1205,7 @@ class SystemAlert(TestTap):
         alert = self.call('/alert/text', no_alert_ok=True)
         tree = None
         if alert is no_alert:
+            verify = req.get('verifyForeground') or req.get('verifyClear')
             if req.get('aliasContacts') and active_application == 'auto':
                 tree = self.read_source_alerts(sheets=True)
                 if tree[1]:
@@ -1211,7 +1214,7 @@ class SystemAlert(TestTap):
                 tree = self.read_source_alerts(sheets=True)
             if not tree or not tree[1]:
                 evidence = self.check_foreground(req, allow_overlay=False, active_application=active_application,
-                                                 alert_clear=True, source_tree=tree) if req.get('verifyForeground') else {}
+                                                 alert_clear=True, source_tree=tree) if verify else {}
                 return dict(status='CLEAR', **evidence)
         if req.get('checkOnly'):
             raise TapRefused('ALERT_PRESENT', alertKind='not-inspected')
@@ -1270,6 +1273,14 @@ class SystemAlert(TestTap):
         kinds = ('camera', 'microphone', 'local-network', 'photos', 'notifications', 'bluetooth', 'contacts', 'calendar')
         kind = ('location' if exact_location_title(title, req['name'])
                 else exact_permission_kind(title, req['name'], kinds))
+        if kind and req.get('button') in permission_denials:
+            # An explicit refusal of our own app's recognized permission.
+            return kind, req['button'] if labels.count(req['button']) == 1 else None
+        if req.get('dismiss'):
+            # Refuse only a recognized permission of our own app, by its one denial button.
+            kind = kind or exact_permission_kind(title, req['name'], ('tracking', 'motion', 'speech-recognition'))
+            denials = [label for label in labels if label in permission_denials + (tracking_denials if kind == 'tracking' else ())]
+            return kind or 'test-prompt', denials[0] if kind and len(denials) == 1 else None
         if kind in broad_grants and not promo_prompt(title, body):
             choices = broad_grants[kind]
             if kind == 'location' and req.get('button') is None:
@@ -1439,14 +1450,18 @@ def run_alert(target, session, request, width, height):
                 active_application = client.alert_binding(request)
                 client.check_foreground(request, allow_overlay=True, active_application=active_application)
                 return dict(status='FOREGROUND_READY')
-            if request.get('systemPromptOnly') and not request.get('clearanceFallback'):
+            evidence = {}
+            after_click = request.get('postSystemAlert') is True
+            if request.get('appListClearance') if after_click else request.get('systemPromptOnly'):
                 client.alert_binding(request)
-                after_click = request.get('postSystemAlert') is True
                 clear, evidence = client.system_prompt_state(request, wait=2 if after_click else 0)
                 if clear:
                     return dict(status='CLEAR', **evidence)
                 # Only SpringBoard's own prompt may continue to the alert proof.
-                if not after_click and not any(row['kind'] == 'springboard' for row in evidence['foregroundReadback']['activeApps']):
+                # After a click, SpringBoard must be alone, or the alert read
+                # below could fall through to the app's tree.
+                kinds = [row['kind'] for row in evidence['foregroundReadback']['activeApps']]
+                if 'springboard' not in kinds or after_click and kinds != ['springboard']:
                     raise TapRefused('FOREGROUND_MISMATCH', **evidence)
             if request.get('alertTextOnly') or request.get('postSystemAlert'):
                 # Observe the alert without taking a snapshot of the animating app.
@@ -1457,7 +1472,6 @@ def run_alert(target, session, request, width, height):
                     return dict(status='ALERT_PRESENT')
                 # The fallback needs identity and unlock, not an unobstructed
                 # app tree or a UI-idle check. Require it even for standalone alert.
-                evidence = {}
                 if fallback or request.get('verifyForeground'):
                     try:
                         evidence = client.check_foreground(request, allow_overlay=False, active_application='auto', alert_clear=True)
@@ -1472,6 +1486,12 @@ def run_alert(target, session, request, width, height):
                 return dict(status='CLEAR', **evidence)
             first = client.sample_alert(request)
             if first.get('status') == 'CLEAR':
+                if request.get('systemPromptOnly'):
+                    # SpringBoard was active yet had no alert element. It can stay
+                    # listed briefly after a prompt, or be hosting a full page.
+                    clear, evidence = client.system_prompt_state(request, wait=2)
+                    evidence['foregroundReadback']['alert']['endpoint'] = 'NO_SUCH_ALERT'
+                    return dict(status='CLEAR' if clear else 'SCREEN_UNVERIFIED', **evidence)
                 return first
             time.sleep(0.3)
             second = client.sample_alert(request)

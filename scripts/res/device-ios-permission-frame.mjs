@@ -23,6 +23,18 @@ export function iosMStaffClearSurface(rows) {
   return /\bfor you\b/.test(top) && /\bhome\b/.test(tabs) && /\b(?:inbox|profile)\b/.test(tabs);
 }
 
+// iOS asks how to share contacts on a full page run by its own hidden app and
+// hosted by SpringBoard. It is not an alert element, so WDA's alert endpoint
+// finds nothing. Its process can outlive the page, so match the page's own text.
+export const iosContactsPage = { kind: 'contacts-access', owner: 'com.apple.ContactsUI.LimitedAccessPromptView',
+  executable: /\/Applications\/LimitedAccessPromptView\.app\/LimitedAccessPromptView$/ };
+const contactsPageText = /how do you want to share contacts|share all \d+ contacts?|allow selected contacts?|allow access to \d+ contacts?|no contacts selected|你要如何共享联系人|共享所有\s*\d+\s*位联系人|允许所选联系人|允许访问\s*\d+\s*位联系人/;
+export function iosContactsPageFrame(rows) {
+  if (!Array.isArray(rows) || !rows.length || rows.length > 96 || !rows.every(validClearanceRow)) return 'UNREADABLE';
+  const text = tidy([...rows].sort((a, b) => a.y - b.y || a.x - b.x).map(row => row.text).join(' ')).toLowerCase();
+  return contactsPageText.test(text) ? 'SHOWN' : iosMStaffClearSurface(rows) ? 'CLEAR' : 'NOT_RECOGNIZED';
+}
+
 // Only corroborates a fresh WDA no-alert response; never proves focus or authorizes input.
 export function iosAlertFrameClearance(rows, { alertTitle, alertText, button }) {
   const normalize = value => tidy(value).normalize('NFKC').toLowerCase()

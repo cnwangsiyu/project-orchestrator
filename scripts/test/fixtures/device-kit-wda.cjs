@@ -43,7 +43,8 @@ module.exports = ({ port, bundle, s }) => {
       const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
       const busyFor = () => (JSON.parse(fs.readFileSync(fixtureState, 'utf8')).wdaBusyUntil ?? 0) - Date.now();
       while (busyFor() > 0) await pause(Math.min(busyFor(), 50));
-      if (['/source', '/window/size', '/elements'].includes(route) || route === '/alert/text' && !scene && !state.wdaSpringboardSamples) {
+      if (['/source', '/window/size', '/elements'].includes(route) || route === '/alert/text' && !scene
+        && !state.wdaSpringboardSamples && !state.wdaSpringboardLag && state.wdaForeground !== 'com.apple.springboard') {
         update({ wdaBusyUntil: Date.now() + state.wdaAppReadMs });
         await pause(state.wdaAppReadMs);
       }
@@ -182,6 +183,8 @@ module.exports = ({ port, bundle, s }) => {
         value = [springboard];
       }
       if (scene && !scene.appOwned) value = scene.activeApps ?? (s.wdaDvt && !scene.appAlsoForeground ? [springboard] : [springboard, ...value]);
+      // SpringBoard stays listed after its prompt closed, until a stalled alert read.
+      if (state.wdaSpringboardLag && state.wdaNamedAlertClicked) value = [springboard];
       if (s.wdaAmbiguousForeground) value.push({ bundleId: 'com.example.overlay', pid: 999 });
       if (s.wdaBackgroundApps) value.unshift(...s.wdaBackgroundApps);
     } else if (route === '/wda/apps/state' && body?.bundleId === bundle) value = state.wdaAppState;
@@ -191,7 +194,7 @@ module.exports = ({ port, bundle, s }) => {
     else if (route === '/wda/locked') value = s.wdaLocked ?? false;
     else if (route === '/alert/text') {
       if (state.wdaNamedAlertClicked && state.wdaPostNamedAlert === 'timeout-once') {
-        update({ wdaPostNamedAlert: null });
+        update({ wdaPostNamedAlert: null, wdaSpringboardLag: false });
         return;
       }
       if (state.wdaNamedAlertClicked && state.wdaPostNamedAlert === 'timeout') return;
