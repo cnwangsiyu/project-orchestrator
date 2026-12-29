@@ -437,12 +437,56 @@ class RemoteTests(unittest.TestCase):
 
     def test_protected_reused_pid_needs_readable_different_birth_second(self):
         row={"pid":42,"start":[1,500]}
-        with patch.object(m,"stable_identity",side_effect=PermissionError),patch.object(subprocess,"run") as ps:
+        with patch.object(m,"stable_identity",side_effect=PermissionError),patch.object(subprocess,"run") as ps,patch.object(m.time,"sleep"):
             ps.return_value=subprocess.CompletedProcess([],0,"Thu Jan  1 00:00:02 1970\n","")
             self.assertFalse(m.recorded_process_present(row))
             for status,text in ((0,"Thu Jan  1 00:00:01 1970"),(0,"unreadable"),(1,"")):
                 ps.return_value=subprocess.CompletedProcess([],status,text,"")
                 with self.assertRaises(PermissionError): m.recorded_process_present(row)
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.getuid(), "Darwin process identity, not as root")
+    def test_finish_after_another_users_process_took_a_recorded_pid(self):
+        # The kernel refuses the identity of launchd, as of every process of another user.
+        with self.assertRaisesRegex(RuntimeError,"process identity unreadable: pid 1, EPERM, state "): m.stable_identity(1)
+        born=m.process_birth_second(1)
+        self.assertGreater(born,0)
+        for reused in (True,False):
+            with self.subTest(reused=reused),tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
+                run,row,data=self.retained_run()
+                m.atomic(run/"receipt.json",dict(runId=run.name,cleanupReady=True))
+                m.atomic(run/"tracked.json",[{**row,"pid":1,"start":[born-60 if reused else born,0]}])
+                with patch.object(m,"command",return_value="fixture"),patch.object(m,"prove_no_open_files"),\
+                     patch.object(m.time,"sleep"),patch.object(m,"signal_owned") as stop,\
+                     contextlib.redirect_stdout(io.StringIO()) as output:
+                    if reused: m.finish(data)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError,"identity unreadable"): m.finish(data)
+                    stop.assert_not_called()
+                self.assertEqual((run/"clean.json").exists(),reused)
+                self.assertEqual((run/"work").exists(),not reused)
+                if reused: self.assertTrue(json.loads(output.getvalue())["clean"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin process identity")
+    def test_a_recorded_process_that_exits_during_the_check_is_gone(self):
+        for _ in range(int(os.environ.get("MINI2_EXIT_RACES","10"))):
+            # Freeing this memory keeps the process in the exiting state for some milliseconds.
+            child=subprocess.Popen([sys.executable,"-c","b=bytearray(200<<20);b[::4096]=b'x'*len(b[::4096]);print(1,flush=True);import time;time.sleep(60)"],
+                                   stdout=subprocess.PIPE)
+            try:
+                child.stdout.readline(); row=m.identity(child.pid)
+                self.assertTrue(m.recorded_process_present(row))
+                child.kill()
+                while m.recorded_process_present(row): pass  # Never raises.
+            finally: child.kill(); child.wait(); child.stdout.close()
+            self.assertFalse(m.recorded_process_present(row))
+
+    def test_unreadable_read_of_an_exiting_process_is_repeated(self):
+        row={"pid":42,"start":[1,500]}
+        gone=[m.IdentityUnreadable("exiting")]*4+[None]
+        with patch.object(m,"stable_identity",side_effect=gone),patch.object(m,"process_birth_second",return_value=1),patch.object(m.time,"sleep"):
+            self.assertFalse(m.recorded_process_present(row))
+        with patch.object(m,"stable_identity",side_effect=m.IdentityUnreadable("live")),patch.object(m,"process_birth_second",return_value=1),patch.object(m.time,"sleep"):
+            with self.assertRaises(m.IdentityUnreadable): m.recorded_process_present(row)
 
     def test_inspect_missing_is_read_only_and_rejects_foreign_slot(self):
         with tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):

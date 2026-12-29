@@ -5,6 +5,7 @@ touching the workspace prevent cleanup and slot return; user activity is counted
 """
 import calendar
 import ctypes
+import errno
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -213,11 +214,17 @@ class ProcessInfo(ctypes.Structure):
     _fields_ = [("bsd",BSDInfo),("unique",UniqueInfo)]
 
 
+class IdentityUnreadable(RuntimeError):
+    """The PID exists, but the kernel does not tell which process it is."""
+
+
 def identity(pid, *, include_comm=False):
     lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
     lib.proc_pidinfo.argtypes=[ctypes.c_int,ctypes.c_int,ctypes.c_uint64,ctypes.c_void_p,ctypes.c_int]
     combined = ProcessInfo()
+    ctypes.set_errno(0)
     result = lib.proc_pidinfo(int(pid), 18, 0, ctypes.byref(combined), ctypes.sizeof(combined))
+    error = ctypes.get_errno()
     buf = combined.bsd
     if result == 0:
         try: os.kill(int(pid), 0)
@@ -226,7 +233,9 @@ def identity(pid, *, include_comm=False):
         state = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "stat="],
                                capture_output=True, text=True, timeout=3)
         if state.returncode == 0 and state.stdout.strip().startswith("Z"): return None
-        raise RuntimeError("process identity unreadable")
+        # EPERM: the PID belongs to another user. ESRCH: the process is exiting.
+        raise IdentityUnreadable(f"process identity unreadable: pid {int(pid)}, "
+                                 f"{errno.errorcode.get(error, error)}, state {state.stdout.strip() or 'none'}")
     if result == ctypes.sizeof(combined) and buf.status == 5: return None  # Confirmed zombie.
     if result != ctypes.sizeof(combined) or buf.pid != int(pid) or buf.start_sec == 0 or not combined.unique.version:
         raise RuntimeError("invalid process identity")
@@ -249,21 +258,29 @@ def stable_identity(pid, attempts=3):
             time.sleep(0.02)
 
 
-def recorded_process_present(row):
-    try: current=stable_identity(row["pid"])
-    except PermissionError:
-        # A reused PID may belong to a protected process. A different birth
-        # second proves the tracked generation is gone; unreadable/same-second
-        # results do not. This is a read-only check, never used for signaling.
-        result=subprocess.run(["/bin/ps","-p",str(row["pid"]),"-o","lstart="],
-                              env={**os.environ,"LC_ALL":"C","TZ":"UTC"},capture_output=True,text=True,timeout=3)
-        if result.returncode == 0:
-            try: born=calendar.timegm(time.strptime(result.stdout.strip(),"%a %b %d %H:%M:%S %Y"))
-            except ValueError: pass
-            else:
-                if born > 0 and born != row["start"][0]: return False
-        raise
-    return bool(current and current["start"] == row["start"])
+def process_birth_second(pid):
+    result=subprocess.run(["/bin/ps","-p",str(pid),"-o","lstart="],
+                          env={**os.environ,"LC_ALL":"C","TZ":"UTC"},capture_output=True,text=True,timeout=3)
+    if result.returncode != 0: return None
+    try: return calendar.timegm(time.strptime(result.stdout.strip(),"%a %b %d %H:%M:%S %Y"))
+    except ValueError: return None
+
+
+def recorded_process_present(row, attempts=10):
+    for attempt in range(attempts):
+        try: current=stable_identity(row["pid"])
+        except IDENTITY_UNKNOWN:
+            # A reused PID may belong to another user's process, which stays
+            # unreadable for as long as it runs. A different birth second proves
+            # the tracked generation is gone; unreadable/same-second results do
+            # not. This is a read-only check, never used for signaling.
+            try: born=process_birth_second(row["pid"])
+            except (OSError, subprocess.SubprocessError): born=None
+            if born and born != row["start"][0]: return False
+            # The process may exit between two reads. Only a live one stays here.
+            if attempt == attempts-1: raise
+            time.sleep(0.2)
+        else: return bool(current and current["start"] == row["start"])
 
 
 def processes(tolerant=False, *, unknown=None):
