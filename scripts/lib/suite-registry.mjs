@@ -64,9 +64,10 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // Keep the serial proof and refusal checks and their individual deadlines.
       // 331s alone and 380s in the parallel native batch.
       ...(f === 'device-kit-ios-borrower-replacement-scenarios.mjs' ? { timeout: 600_000 } : {}),
-      // The serial startup/foreground matrix cold-starts a runner per refusal.
-      // Leave headroom on shared devboxes without extending individual reads.
-      ...(f === 'device-kit-wda-start-scenarios.mjs' ? { timeout: 960_000 } : {}),
+      // Each of these cold-starts a runner per case, and a busy devbox gate
+      // slows every device suite by 1.5-1.7 times. Split a suite before its
+      // time alone passes 300s instead of raising this.
+      ...(/^device-kit-wda-(?:start|recovery|raw-tap|prepared|prepared-guards)-scenarios\.mjs$/.test(f) ? { timeout: 600_000 } : {}),
       // Replacement is a chain of dependent installs, reads and registry checks.
       // The loaded devbox gate hit the 300s watchdog; each device call remains bounded.
       ...(f === 'device-kit-android-replacement-scenarios.mjs' ? { timeout: 600_000 } : {}),
@@ -83,9 +84,6 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // case and assertion; give this CPU-heavy fixture the tier matrix budget.
       ...(f === 'pipeline-invariants.mjs' ? { timeout: 600_000 } : {}),
     }));
-  const wdaStart = suites.find(suite => suite.name === 'device-kit-wda-start-scenarios.mjs');
-  if (wdaStart) suites.push({ ...wdaStart, name: `${wdaStart.name}:prepared`, timeout: 300_000,
-    targeted: true, overrides: { WDA_START_TEST_CASE: 'prepared' } });
   const devbox = suites.find(suite => suite.name === 'devbox-run-scenarios.mjs');
   if (devbox) for (const group of ['concurrency', 'employee-disk-reserve']) {
     suites.push({ ...devbox, name: `${devbox.name}:${group}`, targeted: true, overrides: { DEVBOX_TEST_CASE: group } });

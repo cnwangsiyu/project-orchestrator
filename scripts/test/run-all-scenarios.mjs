@@ -242,6 +242,27 @@ assert.equal(candidateRun.status, 0, candidateRun.stderr);
 assert.deepEqual(JSON.parse(fs.readFileSync(candidateReport, 'utf8')).results.map(row => [row.file, row.place]),
   [['new-native-scenarios.mjs', 'mini2']]);
 assert.ok(JSON.parse(fs.readFileSync(mini2Calls, 'utf8').trim()).args.includes('--isolated-simulators'));
+// A suite that reaches its limit on the devbox is a timeout. The measuring
+// parent's own exit code (120) must not hide that.
+fs.writeFileSync(path.join(candidateRoot, 'scripts/lib/suite-registry.mjs'), `
+export const suitePlacements = {};
+export const suiteRegistry = () => ['pipeline-invariants.mjs', 'stuck-scenarios.mjs'].map(name => ({
+ name, source: 'scripts/test/' + name, exe: process.execPath, args: ['scripts/test/' + name], timeout: 1500 }));
+export const landingSuites = () => ['stuck-scenarios.mjs'];
+`);
+fs.writeFileSync(path.join(candidateRoot, 'scripts/test/stuck-scenarios.mjs'), "console.log('reached the stuck step'); setTimeout(() => {}, 60_000);");
+fs.copyFileSync(path.join(root, 'scripts/lib/suite-measure.py'), path.join(candidateRoot, 'scripts/lib/suite-measure.py'));
+candidateGit('add', '.');
+candidateGit('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'stuck suite');
+const stuckReport = path.join(tmp, 'stuck-suite.json');
+const stuckRun = await runLandingGate(runner, ['--on', 'local', '--files', 'stuck-scenarios.mjs', '--report', stuckReport], {
+  cwd: root, env: runEnv({ SUITE_GATE_SOURCE: candidateRoot, SUITE_REMOTE_CHILD: '1', SUITE_LOCATION: 'devbox', SUITE_NO_CLAIM_REASON: 'fixture lease' }),
+}, new AbortController().signal);
+assert.equal(stuckRun.status, 1, stuckRun.stderr);
+const [stuckRow] = JSON.parse(fs.readFileSync(stuckReport, 'utf8')).results;
+assert.deepEqual([stuckRow.pass, stuckRow.exit, stuckRow.error], [false, null, 'ETIMEDOUT']);
+assert.ok(stuckRow.durationSec < 20, `stopped at its limit, not after ${stuckRow.durationSec} s`);
+assert.match(fs.readFileSync(stuckRow.log, 'utf8'), /reached the stuck step[\s\S]*the suite did not finish in its 1\.5 s limit and was stopped/);
 fs.writeFileSync(calls, '');
 fs.writeFileSync(mini2Calls, '');
 

@@ -180,8 +180,14 @@ const { signal, stop, dispose } = suiteCancellation({ watchParent: watchLand });
 const broker = suiteBroker(signal, tmp);
 const execute = (exe, argv, options) => new Promise(resolve => {
   execFile(exe, argv, { encoding: 'utf8', killSignal: 'SIGKILL', ...options },
-    (error, stdout, stderr) => resolve({ status: error ? Number.isInteger(error.code) ? error.code : null : 0,
-      error: error && !Number.isInteger(error.code) ? error : null, stdout, stderr }));
+    (error, stdout, stderr) => {
+      // The measuring parent exits by itself after the time limit's signal, so
+      // its exit code (120: stdout was already closed) hides the reason.
+      if (error?.killed && Number.isInteger(error.code)) error = Object.assign(
+        Error(`the suite did not finish in its ${options.timeout / 1000} s limit and was stopped`), { code: 'ETIMEDOUT' });
+      resolve({ status: error ? Number.isInteger(error.code) ? error.code : null : 0,
+        error: error && !Number.isInteger(error.code) ? error : null, stdout, stderr });
+    });
 });
 
 // Ask res again for every layout: partitioning, newer measurements and other
