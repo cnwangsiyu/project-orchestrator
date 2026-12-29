@@ -16,9 +16,9 @@ const sha256 = data => createHash('sha256').update(data).digest('hex');
 // "- 2026-12-09 …", "## 2026-12-09T10:00Z …", "- 12-09 14:20 …", "- B-12 | 12-09 14:20 | …".
 const entryStart = /^(?:#{2,6} |[-*] |\| ?)?(?:\*\*)?(?:[\w-]{1,12} (?:\| )?)?\[?(?:(20\d\d)-(\d\d)-(\d\d)(?!\d)|(\d\d)-(\d\d)(?= ~?\d\d:\d| ?[:|—]))/;
 // Other kit tools look these rows up in the live ledger.
-const machineRow = /^- \S+ (?:published|landed) [a-f0-9]{40}|\brules-ack\b|\bOrchestrator session:/;
+export const machineRow = /^- \S+ (?:published|landed) [a-f0-9]{40}|\brules-ack\b|\bOrchestrator session:/;
 
-function entryDay(line, now) {
+export function entryDay(line, now) {
   const match = entryStart.exec(line);
   if (!match) return null;
   const [, year, month, date, shortMonth, shortDate] = match;

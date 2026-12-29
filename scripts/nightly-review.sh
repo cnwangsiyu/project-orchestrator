@@ -4,4 +4,7 @@
 set -u
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 if [ -s "$HOME/.nvm/nvm.sh" ]; then . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; nvm use default >/dev/null 2>&1 || true; fi
+# The reading of memory, boards and ledgers uses the same schedule. This only starts its worker; a failure is recorded
+# and the morning delivery falls back to the script's list.
+if (( $# == 0 )) && [[ "${NIGHTLY_MODE:-auto}" == auto ]]; then node "${0:A:h}/state-review.mjs" run || true; fi
 exec node "${0:A:h}/nightly-review.mjs" "$@"

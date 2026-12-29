@@ -111,7 +111,7 @@ try {
   assert.ok(codes((await later(11 * DAY)).owners.alpha).includes('missing-file:alpha-gone.md'), 'back on the date');
 
   // Nothing wrong: no message at all.
-  const calm = { ...config, owners: { beta: config.owners.beta }, fallbackOwner: 'beta', memory: [] };
+  const calm = { ...config, owners: { beta: config.owners.beta }, memory: [] };
   assert.deepEqual(await deliverStateHygiene({ sessions: [{ title: 'Beta main', sessionId: 'calm' }], now: now + 2 * DAY, shared, root, home, config: calm, census }), []);
   assert.equal(readEvents().filter(row => row.owner === 'calm').length, 0);
   // One unreadable source is named and does not hide the others.

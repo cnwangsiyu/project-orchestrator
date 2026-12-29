@@ -23,10 +23,10 @@ export const HARM = Object.freeze({
   'ledger-size': 30, 'near-title': 31, 'old-board-copy': 32,
 });
 const closed = new Set(['done', 'cancelled']);
-const expand = (file, home) => file.replace(/^~(?=\/)/, home);
-const day = at => new Intl.DateTimeFormat('en-CA', { timeZone: readNightMode().tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(at);
+export const expand = (file, home) => file.replace(/^~(?=\/)/, home);
+export const day = at => new Intl.DateTimeFormat('en-CA', { timeZone: readNightMode().tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(at);
 const days = ms => Math.floor(ms / DAY);
-const hygieneDir = shared => path.join(shared, 'state-hygiene');
+export const hygieneDir = shared => path.join(shared, 'state-hygiene');
 export const readHygieneConfig = () =>
   JSON.parse(fs.readFileSync(new URL('../../references/state-hygiene.json', import.meta.url), 'utf8'));
 
@@ -175,16 +175,20 @@ export async function scanState({ shared = sharedDir(), root = orchRoot(), home 
   return { at: now, owners, unverified, failed };
 }
 
-export function hygieneMessage(project, { items, waiting }, { day: date, home = os.homedir() } = {}) {
+export function hygieneMessage(project, { items, waiting }, { day: date, home = os.homedir(), notRead } = {}) {
   const files = [...new Set(items.map(row => path.dirname(row.where)))];
   const lines = items.map((row, i) => `${i + 1}) ${row.code} ${path.basename(row.where)}${files.length > 1 ? ` [${files.indexOf(path.dirname(row.where)) + 1}]` : ''}: ${row.reason}`);
-  return `State check ${date}, ${project}: ${items.length} of ${waiting} items, worst first. Fix them in your own state when it suits; no reply. `
+  const unread = notRead ? `No worker read the state last night: ${oneLine(notRead, 160)}.` : '';
+  if (unread && !items.length) return `${unread} The script found nothing for ${project}. The next night tries again; no reply.`;
+  return `${unread ? `${unread} This is the script's list.\n` : ''}`
+    + `State check ${date}, ${project}: ${items.length} of ${waiting} items, worst first. Fix them in your own state when it suits; no reply. `
     + `To silence one: scripts/state-hygiene.mjs keep FILE-OR-TASK --project ${project} --until DATE --reason "…"\n`
     + `${lines.join('\n')}\nDirectories: ${files.map((dir, i) => `[${i + 1}] ${dir.replace(home, '~')}`).join(' ')}`;
 }
 
-// Called on the session-health tick. The first tick after night mode with a live owner session scans and queues one message.
-export async function deliverStateHygiene({ sessions = [], now = Date.now(), shared = sharedDir(), config = readHygieneConfig(), deliver = deliverNightly, ...options } = {}) {
+// Called on the session-health tick. The first tick after night mode with a live owner session queues one message: the
+// list of the nightly reading, or the script's list when there is no reading. An owner never gets both.
+export async function deliverStateHygiene({ sessions = [], now = Date.now(), shared = sharedDir(), config = readHygieneConfig(), deliver = deliverNightly, review, ...options } = {}) {
   if (isNightMode(now)) return [];
   const date = day(now), dir = hygieneDir(shared), dayFile = path.join(dir, `${date}.json`);
   const done = readJson(dayFile, { owners: {} });
@@ -194,14 +198,34 @@ export async function deliverStateHygiene({ sessions = [], now = Date.now(), sha
     return !done.owners[project] && live.length === 1 ? [{ project, session, owner: live[0].sessionId }] : [];
   });
   if (!todo.length) return [];
-  const report = await scanState({ shared, now, config, ...options });
+  if (!review) {
+    // state-review.mjs imports this file.
+    const { reviewForDelivery } = await import('./state-review.mjs');
+    review = reviewForDelivery({ shared, now, config, home: options.home });
+  }
   const sent = [];
+  if (review.owners) {
+    const { reviewMessage } = await import('./state-review.mjs');
+    for (const { project, session, owner } of todo) {
+      const items = review.owners[project] ?? [], outFile = review.file(project);
+      if (items.length) {
+        const receipt = await deliver({ messages: [{ owner, recipient: session, type: 'state-hygiene', text: reviewMessage(project, items, { date, file: outFile }) }], unresolved: [] }, { day: date, outFile });
+        if (receipt.delivery !== 'sent') continue;
+        sent.push(project);
+      }
+      done.owners[project] = { at: new Date(now).toISOString(), items: items.length, source: 'review' };
+      atomicJson(dayFile, done);
+    }
+    return sent;
+  }
+  const report = await scanState({ shared, now, config, ...options });
   for (const { project, session, owner } of todo) {
     const own = report.owners[project];
-    if (own.items.length) {
+    // An empty list needs no message, but the rules owner has to know that the reading failed.
+    if (own.items.length || project === config.fallbackOwner) {
       const outFile = path.join(dir, `${date}.${project}.json`);
       atomicJson(outFile, own);
-      const receipt = await deliver({ messages: [{ owner, recipient: session, type: 'state-hygiene', text: hygieneMessage(project, own, { day: date, home: options.home }) }], unresolved: [] },
+      const receipt = await deliver({ messages: [{ owner, recipient: session, type: 'state-hygiene', text: hygieneMessage(project, own, { day: date, home: options.home, notRead: review.reason }) }], unresolved: [] },
         { day: date, outFile });
       if (receipt.delivery !== 'sent') continue;
       const file = path.join(dir, 'shown.json'), shown = readJson(file, {});
@@ -209,7 +233,7 @@ export async function deliverStateHygiene({ sessions = [], now = Date.now(), sha
       atomicJson(file, { ...shown, [project]: { ...Object.fromEntries(recent), ...Object.fromEntries(own.items.map(row => [keyOf(row), { print: row.print, at: now }])) } });
       sent.push(project);
     }
-    done.owners[project] = { at: new Date(now).toISOString(), items: own.items.length, waiting: own.waiting };
+    done.owners[project] = { at: new Date(now).toISOString(), items: own.items.length, waiting: own.waiting, source: 'script', reason: review.reason };
     atomicJson(dayFile, { ...done, unverified: report.unverified, failed: report.failed });
   }
   return sent;
