@@ -56,7 +56,7 @@ not automatic enforcement or permission to change another owner's work.
 | `overdueQuestionsMax` | Any overdue question still requiring owner action | Worker asks: deadline passed, no reply or default, same turn still tracked and unsettled, and item not disposed. User cards follow their existing deadline and night-mode rules. |
 | `catalogChangesMax` | Any added/removed catalog model | Collected catalog delta; a change prompts assessment and never authorizes adoption. |
 | `orchestratorUsage` | Above the configured field limit | Own output 500KB, browser 20, screenshots 10, sleep polls 10, edits 5, tests/builds 3, tools 500, foreground blocked union 30min. Compactions trigger above 2, using the same configured limit as the collector; `blockedCallMinutes` is not elapsed blocked time. |
-| `newUnknownClassesMax` | Any newly missing evidence class | Compare stable class names with the previous day's metrics. First run establishes the baseline and flags missing classes; recurring unchanged gaps do not start another daily worker. Every Monday still reviews the full evidence. |
+| `newUnknownClassesMax` | Any newly missing evidence class | Compare stable class names with the metrics of the last seven days and list only the new classes' own evidence. First run establishes the baseline and flags missing classes; recurring unchanged gaps do not start another daily worker. Every Monday still reviews the full evidence. |
 | `weeklyDay` | Monday (`1`, local calendar) | Full review even if all daily thresholds are clear. |
 
 Review yield, mandatory/second/re-review counts, outcome first-pass/code rework/non-code rework/failure counts,

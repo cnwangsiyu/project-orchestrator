@@ -12,7 +12,7 @@ import { safePath, seconds } from './resource-data.mjs';
 import { indexWorkspaces, matchWorkspace } from './unclaimed-load.mjs';
 import { readEventHistory, workerContext } from './worker-events.mjs';
 
-const helper = fileURLToPath(new URL('./process-usage.py', import.meta.url));
+export const usageCommand = ['python3', ['-I', '-S', '-B', fileURLToPath(new URL('./process-usage.py', import.meta.url))]];
 const psArgs = ['-axo', 'pid=,ppid=,uid=,stat=,lstart=,time=,ucomm='];
 const PROBE_TIMEOUT_MS = 8000;
 // The board gives a source ten seconds. Both waits start together and must end before that.
@@ -186,7 +186,7 @@ export function summarize(rows, deltas, groups, { windowSec, busyCores }) {
   };
 }
 
-const cpuTotals = cpus => cpus.reduce((sum, { times }) => ({ busy: sum.busy + times.user + times.nice + times.sys + times.irq,
+export const cpuTotals = cpus => cpus.reduce((sum, { times }) => ({ busy: sum.busy + times.user + times.nice + times.sys + times.irq,
   all: sum.all + times.user + times.nice + times.sys + times.irq + times.idle }), { busy: 0, all: 0 });
 
 function workspaceIndex() {
@@ -232,7 +232,7 @@ export function makeCpuSource({ host = os.hostname(), platform = process.platfor
     if (platform !== 'darwin' || !isBrowserHostMachine('mini', host)) return { state: 'unsupported' };
     const pendingCensus = latestCensus(sessions, now);
     const [ps, usage] = await Promise.allSettled([read('/bin/ps', psArgs, parsePs),
-      read('python3', ['-I', '-S', '-B', helper], parseUsage)]);
+      read(...usageCommand, parseUsage)]);
     if (ps.status === 'rejected' && usage.status === 'rejected') throw Error('process sample failed');
     // Without the helper short-lived processes are missed; without `ps`, other users' processes are.
     const current = { at: clock(), wall: wall(), cpu: cpuTotals(cpus()), rows: mergeProcesses(ps.value ?? [], usage.value ?? []),

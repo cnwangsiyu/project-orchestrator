@@ -13,6 +13,8 @@ import { computeNightly, nightlyBrief, nightlyReport, metricTable } from './lib/
 import { nightlyRecipients, rulesOwner, deliveryPlan, deliverNightly } from './lib/nightly-delivery.mjs';
 import { rulesAcknowledgements } from './lib/rules-acknowledgements.mjs';
 
+// launchd starts this job, so its workers have no session as launcher. Name the job in their launch records instead.
+if (!process.env.ORCHESTRATOR_OWNER) process.env.ORCHESTRATOR_SCHEDULED_JOB = 'nightly-review';
 const skill = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const script = path.join(skill, 'scripts/nightly-review.mjs');
 const localDay = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -303,14 +305,15 @@ async function gather() {
 }
 
 function compute(data) {
-  const previousDay = new Date(`${day}T12:00:00`); previousDay.setDate(previousDay.getDate() - 1);
+  // One quiet day does not make a recurring gap new.
+  const previousDays = Array.from({ length: 7 }, (_, i) => { const d = new Date(`${day}T12:00:00`); d.setDate(d.getDate() - 1 - i); return localDay(d); });
   const result = computeNightly({ day, review: read(path.join(data, 'review-data-24h.json')),
     resources: read(path.join(data, 'resource-review-24h.json')),
     usage: read(path.join(data, 'orch-usage-24h.json')),
     agents: read(path.join(data, 'agents.json')), roster: readText(path.join(data, 'roster.txt')) ?? '',
     resourceLog: readText(path.join(data, 'log.tsv')), resourceRegistry: readText(path.join(data, 'resources.tsv')),
     now: read(path.join(data, 'review-data-24h.json'))?.collectedAt ?? Date.now(),
-    previousUnknownClasses: read(path.join(dir, `${localDay(previousDay)}.metrics.json`))?.unknownClasses ?? [],
+    previousUnknownClasses: previousDays.flatMap(d => read(path.join(dir, `${d}.metrics.json`))?.unknownClasses ?? []),
     evidence: { review: path.join(data, 'review-data-24h.json'), resources: path.join(data, 'resource-review-24h.json'),
       metrics: path.join(path.dirname(data), 'metrics.json'),
       resourceLog: path.join(data, 'log.tsv'), resourceRegistry: path.join(data, 'resources.tsv'),

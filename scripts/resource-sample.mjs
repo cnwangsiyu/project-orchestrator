@@ -8,11 +8,13 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { attribute, category, commandName, GIB, LOG, SHARED, parseCpu, parseCwd, parsePs, parsePsFallback, parseSwap, parseVm, readLeases, readRegistry, readBoardTasks, unsafeFile } from './lib/resource-data.mjs';
+import { attribute, category, commandName, GIB, LOG, SHARED, parseCpu, parseCwd, parsePs, parsePsFallback, parseSwap, parseVm, readLeases, readRegistry, readBoardTasks, safeId, safePath, unsafeFile } from './lib/resource-data.mjs';
 import { lockSnapshot, matchBuildLock, observeWaiters, parseHeavyCheck, parseHeavyStatus, readLockJournal, workload } from './lib/resource-locks.mjs';
 import { parseCcacheStats, parseHubListeners } from './lib/resource-extras.mjs';
 import { readHubDiagnostics } from './lib/hub-state.mjs';
 import { writeIdleHints } from './resource-idle-hint.mjs';
+import { orchestratorRoster, orchestratorTitle } from './lib/hook-context.mjs';
+import { cpuTotals, parseUsage, usageCommand } from './lib/cpu-use.mjs';
 import { notifyMonitorFailure } from './lib/monitor-notify.mjs';
 const exec = promisify(execFile);
 const bundledRes = fileURLToPath(new URL('./res/res', import.meta.url));
@@ -70,10 +72,10 @@ export async function collect({ registry = null, budgetMs = 1750, cpuBudgetMs = 
       return { observedAt: Date.now(), ...parseHeavyCheck(typeof result === 'string' ? result : result?.stdout ?? '', typeof result === 'string' ? 0 : result?.exitCode ?? 0) };
     } catch (e) { return { observedAt: Date.now(), ...parseHeavyCheck(e?.stdout ?? '', e?.killed ? 'timeout' : e?.code ?? 'unavailable') }; }
   };
-  const extraProbe = async (label, exe, args, extraEnv = {}) => {
+  const extraProbe = async (label, exe, args, extraEnv = {}, maxBuffer = 16384) => {
     try {
       const result = await callProbe(label, exe, args, {
-        maxBuffer: 16384,
+        maxBuffer,
         env: { HOME: os.homedir(), PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'C', ...extraEnv },
       });
       if (typeof result === 'string') return { stdout: result, exitCode: 0 };
@@ -81,9 +83,23 @@ export async function collect({ registry = null, budgetMs = 1750, cpuBudgetMs = 
       return { ...result, stderr: typeof result.stderr === 'string' ? result.stderr : '', exitCode: result.exitCode ?? 0 };
     } catch (e) { return { stdout: e?.stdout ?? '', stderr: e?.stderr ?? '', exitCode: e?.killed ? 'timeout' : e?.code ?? 'unavailable' }; }
   };
+  // CPU attribution extras. A failure leaves that part of the CPU unattributed; it is not a failed sample.
+  const reapedCpu = async () => {
+    try { return new Map(parseUsage((await extraProbe('process usage', ...usageCommand, {}, 8 * 2 ** 20)).stdout).map(row => [row.pid, row])); }
+    catch { return null; }
+  };
+  const claudeSessions = async () => {
+    try {
+      const listed = await extraProbe('claude sessions', 'claude', ['agents', '--json', '--all'],
+        { PATH: `${process.env.PATH}:${path.join(os.homedir(), '.local/bin')}` }, 4 * 2 ** 20);
+      const roster = await orchestratorRoster(shared);
+      return new Map(JSON.parse(listed.stdout).filter(s => s?.pid > 1).map(s => [s.pid,
+        orchestratorTitle(s.name, roster) ? s.name.trim().slice(0, 80) : `Claude ${safeId(String(s.sessionId ?? s.id).slice(0, 8)) ?? 'session'}`]));
+    } catch { return null; }
+  };
   const ccacheExe = ['/opt/homebrew/bin/ccache', '/usr/local/bin/ccache', '/usr/bin/ccache'].find((f) => fs.existsSync(f)) ?? '/opt/homebrew/bin/ccache';
   const cacheDir = path.join(os.homedir(), '.vesdk-dev/ccache');
-  const [processRows, cwdText, cpuText, vmText, pressureText, swapText, memLevel, heavyGate, hubsReading, cacheReading] = await Promise.all([
+  const [processRows, cwdText, cpuText, vmText, pressureText, swapText, memLevel, heavyGate, hubsReading, cacheReading, usage, sessions] = await Promise.all([
     processProbe(),
     run('cwd', '/usr/sbin/lsof', ['-nP', '-a', '-u', String(process.getuid()), '-d', 'cwd', '-Fpfn']),
     run('CPU', '/usr/bin/top', ['-l', '2', '-s', '1', '-n', '0']),
@@ -94,7 +110,10 @@ export async function collect({ registry = null, budgetMs = 1750, cpuBudgetMs = 
     gateProbe(),
     extraProbe('hub listeners', '/usr/sbin/lsof', ['-nP', '-iTCP:47321-47324', '-sTCP:LISTEN', '-Fpn']),
     extraProbe('ccache', ccacheExe, ['-s'], { CCACHE_DIR: cacheDir, CCACHE_CONFIGPATH: '/dev/null', CCACHE_LOGFILE: '', CCACHE_STATSLOG: '' }),
+    reapedCpu(),
+    claudeSessions(),
   ]);
+  const cpuTicks = cpuTotals(os.cpus());
   const hubs = parseHubListeners(hubsReading.stdout ?? '', hubsReading);
   const ccache = parseCcacheStats(cacheReading.stdout ?? '', { ...cacheReading, scope: cacheDir });
   if (!heavyGate.authoritative) failProbe('heavy-check', heavyGate.error);
@@ -109,7 +128,9 @@ export async function collect({ registry = null, budgetMs = 1750, cpuBudgetMs = 
   journal ??= readLockJournal(shared);
   const cwds = parseCwd(cwdText);
   if (!cwds.size) failProbe('cwd', 'empty/malformed cwd listing / UNKNOWN');
-  const rows = processRows.map((p) => ({ ...p, cwd: cwds.get(p.pid) ?? null }));
+  // lsof times out exactly when the CPU is full. The CPU helper reads the same directories much faster.
+  const usageOf = p => { const row = usage?.get(p.pid); return row && row.startedAt === Date.parse(p.started) ? row : null; };
+  const rows = processRows.map((p) => ({ ...p, cwd: cwds.get(p.pid) ?? safePath(usageOf(p)?.cwd) }));
   const owners = attribute(rows, registry), cpu = parseCpu(cpuText), vm = parseVm(vmText);
   const swapUsedBytes = parseSwap(swapText);
   const pressureValue = Number(pressureText.match(/free percentage:\s*(\d+)%/)?.[1]);
@@ -123,7 +144,9 @@ export async function collect({ registry = null, budgetMs = 1750, cpuBudgetMs = 
   if (!validLevel) failProbe('memorystatus', 'empty/malformed memorystatus reading; fallback is diagnostic only');
   const totalBytes = os.totalmem(), availableBytes = validLevel ? totalBytes * level / 100 : vm?.pageHeadroomBytes ?? null;
   const processComplete = !failedProbes.has('ps'), t = Date.now();
-  const processes = (processComplete ? rows : [...rows].sort((a, b) => b.cpuPct - a.cpuPct).slice(0, 20)).map(({ _command, ...p }) => ({ ...p, id: `${p.pid}:${p.started}:${crypto.createHash('sha256').update(_command).digest('hex').slice(0, 16)}`, name: commandName(_command), kind: category(_command), owner: owners.get(p.pid) }));
+  const processes = (processComplete ? rows : [...rows].sort((a, b) => b.cpuPct - a.cpuPct).slice(0, 20)).map(({ _command, ...p }) => ({ ...p, id: `${p.pid}:${p.started}:${crypto.createHash('sha256').update(_command).digest('hex').slice(0, 16)}`, name: commandName(_command), kind: category(_command), owner: owners.get(p.pid),
+    ...(usageOf(p) && { reapedCpuSeconds: +usageOf(p).children.toFixed(2) }),
+    ...(sessions?.has(p.pid) && { session: sessions.get(p.pid) }) }));
   const heavyLocks = lockSnapshot(leases, rows, { host: os.hostname(), psStartedAt, now: t, processComplete });
   heavyLocks.journal = journal;
   heavyLocks.waiters = observeWaiters(rows, processes, psStartedAt);
@@ -158,7 +181,8 @@ export async function collect({ registry = null, budgetMs = 1750, cpuBudgetMs = 
   return { schema: 1, t, at: new Date(t).toISOString(), host: os.hostname(), cores: os.availableParallelism?.() ?? os.cpus().length,
     complete: processComplete && [...failedProbes].every((label) => label === 'ccache') && heavyLocks.complete,
     processComplete, cwdComplete: !failedProbes.has('cwd'), attributionComplete: registry.complete, failedProbes: [...failedProbes], errors, attributionErrors: registry.errors,
-    durationMs: Math.round(performance.now() - start), load, cpu,
+    durationMs: Math.round(performance.now() - start), load, cpu, cpuTicks,
+    cpuAttribution: { exitedChildren: usage !== null, claudeSessions: sessions !== null },
     memory: { totalBytes, availableBytes, availableBasis: validLevel ? 'memorystatus-level' : vm ? 'free+inactive+speculative (estimate)' : 'unknown', pageHeadroomBytes: vm?.pageHeadroomBytes ?? null,
       pressureFreePct: Number.isFinite(pressurePct) ? pressurePct : null, pressure: Number.isFinite(pressurePct) ? (pressurePct < 10 ? 'critical' : pressurePct < 20 ? 'warning' : 'normal') : 'unknown', swapUsedBytes, pages: vm?.pages ?? null },
     disk, counts, heavyRoots, processes, heavyGate, heavyLocks, hubs, ccache, probeTimeouts,

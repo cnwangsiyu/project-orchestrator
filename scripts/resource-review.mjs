@@ -3,6 +3,7 @@ import { isMain } from './lib/is-main.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { GIB, LOG, SHARED, readJsonl, readRegistry, TERMINAL, unsafeFile } from './lib/resource-data.mjs';
+import { attribute as attributeCpu, cpuDeltas } from './lib/cpu-use.mjs';
 import { assessThresholds, inspectLockInterval, reviewLockTiming } from './lib/resource-lock-review.mjs';
 import { reviewExtras } from './lib/resource-extras.mjs';
 import { RES_CONTRACT_VERSION, laneAdmission } from './lib/resource-locks.mjs';
@@ -11,6 +12,22 @@ import { hubCodeWarning } from './lib/hub-revision.mjs';
 import { notifyMonitorFailure } from './lib/monitor-notify.mjs';
 
 const finite = (x) => typeof x === 'number' && Number.isFinite(x);
+const UNSEEN = '[kernel, or exited unseen]';
+// CPU seconds per process between two samples, with children that exited in between, and who used them. A process without a
+// task is named by its Claude session or its software, so `(unknown)` is only what nothing explains.
+function cpuInterval(a, b) {
+  const [before, after] = [a, b].map((s) => new Map((s.processes ?? []).map((p) => {
+    const startedAt = Date.parse(p.started);
+    return [p.pid, { pid: p.pid, ppid: p.ppid, name: p.name ?? '', startedAt, startSec: finite(startedAt) ? startedAt / 1000 : p.id,
+      own: p.cpuSeconds, children: p.reapedCpuSeconds ?? null, zombie: p.state?.startsWith('Z') ?? false, owner: p.owner, session: p.session }];
+  })));
+  const groups = attributeCpu(after, { sessions: [...after.values()].filter((p) => p.session).map((p) => ({ pid: p.pid, name: p.session, kind: 'session' })) });
+  const keyOf = (pid) => {
+    const row = after.get(pid), group = groups.get(pid);
+    return row?.owner?.project ? ownerKey(row.owner) : !group || group.kind === 'loose' || row.name === 'unknown' ? '(unknown)' : `[${group.label}]`;
+  };
+  return { deltas: cpuDeltas(before, after, a.t), keyOf };
+}
 const ownerKey = (o) => o?.project ? `${o.project}/${o.task ?? '(project only)'}` : '(unknown)';
 // Advisory remote-entry check: a script shared with CI/remote deploys must stay unthrottled. Local res locks and verify
 // throttles belong in a local-only wrapper. Matches markers, never the file content in the output. Only a specific
@@ -110,12 +127,26 @@ export function review(input, { hours = 24, now = Date.now(), maxGapMs = 600000,
     if (!a.processComplete || !b.processComplete) continue;
     counters.processMinutes += minutes;
     const next = new Map((b.processes ?? []).map((p) => [p.id, p]));
+    const { deltas, keyOf } = cpuInterval(a, b), seconds = gap / 1000;
+    const shareOf = (key) => {
+      if (!shares.has(key)) shares.set(key, { owner: key, cpuSeconds: 0, exitedSeconds: 0, rssByteSeconds: 0 });
+      return shares.get(key);
+    };
+    let explained = 0;
+    for (const [pid, { own, exited }] of deltas) {
+      const used = own + exited;
+      if (!(used > 0) || used > seconds * Math.max(a.cores ?? 1, 1) * 1.2) continue;
+      const share = shareOf(keyOf(pid));
+      share.cpuSeconds += used * span / gap; share.exitedSeconds += exited * span / gap; explained += used;
+    }
+    const ticks = b.cpuTicks?.all - a.cpuTicks?.all;
+    if (ticks > 0) shareOf(UNSEEN).cpuSeconds += Math.max(0, seconds * a.cores * (b.cpuTicks.busy - a.cpuTicks.busy) / ticks - explained) * span / gap;
     for (const p of a.processes ?? []) {
       const q = next.get(p.id); if (!q) continue;
       const delta = q.cpuSeconds - p.cpuSeconds, cpuPct = delta * 100000 / gap;
       if (!finite(delta) || delta < 0 || delta > gap / 1000 * Math.max(a.cores ?? 1, 1) * 1.2) continue;
-      const key = ownerKey(p.owner), share = shares.get(key) ?? { owner: key, cpuSeconds: 0, rssByteSeconds: 0, observedSeconds: 0 };
-      share.cpuSeconds += delta * span / gap; share.rssByteSeconds += p.rssBytes * span / 1000; share.observedSeconds += span / 1000; shares.set(key, share);
+      const key = ownerKey(p.owner);
+      shareOf(keyOf(p.pid)).rssByteSeconds += p.rssBytes * span / 1000;
       if (p.kind === 'worker' && cpuPct <= .5) record('idle_worker', p.id, a, b.t, `PID ${p.pid} alive, CPU increment=${delta.toFixed(2)} seconds; idle model/network wait is not automatically waste`, [key]);
       if (TERMINAL.has(p.owner?.status) && TERMINAL.has(q.owner?.status) && cpuPct <= .5 && finite(p.owner?.changedAt) && a.t - p.owner.changedAt >= 7200000 && (!finite(p.owner?.activityAt) || a.t - p.owner.activityAt >= 7200000)) record('possible_orphan_tree', p.id, a, b.t, `PID ${p.pid}; owner status=${p.owner.status}; terminal ledger plus idle CPU; cleanup must recheck activity, live workers, leases and releases`, [key]);
       if (p.kind === 'chrome' && cpuPct >= 100) record('suspected_hung_chrome', p.id, a, b.t, `PID ${p.pid}, sustained CPU >=100%; responsiveness not measured, ask owner before restart`, [key]);
@@ -156,7 +187,7 @@ export function review(input, { hours = 24, now = Date.now(), maxGapMs = 600000,
   const extras = reviewExtras(samples, { since, maxGapMs, record });
   const badCases = [...series.values()].flat().filter((c) => c.minutes >= (limits[c.type] ?? 0)).sort((a, b) => a.start - b.start).map((c) => ({ ...c, startAt: new Date(c.start).toISOString(), endAt: new Date(c.end).toISOString(), minutes: +c.minutes.toFixed(2) }));
   const allShares = [...shares.values()], totalCpu = allShares.reduce((n, s) => n + s.cpuSeconds, 0), totalRss = allShares.reduce((n, s) => n + s.rssByteSeconds, 0);
-  const resourceShares = allShares.map((s) => ({ owner: s.owner, sampledCpuSeconds: +s.cpuSeconds.toFixed(2), cpuSharePct: totalCpu ? +(s.cpuSeconds / totalCpu * 100).toFixed(2) : null, sampledRssSharePct: totalRss ? +(s.rssByteSeconds / totalRss * 100).toFixed(2) : null })).sort((a, b) => b.sampledCpuSeconds - a.sampledCpuSeconds);
+  const resourceShares = allShares.map((s) => ({ owner: s.owner, sampledCpuSeconds: +s.cpuSeconds.toFixed(2), exitedChildCpuSeconds: +s.exitedSeconds.toFixed(2), cpuSharePct: totalCpu ? +(s.cpuSeconds / totalCpu * 100).toFixed(2) : null, sampledRssSharePct: totalRss ? +(s.rssByteSeconds / totalRss * 100).toFixed(2) : null })).sort((a, b) => b.sampledCpuSeconds - a.sampledCpuSeconds);
   const diskSamples = samples.filter((s) => s.t >= since && finite(s.disk?.freeBytes));
   const firstDisk = diskSamples[0], lastDisk = diskSamples.at(-1);
   const suggestions = [];
@@ -175,10 +206,10 @@ export function review(input, { hours = 24, now = Date.now(), maxGapMs = 600000,
   if (lastDisk && lastDisk.disk.freeBytes < 10 ** 12) suggestions.push('Disk below 1 TB: only registered self-made build clones/templates may enter guarded cleanup, never source worktrees or user files.');
   return { schema: 1, hours, window: { since: new Date(since).toISOString(), until: new Date(now).toISOString() },
     coverage: { samples: samples.filter((s) => s.t >= since).length, observedMinutes: +(observedMs / 60000).toFixed(2), requestedMinutes: hours * 60, coveragePct: +(observedMs / (hours * 3600000) * 100).toFixed(2), gaps, cpuMinutes: counters.cpuMinutes, processMinutes: counters.processMinutes, heavyGateMinutes: lockStats.gateMinutes, heavyLockMinutes: lockStats.lockMinutes, hubMinutes: extras.hubs.observedMinutes, ccacheMinutes: extras.ccache.observedMinutes, incompleteSamples: samples.filter((s) => !s.complete).length,
-      note: 'Intervals require two samples <=10 min apart; no extrapolation through gaps, before first sample or after last. CPU/RSS omit short-lived processes between samples.' },
+      note: 'Intervals require two samples <=10 min apart; no extrapolation through gaps, before first sample or after last. RSS omits short-lived processes between samples; so does CPU in samples without cpuAttribution.exitedChildren.' },
     utilisation: { ...resourceUtilisation(samples, { since, now, maxGapMs, quotaRecords }), meanCpuIdlePct: counters.cpuMinutes ? +(counters.cpuIdleMinutes / counters.cpuMinutes * 100).toFixed(2) : null, contentionMinutes: observedMs ? counters.contentionMinutes : null, underuseMinutes: counters.cpuMinutes ? counters.underuseMinutes : null, possibleUnderuseMinutes: counters.cpuMinutes ? counters.possibleUnderuseMinutes : null },
     diskTrend: firstDisk && lastDisk && lastDisk.t > firstDisk.t ? { startAt: firstDisk.at, endAt: lastDisk.at, freeBytesStart: firstDisk.disk.freeBytes, freeBytesEnd: lastDisk.disk.freeBytes, changeBytes: lastDisk.disk.freeBytes - firstDisk.disk.freeBytes } : null,
-    resourceShares, resourceShareNote: 'CPU share is cumulative process CPU deltas; RSS share is sampled RSS*time (shared pages double-count), not ownership of physical RAM.', badCases, suggestions,
+    resourceShares, resourceShareNote: 'CPU share is cumulative process CPU deltas, including children that exited between samples where the sample has them. Names in brackets are software or Claude sessions without a task; (unknown) has neither. RSS share is sampled RSS*time (shared pages double-count), not ownership of physical RAM.', badCases, suggestions,
     heavyLocks: lockTiming,
     remoteEntry: { scripts: (remoteEntryScripts ?? []).length, findings: remoteEntryFindings },
     ...extras,
@@ -216,7 +247,7 @@ export function formatReview(r) {
   for (const c of r.badCases) lines.push(`${c.type}: ${c.startAt} -> ${c.endAt} (${c.minutes} min), owners=${c.owners.join(',') || '(unknown)'}, key=${c.caseKey}; ${c.evidence}`);
   if (!r.badCases.length) lines.push('No bad cases established in observed intervals (not a clean bill of health).');
   lines.push('', 'Resource shares: sampled cumulative CPU / sampled RSS, not physical RAM');
-  for (const s of r.resourceShares) lines.push(`${s.owner}: ${s.sampledCpuSeconds}s CPU; CPU share ${s.cpuSharePct ?? 'unknown'}%; RSS share ${s.sampledRssSharePct ?? 'unknown'}%`);
+  for (const s of r.resourceShares) lines.push(`${s.owner}: ${s.sampledCpuSeconds}s CPU (${s.exitedChildCpuSeconds}s in exited children); CPU share ${s.cpuSharePct ?? 'unknown'}%; RSS share ${s.sampledRssSharePct ?? 'unknown'}%`);
   lines.push('', `Disk trend: ${r.diskTrend ? (r.diskTrend.changeBytes / GIB).toFixed(2) + ' GiB free-space change' : 'UNKNOWN'}`, ...r.suggestions.map((s) => `Suggestion: ${s}`),
     `Threshold assessment: ${r.tuning?.direction ?? 'UNKNOWN'}; strict=${r.tuning?.strictCandidateMinutes ?? 0} min, loose=${r.tuning?.looseCandidateMinutes ?? 0} min; nightly adjustment eligible=${r.tuning?.nightlyAdjustmentEligible ?? false}.`,
     r.tuning?.action ?? r.coverage.reason, ...(r.tuning?.decisionCard ? [r.tuning.decisionCard] : []));

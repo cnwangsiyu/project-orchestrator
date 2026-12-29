@@ -450,6 +450,11 @@ fs.open = (file, ...args) => String(file).endsWith('worker-events.jsonl') ? new 
   const old = record('ebb69aa7-c442-5a3d-a152-0ce3dec3bd96', 'finished', 'old-event', { launcher: {} });
   const oldAudit = auditWorkerEvents([{ ...old, t: 1 }, { ...old, id: 'launch', event: 'running', t: Date.now() }], Date.now() - 1000);
   assert.equal(oldAudit[0].totalUnacknowledged, 1); assert.equal(oldAudit[0].unacknowledged, 0); assert.equal(oldAudit[0].launchesWithoutIdentity, 1);
+  const job = { ...old, owner: null, t: Date.now(), launcher: { env: { ORCHESTRATOR_SCHEDULED_JOB: 'nightly-review' } } };
+  const jobAudit = auditWorkerEvents([{ ...job, event: 'running' }, { ...job, id: 'job-end' }, { ...job, id: 'before', launcher: {}, name: 'routing-nightly-review-2026-12-26-attempt-1' },
+    { ...job, id: 'lost', event: 'running', launcher: {}, name: 'lost' }, { ...job, id: 'lost-end', launcher: {}, name: 'lost' }], 0);
+  assert.deepEqual(jobAudit.map(a => [a.owner, a.launches, a.launchesWithoutIdentity, a.totalUnacknowledged]),
+    [['(scheduled: nightly-review)', 1, 0, 0], ['(unknown)', 1, 1, 1]], 'a scheduled job waits for no session; a launch without any starter is still a gap');
   console.log(`PASS worker inbox: durable exits, owners, watch/ack, Stop/SessionStart, loop guard, malformed/torn input, SIGTERM/hub mine, exec errors, audit; hook ${blocked.ms.toFixed(1)}ms`);
 } finally {
   for (const child of children) child.kill('SIGTERM');

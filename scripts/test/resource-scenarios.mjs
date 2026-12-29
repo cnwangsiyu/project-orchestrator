@@ -139,6 +139,33 @@ try {
     fs.appendFileSync(route, JSON.stringify({ t: outcomeTime + 1, project: 'p', name: 'T1', kind: 'route' }) + '\n');
     next = await readRegistry({ roots: [root], routeFile: route }); assert.equal(next.tasks[0].status, 'running');
   });
+  await test('large ledger and route history are read within a bound; truncated history never counts as complete', async () => {
+    const root = path.join(tmp, 'large'), dir = path.join(root, 'p'), route = path.join(tmp, 'large-route.jsonl'); fs.mkdirSync(path.join(dir, 'tasks', 'T1'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'ledger.md'), '### T1\n- status: READY\n' + 'x'.repeat(2 ** 21));
+    const row = (name, extra) => JSON.stringify({ t: 1000, project: 'p', name, kind: 'route', ...extra }) + '\n';
+    fs.writeFileSync(route, row('T1', { pad: 'x'.repeat(2 ** 21) }) + row('T1', { t: 2000 }));
+    let registry = await readRegistry({ roots: [root], routeFile: route });
+    assert.equal(registry.tasks[0].status, 'running'); assert.equal(registry.tasks[0].changedAt, 2000);
+    assert.equal(registry.complete, false, 'guarded cleanup needs the whole history');
+    assert.deepEqual(registry.errors, ['route history read from 1970-01-01T00:00:02.000Z only; older task state unverified']);
+    fs.writeFileSync(route, row('T1'));
+    registry = await readRegistry({ roots: [root], routeFile: route }); assert.equal(registry.complete, true);
+    fs.writeFileSync(path.join(dir, 'ledger.md'), 'x'.repeat(16 * 2 ** 20 + 1));
+    registry = await readRegistry({ roots: [root], routeFile: route }); assert.match(registry.errors[0], /too large/);
+  });
+  await test('CPU shares count exited children and name software and sessions; only the rest is unknown', () => {
+    const at = 'Tue Dec 29 01:00:00 2026', t0 = Date.parse(at) + 60000, none = { project: null, task: null };
+    const p = (pid, ppid, name, cpuSeconds, extra = {}) => ({ pid, ppid, id: `${pid}`, name, started: at, state: 'S', kind: 'other', owner: none, rssBytes: GIB, cpuSeconds, cpuPct: 0, ...extra });
+    const logs = [0, 1].map(i => sample(i, { t: t0 + i * 300000, cpuTicks: { busy: i * 1000, all: i * 14000 }, processes: [
+      p(10, 1, 'claude', 0, { owner, reapedCpuSeconds: i * 60 }), p(11, 1, 'claude', 0, { session: 'P 主对话', reapedCpuSeconds: 5 + i * 30 }),
+      p(12, 1, 'codex', i * 90), p(13, 1, 'CorpLink', i * 45), p(14, 1, 'node', i * 15)] }));
+    const shares = r => Object.fromEntries(r.resourceShares.map(s => [s.owner, [s.sampledCpuSeconds, s.exitedChildCpuSeconds]]));
+    const now = logs[1].t;
+    assert.deepEqual(shares(review(logs, { now })), { '[Codex / TRAE hub（未对应到任务）]': [90, 0], 'p/T1': [60, 60], '[kernel, or exited unseen]': [60, 0],
+      '[CorpLink（公司软件）]': [45, 0], '[P 主对话]': [30, 30], '(unknown)': [15, 0] });
+    for (const s of logs) { delete s.cpuTicks; for (const row of s.processes) delete row.reapedCpuSeconds; }
+    assert.equal(shares(review(logs, { now }))['p/T1'][0], 0, 'samples from before this change stay readable');
+  });
   await test('sampler keeps raw args transient and collapses compiler children', async () => {
     const registry = { complete: true, errors: [], tasks: [], mappings: [], projects: [] };
     const data = await collect({ registry, leases: { held: [], registered: ['heavy-build', 'heavy-lane-1', 'heavy-lane-2'], complete: true, errors: [] }, journal: { events: [], complete: true, errors: [] }, probe: async (label) => ({ ps: '100 1 501 01:00 0.0 1024 S 00:00 Fri Nov 13 01:00:00 2026 xcodebuild --token=PRIVATE\n101 100 501 01:00 0.0 1024 S 00:00 Fri Nov 13 01:00:00 2026 clang -DPRIVATE\n', cwd: 'p100\nn/tmp/test\n', CPU: 'CPU usage: 10% user, 20% sys, 70% idle', 'memory pages': 'page size of 16384 bytes\nPages free: 1.\nPages inactive: 2.\nPages speculative: 3.\n', 'memory pressure': 'System-wide memory free percentage: 70%', swap: 'used = 0M', memorystatus: '50\n', 'heavy-check': 'load1m=2.00 avail=20.00GiB (memorystatus 50%) pages_headroom=18.00GiB swap_used=0.00GiB gate=OK' })[label] ?? '' });

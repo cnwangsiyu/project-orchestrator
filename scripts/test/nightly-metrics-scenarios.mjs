@@ -109,6 +109,10 @@ const missing = computeNightly({...base, resources: null, review: null});
 assert.ok(missing.unknownClasses.length); assert.ok(missing.findings.some(f => f.id === 'new-unknown-classes'));
 const repeated = computeNightly({...base, resources: null, review: null, previousUnknownClasses: missing.unknownClasses});
 assert.equal(repeated.needsModel, false);
+const inboxGap = computeNightly({...base, resources: null, previousUnknownClasses: missing.unknownClasses.filter(c => c !== 'inbox-identity'),
+  review: {...review, workerInbox: [{...review.workerInbox[0], launchesWithoutIdentity: 1}]}});
+assert.deepEqual(inboxGap.newUnknownClasses, ['inbox-identity']);
+assert.deepEqual(inboxGap.findings.find(f => f.id === 'new-unknown-classes').evidence, ['/fixtures/review.json#workerInbox'], 'known gaps are not evidence of a new one');
 assert.equal(computeNightly({...base, day: '2026-11-16'}).weekly, true);
 const crowded = {...computed, metrics: Array.from({length: 100}, (_, i) => ({id: 'metric-' + i, value: i, comparison: 'observe', status: 'OK'}))};
 assert.equal(metricTable(crowded).split('\n').length, 40);

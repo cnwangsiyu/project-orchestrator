@@ -4,11 +4,12 @@ import { rulesAcknowledgements } from './rules-acknowledgements.mjs';
 
 export function expectsLaunchEvidence(row) {
   if (!isRouteDecision(row) || row.kindResult === 'blocked' || row.executable === false) return false;
-  // Dry checks normally leave no record. Older R-route-check probes were logged without a launch scope.
+  // Dry checks normally leave no record. A route-check probe that was logged has no launch scope, or a scratch directory as one.
   if (!Array.isArray(row.routeArgs)) return true;
   if (row.routeArgs.includes('--dry')) return false;
-  return !(row.name === 'R-route-check' && !row.launchContract
-    && !row.routeArgs.some(arg => /^--(?:cwd|task-dir)(?:=|$)/.test(arg)));
+  if (!/^(?:R-)?route-check$/.test(row.name)) return true;
+  return row.launchContract ? !/\/\.claude\/jobs\/[^/]+\/tmp\//.test(row.launchContract.taskDir ?? '')
+    : row.routeArgs.some(arg => /^--(?:cwd|task-dir)(?:=|$)/.test(arg));
 }
 
 export const auditGlobalRules = ({ records, version, since, profiles = {}, ledgerRoot, shared }) => {

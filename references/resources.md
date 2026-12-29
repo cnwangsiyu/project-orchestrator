@@ -29,6 +29,13 @@ appends to `~/.claude/orchestrator/_shared/resource-log.jsonl`. Exit 0 means all
 exit 2 means incomplete/blocked, with still-useful partial JSON. `processComplete`, `attributionComplete` and lease
 completeness are separate: an empty denied process list is UNKNOWN, not zero builds. JSON `failedProbes` and `errors`
 identify denied, timed-out and malformed probes without storing their raw diagnostics; stderr reports their names.
+Project ledgers are read up to 16 MiB and only the last 2 MiB of the route history. While the history is longer,
+`attributionComplete` stays false, so guarded cleanup and idle hints stay off.
+
+`resource-review.mjs` divides CPU between tasks, then Claude sessions, the hubs and named software (in brackets), with
+the attribution of `lib/cpu-use.mjs`. Samples keep each process's exited-children total (`reapedCpuSeconds`), Claude
+sessions (`session`) and the machine's busy time (`cpuTicks`); `cpuAttribution` says which of them could be read.
+Busy time that no process explains is `[kernel, or exited unseen]`; `(unknown)` is a process with no known owner.
 
 - Time (UTC ISO + epoch ms), machine/core identity, 1/5/15-minute load, interval CPU user/system/idle.
 - Physical RAM, available estimate/basis, free+inactive+speculative page headroom, `memory_pressure -Q` free percentage,
