@@ -1,0 +1,39 @@
+{
+  "limits": {
+    "untouchedDays": 3,
+    "ledgerSilentDays": 3,
+    "ledgerMaxBytes": 262144,
+    "itemsPerOwner": 10,
+    "repeatDays": 7
+  },
+  "fallbackOwner": "orchestrator",
+  "owners": {
+    "orchestrator": {
+      "session": "全局规则主对话",
+      "ledgers": ["~/.claude/orchestrator/_shared/rules-owner-ledger.md", "~/.claude/orchestrator/_shared/bad-cases.md"]
+    },
+    "video-agent": {
+      "session": "Video Agent Kit 主对话",
+      "ledgers": ["~/code/.claude-data/orchestrator/video-agent/ledger.md"]
+    },
+    "vesdk-mainline": {
+      "session": "Webview 问题跟进主对话",
+      "ledgers": ["~/code/.claude-data/orchestrator/vesdk-mainline/ledger.md"]
+    },
+    "lynx-view": {
+      "session": "Lynx Game 主对话",
+      "ledgers": ["~/code/.claude-data/orchestrator/lynx-view/ledger.md"]
+    }
+  },
+  "memory": [
+    { "dir": "~/.claude/projects/-Users-bytedance/memory", "owner": "orchestrator" },
+    { "dir": "~/.claude/projects/-Users-bytedance-code/memory", "owner": "video-agent" },
+    {
+      "dir": "~/.claude/projects/-Users-bytedance-code-tiktok-vesdk/memory",
+      "shared": {
+        "lynx-view": { "file": "(?:^|-)(?:lynx|lynxview|games?)(?:-|\\.)", "text": "\\bLynx" },
+        "vesdk-mainline": { "file": "(?:^|-)(?:webview|vesdk|aige|gwv|kws)(?:-|\\.)", "text": "\\bWeb[Vv]iew|\\bVESDK\\b|\\bAIGE?\\b|\\bGWV\\b" }
+      }
+    }
+  ]
+}

@@ -18,6 +18,7 @@ import { acquireLock, writeJson } from './lib/shared-file.mjs';
 import { appendWorkerAlert, readInboxAsync, workerContext } from './lib/worker-events.mjs';
 import { readWorkerItems } from './lib/worker-disposition.mjs';
 import { continuationProject } from './lib/continuation-context.mjs';
+import { deliverStateHygiene } from './lib/state-hygiene.mjs';
 
 const MINUTE = 60_000;
 const OVERDUE = 15 * MINUTE, DEAD = 30 * MINUTE, ESCALATE = 30 * MINUTE, COOLDOWN = 120 * MINUTE;
@@ -287,6 +288,8 @@ if (isMain(import.meta.url)) {
     catch { console.error('devbox lease sweep could not complete its scan'); process.exitCode = 1; }
     try { await sweepMini2Leases({ sessions: health?.sessions }); }
     catch { console.error('mini2 lease sweep could not complete its scan'); process.exitCode = 1; }
+    try { await deliverStateHygiene({ sessions: health?.sessions }); }
+    catch { console.error('state hygiene check could not complete'); process.exitCode = 1; }
     try { monitorCompanyLogins(); }
     catch { console.error('company login monitor could not complete its scan'); process.exitCode = 1; }
   }

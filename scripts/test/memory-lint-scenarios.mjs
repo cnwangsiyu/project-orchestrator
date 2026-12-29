@@ -20,6 +20,7 @@ const index = [
   '- [SSO policy](date.md) — SSO expires 2026-12-12',
   '- [Unit conversion](queue.md) — queue timeout within 1 hour',
   '- [History](history.md) — PPE every 3 h',
+  '- [Poll pending items](noted.md) — check them daily (user 2026-11-08)',
   '- [No symlinks](symlink.md) — never follow an external file',
 ].join('\n');
 const put = (name, text = '') => fs.writeFileSync(path.join(dir, name), text);
@@ -30,6 +31,7 @@ try {
   put('date.md', 'SSO expires on 2026-12-13.\nAn unrelated release starts 2026-12-12.');
   put('queue.md', 'Queue timeout within 60 minutes.\nThe notice is sent after 5 minutes.');
   put('history.md', 'Previously PPE every 1 hour.\nPPE every 180 minutes.');
+  put('noted.md', 'Rule text that mentions a superseded filter.\n**Superseded 2026-11-20:** see [the new note](gone.md) and [an old one](queue.md).');
   fs.symlinkSync(path.join(dir, 'date.md'), path.join(dir, 'symlink.md'));
   const now = Date.parse('2026-12-08T12:00:00Z');
   const before = fs.readdirSync(dir).filter(name => name !== 'symlink.md').map(name => [name, fs.readFileSync(path.join(dir, name), 'utf8')]);
@@ -42,7 +44,17 @@ try {
   assert.deepEqual(names('index-body-drift'), ['ppe.md', 'date.md']);
   assert.match(issues.find(row => row.file === 'ppe.md').message, /index 180; body 60 \/ 180/);
   assert.match(issues.find(row => row.file === 'date.md').message, /index 2026-12-12; body 2026-12-13/);
+  assert.deepEqual(names('superseded-entry'), ['noted.md']);
+  assert.deepEqual(names('missing-link'), ['noted.md']);
+  assert.deepEqual(names('index-truncated'), []);
   assert.deepEqual(fs.readdirSync(dir).filter(name => name !== 'symlink.md'), before.map(([name]) => name));
   for (const [name, text] of before) assert.equal(fs.readFileSync(path.join(dir, name), 'utf8'), text);
+
+  // Entries past the load limit are lost to every session, and two notes with one subject must agree.
+  put('MEMORY.md', ['- [Long entry](queue.md) — ' + 'x'.repeat(24_950), '- [Device queue rule](first.md) — a', '- [Device queue rule two](second.md) — b'].join('\n'));
+  put('first.md', 'Queue timeout within 15 minutes.'); put('second.md', 'Queue timeout within 20 minutes.');
+  const limited = checkMemoryIndex(dir, { now });
+  assert.match(limited.find(row => row.code === 'index-truncated').message, /; 2 entries/);
+  assert.deepEqual(limited.filter(row => row.code === 'entry-conflict').map(row => [row.file, row.otherFile]), [['second.md', 'first.md']]);
 } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 console.log('ok   memory lint reports broken links, orphaned notes, stale labels, near titles and index/body drift without writing');
