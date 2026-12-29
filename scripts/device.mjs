@@ -1716,6 +1716,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       if (dispatchGateError && (!request.preparedForeground || result.code !== 0 || result.timedOut)) throw dispatchGateError;
       if (readBudgetMs !== undefined && result.timedOut) {
         if (request.clearanceFallback) return { status: 'IOS_TAP_UNAVAILABLE', reasonCode: 'WDA_CLEARANCE_RETRY_TIMEOUT' };
+        if (request.systemPromptOnly) return { status: 'IOS_TAP_UNAVAILABLE', reasonCode: 'WDA_ALERT_READ_TIMEOUT' };
         return request.alertTextOnly ? { status: 'IOS_TAP_UNAVAILABLE', reasonCode: 'WDA_ALERT_TEXT_TIMEOUT' }
           : { status: 'FOREGROUND_SETTLE_TIMEOUT' };
       }
@@ -1933,6 +1934,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             reasonCode: 'RUNNER_CLEANUP_UNVERIFIED', stage: 'runner-cleanup', phase: 'runner-cleanup', nextCommand,
           });
         };
+        closeRunner.startedRunner = managed;
         const response = await ready.promise;
         let sessionReadback = response;
         if (pinnedDvt) {
@@ -2036,6 +2038,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     runnerBackend.recovery = recovery;
     runnerBackend.bindingReadiness = bindingReadiness;
     runnerBackend.dispatchPid = dispatchPid;
+    runnerBackend.boundPid = boundRunnerPid;
     runnerBackend.readRunnerProcess = async () => {
       const currentPids = await runnerPids();
       return { bundle: wda.bundle, boundPid: boundRunnerPid, pids: currentPids, observedAt: new Date().toISOString() };
@@ -2097,7 +2100,12 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
   }
 
-  function iosAlerts(opts, app, pid, wda, launchReadback) {
+  // A read WDA did not answer in time can still be running in the runner and in
+  // the app. Closing the client or stopping the runner cannot cancel the app's part.
+  const wdaReadTimedOut = view => !!view && (/^(?:ENDPOINT|READBACK|BIND|WDA_[A-Z_]+)_TIMEOUT$/.test(view.reasonCode ?? '')
+    || wdaReadTimedOut(view.lastReadback));
+
+  function iosAlerts(opts, app, pid, wda, launchReadback, { systemPromptOnly = false } = {}) {
     const handled = [], handledProofs = new Set();
     const dismiss = opts.dismiss === true;
     const cardId = opts['approved-card'];
@@ -2113,6 +2121,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const base = { bundle: app.bundle, name, pid: testPrompt ? lastLaunch.pid : pid, button: opts.button, dismiss,
       verifyForeground: !!launchReadback,
       ...(aliasContacts && { aliasContacts }),
+      ...(systemPromptOnly && { systemPromptOnly }),
       ...(testPrompt && { testPrompt, ...(id === 'iphone11' && { springboardEndpoint: true }),
         launchedAtMs: lastLaunch.launchedAtMs }),
       ...(launchReadback && !testPrompt && { launchedAtMs: launchReadback.launchedAtMs }),
@@ -2140,8 +2149,10 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         });
         const refuseReadback = (probe, phase) => {
           const lastReadback = probe.lastReadback ?? { stage: `${phase}-readback`, reasonCode: probe.reasonCode ?? probe.status };
-          fail('IOS_TAP_UNAVAILABLE', `could not verify the bound iOS ${phase} readback`, { probeStatus: probe.status, lastReadback, handled });
+          fail('IOS_TAP_UNAVAILABLE', `could not verify the bound iOS ${phase} readback`, { probeStatus: probe.status, lastReadback,
+            ...(firstReadback && { firstReadback }), handled });
         };
+        let firstReadback;
         const read = async (request, phase, budget) => {
           try { return await wda('alert', request, budget); }
           catch (error) {
@@ -2172,9 +2183,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         }
         for (let unreadable = 0; ;) {
           const probe = await read({ ...base, screenshot: !!paths && handled.length < alertLimit,
-            openInTargetVerified: false }, 'alert');
-          // A transient WDA read error gets one fresh probe before refusal.
-          if (probe.status === 'IOS_TAP_UNAVAILABLE' && unreadable++ < 1) { await delay(1000); continue; }
+            openInTargetVerified: false }, 'alert', systemPromptOnly ? 30_000 : undefined);
+          // A transient WDA read error gets one fresh probe before refusal. The
+          // system-only check makes no slow reads: a timeout there means WDA is
+          // stuck, and another probe would only queue behind it.
+          if (probe.status === 'IOS_TAP_UNAVAILABLE' && !(systemPromptOnly && wdaReadTimedOut(probe)) && unreadable++ < 1) {
+            firstReadback = probe.lastReadback ?? { reasonCode: probe.reasonCode ?? probe.status };
+            await delay(1000);
+            continue;
+          }
           if (probe.status === 'CLEAR') return iosForegroundEvidence(probe);
           if (probe.status === 'FOREGROUND_MISMATCH') refuseForeground(probe);
           if (opts['check-alerts-only'] && ['READY', 'ALERT_PRESENT'].includes(probe.status)) refuse(probe);
@@ -2292,7 +2309,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           }
           if (checkedClearance) {
             if (after.status === 'CLEAR') {
-              entry.clearance = { state: 'CLEAR', source: systemClearance ? 'wda-alert-text' : 'wda-source' };
+              entry.clearance = { state: 'CLEAR', source: after.foregroundReadback?.alert?.source === 'wda-apps-list' ? 'wda-apps-list'
+                : systemClearance ? 'wda-alert-text' : 'wda-source' };
               return iosForegroundEvidence(after);
             }
             if (once) fail('ALERT_PRESENT', 'an iOS alert is still visible after the click', { handled });
@@ -5502,15 +5520,33 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         });
       }
       const scoped = transfer || !!(app.borrowedAlertProof || app.ownDvtPermissionClaim);
-      const wda = await iosWda(opts, app.bundle, runners, scoped, { deferCalibration: id === 'iphone11' });
-      const pids = scoped && !app.ownDvtPermissionClaim ? [] : await wdaPids(app);
-      if (!scoped && pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
-      // Legacy exact-permission handling can work with SpringBoard alone even
-      // after the test process exits. Only the expanded path needs a live PID.
-      const alerts = iosAlerts(opts, app, pids.length === 1 ? pids[0] : null, wda);
-      await alerts.drain(true);
+      // M-Staff's feed never settles. Reading its tree to look for an alert can
+      // stall WDA and the app, so --accept answers from system state alone.
+      const systemPromptOnly = id === 'iphone11' && app.bundle === mStaffBundle && opts.accept === true && !scoped;
+      let alerts, seen;
+      try {
+        const wda = await iosWda(opts, app.bundle, runners, scoped, { deferCalibration: id === 'iphone11' });
+        const pids = scoped && !app.ownDvtPermissionClaim ? [] : await wdaPids(app);
+        if (!scoped && pids.length !== 1) fail('FOREGROUND_MISMATCH', 'cannot verify a unique process for the approved installed app');
+        // Legacy exact-permission handling can work with SpringBoard alone even
+        // after the test process exits. Only the expanded path needs a live PID.
+        alerts = iosAlerts(opts, app, pids.length === 1 ? pids[0] : null, wda, undefined, { systemPromptOnly });
+        seen = await alerts.drain(true);
+      } catch (error) {
+        const { details } = error;
+        const clearance = details?.clearance;
+        if ([details, details?.firstReadback, { reasonCode: clearance?.wdaReason }, { reasonCode: clearance?.retryReason }].some(wdaReadTimedOut)) {
+          // The runner's final state is recorded after this command closes it.
+          error.details = { ...details, abandonedRead: { runner: UNKNOWN, app: 'MAY_STILL_BE_BUSY',
+            nextStep: 'Do not send a link or input to this app process yet; relaunch the app first.' } };
+        }
+        throw error;
+      }
       if (scoped && !alerts.handled.length) fail('ALERT_NOT_FOUND', 'no matching system permission alert was handled');
-      return { bundle: app.bundle, alerts: alerts.handled, approvedCard: opts['approved-card'] };
+      const noPrompt = seen?.foregroundReadback?.alert?.source === 'wda-apps-list';
+      return { bundle: app.bundle, alerts: alerts.handled, approvedCard: opts['approved-card'],
+        ...(systemPromptOnly && !alerts.handled.length && { alertReadback: noPrompt ? 'NO_SYSTEM_PROMPT' : UNKNOWN,
+          alertObservation: { source: noPrompt ? 'wda-apps-list' : 'wda-alert-text', inAppAlerts: 'NOT_CHECKED' } }) };
     },
     text: async opts => {
       if (opts.selector) {
@@ -6490,11 +6526,18 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     } finally {
       if (receiptFd !== undefined) fs.closeSync(receiptFd);
       if (!deferRunnerCleanup || !runnerBackend) {
-        const close = closeRunner;
+        const close = closeRunner, backend = runnerBackend;
         closeRunner = runnerBackend = reusableSession = undefined;
+        const recordRunner = runner => {
+          if (failed?.details?.abandonedRead) failed.details = { ...failed.details, abandonedRead: { ...failed.details.abandonedRead, ...runner } };
+        };
+        // A runner that was already up is not ours to stop, so say it is still there.
+        if (backend && !close?.startedRunner) recordRunner({ runner: 'STILL_RUNNING', runnerPid: backend.boundPid });
         if (close) {
           try {
             const cleanup = await close();
+            // close() returns only after a fresh PID read shows the runner is gone.
+            if (close.startedRunner) recordRunner({ runner: 'STOPPED' });
             if (cleanup && failed) failed.details = { ...failed.details, runnerCleanup: 'PASS', runnerCleanupReadback: cleanup };
             else if (cleanup && result) result.runnerCleanupReadback = cleanup;
           } catch (error) {

@@ -146,6 +146,10 @@ class BoundWda:
             if response.status != 200 or error:
                 raise ReadbackError('WDA rejected action', 'WDA_HTTP_' + str(response.status))
             return payload if envelope else value
+        except (socket.timeout, TimeoutError) as error:
+            # Name the read: WDA may still be working on it after we leave.
+            error.endpoint = route.removeprefix(self.session)
+            raise
         finally:
             conn.close()
 
@@ -1169,6 +1173,27 @@ class SystemAlert(TestTap):
             self.add_source_evidence(readback, source_tree)
         raise TapRefused('FOREGROUND_MISMATCH', **evidence)
 
+    def system_prompt_state(self, req, wait=0):
+        """Read whether the app is clear of system prompts, without querying its UI.
+
+        With no system alert, WDA's /alert/text searches the app's own tree. A
+        feed playing video can hold that read, and the app, long after we leave.
+        iOS lists SpringBoard as active while its prompt is up, so two samples
+        of only the exact unlocked app PID mean no system prompt covers it.
+        """
+        deadline = time.monotonic() + wait
+        clear = 0
+        while True:
+            apps = self.call('/wda/apps/list')
+            locked = self.call('/wda/locked')
+            only_app = (locked is False and isinstance(apps, list) and len(apps) == 1
+                        and self.is_target(apps[0], req['bundle'], req['pid']))
+            clear = clear + 1 if only_app else 0
+            if clear == 2 or not only_app and time.monotonic() >= deadline:
+                alert = dict(present=False if only_app else 'UNVERIFIED', source='wda-apps-list')
+                return only_app, self.foreground_evidence(req['bundle'], apps, locked, alert, req.get('launchedAtMs'))
+            time.sleep(0.3)
+
     def alert_binding(self, req):
         scoped = any(req.get(flag) for flag in ('transferPermission', 'borrowedPermission', 'ownDvtPermission'))
         return self.binding('auto' if scoped else req['bundle'], bool(req.get('runnerMarker')))
@@ -1414,6 +1439,15 @@ def run_alert(target, session, request, width, height):
                 active_application = client.alert_binding(request)
                 client.check_foreground(request, allow_overlay=True, active_application=active_application)
                 return dict(status='FOREGROUND_READY')
+            if request.get('systemPromptOnly') and not request.get('clearanceFallback'):
+                client.alert_binding(request)
+                after_click = request.get('postSystemAlert') is True
+                clear, evidence = client.system_prompt_state(request, wait=2 if after_click else 0)
+                if clear:
+                    return dict(status='CLEAR', **evidence)
+                # Only SpringBoard's own prompt may continue to the alert proof.
+                if not after_click and not any(row['kind'] == 'springboard' for row in evidence['foregroundReadback']['activeApps']):
+                    raise TapRefused('FOREGROUND_MISMATCH', **evidence)
             if request.get('alertTextOnly') or request.get('postSystemAlert'):
                 # Observe the alert without taking a snapshot of the animating app.
                 fallback = request.get('clearanceFallback') is True
@@ -1591,6 +1625,8 @@ def readback_failure(error, stage):
     reason = str(error) if isinstance(error, ReadbackError) else code
     result = dict(status='WDA_UNAVAILABLE', reasonCode=code, stage=getattr(error, 'stage', stage), reason=reason,
                   exceptionType=type(error).__name__, osErrno=getattr(error, 'errno', None))
+    if getattr(error, 'endpoint', None):
+        result['endpoint'] = error.endpoint
     if getattr(error, 'last_readback', None):
         result['lastReadback'] = error.last_readback
     return result

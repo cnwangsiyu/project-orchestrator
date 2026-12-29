@@ -36,6 +36,18 @@ module.exports = ({ port, bundle, s }) => {
     if (busy && (request.method !== 'POST' || route !== '/wda/tap' || !state.wdaIdleFreeCapabilities ||
         Object.keys(defaultIdleSettings).some(key => idleSettings[key] !== 0))) return;
     const scene = state.wdaSystemAlerts?.[0];
+    if (state.wdaAppReadMs) {
+      // WDA serves one request at a time. Reading a busy app's tree goes on after
+      // the client leaves, and every later request waits behind it, even /status
+      // through a new USB forward. Without a system alert, /alert/text reads the app.
+      const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+      const busyFor = () => (JSON.parse(fs.readFileSync(fixtureState, 'utf8')).wdaBusyUntil ?? 0) - Date.now();
+      while (busyFor() > 0) await pause(Math.min(busyFor(), 50));
+      if (['/source', '/window/size', '/elements'].includes(route) || route === '/alert/text' && !scene && !state.wdaSpringboardSamples) {
+        update({ wdaBusyUntil: Date.now() + state.wdaAppReadMs });
+        await pause(state.wdaAppReadMs);
+      }
+    }
     if (route === '/source' && state.wdaSourceResets > 0) {
       update({ wdaSourceResets: state.wdaSourceResets - 1 });
       return response.destroy();

@@ -84,6 +84,7 @@
   "device-kit-dvt-install-scenarios.mjs": 68.4,
   "device-kit-fresh-card-scenarios.mjs": 71.6,
   "device-kit-ios-account-scenarios.mjs": 179.8,
+  "device-kit-ios-alert-busy-scenarios.mjs": 81.0,
   "device-kit-ios-alert-scenarios.mjs": 585.0,
   "device-kit-ios-borrower-replacement-scenarios.mjs": 330.7,
   "device-kit-ios-dvt-wda-scenarios.mjs": 182.5,
