@@ -77,6 +77,101 @@ case "${1:-}:${2:-}" in
     echo 'res: mini2 requires receipt-matched reconciliation' >&2; exit 2 ;;
 esac
 
+# One process serves a pool waiter's whole wait. Each poll runs the pool
+# controller below in fresh globals, exactly as a new interpreter would; between
+# polls only a few stats a second are needed. Embedded like the sources below.
+IFS= read -r -d '' RES_POOL_WAIT_SOURCE <<'POOL_WAIT_PY' || true
+"""Keep one pool waiter alive: poll, sleep until something can admit it, repeat."""
+import os, random, signal, sys, time
+
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+MAX_DELAY = 15
+root, _, pool = sys.argv[1:4]
+placement_file = os.environ.get('RES_POOL_WAIT_PLACEMENT')
+parent = os.getppid()
+pools = ('devbox-cn', 'devbox-cn-light') if pool.startswith('devbox-cn') else (pool,)
+
+
+def names(directory, prefixes):
+    try:
+        return {name: entry.inode() for entry in os.scandir(directory)
+                if (name := entry.name).startswith(prefixes)}
+    except OSError:
+        return {}
+
+
+def snapshot():
+    """Files whose change, and entries whose removal, can admit a waiter."""
+    files = {}
+    paths = [os.path.join(root, name) for name in ('resources.tsv', 'machine.conf', 'box-health.json',
+                                                   'devbox-hosts.json', 'host-samples/latest.json')]
+    if placement_file:
+        paths.append(placement_file)
+    for folder in ('devbox-metrics', 'devbox-stale-confirmations'):
+        directory = os.path.join(root, folder)
+        paths.extend(os.path.join(directory, name) for name in names(directory, '')
+                     if name.endswith('.json') and not name.startswith('.') and not name.endswith('.io-state.json'))
+    for path in paths:
+        try:
+            info = os.stat(path)
+            files[path] = (info.st_ino, info.st_mtime_ns, info.st_size)
+        except OSError:
+            files[path] = None
+    held = {('lock', *item) for item in names(os.path.join(root, 'locks'), (pool, 'devbox-')).items()}
+    held.update(('pending', name) for name in names(os.path.join(root, 'devbox-cleanup-pending'), ''))
+    for queue in pools:
+        held.update(('waiter', queue, name) for name in names(os.path.join(root, 'pool-waiters', queue), 'waiter.'))
+    return files, held
+
+
+def changed(before):
+    # New holds and new (younger) waiters cannot admit this one; the fallback
+    # poll covers everything else, such as an older waiter's changed needs.
+    files, held = snapshot()
+    return files != before[0] or not before[1] <= held
+
+
+def pause(wait):
+    """Runs inside the poll's own cleanup scope, as its sleep always did."""
+    if wait >= 4:
+        wait *= random.uniform(0.8, 1)  # Separate waiters that started together.
+    began = time.monotonic()
+    # Coalesce bursts of changes: about 5% of one core while they last, but
+    # never more than four seconds between a change and the recheck.
+    floor = min(4, max(1, (time.process_time() - poll_cpu) / 0.05))
+    while True:
+        elapsed = time.monotonic() - began
+        if elapsed >= wait:
+            break
+        time.sleep(min(1, wait - elapsed))
+        if os.getppid() != parent:
+            raise SystemExit(143)  # The shell that owns this wait was killed.
+        if time.monotonic() - began >= floor and changed(before):
+            break
+    # The next poll accepts signals once it can clean up after them.
+    signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+
+
+source = compile(sys.stdin.read(), '<res pool controller>', 'exec')
+delay, previous = 1, None
+while True:
+    sys.argv[5] = str(delay)
+    before, poll_cpu = snapshot(), time.process_time()
+    poll = {'__name__': '__main__', '__builtins__': __builtins__, 'pool_pause': pause}
+    try:
+        exec(source, poll)
+        break
+    except BaseException as stop:
+        if not isinstance(stop, SystemExit) or stop.code != 6:
+            # A poll that stopped before finding its queue record left it behind.
+            if previous and not poll.get('waiter'):
+                previous['remove_waiter']()
+            raise
+    previous = poll
+    delay = min(MAX_DELAY, delay * 2)
+POOL_WAIT_PY
+export RES_POOL_WAIT_SOURCE
+
 # Embedded so copied scripts and bash -c entrypoints retain the same bounded guard.
 IFS= read -r -d '' RES_BUILD_PROCESS_SOURCE <<'BUILD_PROCESS_PY' || true
 """Bounded process evidence for dead local build holders; never print arguments."""
@@ -2968,12 +3063,16 @@ cmd_wait_pool_legacy() {
 }
 
 pool_controller() {
-  local runner=
-  if [ "${POOL_EXEC_CHILD:-0}" = 1 ]; then runner=exec; fi
-  ${runner:+$runner} python3 -B - "$RES_DIR" "$@" "$BY" "$PROJECT" "$TASK" "$PURPOSE" "$PID" "$UNTIL" "${FORCE:-}" "${POOL_NEED:-}" "${prefer_host:-}" "${prefer_slot:-}" "${excluded_slots:-}" "${excluded_hosts:-}" "${WAITER_STALE_SECONDS}" "$$" "${POOL_EPISODE:-none}" "${exclude_reason:-}" "${hard_slots:-}" "${hard_hosts:-}" "${DISK_GIB:-}" "${DISK_GIB_FILE:-}" "${PLACEMENT_FILE:-}" "${MAINTENANCE:-}" "${EXTRA_DISK_GIB:-0}" "${WAIT_CONFIG_FILE:+$WAIT_CONFIG_FILE.devbox}" "${warm_family:-}" "${CLAIM_CORES:-}" "${CLAIM_MEM:-}" "${expected_seconds:-}" "${batch_file:-}" "${pool_priority:-0}" "${EXPECT_HOLD:-}" "${claim_profile:-}" "${EXTRA_INPUTS_DISK_GIB:-0}" <<'PY'
+  local runner= program=(-)
+  if [ "${POOL_EXEC_CHILD:-0}" = 1 ]; then
+    export RES_POOL_WAIT_PLACEMENT="${PLACEMENT_FILE:-}"
+    runner=exec; program=(-c 'import os; exec(os.environ["RES_POOL_WAIT_SOURCE"])')
+  fi
+  ${runner:+$runner} python3 -B "${program[@]}" "$RES_DIR" "$@" "$BY" "$PROJECT" "$TASK" "$PURPOSE" "$PID" "$UNTIL" "${FORCE:-}" "${POOL_NEED:-}" "${prefer_host:-}" "${prefer_slot:-}" "${excluded_slots:-}" "${excluded_hosts:-}" "${WAITER_STALE_SECONDS}" "$$" "${POOL_EPISODE:-none}" "${exclude_reason:-}" "${hard_slots:-}" "${hard_hosts:-}" "${DISK_GIB:-}" "${DISK_GIB_FILE:-}" "${PLACEMENT_FILE:-}" "${MAINTENANCE:-}" "${EXTRA_DISK_GIB:-0}" "${WAIT_CONFIG_FILE:+$WAIT_CONFIG_FILE.devbox}" "${warm_family:-}" "${CLAIM_CORES:-}" "${CLAIM_MEM:-}" "${expected_seconds:-}" "${batch_file:-}" "${pool_priority:-0}" "${EXPECT_HOLD:-}" "${claim_profile:-}" "${EXTRA_INPUTS_DISK_GIB:-0}" <<'PY'
 import datetime, fcntl, hashlib, json, math, os, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
 from contextlib import contextmanager
-sys.path.insert(0, os.path.dirname(os.path.realpath(os.environ['RES_SELF_COMMAND'])))
+res_modules = os.path.dirname(os.path.realpath(os.environ['RES_SELF_COMMAND']))
+if res_modules not in sys.path: sys.path.insert(0, res_modules)
 from host_records import decision as record_decision, evidence, completion
 from devbox_disk import employee_disk_reserve_gib, registered_inputs_mount, valid_inputs_disk
 from host_samples import shared, basis, small_file
@@ -3131,6 +3230,7 @@ def cancelled(signum, frame):
     raise SystemExit(128 + signum)
 for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP): signal.signal(signum, cancelled)
 try:
+    if 'pool_pause' in globals(): signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
     observation_namespace = {}
     if action == 'status': exec(os.environ['RES_OBSERVATION_SOURCE'], observation_namespace)
     if any(c in value for value in (by, project, task, purpose, until, warm_family) for c in '\t\r\n'): raise ValueError('hold metadata must be one line')
@@ -3363,9 +3463,22 @@ try:
         return (config_current_values or {}).get('DEVBOX_HEAVY_STALE_RECLAIM') == '1'
     def pending_file(id): return os.path.join(root, 'devbox-cleanup-pending', id + '.json')
     pending_checks = {}
+    PENDING_CHECK_SECONDS = 30
     def pending_ready(id):
         if not os.path.lexists(pending_file(id)): return True
         if id in pending_checks: return pending_checks[id]
+        # Each probe starts node and ssh. Later polls of one wait share the
+        # answer of the last probe by any waiter; first polls always ask.
+        stamp_file = os.path.join(root, 'devbox-cleanup-checks', id)
+        if action == 'wait':
+            try: recent = 0 <= time.time() - os.stat(stamp_file).st_mtime < PENDING_CHECK_SECONDS
+            except FileNotFoundError: recent = False
+            if recent and float(delay) > 1:
+                pending_checks[id] = False
+                print('res: cleanup pending slot=' + id + '; remote check alive or unconfirmed; skipping', file=sys.stderr, flush=True)
+                return False
+            os.makedirs(os.path.dirname(stamp_file), exist_ok=True)
+            with open(stamp_file, 'w'): pass
         runner = os.environ.get('RES_DEVBOX_RUNNER') or os.path.join(os.path.dirname(os.environ['RES_SELF_COMMAND']), '..', 'devbox-run.mjs')
         try:
             result = subprocess.run(['node', runner, 'check-cleanup-pending', '--slot', id], capture_output=True, text=True, timeout=18)
@@ -3739,6 +3852,12 @@ try:
                           (0, 0, disk), cost[:3], limit, floor, float('-inf') if maintenance else 53)
         if reason == 'load' and override and not cold: reason = 'load-override'
         return 'headroom' if reason == 'open' else reason, detail, entries, cost
+    def claim_key(id):
+        # Every ordinal ever issued on a measured host stays in the registry.
+        # Unheld or not, those with equal cost get the same answer from gate().
+        if id not in dynamic_ids: return id
+        score = input_placement['slots'].get(id, {}) if input_placement else {}
+        return remote[id][1], disk_costs.get(id), score.get('extraDiskGiB', 0), score.get('inputsDiskGiB', 0)
     def record_resource_refusal(id, reason):
         kind=slot_type(id)
         if id not in remote or kind is None: return
@@ -4139,7 +4258,12 @@ try:
         if input_placement:
             own['input_eligible_slots'] = ','.join(id for id in compatible if input_placement['slots'].get(id, {}).get('eligible'))
         if host_rows:
-            weights = {id:list(gate(remote[id][1],own['claim_kind'],dynamic.get(remote[id][1]),time.time(),True,id=id)[3]) for id in members if id in dynamic_ids}
+            weights, costs = {}, {}
+            for id in members:
+                if id not in dynamic_ids: continue
+                key = claim_key(id)
+                if key not in costs: costs[key] = list(gate(remote[id][1],own['claim_kind'],dynamic.get(remote[id][1]),time.time(),True,id=id)[3])
+                weights[id] = costs[key]
             own['claim_weights']=json.dumps(weights,separators=(',',':'))
         if joining:
             with admission():
@@ -4351,8 +4475,9 @@ try:
                            float(value.get('claim_disk') or settings[kind+'_DISK_GIB']))
                 recorded=json.loads(value.get('claim_weights','{}'))
                 options = [(tuple(forecast.get('cost', recorded.get(anchor, weights))), anchor) for anchor in anchors]
+                # The cost is given, so equal costs have equal answers.
                 evaluated = [(gate(box, kind, settings, time.time(), True, id=id, weights=cost, claimed=claimed)[0], cost)
-                             for cost, anchor in options]
+                             for cost in dict.fromkeys(cost for cost, _ in options)]
                 if any(gate_open(reason) for reason, _ in evaluated): return False
                 reason, weights = min(evaluated, key=lambda item: (item[1][0], item[1][1], item[1][2]))
                 # Bypass only a larger claim blocked by measured headroom. After
@@ -4425,6 +4550,12 @@ try:
             gate_reasons.add(reason)
             log('gate-deny', id, holder, 'reason=' + reason + ' ' + detail)
         return reason, detail, entries, cost, current
+    diagnostic_reasons = {}
+    def diagnostic_reason(id, override=False):
+        key = claim_key(id), override
+        if key not in diagnostic_reasons:
+            diagnostic_reasons[key] = evaluate(id, remote[id][1], override, diagnostic=True)[0]
+        return diagnostic_reasons[key]
     if action == 'place-devboxes':
         from placement import devbox_rows
         scores = capacity(hosts)
@@ -4440,7 +4571,7 @@ try:
             elif scores[box]['probeStale']: reason = 'facts-stale'
             elif quarantined(id, state): reason = 'quarantined'
             else:
-                reason = evaluate(id, box, diagnostic=True)[0]
+                reason = diagnostic_reason(id)
                 if reason not in ('employee-disk-reserve', 'employee-inputs-disk-reserve', 'closed-disk-layout-metrics'):
                     if os.path.isdir(os.path.join(locks, id + '.d')): reason = 'held'
                     elif os.path.lexists(pending_file(id)): reason = 'cleanup-pending'
@@ -4581,7 +4712,10 @@ try:
                 ids.sort(key=rank)
                 settings = dynamic.get(box)
                 if not settings: continue
-                costs = {id: gate(box, kind, settings, current, True, id=id)[3] for id in ids}
+                by_key = {}
+                for id in ids:
+                    if claim_key(id) not in by_key: by_key[claim_key(id)] = gate(box, kind, settings, current, True, id=id)[3]
+                costs = {id: by_key[claim_key(id)] for id in ids}
                 packed = split = 0
                 for count in range(1, len(batch['critical'])+1):
                     for mode in ('packed', 'split'):
@@ -4726,7 +4860,7 @@ try:
     if action == 'wait' and (caller_slots or caller_boxes) and not own.get('soft_exclusions_dropped'):
         def available(id):
             if quarantined(id, state) or os.path.isdir(os.path.join(locks, id + '.d')): return False
-            return not slot_type(id) or gate_open(evaluate(id, remote[id][1], diagnostic=True)[0])
+            return not slot_type(id) or gate_open(diagnostic_reason(id))
         if any(available(id) for id in members):
             free_hosts = []
         else:
@@ -4766,7 +4900,7 @@ try:
         for id in members:
             value = scores[remote[id][1]]
             if value['spareCores'] is None or quarantined(id, state) or os.path.isdir(os.path.join(locks, id + '.d')): continue
-            if slot_type(id) and not gate_open(evaluate(id, remote[id][1], diagnostic=True)[0]): continue
+            if slot_type(id) and not gate_open(diagnostic_reason(id)): continue
             tier = preference_tier(id)
             best_spare[tier] = max(best_spare.get(tier, 0), value['spareCores'])
         candidates = sorted(members, key=rank)
@@ -4779,7 +4913,7 @@ try:
                 box = remote[id][1]
                 score = input_placement['slots'].get(id, {}) if input_placement else None
                 if quarantined(id, state) or (score is not None and (not score.get('eligible') or score['hardReasons'])): continue
-                reason = evaluate(id, box, diagnostic=True)[0]
+                reason = diagnostic_reason(id)
                 if gate_open(reason): ready_hosts.append(box)
                 elif reason in ('browser-cold-busy', 'load', 'io-pressure', 'browser-cold-io-pressure'):
                     drain_hosts.append(box)
@@ -4799,7 +4933,7 @@ try:
             for id in compatible:
                 if id not in input_placement['slots']: continue
                 if not os.path.isdir(os.path.join(locks, id + '.d')): pending_ready(id)
-                gates[id] = evaluate(id, remote[id][1], override, diagnostic=True)[0]
+                gates[id] = diagnostic_reason(id, override)
             # Selection and publication share the claim lock so simultaneous
             # lanes cannot all reserve the same warm workspace. Gate probes
             # and any remote cleanup checks run before taking the lock.
@@ -4811,15 +4945,25 @@ try:
                 own['placement_logged_at'] = str(time.time()); own['placement_chosen'] = chosen; refresh_waiter()
             candidates = [chosen] if chosen else []
     if not blocked:
+        # A free ordinal refused by FIFO or its gate answers for every other
+        # free ordinal of equal cost on that host until the next poll.
+        refused = set()
         for id in candidates:
             box = remote[id][1] if id in remote and slot_type(id) else None
+            key = claim_key(id) if id in dynamic_ids and not os.path.lexists(os.path.join(locks, id + '.d')) else None
+            # Probe even a refused ordinal: this is what clears stale markers.
             if box and not pending_ready(id): continue
+            if key in refused: continue
             with admission():
                 directory = os.path.join(locks, id + '.d')
                 if action == 'wait' and (not eligible(id) or quarantined(id, state)): continue
                 if box and os.path.lexists(pending_file(id)): continue
                 stale_hold = None
                 if os.path.isdir(directory):
+                    # Every reclaim below needs an old dead holder. Check that
+                    # before rereading the registry for each live hold.
+                    dead = stale_dead(directory, retained=True)
+                    if not dead or dead[1] <= 900: continue
                     if not (action == 'wait' and is_head()): continue
                     current_rows, _ = read_registry()
                     dynamic, light_reclaim, soft_minutes = devbox_settings()
@@ -4831,10 +4975,13 @@ try:
                     if not stale_hold or stale_hold[1] <= 900: continue
                 if not fifo_allows(id, state):
                     blocked = True; heads = waiting()
+                    if key: refused.add(key)
                     continue
                 if box:
                     reason, *_ = evaluate(id, box, can_override(), claimed=bool(stale_hold))
-                    if not gate_open(reason): continue
+                    if not gate_open(reason):
+                        if key: refused.add(key)
+                        continue
                 if waiter:
                     refresh_waiter()
                 previous_holder = None
@@ -4949,6 +5096,9 @@ try:
                     evaluate(slot, box, override)
                 continue
             reason = 'fifo' if blocked else 'cleanup-pending' if os.path.lexists(pending_file(slot)) else 'held' if os.path.isdir(os.path.join(locks,slot+'.d')) else 'unavailable'
+            refusal = (claim_key(slot), reason)
+            if refusal in reported_gates: continue
+            reported_gates.add(refusal)
             record_resource_refusal(slot,reason)
     if action == 'take':
         hold = info(os.path.join(locks, request + '.d'))
@@ -4986,7 +5136,7 @@ try:
                 time.sleep(0.02)
             refresh_waiter()
         if os.environ.get('RES_TEST_POOL_FAST_POLL') == '1': wait = min(wait, 0.03)
-    time.sleep(wait); sys.exit(6)
+    pool_pause(wait); sys.exit(6)
 except (OSError, ValueError, TypeError, KeyError) as error:
     label = 'box health' if action == 'box-health' else 'pool'
     print('res: ' + label + ': ' + str(error), file=sys.stderr); sys.exit(1)
@@ -5003,7 +5153,7 @@ PY
 cmd_wait_pool() {
   local pool="${1:-}"; shift || true; pool="${pool%-}"
   [[ "$pool" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "wait-pool needs a resource prefix"
-  local timeout= args=() ALLOW_PID=1 prefer_host= prefer_slot= POOL_NEED= excluded_slots= excluded_hosts= exclude_reason= hard_slots= hard_hosts= warm_family= expected_seconds= batch_file= delay=1 rc POOL_CHILD_PID=
+  local timeout= args=() ALLOW_PID=1 prefer_host= prefer_slot= POOL_NEED= excluded_slots= excluded_hosts= exclude_reason= hard_slots= hard_hosts= warm_family= expected_seconds= batch_file= rc POOL_CHILD_PID=
   local POOL_EPISODE="$RANDOM.$RANDOM.$RANDOM"
   local POOL_PENDING_SIGNAL=0 pool_priority=0 claim_profile=
   while [ $# -gt 0 ]; do
@@ -5061,21 +5211,20 @@ cmd_wait_pool() {
   trap 'pool_cancel 130 INT' INT
   trap 'pool_cancel 143 TERM' TERM
   trap 'pool_cancel 129 HUP' HUP
-  while :; do
-    POOL_PENDING_SIGNAL=0
-    trap '[ "$POOL_PENDING_SIGNAL" -ne 0 ] || POOL_PENDING_SIGNAL=130' INT
-    trap '[ "$POOL_PENDING_SIGNAL" -ne 0 ] || POOL_PENDING_SIGNAL=143' TERM
-    trap '[ "$POOL_PENDING_SIGNAL" -ne 0 ] || POOL_PENDING_SIGNAL=129' HUP
-    POOL_EXEC_CHILD=1 pool_controller wait "$pool" "$timeout" "$delay" & POOL_CHILD_PID=$!
-    trap 'pool_cancel 130 INT' INT
-    trap 'pool_cancel 143 TERM' TERM
-    trap 'pool_cancel 129 HUP' HUP
-    case "$POOL_PENDING_SIGNAL" in 130) pool_cancel 130 INT ;; 143) pool_cancel 143 TERM ;; 129) pool_cancel 129 HUP ;; esac
-    if wait "$POOL_CHILD_PID"; then rc=0; else rc=$?; fi
-    POOL_CHILD_PID=
-    [ "$rc" -eq 6 ] || { trap - EXIT INT TERM HUP; return "$rc"; }
-    delay=$((delay * 2)); [ "$delay" -le 15 ] || delay=15
-  done
+  POOL_PENDING_SIGNAL=0
+  trap '[ "$POOL_PENDING_SIGNAL" -ne 0 ] || POOL_PENDING_SIGNAL=130' INT
+  trap '[ "$POOL_PENDING_SIGNAL" -ne 0 ] || POOL_PENDING_SIGNAL=143' TERM
+  trap '[ "$POOL_PENDING_SIGNAL" -ne 0 ] || POOL_PENDING_SIGNAL=129' HUP
+  # The child polls until it is admitted, refused, timed out or cancelled.
+  POOL_EXEC_CHILD=1 pool_controller wait "$pool" "$timeout" 1 & POOL_CHILD_PID=$!
+  trap 'pool_cancel 130 INT' INT
+  trap 'pool_cancel 143 TERM' TERM
+  trap 'pool_cancel 129 HUP' HUP
+  case "$POOL_PENDING_SIGNAL" in 130) pool_cancel 130 INT ;; 143) pool_cancel 143 TERM ;; 129) pool_cancel 129 HUP ;; esac
+  if wait "$POOL_CHILD_PID"; then rc=0; else rc=$?; fi
+  POOL_CHILD_PID=
+  trap - EXIT INT TERM HUP
+  return "$rc"
 }
 
 
