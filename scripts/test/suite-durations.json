@@ -32,6 +32,7 @@
   "concurrency-resources-scenarios.mjs": 0.2,
   "continuation-scenarios.mjs": 3.3,
   "cost-levers-scenarios.mjs": 2.5,
+  "cpu-use-scenarios.mjs": 1.0,
   "cursor-lane-scenarios.mjs": 26.4,
   "cursor-publication-scenarios.mjs": 0.4,
   "devbox-archive-yield-scenarios.mjs": 7.7,
