@@ -1566,7 +1566,10 @@ try:
                 argv=scope_command(scope,weight_cores,d['memoryBytes'],scope_receipt)+argv
                 scoped=True
         before_usage=resource.getrusage(resource.RUSAGE_CHILDREN)
-        proc=subprocess.Popen(argv, start_new_session=True, cwd=d['workspace'], env={**os.environ,**d['env']}, stdin=subprocess.DEVNULL)
+        # The login shell must not look like the top one. On an explicit exit it reads
+        # ~/.bash_logout, and Debian's clears the console at level 1; without a terminal
+        # that fails, and under set -e the job's own exit 0 became 1.
+        proc=subprocess.Popen(argv, start_new_session=True, cwd=d['workspace'], env={**os.environ,**d['env'],'SHLVL':'1'}, stdin=subprocess.DEVNULL)
         command_start=time.monotonic(); deadline=command_start+d['seconds']
         usage_at=command_start; usage_cpu=0
         leader_start=stat(proc.pid)[19]
