@@ -244,8 +244,11 @@ if(op==='inputs'&&d.readOnly&&c.prewarmHashStall===host)await sleep(60000);
 if(op==='seed'&&c.seedDelay)await sleep(c.seedDelay);
 if(op==='cleanup-pending'){
  if(c.pendingUnknown)process.exit(255);
- const running=c.remoteRunning&&!fs.existsSync(path.join(d.control,'fixture-cleaned'));
- console.log(JSON.stringify({run:path.basename(d.control),clean:!running&&!c.pendingUnits,count:running?1:0,units:c.pendingUnits?1:0,pgid:12345}));return;
+ let alive=Boolean(c.remoteRunning);
+ try{process.kill(-JSON.parse(fs.readFileSync(path.join(d.control,'group.json'))).pid,0);alive=true;}catch{}
+ const running=alive&&!fs.existsSync(path.join(d.control,'fixture-cleaned'));
+ const launched=['group.json','done.json','output.log'].some(name=>fs.existsSync(path.join(d.control,name)));
+ console.log(JSON.stringify({run:path.basename(d.control),clean:!running&&!c.pendingUnits,count:running?1:0,units:c.pendingUnits?1:0,pgid:12345,launched}));return;
 }
 if(op==='reconnect'){
  if(c.reconnectRetries&&!fs.existsSync(path.join(c.dir,'reconnect-failed'))){fs.writeFileSync(path.join(c.dir,'reconnect-failed'),'1');process.exit(255);}
@@ -1445,7 +1448,18 @@ async function stopCleanupScenarios() {
     const finish=spawnSync('/bin/sh',['-c',line.command],{env:f.env,encoding:'utf8',timeout:60000});
     assert.equal(finish.status,0,finish.stdout+finish.stderr); returned(f);
   };
-  await Promise.all([signalled(0),signalled(2),unconfirmed(undefined,143),unconfirmed('0.035',124)]);
+  // The runner's own records let a later stop account for every returned attempt.
+  const accounted=async ()=>{
+    const f=fixture(), failed=await run(f,['--rerun-on-fail'],'exit 9'); assert.equal(failed.code,9); returned(f);
+    const runs=f.events().filter(e=>e.op==='run').map(e=>e.control); assert.equal(runs.length,2);
+    const stop=id=>spawnSync(process.execPath,[script,'stop','--out',id.out,'--run-id',JSON.parse(fs.readFileSync(path.join(id.out,'run.json'))).runId],{env:f.env,encoding:'utf8',timeout:60000});
+    const after=stop(failed); assert.equal(after.status,0,after.stdout+after.stderr);
+    const receipt=JSON.parse(fs.readFileSync(path.join(failed.out,'stop-result.json')));
+    assert.deepEqual(receipt.results.map(r=>[r.attempt,r.control,r.status]),runs.map((control,i)=>[i+1,control,'confirmed-gone']));
+    const refused=fixture({noHelp:true}), none=await run(refused); assert.equal(none.code,2);
+    const empty=stop(none); assert.equal(empty.status,0,empty.stdout+empty.stderr); assert.match(empty.stdout,/^nothing launched: /m);
+  };
+  await Promise.all([signalled(0),signalled(2),unconfirmed(undefined,143),unconfirmed('0.035',124),accounted()]);
   console.log('PASS signal and timeout stops cancel the remote group, retry cleanup, and exit 76 naming each kept lease');
 }
 

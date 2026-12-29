@@ -23,6 +23,12 @@ try {
   assert.equal(other.exitCode,null);
   const missing=spawnSync('python3',['-c',remoteScripts['cleanup-pending'],Buffer.from(JSON.stringify({root,control:path.join(root,'runs',randomUUID())})).toString('base64')],{encoding:'utf8',timeout:8000});
   assert.notEqual(missing.status,0,'missing run evidence is not confirmed gone');
+  // Stop may ask about a control that never launched; the runner root must still exist.
+  const ask=(base,extra)=>spawnSync('python3',['-c',remoteScripts['cleanup-pending'],Buffer.from(JSON.stringify({root:base,control:path.join(base,'runs',randomUUID()),...extra})).toString('base64')],{encoding:'utf8',timeout:8000});
+  const never=ask(root,{allowMissing:true}); assert.equal(never.status,0,never.stderr);
+  assert.deepEqual([JSON.parse(never.stdout).clean,JSON.parse(never.stdout).launched],[true,false]);
+  assert.notEqual(ask(path.join(temp,'absent'),{allowMissing:true}).status,0,'a missing runner root proves nothing');
+  fs.writeFileSync(path.join(control,'done.json'),JSON.stringify({run})); assert.equal(JSON.parse(probe().stdout).launched,true);
   console.log('PASS native UUID-specific process evidence, unrelated live process preservation and missing-receipt fail-closed check');
 } finally {
   own.kill('SIGTERM'); other.kill('SIGTERM'); await ownClosed; await otherClosed;

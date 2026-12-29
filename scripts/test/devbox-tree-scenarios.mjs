@@ -391,6 +391,12 @@ with patch.object(pathlib.Path,'iterdir',iterdir), patch.object(os,'readlink',re
   const inventoryAge = ",'lastUsed':row['lastUsed']";
   assert.ok(nonRun.inventory.includes(inventoryAge));
   nonRun.inventory = nonRun.inventory.replace(inventoryAge, '');
+  // Stop asks whether a job ever launched and may name a control that was never created.
+  for (const added of [" and not (d.get('allowMissing') and root.is_dir())", ",'launched':launched",
+    "launched=any((ctl/name).exists() for name in ('owner.json','group.json','done.json'))\n"]) {
+    assert.ok(nonRun['cleanup-pending'].includes(added));
+    nonRun['cleanup-pending'] = nonRun['cleanup-pending'].replace(added, '');
+  }
   assert.equal(hash(JSON.stringify(nonRun)), 'c2f5c53add1b67c07057b23b8f42d1007aff834ebec7dc5f79f3d88cd69b2aca', 'unrelated remote scripts retain land-7 bytes except dynamic lease syntax');
   assert.equal(hash(JSON.stringify(Object.fromEntries(coldOps.map(op => [op, remoteScripts[op]])))), '766e2c7be154a926bb50f9d324ceaf52e583cc6dd085b9b88aefa5cf5e7e2a60', 'cold archive operations pin completed-run proof, exact file reads and alias-aware retirement');
   assert.equal(hash(remoteScripts.metrics), 'b1a56c8ecab8ff5794b9cb7232f3178351e75da43c26f1ca73f42ac02d0e1761', 'host metrics report short load and filesystem capacity');

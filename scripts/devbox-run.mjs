@@ -26,6 +26,8 @@ import { uploadProbePython } from './lib/devbox-upload-probe.mjs';
 import { retentionPython } from './lib/devbox-retention.mjs';
 import { archiveRun, coldArchiveConfig, coldArchivePython, coldRemoteOps, companyOrigin, retireColdArchive } from './lib/devbox-cold-archive.mjs';
 import { cleanupEvidencePython } from './lib/devbox-cleanup-pending.mjs';
+import { readStopEvidence, runnerSettled, stopBudgetMs } from './lib/devbox-stop-evidence.mjs';
+import { processIdentity } from './lib/process-identity.mjs';
 import { runTmpdirPython } from './lib/devbox-tmpdir.mjs';
 import { vakInstallPython } from './lib/devbox-vak-install.mjs';
 import { slotScopePython, slotHygienePython } from './lib/devbox-slot-hygiene.mjs';
@@ -1841,7 +1843,7 @@ async function retryCleanup(confirm, budgetMs) {
   for (let tries = 1; ; tries++) {
     try { return await confirm(Math.min(35000, deadline - Date.now())); }
     catch (error) {
-      if (tries === cleanupDelays.length || Date.now() + cleanupDelays[tries] + 8000 > deadline)
+      if (error.final || tries === cleanupDelays.length || Date.now() + cleanupDelays[tries] + 8000 > deadline)
         throw Object.assign(error, { cleanupTries: tries });
       await pause(cleanupDelays[tries]);
     }
@@ -3550,13 +3552,22 @@ async function shard(opts) {
   let assigned = opts.assignedLease;
   let by = assigned?.by || localBy;
   let holdPid = assigned ? (assigned.pid ?? opts.parentPid) : process.pid;
+  // Every control directory this shard ever used, for stop to check after the
+  // slot is returned. The parent created the file, so a missing one is lost evidence.
+  const activeFile = path.join(opts.out, `active-${opts.shard}.json`);
+  const active = { runId: opts.runId, shard: opts.shard, owner: processIdentity(process.pid), runs: [] };
+  writeJSON(activeFile, active);
   const recordRun = (row, data) => {
     const hold = readHold(row);
     if (!hold || hold.fields.by !== by || hold.fields.pid !== String(holdPid)) throw Error('slot ownership changed before remote preparation');
     writeJSON(path.join(sharedDir(), 'devbox-run-holds', row.slot + '.json'), { runId: opts.runId, slot: row.slot, holder: hold.fields, workspace: data.workspace, control: data.control });
     // Refresh on seed supervisor rotation as well as initial preparation.
-    writeJSON(path.join(opts.out, `active-${opts.shard}.json`), { runId: opts.runId, slot: row.slot,
-      retainedRun: { control: data.control, root: data.root, target: row.target, by, pid: holdPid } });
+    const run = { control: data.control, root: data.root, target: row.target, by, pid: holdPid };
+    const previous = active.runs.at(-1);
+    // Rotation inside one attempt follows a seed command that ran to completion.
+    if (previous?.attempt === attempts.length) previous.started = true;
+    active.runs.push({ attempt: attempts.length, slot: row.slot, ...run });
+    writeJSON(activeFile, Object.assign(active, { slot: row.slot, retainedRun: run }));
   };
   const log = path.join(opts.out, `shard-${opts.shard}.log`);
   const fd = fs.openSync(log, 'wx', 0o600);
@@ -4041,6 +4052,8 @@ async function shard(opts) {
             if (line !== commandMarker || attempt.commandStarted) return;
             if (!budgets.command()) return;
             attempt.commandStarted = true;
+            active.runs.at(-1).started = true;
+            try { writeJSON(activeFile, active); } catch { state.stop(74); }
             attempt.commandStartedAt = new Date().toISOString();
             attempt.admissionToCommandSec = (Date.now() - acquiredAt) / 1000;
             liveState.started();
@@ -4406,132 +4419,155 @@ async function shard(opts) {
   }
 }
 
-async function stopRetainedRuns(out, runId, stopId) {
-  const summaryFile = path.join(out, 'summary.json');
-  const receipts = [], discoveryErrors = [];
-  const rows = [...readRegistry(sharedDir(), 'devbox-cn'), ...readRegistry(sharedDir(), 'devbox-cn-light')];
-  let summary;
-  if (fs.existsSync(summaryFile)) {
-    summary = JSON.parse(fs.readFileSync(summaryFile, 'utf8'));
-    if (summary.runId !== runId) throw Error('summary identity mismatch');
-    receipts.push(...summary.shards.flatMap(shard => (shard.attempts || []).filter(attempt => attempt.retainedRun)));
-  }
-  for (const name of fs.readdirSync(out).filter(name => /^(?:retained|active)-\d+\.json$/.test(name))) {
-    try {
-      const receipt = JSON.parse(fs.readFileSync(path.join(out, name), 'utf8'));
-      if (receipt.runId !== runId) continue;
-      const shard = /^active-(\d+)\.json$/.exec(name);
-      // A completed attempt already returned the lease. Pending controls are
-      // still visited independently below, including after a lost stop reply.
-      if (shard && summary?.shards.find(row => row.shard === Number(shard[1]))?.attempts?.at(-1)?.returned) {
-        const row = rows.find(item => item.slot === receipt.slot);
-        const current = row && readHold(row)?.fields;
-        if (current?.by !== receipt.retainedRun.by || current.pid !== String(receipt.retainedRun.pid)) continue;
-      }
-      receipts.push(receipt);
-    } catch { discoveryErrors.push({ receipt: name, returned: false, error: 'unreadable stop receipt' }); }
-  }
-  // Recover pre-receipt versions through the outer UUID in pending evidence.
-  // Every control must still match its registered slot; holder identity gates return.
-  for (const row of rows) {
-    try {
-      const pending = JSON.parse(fs.readFileSync(path.join(sharedDir(), 'devbox-cleanup-pending', row.slot + '.json'), 'utf8'));
-      const own = pending.runs.filter(item => item.runId === runId);
-      if (!own.length) continue;
-      const holdFile = path.join(sharedDir(), 'devbox-run-holds', row.slot + '.json');
-      const held = fs.existsSync(holdFile) ? JSON.parse(fs.readFileSync(holdFile, 'utf8')) : null;
-      for (const item of own) {
-        const holder = held?.control === item.control ? held.holder : null;
-        receipts.push({ slot: row.slot, retainedRun: { control: item.control, root: item.root,
-          target: item.target, by: holder?.by, pid: holder?.pid } });
-      }
-    } catch (error) {
-      if (error.code !== 'ENOENT') discoveryErrors.push({ slot: row.slot, host: row.host, returned: false, error: 'unreadable pending/hold stop evidence' });
+// At most this many stop connections per host, so sshd does not drop the rest.
+const stopConnectionsPerHost = 6;
+
+// Settle one recorded remote job: 'confirmed-gone' or 'never-launched', or throw.
+// Only this run's control directory is read or signalled, never the slot's holder.
+async function settleRemoteJob(row, item, result, { state, deadline, limited }) {
+  const { control } = item, root = control.slice(0, control.lastIndexOf('/runs/'));
+  const remote = (operation, timeout, data) => {
+    if (deadline - Date.now() < 1000) throw Object.assign(Error('stop time limit reached before remote confirmation'), { final: true });
+    return ssh(row, operation, { root, control, ...data }, { state, timeout, deadline, noRetry: true, killGrace: 1000 });
+  };
+  const probe = () => limited(async () => {
+    const reply = await remote('cleanup-pending', 8000, { allowMissing: true });
+    if (reply.code) throw Error(`stop process confirmation failed (SSH exit=${reply.code})`);
+    const evidence = JSON.parse(reply.stdout);
+    Object.assign(result, { pgid: evidence.pgid ?? result.pgid, count: evidence.count, units: evidence.units });
+    if (evidence.run !== path.posix.basename(control) || typeof evidence.launched !== 'boolean') throw Error('invalid stop process confirmation');
+    return { gone: evidence.clean === true && evidence.count === 0 && evidence.units === 0, launched: evidence.launched };
+  });
+  const cancel = () => limited(async () => {
+    const cleanup = await remote('cleanup', 35000);
+    const diagnostic = /DEVBOX_CLEANUP=(\{[^\n]*\})/.exec(cleanup.stderr);
+    if (diagnostic) {
+      const evidence = JSON.parse(diagnostic[1]);
+      if (evidence.run === path.posix.basename(control)) Object.assign(result, { pgid: evidence.pgid, count: evidence.count, ownerAlive: evidence.ownerAlive });
     }
-  }
-  const unique = new Map();
-  for (const attempt of receipts) {
-    const key = attempt.slot + ':' + attempt.retainedRun.control;
-    // Pending evidence can identify the group after its holder receipt was lost.
-    // Keep an existing active/retained holder identity when that fallback has none.
-    if (!unique.has(key) || attempt.retainedRun.by) unique.set(key, attempt);
-  }
-  const retained = [...unique.values()];
-  const state = cancellationState(), results = [...discoveryErrors];
-  let exit = discoveryErrors.length ? 70 : 0;
-  for (const error of discoveryErrors) console.error(`BLOCKED: ${error.receipt || error.slot}: ${error.error}; other shards will still be stopped`);
+    if (cleanup.code !== 0 || cleanup.stdout.trim() !== 'group-gone') throw Error(`remote cleanup unconfirmed (SSH exit=${cleanup.code})`);
+  });
+  await retryCleanup(async () => {
+    let evidence = await probe();
+    if (!evidence.gone) result.live = true;
+    if (evidence.gone && !evidence.launched && item.started) {
+      result.receiptMissing = true;
+      throw Object.assign(Error('the job started, but its remote run receipt is missing'), { final: true });
+    }
+    // Cancelling an unlaunched control also refuses a launch still on its way.
+    if (!evidence.gone || !evidence.launched) { await cancel(); evidence = await probe(); }
+    if (!evidence.gone) throw Error('remote processes/units still present');
+    result.status = evidence.launched ? 'confirmed-gone' : 'never-launched';
+  }, deadline - Date.now());
+}
+
+async function clearCleanupPending(slot, control, runId) {
+  const markerFile = path.join(sharedDir(), 'devbox-cleanup-pending', slot + '.json');
+  if (!fs.existsSync(markerFile)) return;
+  await withStateLock(markerFile, () => {
+    if (!fs.existsSync(markerFile)) return;
+    const marker = JSON.parse(fs.readFileSync(markerFile, 'utf8'));
+    if (marker.slot !== slot || !Array.isArray(marker.runs)) throw Error('invalid cleanup pending marker');
+    marker.runs = marker.runs.filter(item => item.control !== control || item.runId !== runId);
+    if (marker.runs.length) writeJSON(markerFile, marker); else fs.unlinkSync(markerFile);
+  });
+}
+
+async function stopRetainedRuns(out, runId, stopId) {
+  const deadline = Date.now() + stopBudgetMs();
+  const rows = [...readRegistry(sharedDir(), 'devbox-cn'), ...readRegistry(sharedDir(), 'devbox-cn-light')];
+  // A returned dynamic slot has no row of its own; its host must still be registered.
+  const rowFor = ({ slot, target }) => rows.find(row => row.slot === slot && row.target === target)
+    || (host => host && { ...host, slot })(rows.find(row => target && row.target === target));
+  const state = cancellationState(), jobs = new Map(), hosts = new Map();
+  const limiter = host => async operation => {
+    const gate = hosts.get(host) || { active: 0, waiting: [] }; hosts.set(host, gate);
+    if (gate.active >= stopConnectionsPerHost) await new Promise(resolve => gate.waiting.push(resolve));
+    else gate.active++;
+    try { return await operation(); }
+    finally { const next = gate.waiting.shift(); if (next) next(); else gate.active--; }
+  };
+  const blocked = (result, error) => {
+    Object.assign(result, { status: 'unconfirmed', clean: false, error });
+    console.error(`BLOCKED: host=${result.host ?? 'unknown'} pgid=${result.pgid ?? 'unknown'} processes=${result.count ?? 'unknown'} slot=${result.slot ?? 'unknown'}${result.shard ? ` shard=${result.shard}` : ''}: ${error}`);
+  };
+  const settle = async item => {
+    const row = rowFor(item);
+    const result = { shard: item.shard, attempt: item.attempt, slot: item.slot, host: row?.host || item.target?.split('@').at(-1),
+      control: item.control, status: 'unconfirmed', pgid: null, count: null, clean: false, returned: false };
+    jobs.set(item.control, { item, result });
+    let error;
+    if (!row || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(item.slot) || !/^\/[^\r\n]*\/devbox-run\/runs\/[0-9a-f-]{36}$/.test(item.control) || item.control.split('/').includes('..'))
+      error = Error('recorded run no longer matches a registered host');
+    else try {
+      await settleRemoteJob(row, item, result, { state, deadline, limited: limiter(row.target) });
+      await clearCleanupPending(item.slot, item.control, runId);
+      result.clean = true;
+    } catch (failure) {
+      error = failure;
+      if (error.cleanupTries) result.cleanupTries = error.cleanupTries;
+      // The marker keeps new work off the slot. It needs a remote receipt to clear.
+      if (!result.receiptMissing && (result.live || item.started || holdsLease(item.slot, item))) {
+        try { await recordCleanupPending(row, { control: item.control, root: item.control.slice(0, item.control.lastIndexOf('/runs/')) }, runId); }
+        catch (pendingError) { result.pendingMarkerError = pendingError.message; }
+      }
+    }
+    if (error) blocked(result, error.message);
+  };
   try {
-    // Each slot has its own lock. Do not serially spend the full SSH budget
-    // for each cancelled shard, and wait for every independent stop attempt.
-    await Promise.all(retained.map(async attempt => {
-      const { control, target, by, pid } = attempt.retainedRun;
-      const row = rows.find(row => row.slot === attempt.slot && row.target === target);
-      const result = { slot: attempt.slot, host: row?.host || target, control, pgid: null, count: null, returned: false };
-      results.push(result);
-      let validated = false;
+    // Cancel what is known at once, then look again until the runner can no
+    // longer start anything. A receipt read before that point proves nothing.
+    let evidence, settled, running = [];
+    for (;;) {
+      settled = runnerSettled(out, runId);
+      evidence = readStopEvidence(out, runId, sharedDir(), rows);
+      const fresh = evidence.jobs.filter(item => !jobs.has(item.control));
+      if (fresh.length) running.push(...fresh.map(settle));
+      if (settled || deadline - Date.now() < 5000) break;
+      await pause(500);
+    }
+    await Promise.all(running);
+    const results = evidence.jobs.map(item => Object.assign(jobs.get(item.control).result, { shard: item.shard, attempt: item.attempt }));
+    results.push(...evidence.unlaunched.map(item => ({ ...item, status: 'never-launched', clean: true, returned: false })));
+    for (const { error, ...gap } of [...evidence.gaps, ...(settled ? [] : [{ error: 'the runner is still active and may still start remote work' }])]) {
+      const result = { ...gap, returned: false };
+      blocked(result, error); results.push(result);
+    }
+    // Return a lease only when every job this run put on that slot is gone.
+    const kept = [];
+    let returnFailed = false;
+    await Promise.all([...new Set(evidence.jobs.map(item => item.slot))].map(async slot => {
+      const own = evidence.jobs.find(item => item.slot === slot && holdsLease(slot, item));
+      if (!own) return;
+      const onSlot = results.filter(result => result.slot === slot);
+      if (!settled || onSlot.some(result => !result.clean)) {
+        kept.push({ lease: own.by, host: jobs.get(own.control).result.host, slot }); return;
+      }
       try {
-        if (!row || !/^\/[^\r\n]*\/devbox-run\/runs\/[0-9a-f-]{36}$/.test(control) || control.split('/').includes('..'))
-          throw Error('retained run no longer matches its registered slot');
-        validated = true;
-        const root = control.slice(0, control.lastIndexOf('/runs/'));
-        await withStateLock(path.join(out, `stop-${runId}-${row.slot}`), async () => {
-          const hold = readHold(row);
-          // A returned or replaced hold can still have our pending remote group.
-          // Its UUID receipt permits cleanup, but never returning the new owner's hold.
-          const owned = hold && hold.fields.by === by && hold.fields.pid === String(pid);
-          // Bounded below the two minutes that suite brokers allow for a stop.
-          await retryCleanup(async timeout => {
-            const cleanup = await ssh(row, 'cleanup', { control, root }, { state, timeout, noRetry: true });
-            const diagnostic = /DEVBOX_CLEANUP=(\{[^\n]*\})/.exec(cleanup.stderr);
-            if (diagnostic) {
-              const evidence = JSON.parse(diagnostic[1]);
-              if (evidence.run === path.posix.basename(control)) Object.assign(result, { pgid: evidence.pgid, count: evidence.count, ownerAlive: evidence.ownerAlive });
-            }
-            if (cleanup.code !== 0 || cleanup.stdout.trim() !== 'group-gone')
-              throw Error(`remote cleanup unconfirmed (SSH exit=${cleanup.code})`);
-            const evidence = JSON.parse(checked(await ssh(row, 'cleanup-pending', { root, control },
-              { state, timeout: 8000, noRetry: true }), 'stop process confirmation'));
-            Object.assign(result, { pgid: evidence.pgid ?? result.pgid, count: evidence.count, units: evidence.units });
-            if (evidence.run !== path.posix.basename(control) || evidence.clean !== true || evidence.count !== 0 || evidence.units !== 0)
-              throw Error('remote processes/units still present');
-          }, 75000);
-          result.clean = true;
-          const markerFile = path.join(sharedDir(), 'devbox-cleanup-pending', row.slot + '.json');
-          fs.mkdirSync(path.dirname(markerFile), { recursive: true });
-          await withStateLock(markerFile, () => {
-            if (!fs.existsSync(markerFile)) return;
-            const marker = JSON.parse(fs.readFileSync(markerFile, 'utf8'));
-            if (marker.slot !== row.slot || !Array.isArray(marker.runs)) throw Error('invalid cleanup pending marker');
-            marker.runs = marker.runs.filter(item => item.control !== control || item.runId !== runId);
-            if (marker.runs.length) writeJSON(markerFile, marker); else fs.unlinkSync(markerFile);
-          });
-          const current = readHold(row);
-          if (owned && sameHolder(current?.fields, hold.fields)) {
-            checked(await executeRes(['return', row.slot, '--by', by], { state, timeout: 30000 }), 'retained slot return');
-            if (sameHolder(readHold(row)?.fields, hold.fields)) throw Error('retained lease return readback failed');
-            result.returned = true;
-            console.log('confirmed remote cleanup and returned ' + row.slot);
-          } else console.log('confirmed remote cleanup; lease absent or changed for ' + row.slot);
-        });
+        await withStateLock(path.join(out, `stop-${runId}-${slot}`), async () => {
+          const hold = readHold({ slot });
+          if (!holdsLease(slot, own)) return;
+          checked(await executeRes(['return', slot, '--by', own.by], { state, timeout: 20000, killGrace: 1000 }), 'retained slot return');
+          if (sameHolder(readHold({ slot })?.fields, hold.fields)) throw Error('retained lease return readback failed');
+          for (const result of onSlot) result.returned = true;
+          console.log('confirmed remote cleanup and returned ' + slot);
+        }, undefined, undefined, Date.now() + 5000);
       } catch (error) {
-        result.error = error.message; exit ||= 70;
-        if (error.cleanupTries) result.cleanupTries = error.cleanupTries;
-        if (validated && !result.clean) {
-          try { await recordCleanupPending(row, { control, root: control.slice(0, control.lastIndexOf('/runs/')) }, runId); }
-          catch (pendingError) { result.pendingMarkerError = pendingError.message; }
-        }
-        console.error(`BLOCKED: host=${result.host} pgid=${result.pgid ?? 'unknown'} processes=${result.count ?? 'unknown'} slot=${attempt.slot}: ${error.message}; ${result.clean ? 'lease return pending' : 'cleanup pending retained'}`);
+        returnFailed = true;
+        for (const result of onSlot) result.error = error.message;
+        console.error(`BLOCKED: slot=${slot}: ${error.message}; remote cleanup confirmed, lease return pending`);
       }
     }));
-    const kept = retained.flatMap(({ slot, retainedRun }) => {
-      const result = results.find(item => item.slot === slot && item.control === retainedRun.control);
-      return !result.clean && holdsLease(slot, retainedRun) ? [{ lease: retainedRun.by, host: result.host, slot }] : [];
-    });
-    if (kept.length) exit = cleanupUnconfirmedExit;
-    const receipt = { runId, stopId, exit, results, kept };
+    const count = status => results.filter(result => result.status === status).length;
+    const counts = { confirmedGone: count('confirmed-gone'), neverLaunched: count('never-launched'), unconfirmed: count('unconfirmed') };
+    const exit = kept.length ? cleanupUnconfirmedExit : counts.unconfirmed || returnFailed ? 70 : 0;
+    const nothingLaunched = !counts.confirmedGone && !counts.unconfirmed;
+    const receipt = { runId, stopId, exit, nothingLaunched, counts, results, kept };
     writeJSON(path.join(out, `stop-${stopId}.json`), receipt);
     writeJSON(path.join(out, 'stop-result.json'), receipt);
     console.log(JSON.stringify(receipt));
+    console.log(nothingLaunched ? `nothing launched: run ${runId} started no remote job`
+      : `stop checked ${results.length} attempt(s): confirmed-gone=${counts.confirmedGone} never-launched=${counts.neverLaunched} unconfirmed=${counts.unconfirmed} exit=${exit}`);
     reportKeptLeases(kept, stopCommand(out, runId));
     return exit;
   } finally { await closeControlConnections(state); }
@@ -5024,7 +5060,10 @@ async function main(args) {
   opts.maskScope = prepareRunOutput(opts.out, { prefix: 'devbox-run-output-' });
   opts.out = opts.maskScope.directory;
   const runId = opts.maskScope.runId, stopFile = path.join(opts.out, 'stop-' + runId);
-  fs.writeFileSync(path.join(opts.out, 'run.json'), JSON.stringify({ runId }) + '\n', { mode: 0o600, flag: 'wx' });
+  // Until `shards` is recorded, this runner has started no remote job.
+  const runFile = path.join(opts.out, 'run.json');
+  const runRecord = { runId, evidence: 2, runner: processIdentity(process.pid) };
+  fs.writeFileSync(runFile, JSON.stringify(runRecord) + '\n', { mode: 0o600, flag: 'wx' });
   console.log('runId=' + runId);
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'devbox-run-'));
   const state = cancellationState(Object.values(opts.env));
@@ -5161,6 +5200,10 @@ async function main(args) {
       plan.groups = plan.groups.map(group =>
         group.toSorted((a, b) => (history[b]?.durationSec || 0) - (history[a]?.durationSec || 0)));
     }
+    for (let shard = 1; shard <= opts.shards; shard++)
+      writeJSON(path.join(opts.out, `active-${shard}.json`), { runId, shard, owner: null, runs: [] });
+    runRecord.shards = opts.shards;
+    writeJSON(runFile, runRecord);
     const shards = await Promise.all(Array.from({ length: opts.shards }, (_, index) => new Promise(resolve => {
       const child = fork(script, ['--internal-shard'], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'], env: withHomebrewEnv() });
       const signalChild = ownChild(child); workers.add(signalChild); let result;
@@ -5239,6 +5282,7 @@ async function main(args) {
     } finally {
       await closeControlConnections(state);
       fs.rmSync(temp, { recursive: true, force: true });
+      writeJSON(runFile, { ...runRecord, finished: true });
     }
   }
 }
