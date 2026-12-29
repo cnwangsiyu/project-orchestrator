@@ -17,6 +17,12 @@ def sim_number(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
+def sim_quiet(sample):
+    """The settle receipt's quiet rule, applied to a marked one-minute host sample."""
+    return (type(sample.get("load1WindowSeconds")) is int and sample["load1WindowSeconds"] == 60
+            and sim_number(sample.get("load1")) and sample["load1"] < SIM_BOOT_POLICY["quietLoad1Below"])
+
+
 def sim_boot(kind, host_cores):
     if kind not in ("warm", "cold") or not sim_number(host_cores) or host_cores < 1:
         raise ValueError("invalid simulator boot price")

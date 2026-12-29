@@ -465,6 +465,11 @@ class LocalCapacityTests(unittest.TestCase):
         self.assertEqual(blocked.returncode,2)
         self.assertIn("busy: load (idle_cores=2.2 requested_cores=1 margin_cores=1",blocked.stderr)
         self.assertIn('"by":"qr","cores":1',blocked.stderr)
+        self.assertNotIn("waiting:",blocked.stderr)
+        waited=self.cli("wait-lane",*self.args("qr-third","light"),"--timeout","0.05")
+        lines=[line for line in waited.stderr.splitlines() if line.startswith("res local: waiting: ")]
+        self.assertEqual(len(lines),1,waited.stderr)
+        self.assertIn("waiting: load (idle_cores=2.2 requested_cores=1 margin_cores=1",lines[0])
         self.release("qr")
         self.release("existing")
 

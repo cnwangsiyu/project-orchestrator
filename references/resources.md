@@ -117,6 +117,13 @@ through cleanup even after the warm CPU price expires.
 | Already built tests after warm window | Declared cores | Normal lease lifetime and measured headroom | Same retained UDID |
 | Compile only (`--sim-boot none`) | Declared cores | Normal lease lifetime | No simulator boot |
 
+An empty Mini2 admits a boot when a sample at most 300 s old shows one-minute
+load below the same limit of 4 that settles a boot. The idle host's own load is
+then not added to the 8-core charge. At 4 or more, or without that proof, the
+charge is added to the measured load as for any other claim. Requests without a
+boot, `--sim-boot none` included, always use the measured load. The main mini
+uses its short CPU idle window and has no such rule.
+
 An unstarted simulator phase retains the host reservation. New boot admission
 requires an empty host. Warm expiry permits ordinary compute against measured
 headroom; a new simulator boot still waits for the host to empty. The owner

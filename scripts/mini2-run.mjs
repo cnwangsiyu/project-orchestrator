@@ -130,6 +130,12 @@ function addBuildSetting(opts, assignment) {
   opts.buildSettings[name] = assignment.slice(separator + 1);
 }
 
+// The controller reports a queued claim while it waits; show it then, not after the claim ends.
+export function showWaiting(line) {
+  if (!line.startsWith('mini2: waiting: ')) return false;
+  console.error('mini2-run: ' + line.slice('mini2: '.length));
+  return true;
+}
 const treePrefix = '[mini2-tree] ';
 const nonnegative = value => Number.isFinite(value) && value >= 0;
 const simBootPolicy = JSON.parse(fs.readFileSync(path.join(here,'res/simulator-costs.json'),'utf8'));
@@ -275,7 +281,9 @@ export async function main(argv) {
     watch = setInterval(() => { try { process.kill(pid, 0); } catch { stop(); } }, 1000);
   }
   const ctl = async input => {
-    const result = await execute('python3', ['-B', control, ...input], { state, timeout: input[0]==='wait-pool' ? Math.max(30000,(+opts.claimTimeout*60+5)*1000) : 30000,
+    const result = await execute('python3', ['-B', control, ...input], { state,
+      interceptStderr: showWaiting,
+      timeout: input[0]==='wait-pool' ? Math.max(30000,(+opts.claimTimeout*60+5)*1000) : 30000,
       cancellable: !['return', 'retain-remote', 'wait-pool', 'bind'].includes(input[0]) });
     if (result.code) throw Error(result.stderr || 'mini2 controller failed');
     return result.stdout;
