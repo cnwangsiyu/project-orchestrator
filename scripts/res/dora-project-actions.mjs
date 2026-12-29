@@ -601,17 +601,19 @@ export function projectActions({ profile, context, board, dir, stage, approveIns
           }
           finally { if (runs.get(bundle) === attempt) await sample(bundle, attempt); }
           need(startOk(started), 'Dora app launch was not confirmed');
+          let alertFailure;
           let alerts = markerException ? 'skipped (marker exception)' : undefined;
           if (!markerException) {
             try { alerts = await androidAlerts(ops, bundle, name, retry, { acceptPrompts: acceptPrompts === 'true' }); }
             catch (error) {
               if (!/UI observation could not be parsed/.test(error?.message ?? '')) throw error;
               alerts = 'UNVERIFIED';
+              alertFailure = error.doraEvidence;
             }
           }
           await sample(bundle, attempt);
           const window = await windowOf(bundle, [...attempt.seen.values()].map(process => process.name));
-          result = { ...window, since: attempt.since, alerts, ...(alerts?.alertReadback && { alertReadback: alerts.alertReadback }) };
+          result = { ...window, since: attempt.since, alerts, ...(alertFailure && { alertFailure }), ...(alerts?.alertReadback && { alertReadback: alerts.alertReadback }) };
         } catch (error) { launchError = error; }
         if (launchCapture && runs.get(bundle) === attempt) {
           // Preserve the launch outcome even if its optional capture also fails.

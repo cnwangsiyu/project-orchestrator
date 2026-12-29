@@ -701,6 +701,10 @@ try {
   const accepted = await run('launch', { bundle });
   assert.deepEqual(accepted.alerts, [{ kind: 'test-prompt', button: 'button1', strategy: 'button-id', clearance: 'VERIFIED' }]);
   assert.equal(accepted.alertReadback, 'CLEAR');
+  badHierarchy = true;
+  const unreadPrompt = await run('launch', { bundle });
+  assert.deepEqual([unreadPrompt.alerts, unreadPrompt.alertFailure.outcome], ['UNVERIFIED', 'NO_IDLE_STATE']);
+  badHierarchy = false;
   const feedFixture = JSON.parse(fs.readFileSync(new URL('./fixtures/android-alert-t512-14b-feed.json', import.meta.url)));
   launchPrompt = feedFixture.hierarchy.replaceAll(feedFixture.launch.bundle, bundle);
   const feed = await run('launch', { bundle });
