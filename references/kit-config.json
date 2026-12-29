@@ -5,6 +5,12 @@
     "end": "07:00",
     "tz": "America/Los_Angeles"
   },
+  "singleRepositoryProjects": {
+    "video-agent": {
+      "origin": "code.byted.org/wangsiyu.chris/video-agent-kit",
+      "rootCommit": "a162522c9c5af5dcb9f7eeb9d832df710c10e6d8"
+    }
+  },
   "workerProviders": {
     "allow": ["claude"],
     "since": "2026-12-28",

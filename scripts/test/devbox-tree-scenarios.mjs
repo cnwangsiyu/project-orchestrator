@@ -387,7 +387,7 @@ with patch.object(pathlib.Path,'iterdir',iterdir), patch.object(os,'readlink',re
   const legacyWire = value => value.replaceAll('|[A-Za-z0-9][A-Za-z0-9_.-]*-[1-9][0-9]*', '');
   const hash = value => createHash('sha256').update(legacyWire(value)).digest('hex');
   const coldOps = ['cold-plan', 'cold-read', 'cold-record', 'cold-retire'];
-  const nonRun = Object.fromEntries(Object.entries(remoteScripts).filter(([operation]) => !['run', 'submodule', 'store-origins', 'checkout', 'lfs', 'inspect', 'cleanup', 'reconnect', 'input-map', 'input-exists', 'probe', 'gc', 'units', 'inputs', 'inputs-ready', 'seed', 'upload-probe', 'toolchains', 'metrics', ...coldOps].includes(operation)));
+  const nonRun = Object.fromEntries(Object.entries(remoteScripts).filter(([operation]) => !['run', 'submodule', 'checkout', 'lfs', 'inspect', 'cleanup', 'reconnect', 'input-map', 'input-exists', 'probe', 'gc', 'units', 'inputs', 'inputs-ready', 'seed', 'upload-probe', 'toolchains', 'metrics', ...coldOps].includes(operation)));
   // Only the age field was added to legacy GC inventory; retain the baseline for everything else.
   const inventoryAge = ",'lastUsed':row['lastUsed']";
   assert.ok(nonRun.inventory.includes(inventoryAge));

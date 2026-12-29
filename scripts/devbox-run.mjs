@@ -1165,25 +1165,6 @@ with open(str(record)+'.lock','a') as lock:
     if not re.fullmatch(r'[A-Za-z0-9_.-]+',name) or name in ('.','..'): raise ValueError('invalid store name')
     print(name)
 `,
-  // Which repositories have used this project's store, read from its slot receipts: {origin: [root commits]}.
-  'store-origins': pythonHeader + 'import subprocess\n' + slotScopePython + `
-root=pathlib.Path(d['root']); record=root/'store-index'/d['key']; found={}
-name=record.read_text() if record.is_file() else d['key']
-if not name or '/' in name or name in ('.','..'): raise ValueError('invalid store index')
-for tree in [root,*map(pathlib.Path,(d.get('treeConfig') or {}).get('extraRoots',[]))]:
-    for meta in (tree/'wt'/d['project']/name).glob('*/.devbox-run.json'):
-        if meta.is_symlink(): continue
-        try: old=json.loads(meta.read_text())
-        except ValueError: continue # A preparation is writing it now.
-        origin=old.get('origin')
-        if not origin or found.get(origin): continue
-        found[origin]=[]
-        try: rows=slot_git(meta.parent,'log','--max-parents=0','--format=%H %s',slot_last_commit(meta.parent,old),'--').decode(errors='replace').splitlines()
-        except subprocess.CalledProcessError: continue
-        # The snapshot of a shallow or partial clone has no history.
-        found[origin]=[row.split()[0] for row in rows if ' devbox snapshot of ' not in row]
-print(json.dumps(found))
-`,
   submodule: pythonHeader + 'import subprocess\n' + pinnedObjectsPython + slotHygienePython + `
 ws,repo=slot_paths(d); parent=ws; gd=slot_gitdir(ws,repo)
 for ancestor in d.get('ancestors',[]):
@@ -2257,46 +2238,28 @@ export async function storeIdentity(repo, project, state, originOverride) {
   return (await checkoutIdentity(repo, state)).id;
 }
 
-// A project name selects one source store and one checkout for each slot, so all its runs must use one repository.
-// Under another repository's commit the ignore rules differ and earlier output turns into leftovers.
-const projectOriginFile = () => path.join(sharedDir(), 'devbox-project-origins.json');
-
-// Before the first record, the slot receipts tell which repository a project already uses.
-async function receiptOrigins(opts, state) {
-  const found = {}, deadline = Date.now() + 30000, skip = quarantinedHosts(sharedDir());
-  const rows = [...readRegistry(sharedDir(), 'devbox-cn'), ...readRegistry(sharedDir(), 'devbox-cn-light')].filter(row => row.target && !skip.has(row.host));
-  await Promise.all([...new Map(rows.map(row => [row.host, row])).values()].map(async row => {
-    try {
-      const root = await hostRoot(row, state, { deadline });
-      const origins = JSON.parse(checked(await ssh(row, 'store-origins', { root, project: opts.project, key: opts.snapshot.storeKey }, { state, deadline }), 'project origins'));
-      for (const [origin, roots] of Object.entries(origins)) found[origin] = [...new Set([...found[origin] || [], ...roots])];
-    } catch (error) { console.warn(`cannot read the earlier repositories of project ${opts.project} on ${row.host}: ${error.message}`); }
-  }));
-  return Object.keys(found).length ? found : undefined;
+// Most projects use many repositories under one name. A project registered in the kit config uses one: under another
+// repository's commit the ignore rules differ, and its earlier output on the slot would turn into leftovers.
+function registeredRepository(project) {
+  try {
+    const projects = JSON.parse(fs.readFileSync(new URL('../references/kit-config.json', import.meta.url), 'utf8')).singleRepositoryProjects || {};
+    return Object.hasOwn(projects, project) ? projects[project] : undefined;
+  } catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
 }
 
-async function checkProjectOrigin(opts, state) {
-  const { storeKey, scanOrigin, sourceCommit, commit } = opts.snapshot;
-  if (storeKey !== repositoryId('project:' + opts.project)) return; // The store is keyed by the origin itself.
-  const origin = scanOrigin && !path.isAbsolute(scanOrigin) ? scanOrigin : null; // A local path does not name a repository.
-  let known;
-  try { known = JSON.parse(fs.readFileSync(projectOriginFile(), 'utf8'))[storeKey]?.origins; } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  if (known?.[origin]?.length) return;
-  if (!known && origin) known = await receiptOrigins(opts, state);
-  const git = args => execute('git', ['-C', opts.repo, ...args], { state, env: offlineGitEnv(process.env) });
-  const shallow = checked(await git(['rev-parse', '--is-shallow-repository']), 'source history').trim() === 'true';
-  const roots = shallow ? [] : checked(await git(['rev-list', '--max-parents=0', sourceCommit || commit, '--']), 'source root commits').trim().split('\n');
-  if (known && !Object.hasOwn(known, origin)) {
-    // Forks and renamed or moved remotes have another origin, but the same first commit.
-    const knownRoots = Object.values(known).flat(), proven = roots.length && knownRoots.length;
-    if (!roots.some(root => knownRoots.includes(root)) && (origin || proven)) {
-      await mergeState(projectOriginFile(), storeKey, { project: opts.project, origins: known }, state);
-      throw Error(`--repo ${opts.repo} has ${origin ? `origin ${origin}` : 'no network origin'}, but project ${JSON.stringify(opts.project)} uses the source store and slot checkouts of ${Object.keys(known).join(', ')}; `
-        + (proven ? 'the two share no history. ' : `shared history cannot be proved${shallow ? ' from a shallow clone (git fetch --unshallow)' : ''}. `)
-        + `Nothing was changed. Use a separate --project name for this repository, or pass the right --repo. If the project moved to a new history, add the new origin to its entry in ${projectOriginFile()}`);
-    }
+async function checkProjectRepository(opts, state) {
+  const registered = registeredRepository(opts.project), { scanOrigin, sourceCommit, commit } = opts.snapshot;
+  if (!registered || scanOrigin === registered.origin) return;
+  if (!scanOrigin || path.isAbsolute(scanOrigin)) {
+    console.warn(`WARNING: --repo ${opts.repo} has no network origin, so it is not checked against ${registered.origin}, the registered repository of project ${opts.project}`);
+    return;
   }
-  if (origin) opts.projectOrigins = { ...known, [origin]: roots };
+  // Forks and moved remotes have another origin, but the same first commit. A shallow clone does not have it.
+  const roots = checked(await execute('git', ['-C', opts.repo, 'rev-list', '--max-parents=0', sourceCommit || commit, '--'],
+    { state, env: offlineGitEnv(process.env) }), 'source root commits').trim().split('\n');
+  if (!roots.includes(registered.rootCommit))
+    throw Error(`--repo ${opts.repo} has origin ${scanOrigin}, but project ${opts.project} uses only ${registered.origin} (singleRepositoryProjects in references/kit-config.json), and they share no first commit. `
+      + 'No checkout was changed. Use a separate --project name for this repository, or pass the right --repo. For a shallow clone of a fork, run git fetch --unshallow first');
 }
 
 async function scanTransfer(snapshot, scope, bases, state, env = process.env) {
@@ -4260,7 +4223,6 @@ async function shard(opts) {
           emit(`[shard ${opts.shard}] disk guard refused ${row.host} after upload: need 53 GiB free\n`);
           throw Object.assign(Error('post-upload workspace disk guard'), { code: 72 });
         }
-        if (opts.projectOrigins) await mergeState(projectOriginFile(), opts.snapshot.storeKey, { project: opts.project, origins: opts.projectOrigins }, state);
         await mergeState(path.join(cacheDir(), 'devbox-affinity.json'), opts.affinity, { host: row.host, slot: row.slot,
           project: opts.project, repository: opts.snapshot.storeKey, refFamily: opts.refFamily, verifiedWorkspace: true, time: new Date().toISOString() },state);
         if (state.cancel) throw Object.assign(Error('cancelled'), { code: state.cancel });
@@ -5391,7 +5353,7 @@ async function main(args) {
       opts.parentClaim = { slot: row.slot, host: row.host, pid: process.ppid };
     }
     opts.snapshot = await snapshot(opts, temp, state);
-    await checkProjectOrigin(opts, state);
+    await checkProjectRepository(opts, state);
     await prepareSeeds(opts,temp,state);
     if (state.cancel) return state.cancel;
     if (opts.autoQueueTimeout) {

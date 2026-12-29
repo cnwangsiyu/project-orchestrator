@@ -2057,30 +2057,41 @@ async function hygieneScenarios() {
 }
 
 async function projectOriginScenarios() {
-  const pin=['--exclude-host','192.0.2.2'], file=f=>path.join(f.shared,'devbox-project-origins.json');
+  const pin=['--exclude-host','192.0.2.2'];
   const other=(f,name,origin)=>{const repo=path.join(f.dir,name);fs.mkdirSync(repo);git(repo,'init','-q');fs.writeFileSync(path.join(repo,'other'),name);git(repo,'add','.');git(repo,'commit','-qm',name);if(origin)git(repo,'remote','add','origin',origin);return repo;};
   const copy=(f,name,origin,...flags)=>{const repo=path.join(f.dir,name);execFileSync('git',['clone','-q',...flags,'file://'+f.repo,repo],{env:fixtureEnv});if(origin)git(repo,'remote','set-url','origin',origin);return repo;};
-  const f=fixture({canonical:true});git(f.repo,'remote','add','origin','git@code.byted.org:fleet/app.git');
+  const ops=(f,name)=>f.events().filter(event=>event.op===name).length;
+  // The live kit config registers video-agent, and an unrelated repository is refused from the first run on.
+  const live=fixture({canonical:true}), tools=other(live,'tools','https://code.byted.org/fleet/tools.git');
+  const vak=await run({...live,repo:tools},[...pin,'--project','video-agent']);assert.notEqual(vak.code,0,vak.stdout);
+  assert.match(vak.stdout+vak.stderr,/--repo .*tools has origin code\.byted\.org\/fleet\/tools, but project video-agent uses only code\.byted\.org\/wangsiyu\.chris\/video-agent-kit .*separate --project name.*right --repo/);
+  assert.deepEqual(live.events().filter(event=>['take','checkout'].includes(event.op)),[],'refused before a lease');
+  // An unregistered project alternates between unrelated repositories on one slot.
+  git(live.repo,'remote','add','origin','git@code.byted.org:fleet/app.git');const plain=other(live,'plain');
+  for(const repo of [live.repo,plain,tools,live.repo,tools,plain]){
+    const r=await run({...live,repo},pin,'test ! -e left && touch left');ok(r);assert.equal(r.summary.shards[0].slot,'devbox-cn-1');assert.doesNotMatch(r.stdout+r.stderr,/registered repository/);
+    assert.equal(git(workspace(live),'rev-parse','HEAD'),git(repo,'rev-parse','HEAD'));
+  }
+  returned(live);
+  // A registered project, with a private copy of the runner beside its own config.
+  const f=fixture({canonical:true}), kit=path.join(f.dir,'kit');git(f.repo,'remote','add','origin','git@code.byted.org:fleet/app.git');
+  for(const dir of ['scripts','references'])fs.mkdirSync(path.join(kit,dir),{recursive:true});
+  for(const dir of ['lib','res'])fs.symlinkSync(path.join(path.dirname(script),dir),path.join(kit,'scripts',dir),'dir');
+  f.runner=path.join(kit,'scripts/devbox-run.mjs');fs.copyFileSync(script,f.runner);
+  fs.writeFileSync(path.join(kit,'references/kit-config.json'),JSON.stringify({singleRepositoryProjects:{fixture:{origin:'code.byted.org/fleet/app',rootCommit:git(f.repo,'rev-parse','HEAD')}}}));
+  fs.writeFileSync(path.join(f.repo,'source.txt'),'second\n');git(f.repo,'commit','-qam','second');
   const as=(repo,project='fixture')=>run({...f,repo},[...pin,'--project',project]);
   ok(await as(f.repo));const ws=workspace(f), head=git(ws,'rev-parse','HEAD');
-  const ops=name=>f.events().filter(event=>event.op===name).length;
-  const refused=async(repo,pattern)=>{const taken=ops('take'),checkouts=ops('checkout');const r=await as(repo);assert.notEqual(r.code,0,r.stdout);assert.match(r.stdout+r.stderr,pattern);
-    assert.equal(ops('take'),taken,'refused before a lease');assert.equal(ops('checkout'),checkouts);assert.equal(git(ws,'rev-parse','HEAD'),head);return r;};
-  // With no record yet, the slot receipt names the repository.
-  fs.rmSync(file(f),{force:true});
-  const foreign=other(f,'foreign','https://code.byted.org/fleet/tools.git');
-  await refused(foreign,/--repo .*foreign has origin code\.byted\.org\/fleet\/tools, but project "fixture" uses .* of code\.byted\.org\/fleet\/app; the two share no history\. .*separate --project name.*right --repo/);
-  const reads=ops('store-origins');await refused(foreign,/share no history/);assert.equal(ops('store-origins'),reads,'the record answers the second time');
-  await refused(other(f,'no-origin'),/has no network origin, but project "fixture"/);
-  await refused(copy(f,'shallow','git@code.byted.org:fork/app.git','--depth=1'),/cannot be proved from a shallow clone/);
-  ok(await as(foreign,'tools'));
+  const refused=async repo=>{const taken=ops(f,'take');const r=await as(repo);assert.notEqual(r.code,0,r.stdout);assert.match(r.stdout+r.stderr,/share no first commit/);
+    assert.equal(ops(f,'take'),taken,'refused before a lease');assert.equal(git(ws,'rev-parse','HEAD'),head);};
+  const foreign=other(f,'foreign','https://code.byted.org/fleet/tools.git');await refused(foreign);ok(await as(foreign,'tools'));
+  await refused(copy(f,'shallow','git@code.byted.org:fork/app.git','--depth=1'));
   // The same repository in other URL forms, a fork, a moved remote and a clone of a local path keep working.
   for(const [name,origin,...flags] of [['https','https://code.byted.org/fleet/app.git'],['ssh','ssh://git@code.byted.org/fleet/app'],['same-shallow','https://code.byted.org/fleet/app','--depth=1'],
-    ['fork','git@code.byted.org:someone/app.git'],['moved','git@git.example.invalid:new/app.git'],['local',null]]) ok(await as(copy(f,name,origin,...flags)));
-  const [entry]=Object.values(JSON.parse(fs.readFileSync(file(f)))).filter(row=>row.project==='fixture');
-  assert.deepEqual(Object.keys(entry.origins).sort(),['code.byted.org/fleet/app','code.byted.org/someone/app','git.example.invalid/new/app']);
+    ['fork','git@code.byted.org:someone/app.git'],['moved','git@git.example.invalid:new/app.git']]){const r=await as(copy(f,name,origin,...flags));ok(r);assert.doesNotMatch(r.stdout+r.stderr,/WARNING: --repo/);}
+  for(const repo of [copy(f,'local',null),other(f,'no-origin')]){const r=await as(repo);ok(r);assert.equal((r.stdout+r.stderr).match(/WARNING: --repo .* has no network origin/g).length,1);}
   returned(f);
-  console.log('PASS a project refuses an unrelated repository before a lease; URL forms, forks, moved remotes and local clones still run');
+  console.log('PASS only a registered project refuses an unrelated repository, before a lease; other projects alternate repositories on one slot');
 }
 
 async function nestedResidueScenarios() {

@@ -1014,18 +1014,17 @@ root without following symlinks in parent directories.
 It applies the patch to both the remote index and checkout,
 so the next reset also removes staged additions. It uploads a tar of `git ls-files --others
 --exclude-standard`. Keep generated caches ignored by Git so they do not
-become upload overlays. Each project name selects one repository identity, including across linked
-worktrees. The store id is a hash of the project name only, so two repositories
-under one name would share a store and the slot checkouts. The runner therefore
-refuses, before it takes a slot, a `--repo` that is not the project's repository:
-use a separate project name for it. `devbox-project-origins.json` in the shared
-state records the normalized origins and root commits of each project; without a
-record, the slot receipts on the hosts give them. The same origin always passes,
-in any SSH, SCP or HTTPS form. Another origin (a fork, a moved remote) passes if
-it has a root commit in common. A shallow clone with another origin cannot prove
-that and is refused. A clone without a network origin is refused only if its
-root commits are known to differ. If a project moves to a new history, add the
-new origin to its entry with an empty list. Without a project, the runner hashes the normalized origin (host in
+become upload overlays. Each project name selects one source store, including across linked worktrees.
+The store id is a hash of the project name only, so all repositories under one
+name share the store and the slot checkouts. That is normal for most projects.
+A project in `singleRepositoryProjects` in `references/kit-config.json` uses one
+repository: `origin` is its normalized origin (host and path, without transport,
+user or `.git`) and `rootCommit` is its first commit. For such a project the
+runner refuses, before it takes a slot, a `--repo` with another network origin
+that does not contain `rootCommit`. Use a separate project name for it. URL forms,
+forks and moved remotes pass. A shallow clone passes only with the registered
+origin. A repository without a network origin passes with one warning line.
+Without a project, the runner hashes the normalized origin (host in
 lowercase, without transport, user or trailing `.git`). With no origin it hashes
 the real path of the Git common directory. On a box with an older basename
 store, the runner records a matching store in place when it can verify shared
