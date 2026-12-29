@@ -44,6 +44,7 @@
   "devbox-export-scenarios.mjs": 1.7,
   "devbox-gc-supervisor-scenarios.mjs": 2.0,
   "devbox-inputs-scenarios.mjs": 1.1,
+  "devbox-long-command-scenarios.mjs": 1.5,
   "devbox-lease-sweep-scenarios.mjs": 2.7,
   "devbox-lfs-scenarios.mjs": 10.1,
   "devbox-offroot-archive-scenarios.mjs": 2.4,

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { deflateSync } from 'node:zlib';
 import { sameProject } from './lib/project-aliases.mjs';
 import { isMain, publicKitPath } from './lib/is-main.mjs';
 // Linux work runs under a public res hold; this process never takes a mini lane.
@@ -601,8 +602,20 @@ function checked(result, label) {
   return result.stdout;
 }
 
-function remoteCommand(operation, python, data) {
-  return `# devbox-run:${operation}\npython3 -c ${quote(python)} ${quote(Buffer.from(JSON.stringify(data)).toString('base64'))}`;
+// The remote shell gets a whole command as one argument, and Linux allows 131,072
+// bytes for one argument (MAX_ARG_STRLEN). A command can also carry another one
+// (a unit list inside `run`), and the caller adds a marker or exports. Above the
+// first limit, send the script and its data compressed.
+const packCommandBytes = 96 * 1024, maxCommandBytes = 126 * 1024;
+const unpackPython = 'import sys,json,base64,zlib; _p=json.loads(zlib.decompress(base64.b64decode(sys.argv[1]))); sys.argv[1]=_p[1]; exec(compile(_p[0],"<string>","exec"))';
+export function remoteCommand(operation, python, data) {
+  const encoded = Buffer.from(JSON.stringify(data)).toString('base64');
+  const plain = `# devbox-run:${operation}\npython3 -c ${quote(python)} ${quote(encoded)}`;
+  if (Buffer.byteLength(plain) <= packCommandBytes) return plain;
+  const packed = `# devbox-run:${operation}\npython3 -c ${quote(unpackPython)} ${quote(deflateSync(JSON.stringify([python, encoded]), { level: 9 }).toString('base64'))}`;
+  const bytes = Buffer.byteLength(packed);
+  if (bytes > maxCommandBytes) throw Error(`the ${operation} command is too long for the remote shell: ${bytes} bytes after compression, limit ${maxCommandBytes}; put a long command or unit list in a file`);
+  return packed;
 }
 const pythonHeader = 'import os, sys, json, base64, pathlib, time, signal\n# Source-only worktrees: never run git-lfs smudge (the bare store has no remote; boxes differ in global git-lfs setup).\nimport shutil as _sh\n_lfs=[("filter.lfs.smudge","git-lfs smudge --skip -- %f"),("filter.lfs.process","git-lfs filter-process --skip")] if _sh.which("git-lfs") else []\n_lfs.append(("filter.lfs.required","false"))\n_lfs.append(("core.hooksPath","/dev/null"))  # runner checkouts never run repo hooks (e.g. git-lfs post-checkout)\nos.environ.update({"GIT_LFS_SKIP_SMUDGE":"1","GIT_CONFIG_COUNT":str(len(_lfs))})\nif not _sh.which("git-lfs"): os.environ.update({"GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1"})  # no git-lfs: drop any global/system lfs driver; undefined filters are no-ops\nfor _i,(_k,_v) in enumerate(_lfs): os.environ["GIT_CONFIG_KEY_%d"%_i]=_k; os.environ["GIT_CONFIG_VALUE_%d"%_i]=_v\nd=json.loads(base64.b64decode(sys.argv[1]))\n';
 
