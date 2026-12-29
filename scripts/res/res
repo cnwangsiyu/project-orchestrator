@@ -79,7 +79,7 @@ esac
 
 # One process serves a pool waiter's whole wait. Each poll runs the pool
 # controller below in fresh globals, exactly as a new interpreter would; between
-# polls only a few stats a second are needed. Embedded like the sources below.
+# polls only a few dozen stats a second are needed. Embedded like the sources below.
 IFS= read -r -d '' RES_POOL_WAIT_SOURCE <<'POOL_WAIT_PY' || true
 """Keep one pool waiter alive: poll, sleep until something can admit it, repeat."""
 import os, random, signal, sys, time
@@ -137,13 +137,13 @@ def pause(wait):
         wait *= random.uniform(0.8, 1)  # Separate waiters that started together.
     began = time.monotonic()
     # Coalesce bursts of changes: about 5% of one core while they last, but
-    # never more than four seconds between a change and the recheck.
-    floor = min(4, max(1, (time.process_time() - poll_cpu) / 0.05))
+    # never more than about three seconds between a change and the recheck.
+    floor = min(2.5, max(1, (time.process_time() - poll_cpu) / 0.05))
     while True:
         elapsed = time.monotonic() - began
         if elapsed >= wait:
             break
-        time.sleep(min(1, wait - elapsed))
+        time.sleep(min(0.5, wait - elapsed))
         if os.getppid() != parent:
             raise SystemExit(143)  # The shell that owns this wait was killed.
         if time.monotonic() - began >= floor and changed(before):
