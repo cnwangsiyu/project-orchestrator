@@ -179,7 +179,12 @@ if(['upload-probe','seed','artifacts','fetch-artifact','artifact-range'].include
 if(['run','cleanup','reconnect','result','artifact-range','dead-slot','cleanup-pending','checkout','bundle','patch','lfs','upload','seed','upload-probe'].includes(op) || (op==='probe'&&args.includes('ControlMaster=no'))) {
  if(!args.includes('ControlMaster=no')||!args.includes('ControlPath=none'))throw Error('supervisor/recovery SSH must remain independent');
 } else if(!((c.muxMessage||c.postStartMessage)&&args.includes('ControlMaster=no')&&args.includes('ControlPath=none'))&&(!args.includes('ControlMaster=auto')||!args.includes('ControlPersist=60')))throw Error('control SSH must reuse task connection');
-let d={};if(op!=='upload')d=JSON.parse(Buffer.from(command.match(/'([A-Za-z0-9+/=]+)'$/)[1],'base64').toString());
+let d={};if(op!=='upload'){
+ let raw=Buffer.from(command.match(/'([A-Za-z0-9+/=]+)'$/)[1],'base64');
+ // A long command arrives as compressed [script, data]; see remoteCommand().
+ if(raw[0]===0x78)raw=Buffer.from(JSON.parse(require('node:zlib').inflateSync(raw).toString())[1],'base64');
+ d=JSON.parse(raw.toString());
+}
 event(op,{host,target,multiplexed:args.includes('ControlMaster=auto'),slot:d.slot,workspace:d.workspace,control:d.control,treeRoot:d.treeRoot,treeState:d.treeState,offset:d.offset,length:d.length,forceStage:d.forceStage,reuseAllowed:d.reuseAllowed,env:op==='run'?d.env:undefined,nice:op==='run'?d.command.startsWith('nice -n 10 bash -c'):undefined,cpus:d.cpus});
 if(c.assertLegacyWire&&op!=='upload'){
  if(Object.hasOwn(d,'treeConfig'))throw Error('disabled configuration changed SSH payload');
@@ -1118,6 +1123,15 @@ os.kill(pid,0)`;
         command:'sleep 120 & echo $! > owned-background; exit 7' };
       const result = spawnSync('python3',['-c',remoteScripts.run,Buffer.from(JSON.stringify(data)).toString('base64')],{timeout:20000});
       assert.equal(result.status,7,result.stderr?.toString());
+      // Debian's ~/.bash_logout fails without a terminal at shell level 1. An explicit exit must keep its code.
+      const home = path.join(f.dir,'logout-home'); fs.mkdirSync(home);
+      fs.writeFileSync(path.join(home,'.bash_logout'),'if [ "$SHLVL" = 1 ]; then false; fi\n');
+      for (const code of [0,5]) {
+        const control = path.join(f.dir,'logout-'+code); fs.mkdirSync(control);
+        const ended = spawnSync('python3',['-c',remoteScripts.run,Buffer.from(JSON.stringify({ ...data, control, env:{HOME:home}, command:`set -e; exit ${code}` })).toString('base64')],
+          {timeout:20000,env:{...process.env,SHLVL:'0'}});
+        assert.equal(ended.status,code,ended.stderr?.toString());
+      }
       assert.equal(JSON.parse(fs.readFileSync(path.join(active,'done.json'))).gone,true);
       assert.throws(() => process.kill(Number(fs.readFileSync(path.join(f.dir,'owned-background'))),0), /ESRCH/);
       old.run = path.basename(ctl);
