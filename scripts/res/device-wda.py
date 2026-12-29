@@ -29,6 +29,7 @@ if '__file__' in globals():
         exact_location_title = _alert_policy['exact_location_title']
         broad_grants = _alert_policy['broad_grants']
         precise_off = _alert_policy['precise_off']
+        permission_denials = _alert_policy['permission_denials']
     if 'owned_tree' not in globals():
         _tree_policy = run_path(str(Path(__file__).resolve().with_name('device-interaction.py')))
         owned_tree = _tree_policy['owned_tree']
@@ -1270,6 +1271,9 @@ class SystemAlert(TestTap):
         kinds = ('camera', 'microphone', 'local-network', 'photos', 'notifications', 'bluetooth', 'contacts', 'calendar')
         kind = ('location' if exact_location_title(title, req['name'])
                 else exact_permission_kind(title, req['name'], kinds))
+        if kind and req.get('button') in permission_denials:
+            # An explicit refusal of our own app's recognized permission.
+            return kind, req['button'] if labels.count(req['button']) == 1 else None
         if kind in broad_grants and not promo_prompt(title, body):
             choices = broad_grants[kind]
             if kind == 'location' and req.get('button') is None:

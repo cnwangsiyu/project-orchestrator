@@ -43,6 +43,13 @@ withDeviceFixture(({ lease, register, registryPath, update, pass, blocked, calls
   grants(prompt('“TikTok M-Staff” Would Like to Access Your Contacts', 'Don’t Allow', 'Allow Full Access'), 'Allow Full Access', 'contacts');
   grants(prompt('“TikTok M-Staff” Would Like to Access Your Calendar', 'Allow Full Access', 'Don’t Allow'), 'Allow Full Access', 'calendar');
 
+  // T492: the exact photo library prompt. A caller may refuse its own app's permission by name.
+  const photos = { ...prompt('“TikTok M-Staff” Would Like to Access Your Photo Library', 'Limit Access…', 'Allow Full Access', 'Don’t Allow'),
+    message: 'To upload photos or videos from your device, apply effects to your photos, and download posts, allow access to your photos.\n3,248 Photos, 548 Videos\nPhotos may contain data associated with location, depth information, captions, and audio.' };
+  grants(photos, 'Allow Full Access', 'photos');
+  grants(photos, 'Don’t Allow', 'photos', ['--button', 'Don’t Allow']);
+  grants(first, 'Don’t Allow', 'location', ['--button', 'Don’t Allow']);
+
   // Turning Precise on leaves the prompt up. One command sends one click and
   // reports the prompt that remains; the next command sends the grant.
   for (const [off, on, grant, name] of [['Precise: Off', 'Precise: On', 'Allow While Using App', title],
@@ -70,6 +77,10 @@ withDeviceFixture(({ lease, register, registryPath, update, pass, blocked, calls
   refused(prompt(title, 'Precise: On', 'Don’t Allow'));
   for (const text of ['Confirm Subscription', 'Delete this account?', 'Enter your verification code']) refused({ ...first, message: text });
   for (const button of ['Allow Once', 'Precise: On']) refused(first, '--button', button);
+  refused({ ...photos, title: photos.title.replace('TikTok M-Staff', 'TikTok') }, '--button', 'Don’t Allow');
+  refused({ ...photos, title: 'Delete this draft?' }, '--button', 'Don’t Allow');
+  refused({ ...photos, buttons: [...photos.buttons, 'Don’t Allow'] }, '--button', 'Don’t Allow');
+  refused(photos, '--button', 'Limit Access…');
 
   // verify-developer and tap share the route, and continue to a later prompt.
   update({ wdaSystemAlerts: [prompt(title, 'Precise: Off', ...first.buttons.slice(1)), first, always] });
