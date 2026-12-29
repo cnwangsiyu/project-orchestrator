@@ -63,7 +63,8 @@ never = (
 )
 
 # Most permissive first, independent of button order or locale.
-allow = ('Precise: Off', '精确位置：关', 'Turn On All', '全部打开', 'Change to Always Allow', '更改为始终允许',
+precise_off = ('Precise: Off', '精确位置：关闭', '精确位置：关')
+allow = precise_off + ('Turn On All', '全部打开', 'Change to Always Allow', '更改为始终允许',
          'Always Allow', 'Allow Always', '始终允许', 'Allow Full Access', 'Allow Access to All Photos', 'Allow Access to All Contacts', 'Allow Full Calendar Access', '允许完全访问', '允许访问所有照片',
          'Allow While Using App', 'Allow While Using the App', '使用App时允许', '使用 App 时允许',
          'Allow Paste', '允许粘贴', 'Allow', '允许', 'Open', '打开', 'OK', '好', '确定', 'Got It', '知道了', 'Allow Once', '允许一次', 'Allow Add Events Only', 'Select Photos', 'Select Photos…', '选择照片')
@@ -75,6 +76,31 @@ extra = {
     'camera': r'camera|相机', 'microphone': r'microphone|麦克风', 'motion': r'motion|fitness|运动',
     'speech-recognition': r'speech recognition|语音识别', 'tracking': r'\btrack(?:ing)?\b|跟踪', 'photos': r'photos|照片', 'bluetooth': r'bluetooth|蓝牙', 'local-network': r'local network|本地网络',
 }
+
+
+# locationd's own titles (macOS locationd.loctable, en and zh_CN). They stay out
+# of `titles`, which Dora and the scoped paths also match against.
+location_titles = (
+    'Allow "{app}" to use your location?', '允许“{app}”使用你的位置？',
+    'Allow "{app}" to use your location even when you are not using the app?',
+    'Allow "{app}" to also use your location even when you are not using the app?',
+    '允许“{app}”在你并未使用该App时使用你的位置吗？',
+    'Change location access for "{app}"?',
+)
+location_grants = ('Change to Always Allow', '更改为始终允许', 'Always Allow', 'Allow Always', '始终允许',
+                   'Allow While Using App', 'Allow While Using the App', '使用App时允许', '使用 App 时允许', 'Allow Once', '允许一次')
+# Broadest first. A kind without one of these labels uses the generic affirmatives.
+broad_grants = {
+    'photos': ('Allow Full Access', 'Allow Access to All Photos', '允许完全访问', '允许访问所有照片'),
+    'contacts': ('Allow Full Access', 'Allow Access to All Contacts', '允许完全访问'),
+    'calendar': ('Allow Full Access', 'Allow Full Calendar Access', '允许完全访问'),
+    'location': location_grants,
+}
+
+
+def exact_location_title(title, app):
+    normalized = normalize_title(title)
+    return any(normalized == normalize_title(template.format(app=app)) for template in location_titles)
 
 
 transfer_kinds = ('camera', 'microphone', 'photos', 'local-network', 'notifications', 'tracking')
@@ -101,8 +127,7 @@ def classify_scoped_permission(title, labels, app, body, button, *, borrowed=Fal
     if kind == 'tracking':
         denials += ('Ask App Not to Track', '要求App不跟踪')
     if borrowed and kind == 'location':
-        grants = ('Change to Always Allow', 'Always Allow', 'Allow Always', '始终允许',
-                  'Allow While Using App', 'Allow While Using the App', '使用App时允许', '使用 App 时允许', 'Allow Once', '允许一次')
+        grants = location_grants
     if pair_only:
         # A mixed app tree may not supply extra buttons. Require the exact
         # affirmative/negative pair for this permission, not just two labels.
