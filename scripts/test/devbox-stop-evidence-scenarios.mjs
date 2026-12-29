@@ -76,7 +76,7 @@ function fixture(shards, { legacy = false, finished = true } = {}) {
       : { runId, shard: index + 1, owner: null, ...head, runs: items.map(({ slot, attempt, record, started = true }) => ({ attempt, slot, ...record, started })) });
   }
   if (recorded && finished) store(path.join(out, 'summary.json'), { runId, shards: recorded.map((items, index) => ({ shard: index + 1,
-    attempts: items.length ? items.map(item => ({ slot: item.slot, host: '192.0.2.1', returned: !item.held, commandStarted: item.started ?? true }))
+    attempts: items.length ? [...new Map(items.map(item => [item.attempt, item])).values()].map(item => ({ slot: item.slot, host: '192.0.2.1', returned: !item.held, commandStarted: item.started ?? true }))
       : [{ slot: null, host: null }] })) });
   const lines = name => fs.existsSync(path.join(dir, name)) ? fs.readFileSync(path.join(dir, name), 'utf8').trim().split('\n') : [];
   return { dir, out, shared, runId, jobs: recorded?.flat() || [], by,
@@ -203,6 +203,8 @@ const cases = {
 try {
   // Load-sensitive timing runs alone; the rest wait mostly on retry delays.
   const entries = Object.entries(cases), last = entries.pop();
-  await Promise.all(entries.map(async ([name, run]) => { await run(); console.log('PASS ' + name); }));
+  const failures = (await Promise.all(entries.map(([name, run]) => run().then(() => console.log('PASS ' + name),
+    error => { console.error('FAIL ' + name); return error; })))).filter(Boolean);
+  if (failures.length) throw new AggregateError(failures, `${failures.length} stop case(s) failed`);
   await last[1](); console.log('PASS ' + last[0]);
 } finally { fs.rmSync(temp, { recursive: true, force: true }); }
