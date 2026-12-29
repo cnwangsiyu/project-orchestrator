@@ -494,7 +494,46 @@ try {
     atPt: '2026-11-23 11:45', ticket: 'TCE-2', evidence: 'receipt', note: 'current', fallback: false });
   assert.equal(first.releases.lastCycle.result, '已发布');
   assert.deepEqual(first.releases.nightly, { at: new Date(now - 60 * 60_000).toISOString(), passed: 1, total: 7,
-    failed: true, failures: ['failed-1', 'failed-2', 'failed-3', 'failed-4', 'failed-5'] });
+    failed: true, failures: ['failed-1', 'failed-2', 'failed-3', 'failed-4', 'failed-5'], newerWithoutResult: 1 });
+  // 2026-12-29: rows with an exact Pacific time were counted as malformed, and the last older row was shown as current.
+  const releaseCases = {}, ledger = path.join(root, 'ledger-releases.tsv');
+  const releaseRow = (time, version) => [time, version, '183553574', '4a189ef0000', 'TCE-3', 'receipt', 'note'].join('\t');
+  for (const [name, rows, expected] of [
+    ['pst', [releaseRow('2026-11-22 about 11:45', '1.0.0.196'), releaseRow('2026-11-23 11:12:42 PST', '1.0.0.472')],
+      { version: '1.0.0.472', at: '2026-11-23T19:12:42.000Z', atPt: '2026-11-23 11:12', today: 1, malformed: 0 }],
+    ['pdt', [releaseRow('2026-07-04 09:30 PDT', '1.0.0.90')], { version: '1.0.0.90', at: '2026-07-04T16:30:00.000Z', atPt: '2026-07-04 09:30', today: 0, malformed: 0 }],
+    ['newest unreadable', [releaseRow('2026-11-23 about 11:45', '1.0.0.196'), releaseRow('Nov 23 11:50', '1.0.0.472')],
+      { version: '1.0.0.196', at: null, atPt: '2026-11-23 11:45', outdated: true, today: null, malformed: 1 }],
+    ['impossible date', [releaseRow('2026-11-23 about 11:45', '1.0.0.196'), releaseRow('2026-11-31 11:50 PST', '1.0.0.472')],
+      { version: '1.0.0.196', at: null, atPt: '2026-11-23 11:45', outdated: true, today: null, malformed: 1 }],
+    ['nothing readable', [releaseRow('2026-11-23 11:50', '1.0.0.472')],
+      { version: '1.0.0.105', at: new Date(now - 3 * 3600_000).toISOString(), atPt: '', outdated: true, today: null, malformed: 1 }],
+  ]) {
+    await fs.writeFile(ledger, `${rows.join('\n')}\n# a comment is not a release\n`);
+    const releases = await makeSources({ ...options, sourcePaths: { ...sourcePaths, productionReleases: ledger } }).releases(new AbortController().signal);
+    const { version, at, atPt, outdated } = releases.production;
+    assert.deepEqual({ version, at, atPt, ...(outdated && { outdated }), today: releases.productionToday, malformed: releases.productionMalformed }, expected, name);
+    assert.deepEqual(verdict(classifyBoardHealth({ releases: { production: releases.production } }, now).health),
+      outdated ? { level: 'warn', reasons: ['最新的生产发布记录读不出来，当前生产版本未知'] } : { level: 'ok', reasons: [] }, name);
+    releaseCases[name] = releases;
+  }
+  // The same rule for the PPE cycle log: an unreadable newest line is marked, and a later good line clears the mark.
+  const cycleRoot = path.join(root, 'cycle-log'), cycleFile = path.join(cycleRoot, 'vak-ppe-release/cycle-events.jsonl');
+  await fs.mkdir(path.dirname(cycleFile), { recursive: true });
+  const cycle = async text => {
+    await fs.appendFile(cycleFile, `${text}\n`);
+    return (await makeSources({ ...options, sourcePaths: { ...sourcePaths, nightlyRoot: cycleRoot } }).releases(new AbortController().signal)).lastCycle;
+  };
+  const cycleAt = offset => new Date(now - offset).toISOString();
+  assert.equal((await cycle(JSON.stringify({ at: cycleAt(3000), release: true }))).outdated, undefined);
+  for (const bad of ['{torn', JSON.stringify({ at: 'later', rollback: true })])
+    assert.deepEqual(await cycle(bad), { at: cycleAt(3000), result: '已发布', failed: false, outdated: true });
+  assert.deepEqual(await cycle(JSON.stringify({ at: cycleAt(1000), rollback: true })), { at: cycleAt(1000), result: '已回滚', failed: false });
+  // Progress notes: skipped lines are counted, since an older note is then shown as the latest.
+  const tornShared = path.join(root, 'torn-shared');
+  await fs.mkdir(tornShared);
+  await fs.writeFile(path.join(tornShared, 'worker-events.jsonl'), '{torn\n');
+  assert.equal((await makeSources({ ...options, shared: tornShared }).notes(new AbortController().signal, [])).malformed, 1);
   const triageRoot = path.join(root, 'nightly-triage');
   const triageRun = path.join(triageRoot, 'vak-web/runs/20261218T010006-triage');
   const gateDir = path.join(triageRun, 'gate-output-2');
@@ -953,6 +992,19 @@ try {
     assert.match(text, expected);
     if (nightly.failed) assert.doesNotMatch(text, /已处理|failed-job/);
   }
+  const productionTexts = name => {
+    context.fixtureReleases = releaseCases[name];
+    return [vm.runInContext('productionVersion(fixtureReleases.production)', context), vm.runInContext('releaseDetails(fixtureReleases).textContent', context)];
+  };
+  assert.equal(productionTexts('pst')[0], '1.0.0.472');
+  assert.match(productionTexts('pst')[1], /生产1\.0\.0\.472 .* · 2026-11-23 11:12 PT/);
+  assert.equal(productionTexts('newest unreadable')[0], '版本未知（最新记录读不出来，上次已知 1.0.0.196）');
+  assert.match(productionTexts('newest unreadable')[1], /上次已知生产（最新记录读不出来）1\.0\.0\.196 .* · 约 2026-11-23 11:45 PT/);
+  assert.equal(productionTexts('nothing readable')[0], '版本未知（最新记录读不出来，上次已知 1.0.0.105）');
+  context.fixtureReleases = { production: { version: '1.0.0.105', fallback: true } };
+  assert.equal(vm.runInContext('productionVersion(fixtureReleases.production)', context), '1.0.0.105（可能过期）');
+  context.fixtureReleases = { lastCycle: { at: cycleAt(3000), result: '已发布', outdated: true }, nightly: first.releases.nightly };
+  assert.match(vm.runInContext('releaseDetails(fixtureReleases).textContent', context), /已发布 · .+ · 之后的记录读不出来.*1\/7 通过 · .+ · 之后有 1 次没有结果/);
   context.fixtureMachine = { name: '主 mini', claims: {}, holders: [], faults: [], unclaimedLoad: { state: 'ok', offenders } };
   const [hostCard] = vm.runInContext('renderMachines([fixtureMachine])', context);
   const [heavy, idle, other] = hostCard.children.at(-1).children;

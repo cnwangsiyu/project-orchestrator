@@ -309,12 +309,15 @@ async function readMetric(file, signal) {
 }
 
 async function latestCycle(file, signal) {
-  let latest = null;
-  await ndjson(file, signal, (row) => { if (iso(row.at) && (!latest || Date.parse(row.at) > Date.parse(latest.at))) latest = row; }, { optional: true });
+  let latest = null, outdated = false;
+  await ndjson(file, signal, (row) => {
+    outdated = !iso(row.at);
+    if (!outdated && (!latest || Date.parse(row.at) > Date.parse(latest.at))) latest = row;
+  }, { optional: true, invalid: () => { outdated = true; } });
   if (!latest) return null;
   const result = latest.rollback ? '已回滚' : latest.release ? '已发布' : latest.code && latest.code !== 0 || latest.selfCheckFailed ? '失败'
     : latest.skip ? `跳过：${string(latest.reason) || '没有满足发布条件'}` : '完成，无发布';
-  return { at: iso(latest.at), result, failed: result === '失败' };
+  return { at: iso(latest.at), result, failed: result === '失败', ...(outdated && { outdated }) };
 }
 
 async function nightlySidecar(file, signal) {
@@ -353,13 +356,14 @@ async function latestNightly(root, signal) {
   let entries;
   try { entries = await fs.readdir(path.join(root, 'runs'), { withFileTypes: true }); }
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  let newerWithoutResult = 0; // A run without a report can still be running. One with an empty report has ended.
   for (const entry of entries.filter((row) => row.isDirectory()).sort((a, b) => b.name.localeCompare(a.name))) {
     const runDir = path.join(root, 'runs', entry.name);
     const report = await jsonFile(path.join(runDir, 'report.json'), signal, { optional: true });
-    if (!Array.isArray(report?.rows)) continue;
+    if (!Array.isArray(report?.rows)) { if (report) newerWithoutResult++; continue; }
     const rows = report.rows.filter((row) => object(row) && typeof row.status === 'string');
     const expected = await expectedNightlyJobs(report, runDir, rows.length, signal);
-    if (!rows.length && !expected) continue;
+    if (!rows.length && !expected) { newerWithoutResult++; continue; }
     const total = expected ?? rows.length;
     const nonPass = rows.filter((row) => row.status !== 'PASS');
     const missing = total > rows.length ? `missing:${total - rows.length}` : null;
@@ -371,18 +375,20 @@ async function latestNightly(root, signal) {
     if (expected === null) failures.push('无法核对缺失单元');
     const triage = marker && !failures.length ? { verdict: marker.verdict, ref: marker.ref, by: marker.by, at: marker.at } : null;
     return { at: iso(report.end ?? report.start), passed: rows.length - nonPass.length, total,
-      failed: failures.length > 0, failures, ...(triage ? { triage } : {}) };
+      failed: failures.length > 0, failures, ...(triage ? { triage } : {}), ...(newerWithoutResult && { newerWithoutResult }) };
   }
   return null;
 }
 
 const ptDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' });
 
+// "YYYY-MM-DD about HH:MM" is an estimate; "YYYY-MM-DD HH:MM[:SS] PST|PDT" is the exact time.
 function releaseTime(value) {
   if (value === 'unknown') return { at: null, atPt: 'unknown', date: null };
-  const match = /^(\d{4}-\d{2}-\d{2}) about ([01]\d|2[0-3]):([0-5]\d)$/.exec(value);
-  if (!match) return null;
-  return { at: null, atPt: `${match[1]} ${match[2]}:${match[3]}`, date: match[1] };
+  const [, date, about, time, seconds = ':00', zone] =
+    /^(\d{4}-\d{2}-\d{2}) (about )?((?:[01]\d|2[0-3]):[0-5]\d)(:[0-5]\d)?(?: (PST|PDT))?$/.exec(value) ?? [];
+  if (!date || !about && !zone || iso(`${date}T00:00:00Z`)?.slice(0, 10) !== date) return null;
+  return { at: zone && !about ? iso(`${date}T${time}${seconds}${zone === 'PDT' ? '-07:00' : '-08:00'}`) : null, atPt: `${date} ${time}`, date };
 }
 
 async function productionReleases(file, signal, now) {
@@ -390,7 +396,8 @@ async function productionReleases(file, signal, now) {
   try { input = createReadStream(file, { signal, encoding: 'utf8' }); }
   catch (error) { if (error.code === 'ENOENT') return { latest: null, today: null, malformed: 0 }; throw error; }
   const lines = createInterface({ input, crlfDelay: Infinity });
-  let latest = null, malformed = 0, today = 0, found = false;
+  // The file is append-only: an unreadable row after the last readable one means that the current release is unknown.
+  let latest = null, malformed = 0, today = 0, found = false, outdated = false;
   const currentDate = ptDate.format(new Date(now));
   try {
     for await (const raw of lines) {
@@ -398,7 +405,8 @@ async function productionReleases(file, signal, now) {
       found = true;
       const fields = raw.split('\t');
       const released = releaseTime(fields[0]);
-      if (fields.length !== 7 || !released || fields.some((field) => !field.trim())) { malformed += 1; continue; }
+      if (fields.length !== 7 || !released || fields.some((field) => !field.trim())) { malformed += 1; outdated = true; continue; }
+      outdated = false;
       const [releasedAtPt, version, build, commit, ticket, evidence, note] = fields.map((field) => field.trim());
       latest = { version, build, commit: commit === 'unknown' ? commit : commit.slice(0, 7), at: released.at,
         atPt: released.atPt, ticket, evidence, note, fallback: false };
@@ -408,7 +416,7 @@ async function productionReleases(file, signal, now) {
     if (error.code === 'ENOENT') return { latest: null, today: null, malformed: 0 };
     throw error;
   } finally { lines.close(); input.destroy(); }
-  return { latest, today: found ? today : null, malformed };
+  return { latest, today: found && !outdated ? today : null, malformed, outdated };
 }
 
 async function releaseState(vakRoot, nightlyRoot, productionFile, signal, now) {
@@ -427,7 +435,7 @@ async function releaseState(vakRoot, nightlyRoot, productionFile, signal, now) {
   const fallback = { version: string(transaction.prodVersion), build: '', commit: '', at: iso(transaction.updatedAt ?? transaction.startedAt),
     atPt: '', fallback: true };
   return { ppe: { version: string(main.version), build: main.scm == null ? '' : String(main.scm), at: iso(main.deployedAt) },
-    production: recorded.latest ?? fallback, lastCycle, nightly, productionToday: recorded.latest ? recorded.today : null,
+    production: { ...(recorded.latest ?? fallback), ...(recorded.outdated && { outdated: true }) }, lastCycle, nightly, productionToday: recorded.latest ? recorded.today : null,
     productionMalformed: recorded.malformed, releaseEvents };
 }
 
@@ -740,7 +748,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
     },
     cards: async (signal) => {
       const state = await readCardLog(data, now, signal), queue = [];
-      await ndjson(path.join(data, 'night-queue.ndjson'), signal, row => queue.push(row), { optional: true });
+      await ndjson(path.join(data, 'night-queue.ndjson'), signal, row => queue.push(row), { optional: true, invalid: () => state.malformed++ });
       const { open, recent, timeline, ...rest } = summarizeCards(state, now);
       const nightDeferred = pendingNightItems(queue, state.cards, now).filter(activeProjectRow).map(({ project, task, title, readyAt, id }) =>
         ({ project: sanitize(aliases.resolve(project)), task: task ? sanitize(task) : null, title: sanitize(title), readyAt: iso(readyAt), id: sanitize(id), blocker: 'night-deferred' }));
@@ -749,6 +757,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
     notes: async (signal, workers) => {
       const notes = new Map(), lifecycle = new Map(), notices = new Map(), rerouted = new Map();
       const episodes = new Set(workers.map(row => row.queueEpisodeRef).filter(Boolean));
+      let malformed = 0;
       await ndjson(path.join(shared, 'worker-events.jsonl'), signal, (row) => {
         if (!row.project || aliases.isRetired(row.project) || !(row.task || row.name)) return;
         if (row.event === 'message' && typeof row.text === 'string') {
@@ -775,7 +784,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
           const id = nameKey(row, aliases);
           if (!lifecycle.has(id) || row.t >= lifecycle.get(id).t) lifecycle.set(id, row);
         }
-      });
+      }, { invalid: () => malformed++ });
       const failed = [...lifecycle.values()].filter((row) => row.event === 'failed')
         .map((row) => worker(row, row.status === 'interrupted' ? 'interrupted' : 'failed', row.startedAt ?? row.t, aliases));
       const wanted = new Set([...workers, ...failed].map((row) => row.taskRef));
@@ -783,7 +792,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
         list.sort((a, b) => b.t - a.t).slice(0, 3).map((row) => row.text)]));
       return { latest: Object.fromEntries(Object.entries(last).map(([k, list]) => [k, list[0]])), notes: last,
         notices: Object.fromEntries(notices),
-        rerouted: Object.fromEntries([...rerouted].map(([id, at]) => [id, iso(at)])), failed };
+        rerouted: Object.fromEntries([...rerouted].map(([id, at]) => [id, iso(at)])), failed, malformed };
     },
     routes: async (signal, workers) => {
       const latest = new Map(), wanted = new Set(workers.map((w) => w.routeRef));
@@ -834,7 +843,7 @@ export function makeSources({ data, shared = sharedDirectory(), home = os.homedi
           } catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error; }
         }
       }
-      return [taskRef, { title, summary: string(item?.next) }];
+      return [taskRef, { title, summary: string(item?.next), ...(item && { board: { state: string(item.state), blocker: string(item.blocker) } }) }];
     })));
   };
   return sources;

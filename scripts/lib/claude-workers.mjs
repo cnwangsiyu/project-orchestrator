@@ -22,18 +22,21 @@ const PUBLISHED_MAX_AGE_MS = 5 * 60_000;
 const EXIT_GRACE_MS = 5 * 60_000;
 // A new session needs a moment to appear in `claude agents`, and the board can say running just before the launch.
 const APPEAR_GRACE_MS = 60_000;
-const liveState = state => ['running', 'needs-attention'].includes(state);
+// An idle worker still owns its unfinished task, so it counts as a live link: no replacement, and no finish notice.
+const liveState = state => ['running', 'idle', 'needs-attention'].includes(state);
 const closedTask = task => ['done', 'cancelled'].includes(task.state);
 const TRANSCRIPT_CHUNK = 256 * 1024, TRANSCRIPT_LIMIT = 8 * 1024 * 1024;
 const exec = promisify(execFile);
 const time = value => typeof value === 'number' ? value : Date.parse(value);
 
 // `status` (busy, waiting, idle) describes a live process; `state` is the last turn's outcome. `blocked` always needs
-// the user, even while a background command keeps the process busy.
+// the user, even while a background command keeps the process busy. So `busy` covers a worker whose own background job
+// runs, and `idle` with state `working` is a worker that ended its turn to wait: nothing runs. The board page, the link
+// check and the finish reminder all use this one result.
 export function classifyClaudeSession({ pid, status, state }) {
   if (status === 'waiting' || state === 'blocked') return 'needs-attention';
   if (status === 'busy') return 'running';
-  if (state === 'working') return pid ? 'running' : 'interrupted';
+  if (state === 'working') return !pid ? 'interrupted' : status === 'idle' ? 'idle' : 'running';
   if (status === 'idle' || ['done', 'failed', 'stopped'].includes(state)) return 'finished';
   return 'unknown';
 }

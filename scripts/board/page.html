@@ -189,6 +189,7 @@ function status(task) {
   if (task.state === 'stalled') return ['warn', queueLabel(task) || '长时间无活动', task.stateRank ?? 0];
   if (task.state === 'finished-not-exited') return ['idle', '已完成未退出', task.stateRank ?? 1];
   if (task.state === 'queued') return ['idle', queueLabel(task), task.stateRank ?? 3];
+  if (task.state === 'idle') return ['idle', '等待中', task.stateRank ?? 3];
   return ['ok', '运行中', task.stateRank ?? 2];
 }
 function resources(task) {
@@ -261,15 +262,20 @@ function taskNode(task) {
       }));
   return row.details;
 }
+function productionVersion(production) {
+  const version = production?.version || '未知';
+  if (production?.outdated) return `版本未知（最新记录读不出来，上次已知 ${version}）`;
+  return production?.fallback && production.version ? `${version}（可能过期）` : version;
+}
 function releaseDetails(value) {
   const details = el('details', 'release');
   details.append(el('summary', '', '发布与回归详情'));
   const nightly = value.nightly, triage = nightly?.triage;
   const pairs = [
     ['PPE', `${value.ppe?.version || '未知'}${value.ppe?.build ? ` / 构建 ${value.ppe.build}` : ' / 构建未知'} · ${time(value.ppe?.at, fullClock)}`],
-    [value.production?.fallback ? '最近观测（可能过期）' : '生产', `${value.production?.version || '未知'}${value.production?.build ? ` / 构建 ${value.production.build}` : ' / 构建未知'}${value.production?.commit ? ` / ${value.production.commit}` : ''} · ${value.production?.atPt ? `约 ${value.production.atPt} PT` : time(value.production?.at, fullClock)}`],
-    ['上次 PPE 周期', value.lastCycle ? `${value.lastCycle.result} · ${time(value.lastCycle.at, fullClock)}` : '未知'],
-    ['上次夜间回归', nightly ? `${triage ? `已处理（${triage.verdict}, ${triage.ref}） · ` : ''}${nightly.passed}/${nightly.total} 通过 · ${time(nightly.at, fullClock)}` : '未知'],
+    [value.production?.fallback ? '最近观测（可能过期）' : value.production?.outdated ? '上次已知生产（最新记录读不出来）' : '生产', `${value.production?.version || '未知'}${value.production?.build ? ` / 构建 ${value.production.build}` : ' / 构建未知'}${value.production?.commit ? ` / ${value.production.commit}` : ''} · ${value.production?.atPt ? `${value.production.at ? '' : '约 '}${value.production.atPt} PT` : time(value.production?.at, fullClock)}`],
+    ['上次 PPE 周期', value.lastCycle ? `${value.lastCycle.result} · ${time(value.lastCycle.at, fullClock)}${value.lastCycle.outdated ? ' · 之后的记录读不出来' : ''}` : '未知'],
+    ['上次夜间回归', nightly ? `${triage ? `已处理（${triage.verdict}, ${triage.ref}） · ` : ''}${nightly.passed}/${nightly.total} 通过 · ${time(nightly.at, fullClock)}${nightly.newerWithoutResult ? ` · 之后有 ${nightly.newerWithoutResult} 次没有结果` : ''}` : '未知'],
     ['待处理单元', nightly?.failures?.length ? nightly.failures.join('、') : nightly ? '无' : '未知'],
     ['今天生产发布', value.productionToday == null ? '未知' : `${value.productionToday} 次`],
   ];
@@ -289,9 +295,10 @@ function renderTasks(tasks, releases, unknown) {
     }
     const { count, list, release, lane } = laneNodes.get(project);
     lane.hidden = selected !== 'all' && project !== selected;
-    const active = group.filter((t) => t.state === 'running').length;
-    const releaseLine = project === 'video-agent' ? ` · PPE ${releases.ppe?.version || '未知'} · 生产 ${releases.production?.version || '未知'} · 今天生产 ${releases.productionToday ?? '未知'} 次` : '';
-    count.textContent = `${unknown && !active ? '在跑数未知' : `${unknown ? '上次已知 ' : ''}${active} 个在跑`}${active === group.length ? '' : ` · ${group.length - active} 个待留意`}${releaseLine}`;
+    const active = group.filter((t) => t.state === 'running').length, idle = group.filter((t) => t.state === 'idle').length;
+    const attention = group.length - active - idle;
+    const releaseLine = project === 'video-agent' ? ` · PPE ${releases.ppe?.version || '未知'} · 生产 ${productionVersion(releases.production)} · 今天生产 ${releases.productionToday ?? '未知'} 次` : '';
+    count.textContent = `${unknown && !active ? '在跑数未知' : `${unknown ? '上次已知 ' : ''}${active} 个在跑`}${idle ? ` · ${idle} 个等待中` : ''}${attention ? ` · ${attention} 个待留意` : ''}${releaseLine}`;
     if (project === 'video-agent') update(release, releases, (value) => [releaseDetails(value)]);
     else release.replaceChildren();
     group.sort((a, b) => status(a)[2] - status(b)[2] || (a.startedAt ?? '').localeCompare(b.startedAt ?? '') || a.id.localeCompare(b.id));
@@ -544,9 +551,10 @@ function render() {
   projects = Object.fromEntries(Object.entries(projectLabels).map(([slug, label]) => [tabs[slug] ?? slug, label]));
   selected = tabs[selectedTab] ?? selectedTab;
   if (!snapshot) return;
-  const { at, tasks, machines, devices, cards, health, sessionHealth = [], recentCards = [], cardMalformed = 0, quota, releases = {}, events = [], continuation = [], blocks } = snapshot;
+  const { at, tasks, machines, devices, cards, health, sessionHealth = [], recentCards = [], cardMalformed = 0, noteMalformed = 0, quota, releases = {}, events = [], continuation = [], blocks } = snapshot;
   const old = historyTarget == null ? age(at) : 0;
   const running = tasks.filter((t) => t.state === 'running').length;
+  const idle = tasks.filter((t) => t.state === 'idle').length;
   const stalled = queueStallCount(tasks);
   const failed = tasks.filter((t) => t.state === 'failed').length;
   const waiting = tasks.filter((t) => t.state === 'needs-attention').length;
@@ -563,7 +571,7 @@ function render() {
   const count = (key, value) => blocks[key]?.stale && !blocks[key]?.updatedAt ? '—' : value;
   const { nightMode = false, nightDeferredCards = [] } = snapshot;
   $('verdict').textContent = [nightMode ? '夜间不发卡' : `${count('cards', cards.length)} 件事等你`, unknown ? running ? `上次已知 ${running} 个任务在跑` : '在跑任务数未知' : `${count('workers', running)} 个任务在跑`,
-    waiting ? `${waiting} 个任务等你` : '',
+    idle ? `${idle} 个任务等待中` : '', waiting ? `${waiting} 个任务等你` : '',
     stalled ? `${stalled} 个队列卡住` : '', failed ? `${failed} 个任务失败` : '',
     spent ? `${spent} 条通道额度用完` : '', machineFaults ? `${machineFaults} 台机器需留意` : ''].filter(Boolean).join(' · ');
   $('fresh').textContent = historyTarget == null
@@ -587,11 +595,13 @@ function render() {
     el('p', row.severity === 'outage' ? 'notice login-notice' : 'notice', row.text)));
   update($('events'), [events, selected], ([rows]) => renderEvents(rows));
   notices('cardsNotice', ['cards'], cardMalformed ? `待确认事项：忽略了 ${cardMalformed} 行格式错误的记录` : '');
-  notices('tasksNotice', ['workers', 'claudeWorkers', 'notes', 'routes', ...Object.keys(projects).filter((p) => selected === 'all' || selected === p).map((p) => `tasks:${p}`)]);
+  notices('tasksNotice', ['workers', 'claudeWorkers', 'notes', 'routes', ...Object.keys(projects).filter((p) => selected === 'all' || selected === p).map((p) => `tasks:${p}`)],
+    noteMalformed ? `进展：忽略了 ${noteMalformed} 行格式错误的记录，显示的进展可能不是最新` : '');
   notices('machinesNotice', ['audit', 'hostMetrics', 'hostSamples', 'devboxLeases', 'localLeases', 'unclaimedLoad', 'cpuUse', ...Object.keys(poolLabels).map((p) => `pool:${p}`)]);
   notices('devicesNotice', ['devices']);
   update($('quotaNotice'), quotaSample(quota, blocks.quota), (row) => row ? [el('p', row.warn ? 'notice' : 'quota-sample', row.text)] : []);
-  notices('eventsNotice', ['activity', 'quotaHistory', 'releases'], releases.productionMalformed ? `生产发布记录：忽略了 ${releases.productionMalformed} 行格式错误的记录` : '');
+  notices('eventsNotice', ['activity', 'quotaHistory', 'releases'], [releases.productionMalformed ? `生产发布记录：忽略了 ${releases.productionMalformed} 行格式错误的记录${releases.production?.outdated ? '，其中包括最新一行，当前生产版本未知' : ''}` : '',
+    releases.lastCycle?.outdated ? 'PPE 周期记录：最新一行读不出来，显示的是之前的周期' : ''].filter(Boolean).join('；'));
 }
 $('tabs').addEventListener('click', (event) => {
   const button = event.target.closest('button[data-project]');

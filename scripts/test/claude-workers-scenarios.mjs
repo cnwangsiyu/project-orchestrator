@@ -14,7 +14,7 @@ const dataRoot = path.join(home, 'code/.claude-data/orchestrator'), projects = p
 Object.assign(process.env, { HOME: home, RULES_SHARED: shared, ORCH_DATA_ROOT: dataRoot });
 delete process.env.ORCH_ROOT; delete process.env.CLAUDE_CONFIG_DIR;
 const { addClaudeWorkers, claudeModelLabel, claudeTaskPath, claudeTaskRoots, claudeWorkers, classifyClaudeSession,
-  publishedClaudeState, readClaudeActivity, claudeLinks, CLAUDE_STALE_MS } = await import('../lib/claude-workers.mjs');
+  publishedClaudeFinishes, publishedClaudeState, readClaudeActivity, claudeLinks, CLAUDE_STALE_MS } = await import('../lib/claude-workers.mjs');
 const { readBoardAliases } = await import('../lib/board-projects.mjs');
 const { workerStatus } = await import('../lib/board-reconcile.mjs');
 const { continuationReason, continuationIssues, nudgeContinuation, readContinuation } = await import('../lib/continuation.mjs');
@@ -46,7 +46,7 @@ try {
   // Values seen in `claude agents --json`, plus the documented prompt waits.
   for (const [fields, expected] of [
     [{ pid: 1, status: 'busy', state: 'working' }, 'running'],
-    [{ pid: 1, status: 'idle', state: 'working' }, 'running'], // Between steps it drives itself.
+    [{ pid: 1, status: 'idle', state: 'working' }, 'idle'], // It ended its turn to wait. The task is not finished.
     [{ pid: 1, status: 'busy', state: 'done' }, 'running'], // A background command is still running.
     [{ pid: 1, status: 'busy', state: 'blocked' }, 'needs-attention'],
     [{ pid: 1, status: 'waiting', state: 'working', waitingFor: 'permission prompt' }, 'needs-attention'],
@@ -217,6 +217,42 @@ try {
   assert.equal(cold.blocks.claudeWorkers.updatedAt, null);
   assert.equal(parseWorkers(live, aliases).length, 0, 'Claude rows are not counted twice');
 
+  // 2026-12-29: W1622, W1630 and W1634b were idle in an unfinished task for hours, and the page showed them as running.
+  // A worker whose own background command runs is `busy`, however long ago it last wrote.
+  const hour = 60 * minute, day = 24 * hour, opened = now - 25 * hour - 5 * minute;
+  const blockedTask = (id, state, blocker) => ({ ...task(id, state), blocker });
+  await fs.writeFile(path.join(root, 'video-agent/board.json'), JSON.stringify({ ...board, tasks: [task('W1622'),
+    blockedTask('W1630', 'blocked', 'external:12-30 01:00 nightly result'), blockedTask('W1634', 'parked', 'dep:W1630'), blockedTask('W1635', 'review', 'external:owner review and disposition'),
+    task('W1636'), blockedTask('W1637', 'blocked', 'dep:owner-verify')] }));
+  const idleRow = (id, quiet, fields) => ({ row: session(`${dataRoot}/video-agent/tasks/${id}`, { status: 'idle', startedAt: opened, id: id.toLowerCase(), ...fields }), quiet });
+  const waitingRows = [idleRow('W1622', 3 * hour + 12 * minute), idleRow('W1630', 20 * minute), idleRow('W1634', 2 * day + hour), idleRow('W1635', 0), idleRow('W1637', hour),
+    idleRow('W1636', 2 * hour, { status: 'busy' }), idleRow('W1638', 2 * hour, { status: 'busy', state: 'done' }),
+    // Two sessions for one task: the one that works is shown, although the idle one is newer.
+    idleRow('W1639', minute, { status: 'busy' }), idleRow('W1639', 5 * minute, { startedAt: now - hour })];
+  for (const { row, quiet } of waitingRows) await transcript(row, [said('claude-opus-5-6', now - quiet)]);
+  const idleCensus = await addClaudeWorkers({ threads: [], unresolved: [], byAccount: {} },
+    { shared, home, now, list: async () => JSON.stringify(waitingRows.map(({ row }) => row)) });
+  output = JSON.stringify(idleCensus);
+  const waitingPage = await run(now + 3000);
+  const reasons = Object.fromEntries(waitingPage.tasks.filter(row => row.account === 'claude').map(row => [row.task, [row.state, row.stateReason]]));
+  assert.deepEqual(reasons, {
+    W1622: ['idle', '空闲 3 小时 12 分钟'],
+    W1630: ['idle', '空闲 20 分钟 · 任务板标为受阻，等外部条件：12-30 01:00 nightly result'],
+    W1634: ['idle', '空闲 2 天 1 小时 · 任务板已搁置，等任务：W1630'],
+    W1635: ['idle', '空闲 不到 1 分钟'],
+    W1637: ['idle', '空闲 1 小时 · 任务板标为受阻，等主对话处理'],
+    W1636: ['running', '会话已开 1 天 1 小时，最近活动 2 小时前'],
+    W1638: ['running', '会话已开 1 天 1 小时，最近活动 2 小时前'],
+    W1639: ['running', '会话已开 1 天 1 小时，最近活动 1 分钟前'],
+  });
+  // The board link check and the finish reminder agree: an idle worker is linked and has not finished.
+  const idleBoard = { ...board, tasks: [task('W1622')] };
+  const idleSnapshot = { version: 1, blocks: { claudeWorkers: waitingPage.blocks.claudeWorkers } };
+  assert.equal(workerStatus(idleCensus, { id: 'W1622' }, 'video-agent', aliases), 'live');
+  const idleState = publishedClaudeState(idleSnapshot, now + 3000);
+  assert.deepEqual(continuationIssues(idleBoard, { now, aliases, claudeStateOf: row => idleState(row, 'video-agent', aliases) }), []);
+  assert.deepEqual(publishedClaudeFinishes(idleSnapshot, idleBoard, aliases, now + 3000), []);
+
   // Page text for each case.
   const html = await fs.readFile(fileURLToPath(new URL('../board/page.html', import.meta.url)), 'utf8');
   const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
@@ -224,6 +260,7 @@ try {
   assert.deepEqual([...label({ state: 'needs-attention', stateRank: 0 })], ['warn', '等你', 0]);
   assert.deepEqual([...label({ state: 'running', stateRank: 2 })], ['ok', '运行中', 2]);
   assert.equal(label({ state: 'unknown' })[1], '状态未知');
+  assert.deepEqual([...label({ state: 'idle', stateRank: 3 })], ['idle', '等待中', 3]);
 
   // The quota CLI uses the same census, through a `claude` found only in PATH.
   const bin = path.join(scratch, 'bin');

@@ -15,6 +15,7 @@ import { isNightMode } from '../lib/night-mode.mjs';
 import { readyCapacity } from '../lib/task-readiness.mjs';
 import { timeOf } from '../lib/task-storage.mjs';
 import { CLAUDE_SOURCE } from '../lib/claude-workers.mjs';
+import { ownerBoardBlocker, typedBlocker } from '../lib/board-blocker.mjs';
 import { QUEUE_NO_WORK_DEADLINE_MIN } from '../lib/pipeline/policy.mjs';
 
 const DAY = 86_400_000;
@@ -114,6 +115,21 @@ function assignHolds(tasks, leases) {
 const minutes = (ms) => Math.max(0, Math.floor(ms / 60_000));
 const elapsed = (ms) => minutes(ms) < 1 ? '不到 1 分钟' : `${minutes(ms)} 分钟`;
 
+// Claude sessions stay open for days, which is unreadable in minutes.
+function span(ms) {
+  const total = minutes(ms), days = Math.floor(total / 1440), hours = Math.floor(total / 60) % 24;
+  if (total < 60) return elapsed(ms);
+  return (days ? [`${days} 天`, hours && `${hours} 小时`] : [`${hours} 小时`, total % 60 && `${total % 60} 分钟`]).filter(Boolean).join(' ');
+}
+
+const boardWaits = { dep: '等任务', external: '等外部条件', user: '等你决定', resource: '等资源', device: '等设备', time: '等到', 'night-deferred': '夜间暂缓' };
+function boardWait({ state, blocker } = {}) {
+  if (!['blocked', 'parked'].includes(state)) return '';
+  const typed = typedBlocker(blocker, { legacy: true });
+  const reason = ownerBoardBlocker(typed) ? '等主对话处理' : typed ? [boardWaits[typed.type], typed.target].filter(Boolean).join('：') : blocker?.trim();
+  return [state === 'parked' ? '任务板已搁置' : '任务板标为受阻', reason].filter(Boolean).join('，');
+}
+
 function exhaustedQuota(task, quota) {
   const normalized = task.model?.toLowerCase().replaceAll('_', '-');
   const ids = task.account === 'trae' ? [`trae-${normalized}`] : [task.account];
@@ -142,9 +158,11 @@ export function taskStatus(task, quota, now) {
   if (task.basis === CLAUDE_SOURCE) {
     // Claude reports the state of the turn itself; the log-based checks below are for hub workers.
     const quiet = now - Date.parse(task.lastActivityAt ?? task.startedAt);
+    if (task.state === 'idle') return { state: 'idle', stateReason: [`空闲 ${span(quiet)}`, boardWait(task.board)].filter(Boolean).join(' · '), stateRank: 3 };
     if (task.state === 'needs-attention') return { state: task.state, stateReason: `${claudeWaits[task.attention] ?? claudeWaits['reply needed']}（${elapsed(quiet)}）`, stateRank: 0 };
     if (task.state !== 'running') return { state: 'unknown', stateReason: '会话状态无法识别', stateRank: 0 };
-    return { state: 'running', stateReason: task.startedAt ? `运行 ${elapsed(now - Date.parse(task.startedAt))}` : '运行中', stateRank: 2 };
+    // startedAt is the start of the session, which can hold many turns and long waits. It is not the time of one job.
+    return { state: 'running', stateReason: task.startedAt ? `会话已开 ${span(now - Date.parse(task.startedAt))}，最近活动 ${span(quiet)}前` : '运行中', stateRank: 2 };
   }
   const finished = task.finishedNotExited && completionAfterActivity(task, task.finishedNotExited.completedAt)
     ? task.finishedNotExited : finishedNotExited(task, { now });
@@ -297,6 +315,7 @@ export function classifyBoardHealth({ sessionHealth = [], continuation = [], mac
   }
   if (fresh('reconciliation') && blocks.reconciliation?.data?.unverified?.length)
     headerIssues.push(issue('warn', '部分状态缺少核对证据', sourceLabel('reconciliation'), null, false));
+  if (releases.production?.outdated) headerIssues.push(issue('warn', '最新的生产发布记录读不出来，当前生产版本未知', '生产发布台账', null, fresh('releases')));
   if (releases.nightly?.failed === true) headerIssues.push(issue('warn', '夜间回归有失败', '夜间回归报告', releases.nightly.at, fresh('releases')));
   if (!night && cards.length) headerIssues.push(issue('warn', `${cards.length} 件事等你确认`, 'cards.ndjson', oldest(cards), fresh('cards')));
   for (const { accountId, modelId, at, until } of modelCooldowns) if (until > now)
@@ -364,7 +383,10 @@ function derive(blocks, now, aliases, local) {
   const notes = get('notes');
   // Finished Claude sessions are in the block only for the owner's reminder.
   const running = [...get('workers'), ...get('claudeWorkers').filter(row => row.state !== 'finished')];
-  const attempts = [...running, ...notes.failed].sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
+  // One row per task, the newest attempt. An idle session must not hide another one that works on the same task or waits for an answer.
+  const occupied = new Set(running.filter(row => row.state !== 'idle' && row.state !== 'interrupted').map(row => row.taskRef));
+  const attempts = [...running.filter(row => row.state !== 'idle' || !occupied.has(row.taskRef)), ...notes.failed]
+    .sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
   const rows = [...new Map(attempts.map((row) => [row.taskRef, row])).values()];
   const assigned = assignHolds(running, [...holds, ...devices.filter((r) => r.held)]);
   const quota = get('quota');
@@ -378,7 +400,7 @@ function derive(blocks, now, aliases, local) {
       latestNote, lastNotes: notes.notes[taskRef] ?? [], ownerNotice, ownerNoticeOpen: ownerNotice?.open === true,
       queueWaitMinutes: worker.queueSince ? Math.max(0, (now - Date.parse(worker.queueSince)) / 60_000) : null,
       reroutedAt: notes.rerouted?.[taskRef] ?? null, routeWhy: get('routes')[routeRef], resources: assigned.get(id) ?? [] };
-    return { ...task, ...taskStatus(task, quota, now) };
+    return { ...task, ...taskStatus({ ...task, board: details?.board }, quota, now) };
   });
   const cardData = get('cards');
   const cards = Array.isArray(cardData) ? cardData : cardData.open ?? [];
@@ -394,7 +416,7 @@ function derive(blocks, now, aliases, local) {
   });
   const health = classifyBoardHealth({ sessionHealth: get('sessionHealth'), continuation, machines, releases, cards, blocks,
     modelCooldowns: get('modelCooldowns') }, now, aliases);
-  return { tasks, machines, devices, quota, companyLogins: get('companyLogins'), cards, nightDeferredCards: cardData.nightDeferred ?? [], nightMode: isNightMode(now), recentCards: cardData.recent ?? [], cardMalformed: cardData.malformed ?? 0,
+  return { tasks, machines, devices, quota, companyLogins: get('companyLogins'), cards, nightDeferredCards: cardData.nightDeferred ?? [], nightMode: isNightMode(now), recentCards: cardData.recent ?? [], cardMalformed: cardData.malformed ?? 0, noteMalformed: notes.malformed ?? 0,
     continuation, ...health, releases, events };
 }
 
