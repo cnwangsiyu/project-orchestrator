@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 // Each suite gets private state, native-tool stubs, registries, leases and evidence.
 // Keep measured delays real; the foreground clock remains opt-in per command.
-export function withDeviceFixture(run, { removals = [], bundle = 'com.example.device.fixture', label = 'Device Fixture', project = 'fixture', task = 'test-kit', foregroundClock = false, toolTimeoutMs = 2500, nativeFocus = false } = {}) {
+export function withDeviceFixture(run, { removals = [], bundle = 'com.example.device.fixture', label = 'Device Fixture', project = 'fixture', task = 'test-kit', foregroundClock = false, toolTimeoutMs = 2500, nativeFocus = false, commandTimeoutMs } = {}) {
   const res = fileURLToPath(new URL('../../res/res', import.meta.url));
   const rulesOwner = '9850afbb-edd7-492b-b885-913ccbf40020';
   const androidDumps = JSON.parse(fs.readFileSync(new URL('./android-launch-dumps.json', import.meta.url)));
@@ -38,9 +38,17 @@ export function withDeviceFixture(run, { removals = [], bundle = 'com.example.de
     const value = { by, project, task, pid: process.pid, start: short(), host: os.hostname(), until: '', ...extra };
     fs.writeFileSync(path.join(hold, 'info'), Object.entries(value).map(([key, content]) => `${key}\t${content}\n`).join(''));
   };
-  const commandWith = (cwd, commandEnv, verb, id, ...args) => spawnSync(res, ['device', verb, id, ...context, ...args], {
-    cwd, env: commandEnv, encoding: 'utf8', timeout: ['run-test', 'reclaim-run'].includes(verb) ? 180_000 : 90_000,
-  });
+  const commandWith = (cwd, commandEnv, verb, id, ...args) => {
+    const timeout = commandTimeoutMs ?? (['run-test', 'reclaim-run'].includes(verb) ? 180_000 : 90_000);
+    const got = spawnSync(res, ['device', verb, id, ...context, ...args], { cwd, env: commandEnv, encoding: 'utf8', timeout });
+    if (got.error?.code === 'ETIMEDOUT') {
+      // Say what hung here: the kit's own output is empty or about the signal.
+      const last = calls().at(-1);
+      throw Error(`res device ${verb} ${id} did not finish in ${timeout / 1000} s; last native call: ${
+        last ? [last.tool, ...last.args].join(' ').slice(0, 300) : 'none'}`);
+    }
+    return got;
+  };
   const commandWithEnv = (commandEnv, ...args) => commandWith(dir, commandEnv, ...args);
   const commandFrom = (cwd, ...args) => commandWith(cwd, env, ...args);
   const command = (...args) => commandFrom(dir, ...args);
