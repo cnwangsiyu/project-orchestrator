@@ -8,6 +8,8 @@
   "traePriorityHeadroom": { "perTurnPerMin": 0.30, "safetyFactor": 0.8 },
   "utilisationApprovalEvidence": "2026-11-13 user approved all four measures in task-util/brief.md",
   "utilisationTuningNote": "Weighted local claims have no fixed lane count. The numeric load/memory fields above interpret legacy samples only. No dynamic admission threshold tuning is approved; enforcement belongs to res, never telemetry.",
+  "cleanupUsesRouteHistory": false,
+  "cleanupUsesRouteHistoryNote": "Off until the rules owner decides. On, a sample whose ownership evidence is complete sets attributionComplete, which lets guarded cleanup propose processes and idle hints fire.",
   "approvedRanges": null,
   "approvalEvidence": null,
   "gateApprovalEvidence": "2026-11-13 option A, heavy-build-contract.md Gate change",

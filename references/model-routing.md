@@ -298,8 +298,9 @@ policy disabled or optimistic unknown-capacity routes use a bounded patience
 calculation with a **30-minute maximum**; it never extends the enabled initial
 no-work deadline or terminates a working turn.
 
-Route audit records candidate pass/exclude codes, daily bucket names, priority,
-load and queue estimates. First-work and cancellation events record timestamps,
+The route output (`plan.trace`) and a reroute's `reroute.json` hold candidate
+pass/exclude codes, daily bucket names, priority, load and queue estimates. The
+shared route log does not: that trace was 92% of its size and had no reader. First-work and cancellation events record timestamps,
 cancellation readback results and each hop's observed wait, with unknown values
 kept null. Only names and numbers are recorded.
 

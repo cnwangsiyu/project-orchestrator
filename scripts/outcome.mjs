@@ -17,6 +17,7 @@
 // so it carries the vendor, model, effort and category of the first attempt and of the attempt that was accepted.
 import { sameProject } from './lib/project-aliases.mjs';
 import fs from 'node:fs';
+import { readRecords } from './lib/route-log.mjs';
 import { ROUTE_LOG, outcomeOwns, isReviewDecision, dedupeOutcomes, effectiveFirst, effectiveAccepted } from './lib/state.mjs';
 import { environmentOutcome } from './lib/worker-result.mjs';
 
@@ -61,8 +62,7 @@ const retries = count('retries'), scopeChanges = count('scope-changes');
 const minutes = opts.minutes === undefined ? null : Number(opts.minutes);
 if (opts.minutes === true || (minutes !== null && (!Number.isFinite(minutes) || minutes < 0))) die('--minutes takes a number ≥ 0');
 
-let routes = [];
-try { routes = fs.readFileSync(ROUTE_LOG, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean); } catch {}
+const routes = readRecords(ROUTE_LOG);
 // The task's own decisions: same project and name (with or without the "<project>-" prefix), or a name derived from it
 // (NAME-fix1, NAME-r2). Reviews of the task are checks, not attempts, so they don't count as the pick.
 const owned = routes.filter((r) => r.kind !== 'outcome' && r.pick && outcomeOwns(opts.project, opts.name, r));

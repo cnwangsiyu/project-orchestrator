@@ -9,12 +9,14 @@ import { modelId, company } from './pipeline/common.mjs';
 import { modelFamily } from './worker-model.mjs';
 import { assertExclusiveNewThread } from './personal-launch-admission.mjs';
 import { withLock } from './shared-file.mjs';
+import { readRecords } from './route-log.mjs';
 import { accountKind, providerRefusal } from './worker-providers.mjs';
 import { featureReviewPasses, REVIEW_CATEGORIES, reviewLaunchHistory, reviewRoundProblem } from './review-policy-data.mjs';
 import { readReviewReport, reviewBriefHash, reviewLaunchProblem, reviewTaskDirProblem } from './review-contract.mjs';
 import { acceptedSource, checkReviewGrowth } from './review-growth.mjs';
 
 export const SKILL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+export { readRecords };
 export const rulesShared = projectShared;
 export const rulesLog = () => process.env.ROUTE_LOG_FILE || path.join(rulesShared(), 'route-log.jsonl');
 export const parseDigest = (source) => {
@@ -35,11 +37,6 @@ export const workerInstructions = (digest = loadDigest(), { project, vendor } = 
   const worker = vendor === 'claude' || profile?.workerLanding === 'ff-main'
     ? `${core}\n${fixedWorkerInstructions({ ...profile, vendor })}` : digest.worker;
   return `Global worker rules ${digest.version}\n${worker}`;
-};
-export const readRecords = (file) => {
-  try { return fs.readFileSync(file, 'utf8').split('\n').flatMap((line) => {
-    try { const row = JSON.parse(line); return row && typeof row === 'object' ? [row] : []; } catch { return []; }
-  }); } catch { return []; }
 };
 export const isRouteDecision = (row) => row && (!row.kind || row.kind === 'route') && typeof row.category === 'string';
 const projectNames = (project, name, scope, aliases) => {

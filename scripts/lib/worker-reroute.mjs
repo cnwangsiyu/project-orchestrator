@@ -368,8 +368,7 @@ export const rerouteWorker = async ({ args, depth, from, sourceKind, reason, pro
         ...(route.reviewResumeOf && { reviewResumeOf: route.reviewResumeOf, reviewBriefHash: route.plan.task.briefHash,
           reviewScope: route.plan.task.reviewScope, reviewClass: route.plan.task.reviewClass, reviewReason: route.plan.task.reviewReason,
           userRequestedReview: route.plan.task.userRequestedReview, artifactRevision: route.plan.task.artifactRevision }),
-        why:route.why,exclusions:route.exclusions,routeId:route.routeId,ownerDecision:selection.noticeId,decidedBy:selection.decidedBy,owner:selection.owner,
-        candidates:route.candidateAudit ?? []})+'\n');
+        why:route.why,exclusions:route.exclusions,routeId:route.routeId,ownerDecision:selection.noticeId,decidedBy:selection.decidedBy,owner:selection.owner})+'\n');
     }
     persist();
   } catch (e) {

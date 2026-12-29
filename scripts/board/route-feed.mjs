@@ -6,8 +6,8 @@ export const ROUTE_LOOKBACK_BYTES = 64 * 1024 * 1024;
 const MAX_LINE = 2 * 1024 * 1024;
 const ACTIVITY_WINDOW = 12 * 3600_000;
 
-// Route decisions carry large scheduler snapshots. The board needs only
-// recent launch events and the last explanation for each recent worker.
+// The board needs only the current file, which keeps 30 days: recent
+// launch events and the last explanation for each recent worker.
 export function makeRouteFeed({ limit = ROUTE_LOOKBACK_BYTES } = {}) {
   let cached;
   return async (file, now, signal) => {

@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { readRouteLog } from './route-log.mjs';
 
 export const SHARED = path.join(os.homedir(), '.claude/orchestrator/_shared');
 export const LOG = path.join(SHARED, 'resource-log.jsonl');
@@ -14,6 +15,9 @@ export const GIB = 2 ** 30;
 // Boards and ledgers grow with the project; still bounded, because a sampler reads them every five minutes.
 const STATE_BYTES = 16 * 2 ** 20;
 const ROUTE_TAIL_BYTES = 2 ** 21;
+// A rotated log stays far below this. Reading an unrotated one every five minutes would cost seconds of CPU.
+const ROUTE_FULL_BYTES = 64 * 2 ** 20;
+const cleanupUsesRouteHistory = () => JSON.parse(fs.readFileSync(new URL('../resource-policy.json', import.meta.url), 'utf8')).cleanupUsesRouteHistory === true;
 export const TERMINAL = new Set(['done', 'finished', 'completed', 'merged', 'abandoned', 'cancelled', 'canceled']);
 export const within = (file, root) => !!file && !!root && (file === root || file.startsWith(root + path.sep));
 export const safeId = (s) => typeof s === 'string' && /^[a-zA-Z0-9._-]{1,120}$/.test(s) ? s : null;
@@ -209,9 +213,11 @@ export function readBoardTasks({ roots = [path.join(os.homedir(), '.claude/orche
   for (const project of expected) if (!projects.has(project)) errors.push(`${project}: task board missing or invalid`);
   return { tasks, errors, complete: projects.size > 0 && errors.length === 0, observedAt: now };
 }
-export async function readRegistry({ roots = [path.join(os.homedir(), '.claude/orchestrator'), path.join(os.homedir(), 'code/.claude-data/orchestrator')], routeFile = path.join(SHARED, 'route-log.jsonl') } = {}) {
+export async function readRegistry({ roots = [path.join(os.homedir(), '.claude/orchestrator'), path.join(os.homedir(), 'code/.claude-data/orchestrator')], routeFile = path.join(SHARED, 'route-log.jsonl'),
+  routeFullBytes = ROUTE_FULL_BYTES, trustHistory = cleanupUsesRouteHistory() } = {}) {
   const aliases = readProjectAliases();
   const tasks = new Map(), projects = [], mappings = [], errors = [], seen = new Set();
+  let routeHistory = { from: null, complete: true };
   for (const root of roots) {
     if (!fs.existsSync(root)) continue;
     for (const project of new Set(fs.readdirSync(root).filter(p => p !== '_shared' && safeId(p)).map(aliases.resolve))) {
@@ -280,15 +286,20 @@ export async function readRegistry({ roots = [path.join(os.homedir(), '.claude/o
   }
   // Outcomes alone never authorize cleanup: later dispatch/retries reopen tasks, fail is not abandoned.
   if (fs.existsSync(routeFile)) {
-    const read = await readJsonl([routeFile], -Infinity, Infinity, { tailBytes: ROUTE_TAIL_BYTES }); errors.push(...read.errors);
-    // Recent routes are enough to name owners. An older one may have reopened a task, so the registry stays incomplete
-    // and guarded cleanup, which needs a complete one, stays off.
-    if (fs.statSync(routeFile).size > ROUTE_TAIL_BYTES) {
-      const from = read.rows.find(r => Number.isFinite(r.t))?.t;
-      errors.push(`route history read from ${from ? new Date(from).toISOString() : 'UNKNOWN'} only; older task state unverified`);
-    }
-    const latest = new Map();
+    // Recent routes are enough to name owners, but an older one may have reopened a task. Only the whole history,
+    // rotated segments included, can prove a task finished.
+    const whole = fs.lstatSync(routeFile).isFile() && fs.statSync(routeFile).size <= routeFullBytes;
+    const read = whole ? readRouteLog(routeFile) : await readJsonl([routeFile], -Infinity, Infinity, { tailBytes: ROUTE_TAIL_BYTES });
+    errors.push(...read.errors);
+    routeHistory = { from: read.rows.find(r => Number.isFinite(r.t))?.t ?? null, complete: whole && !read.errors.length };
+    if (!whole) errors.push(`route history read from ${routeHistory.from ? new Date(routeHistory.from).toISOString() : 'UNKNOWN'} only; older task state unverified`);
+    // Match each worker name once; the history holds many rows per name.
+    const latest = new Map(), named = new Map();
     for (const r of read.rows) if ((!r.kind || ['route', 'outcome'].includes(r.kind)) && safeId(r.project) && safeId(r.name)) {
+      const key = `${r.project}/${r.name}`;
+      if (!named.has(key) || r.t >= named.get(key).t) named.set(key, r);
+    }
+    for (const r of named.values()) {
       const project = aliases.resolve(r.project);
       const candidates = [...tasks.values()].filter(t => t.project === project && (r.name === t.task || aliases.names(project).some(slug => {
         const prefix = `${slug}-${t.task}`;
@@ -305,7 +316,9 @@ export async function readRegistry({ roots = [path.join(os.homedir(), '.claude/o
       }
     }
   }
-  return { tasks: [...tasks.values()], projects, mappings, errors, complete: projects.length > 0 && errors.length === 0 };
+  // Completeness lets guarded cleanup act, so the rules owner turns it on in resource-policy.json.
+  if (!trustHistory && !errors.length) errors.push('ownership evidence is complete, but cleanupUsesRouteHistory is off');
+  return { tasks: [...tasks.values()], projects, mappings, errors, routeHistory, complete: projects.length > 0 && errors.length === 0 };
 }
 export function attribute(rows, registry) {
   const byPid = new Map(rows.map((p) => [p.pid, p])), owners = new Map();

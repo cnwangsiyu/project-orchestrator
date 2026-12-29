@@ -22,7 +22,7 @@ import { readCardLog, overdueUserCards } from './board/card-log.mjs';
 import { isNightMode, userCardDeadline } from './lib/night-mode.mjs';
 import { readQueue, queueOpen } from './lib/user-queue.mjs';
 import { oneLine } from './lib/task-storage.mjs';
-import { loadDigest, isRouteDecision, rulesShared } from './lib/global-rules.mjs';
+import { loadDigest, isRouteDecision, readRecords, rulesShared } from './lib/global-rules.mjs';
 import { auditGlobalRules } from './lib/global-rules-audit.mjs';
 import { LOG as RESOURCE_LOG, readJsonl } from './lib/resource-data.mjs';
 import { review as resourceReview } from './resource-review.mjs';
@@ -58,7 +58,7 @@ const recordedYield = (outcomes, evidence) => outcomes.some(o => o.autoRecords >
   && !outcomes.some(o => ['blocking', 'none'].includes(o.reviewResult)) ? 'UNKNOWN' : yieldFrom(evidence);
 
 // ---- routing ----
-const rawRoutes = lines(ROUTE_LOG).filter(r => r.t <= reportNow);
+const rawRoutes = readRecords(ROUTE_LOG).filter(r => r.t <= reportNow);
 const all = rawRoutes.map(row => {
   const project = aliases.resolve(row.project);
   return row.project === project ? row : { ...row, project };

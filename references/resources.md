@@ -13,6 +13,7 @@ probes a device, changes a lease or reads authentication storage.
 - [Res ownership](#res-ownership)
 - [Shared-device app ownership](#shared-device-app-ownership)
 - [Cache scope](#cache-scope)
+- [Route log rotation](#route-log-rotation)
 - [Ownership and task state](#ownership-and-task-state)
 - [Live idle hints](#live-idle-hints)
 - [Review and retention](#review-and-retention)
@@ -29,8 +30,10 @@ appends to `~/.claude/orchestrator/_shared/resource-log.jsonl`. Exit 0 means all
 exit 2 means incomplete/blocked, with still-useful partial JSON. `processComplete`, `attributionComplete` and lease
 completeness are separate: an empty denied process list is UNKNOWN, not zero builds. JSON `failedProbes` and `errors`
 identify denied, timed-out and malformed probes without storing their raw diagnostics; stderr reports their names.
-Project ledgers are read up to 16 MiB and only the last 2 MiB of the route history. While the history is longer,
-`attributionComplete` stays false, so guarded cleanup and idle hints stay off.
+Project ledgers are read up to 16 MiB. A route log up to 64 MiB is read whole, with its [older
+segments](#route-log-rotation); of a larger one only the last 2 MiB. `routeHistory` gives the start of the rows read and
+whether they are the whole history. `attributionComplete` also needs `cleanupUsesRouteHistory` in `resource-policy.json`.
+It is off until the rules owner decides, so guarded cleanup and idle hints stay off.
 
 `resource-review.mjs` divides CPU between tasks, then Claude sessions, the hubs and named software (in brackets), with
 the attribution of `lib/cpu-use.mjs`. Samples keep each process's exited-children total (`reapedCpuSeconds`), Claude
@@ -602,6 +605,21 @@ Review reports cumulative and sampled-window hit rates separately. Window rates 
 deltas, weighted by calls rather than averaging percentages. Counter decreases, gaps, scope changes and clipped boundary
 intervals are omitted; undetected resets between samples remain a limitation. No calls/no counters means UNKNOWN, not
 0% cache effectiveness. A shared cache rate cannot be attributed to a project or used as Xcode/full APK acceptance.
+
+## Route Log Rotation
+
+`route-log.jsonl` holds the last 30 days or more. Older rows are in `route-log-segments/<first>--<last>.jsonl.gz`.
+Read the log with `readRecords` or `readRouteLog` from `scripts/lib/route-log.mjs`, which return every row once,
+segments included. Reading the file directly gives only the recent rows.
+
+- `node scripts/route-log.mjs migrate` reports the one-time split of the never-rotated log; `--apply` performs it. It
+  drops the router's unused `candidates` field and keeps the original as `original.<time>.jsonl.gz`, which no reader opens.
+- The nightly review runs `node scripts/route-log.mjs rotate`. It does nothing before the migration, or while less than
+  8 MiB is older than 30 days. Segments are never deleted.
+- Writers append without a lock, and workers from old releases run for weeks. Rotation therefore replaces the file and
+  carries over rows that reached the replaced one. That file, `replaced.*.jsonl`, stays until a later nightly run.
+  An interrupted rotation is undone or finished by the next one.
+- Those old workers read only the current file, which is why it keeps 30 days.
 
 ## Ownership and Task State
 

@@ -333,14 +333,14 @@ try {
       assert.ok(stale.plan.reasons.some(r=>r.code==='CAPABILITY_GIT_WRITE'));
     }
   });
-  check('route CLI persists candidate reasons and numeric bucket evidence',()=>{
+  check('route CLI prints the candidate trace and keeps it out of the shared log',()=>{
     const raw=fixture();const snapshot=path.join(tmp,'snapshot.json'),log=path.join(tmp,'route.jsonl');fs.writeFileSync(snapshot,JSON.stringify(raw));
     const result=spawnSync(process.execPath,[path.join(root,'scripts/route.mjs'),'implement','--impact','service','--name','routing-fixes','--json'],{encoding:'utf8',
       env:{...process.env,HOME:tmp,RULES_SHARED:tmp,ROUTE_SNAPSHOT_FILE:snapshot,ROUTE_NOW:String(now),ROUTE_LOG_FILE:log,QUOTA_CACHE:path.join(tmp,'missing.json'),CODEX_ACCOUNTS:path.join(tmp,'missing-accounts.json')}});
     assert.equal(result.status,0,result.stderr);
-    const record=JSON.parse(fs.readFileSync(log,'utf8').trim());assert.ok(record.candidates.length>0);
-    const astraRow=record.candidates.find(r=>r.account==='trae'&&r.model===astra&&r.effort==='high');
-    assert.equal(astraRow.bucket,'gpt_6_2_astra');assert.ok(astraRow.reasonCodes.includes('NORMAL_ASTRA_SOL_SERVING'));
+    const record=JSON.parse(fs.readFileSync(log,'utf8').trim());assert.ok(record.routeId);
+    // The printed plan holds the full trace; the shared log would grow by up to 300 KB a row.
+    assert.equal(record.candidates,undefined);assert.ok(JSON.parse(result.stdout).plan.trace.candidates.length>0);
     const work=queueAuditRecord('worker-first-work',{now,name:'fixture',firstWorkAt:now,submittedAt:now-3*min});assert.equal(work.waitMinutes,3);
     assert.equal(queueAuditRecord('queue-cancellation',{now,cancellationResult:'unconfirmed'}).firstWorkAt,null);
   });

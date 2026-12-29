@@ -275,6 +275,7 @@ async function gather() {
   const d = path.join(attemptDir, 'data'); fs.mkdirSync(d);
   update('gather', 'running', '采集路由和资源证据');
   const jobs = [
+    ['route-log.mjs', ['rotate'], 'route-log-rotation.json'],
     ['review-data.mjs', ['--hours', '24', '--json', '--cached'], 'review-data-24h.json'],
     ['review-data.mjs', ['--hours', '168', '--json', '--cached'], 'review-data-168h.json'],
     ['orch-usage.mjs', ['--hours', '24', '--json'], 'orch-usage-24h.json'],
