@@ -13,6 +13,7 @@ import { candidateSuites } from '../lib/suite-candidate.mjs';
 import { runLandingGate } from '../lib/suite-lifecycle.mjs';
 import { selectChangedSuites } from '../lib/suite-selection.mjs';
 import { suiteRegistry } from '../lib/suite-registry.mjs';
+import { suiteInputSnapshots, findSuiteReceipts, landingReceiptDirectory } from '../lib/suite-receipts.mjs';
 import { saveSuiteUsage, suiteMemoryGiB, suiteMemory, suiteCpuProfile } from '../lib/suite-memory.mjs';
 
 const root = path.dirname(path.dirname(path.dirname(fileURLToPath(import.meta.url))));
@@ -493,10 +494,10 @@ for (const name of ['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenar
   assert.equal(suiteTarget(name), 'mini2', `${name} exercises the native Darwin device tools`);
 }
 const nativeRegistry = suiteRegistry(root);
-assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-scenarios.mjs').timeout, 420_000);
+assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-scenarios.mjs').timeout, 600_000);
 assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-android-replacement-scenarios.mjs').timeout, 600_000);
-assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-alert-scenarios.mjs').timeout, 660_000,
-  'the expanded iOS alert and stop replays need headroom over 420s on Mini2');
+assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-alert-scenarios.mjs').timeout, 960_000,
+  'the expanded iOS alert and stop replays need headroom over 658s in the parallel Mini2 batch');
 const queueSuite = 'queue-decision-scenarios.mjs';
 const queueSplits = ['contracts-notices', 'contracts-recovery', 'part-1', 'part-2', 'part-3', 'part-4'];
 for (const name of [queueSuite, ...['contracts', ...queueSplits].map(part => `${queueSuite}:${part}`)]) {
@@ -902,3 +903,75 @@ assert.equal(result.status,70,result.stderr);
 assert.match(result.stderr,/suite cleanup UNVERIFIED/);
 assert.equal(fs.existsSync(uncleanCache),false,'unverified cleanup cannot publish a passing receipt');
 console.log('PASS immutable reuse dispatches only missing suites and excludes unverified cleanup');
+
+// A plain remote run records receipts for the landing gate. The transport is
+// committed into a private clone, because a substituted one records nothing.
+const plainSource = path.join(tmp, 'plain-source'), gateClone = path.join(tmp, 'gate-clone');
+const gitIn = (directory, ...args) => {
+  const done = spawnSync('git', args, { cwd: directory, encoding: 'utf8' });
+  assert.equal(done.status, 0, done.stderr);
+  return done.stdout.trim();
+};
+process.once('exit', () => { for (const directory of [plainSource, gateClone]) fs.rmSync(directory, { recursive: true, force: true }); });
+gitIn(tmp, 'clone', '--quiet', '--shared', '--', root, plainSource);
+fs.renameSync(path.join(plainSource, 'scripts/devbox-run.mjs'), path.join(plainSource, 'scripts/devbox-run-original.mjs'));
+fs.writeFileSync(path.join(plainSource, 'scripts/devbox-run.mjs'), `
+import fs from 'node:fs';
+import { isMain } from './lib/is-main.mjs';
+export * from './devbox-run-original.mjs';
+if (isMain(import.meta.url)) {
+  if (process.env.FAKE_EDIT_SOURCE) fs.writeFileSync(process.env.FAKE_EDIT_SOURCE, 'edited during the run');
+  await import(${JSON.stringify(new URL(`file://${fakeDevbox}`).href)});
+}
+`);
+gitIn(plainSource, 'add', '-A');
+gitIn(plainSource, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture transport');
+gitIn(tmp, 'clone', '--quiet', '--shared', '--', plainSource, gateClone);
+const plainRevision = gitIn(gateClone, 'rev-parse', 'HEAD'), plainSuite = 'resource-scenarios.mjs';
+const plainSnapshots = suiteInputSnapshots(gateClone, plainRevision,
+  candidateSuites(gateClone).registry.filter(suite => suite.name === plainSuite));
+const plainRun = (env, args = []) => {
+  const shared = fs.mkdtempSync(path.join(tmp, 'plain-state-'));
+  const again = more => run(['--on','devbox','--no-local-retry','--files',plainSuite,...args],
+    { RULES_SHARED: shared, SUITE_MINI2_RUN_BIN: '', FAKE_SHARD_PASSES: plainSuite, ...env, ...more }, [], plainSource);
+  return { again, done: again({}), reusable: () => findSuiteReceipts(landingReceiptDirectory(shared), gateClone, plainRevision, plainSnapshots).size };
+};
+let plain = plainRun({});
+assert.equal(plain.done.status, 0, plain.done.stderr);
+assert.match(plain.done.stdout, /RECEIPTS RECORDED: 1 passing, 0 failed/);
+assert.equal(plain.reusable(), 1, 'a gate checkout reuses a plain run of the same commit');
+const beforePlain = fs.readFileSync(devboxCalls, 'utf8').length;
+assert.doesNotMatch(plain.again({}).stdout, /REUSED/);
+assert.ok(fs.readFileSync(devboxCalls, 'utf8').length > beforePlain, 'a plain run always executes');
+
+// A failure stays on record after a green rerun.
+plain = plainRun({ FAKE_SHARD_PASSES: '', FAKE_SHARD_FAILURES: plainSuite, FAKE_SHARD_HEAD: path.join(tmp, 'plain-head') });
+assert.equal(plain.done.status, 1);
+assert.match(plain.done.stdout, /RECEIPTS RECORDED: 0 passing, 1 failed/);
+const green = plain.again({ FAKE_SHARD_PASSES: plainSuite, FAKE_SHARD_FAILURES: '' });
+assert.equal(green.status, 0, green.stderr);
+assert.equal(plain.reusable(), 0, 'a flaky suite is not reusable');
+
+plain = plainRun({ SUITE_DEVBOX_RUN_BIN: fakeDevbox });
+assert.equal(plain.done.status, 0, plain.done.stderr);
+assert.match(plain.done.stdout, /RECEIPTS NOT RECORDED: substituted transport/);
+assert.equal(plain.reusable(), 0);
+plain = plainRun({}, ['--fixture-clock', 'noon']);
+assert.equal(plain.done.status, 0, plain.done.stderr);
+assert.match(plain.done.stdout, /RECEIPTS NOT RECORDED: fixture clock/);
+assert.equal(plain.reusable(), 0);
+plain = plainRun({ FAKE_SHARD_PASSES: 'cleanup-python' });
+assert.notEqual(plain.done.status, 0);
+assert.equal(plain.reusable(), 0, 'an incomplete batch records nothing');
+
+const plainEdit = path.join(plainSource, 'edited.txt');
+plain = plainRun({ FAKE_EDIT_SOURCE: plainEdit });
+assert.equal(plain.done.status, 0, plain.done.stderr);
+assert.match(plain.done.stdout, /RECEIPTS NOT RECORDED: the checkout changed during the run/);
+assert.equal(plain.reusable(), 0);
+plain = plainRun({});
+assert.equal(plain.done.status, 0, plain.done.stderr);
+assert.match(plain.done.stdout, /RECEIPTS NOT RECORDED: uncommitted changes/);
+assert.equal(plain.reusable(), 0, 'a dirty worktree gives no reusable receipt');
+fs.unlinkSync(plainEdit);
+console.log('PASS plain remote runs record gate receipts only for clean, complete, passing results');

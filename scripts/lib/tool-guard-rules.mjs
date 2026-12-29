@@ -4,6 +4,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { shellList } from './tool-guard-shell.mjs';
+import { flagValue, remoteControlFlag, remoteControlOff, workerSettingsArg } from './claude-launch.mjs';
 
 export const defaults = Object.freeze({ H1: true, H2: true, H3: true, H4: true, H5: true, nativeHooks: false });
 export const suiteHint = 'Kit suites use node scripts/test/run-all.mjs --on devbox --files NAME,... (or --changed). For the 1–3 closest main-mini checks prefix KIT_LOCAL_SUITE=1, at most two concurrently per worker; shared suite admission still applies.';
@@ -200,9 +201,14 @@ export function evaluate(input, config = defaults) {
         const wrapper = script === 'launch-claude-worker.mjs' && a[executable + 1] !== '--stop' && base(a[executable + 2]) === 'claude';
         const flags = wrapper ? a.slice(executable + 3) : opts;
         if ((wrapper || (bin === 'claude' && !['plugin','mcp','config'].includes(opts[0]) && flags.some(f => f === '--bg' || f === '--background')))
-          && !flags.includes('--help') && !flags.includes('-h') && !(flags.some(f => f === '--remote-control' || f.startsWith('--remote-control=')) &&
-            (flags.includes('--dangerously-skip-permissions') || flags.includes('--permission-mode=bypassPermissions') || flags.some((v, i) => v === '--permission-mode' && flags[i + 1] === 'bypassPermissions'))))
-          return block('H5', 'Background Claude workers need remote control and bypass permission mode.', 'Use the same invocation with: claude --bg --remote-control --permission-mode bypassPermissions <remaining arguments>', 'claude-worker');
+          && !flags.includes('--help') && !flags.includes('-h')) {
+          const bypass = flags.includes('--dangerously-skip-permissions') || flags.includes('--permission-mode=bypassPermissions') || flags.some((v, i) => v === '--permission-mode' && flags[i + 1] === 'bypassPermissions');
+          const main = !wrapper && (flagValue(flags, '--name') ?? flagValue(flags, '-n') ?? '').includes('主对话');
+          if (!bypass || !main && (flags.some(remoteControlFlag) || !remoteControlOff(flags)))
+          return block('H5', main ? 'A background main conversation needs bypass permission mode.' : 'Background Claude workers need bypass permission mode and start without Remote Control.',
+              main ? 'Use the same invocation with: claude --bg --permission-mode bypassPermissions <remaining arguments>'
+                : `Use the same invocation without --remote-control: claude --bg --settings '${workerSettingsArg}' --permission-mode bypassPermissions <remaining arguments>. Only a session named with -n "... 主对话" keeps Remote Control.`, 'claude-worker');
+        }
       }
       if (on('H1') && isMainMini(input.host) && cwd && (isNode && opts.includes('--test') || bin === 'find' && opts.some((v,i) => ['-exec','-execdir'].includes(v) && base(opts[i+1]) === 'node' && opts[i+2] === '{}'))) {
         for (const arg of opts.filter(v => /(?:^|\/)test\/?$/.test(v) || v === '.')) {

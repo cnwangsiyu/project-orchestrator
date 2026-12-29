@@ -1,6 +1,6 @@
 import { claudeWorkspacePreamble, sharedCliEnv } from '../worker-launch.mjs';
 import { reportInstruction } from '../worker-report.mjs';
-import { WORKER_NOTES } from '../fixed-worker-notes.mjs';
+import { CLAUDE_SIGNING_NOTE, WORKER_NOTES } from '../fixed-worker-notes.mjs';
 // Pure compatibility rendering. Receives paths, owner and digest from the CLI;
 // it never launches, reads metadata, or changes the selected tuple.
 import { policyModel, isAstra, company, companyDevice, known, adversarial, isReview, traePlanQuotaText } from './common.mjs';
@@ -26,6 +26,9 @@ import { loginIssue, loginIssueText, loginToolProblemText } from '../company-log
 import { NODE_CLI_BIN_DIR, SYSTEM_CLI_PATH } from '../node-cli-env.mjs';
 import { mainMiniHostname } from '../browser-host.mjs';
 import { nightEndsAt } from '../night-mode.mjs';
+import { singleVendor, claudeQuotaShort } from './filters.mjs';
+import { switchLine } from '../worker-providers.mjs';
+import { claudeWorkerFlags } from '../claude-launch.mjs';
 export const shellQuote = (v) => /^[a-zA-Z0-9_./:@-]+$/.test(String(v)) ? String(v) : `'${String(v).replaceAll("'", "'\\''")}'`;
 const command = (args) => args.map(shellQuote).join(' ');
 const browserReadOnly = 'Read-only by instruction: do not change the sites, apps, or source workspace. Create only task-owned verification state and requested reports or evidence.';
@@ -89,7 +92,25 @@ export function presentRoute(plan, view, context) {
     else if (ref) why.push(`Honoured exclusion ${selector}; REF ${ref}.`);
     for (const q of liveQueues) why.push(`Exclusion ${selector}: ${q.account}:${q.model} ${q.pool} queue, thread ${q.thread}, position ${q.position ?? '?'}, ${q.ageMin.toFixed(1)} min queued; ${q.stalled ? 'no queue progress' : `estimated remaining ${q.remainingMin.toFixed(1)} min`}.`);
   }
-  if (plan.kind !== 'launch' && plan.trace) tellUser.push(companyLaneSummary(plan, snapshot));
+  const providers = snapshot.workerProviders;
+  if (providers) {
+    why.unshift(switchLine(providers, snapshot.decisionAt));
+    const claude = snapshot.accounts.find(a => a.kind === 'claude'), budget = known(claude?.budget);
+    if (isReview(t) && plan.kind === 'launch' && singleVendor(snapshot))
+      why.push(`One vendor is allowed, so a fresh ${c.family} session that did not write the change is the independent reviewer; no other-vendor review is available.`);
+    if (plan.kind === 'launch' && c.family === 'claude' && budget?.room === undefined)
+      why.push('Claude usage is unreadable; this launch does not wait for it.');
+    if (plan.kind === 'launch' && c.family === 'claude' && budget?.room > 0 && budget.status === 'over')
+      why.push(`Claude is projected to exceed its week at the current rate; ${budget.room}% is left for workers.`);
+    if (plan.kind === 'launch' && c.family === 'claude' && t.sandbox !== 'danger-full-access' && !isReview(t))
+      notes.push(`Claude workers run in Bypass: ${t.sandbox} is an instruction for the brief, not a sandbox.`);
+    if (plan.kind !== 'launch' && plan.trigger !== 'attempt-reconciliation') {
+      const reset = known(claude?.providerDenied) === true || claudeQuotaShort(snapshot, claude)
+        ? known(claude.denialResetAt) ?? known(claude.budget)?.resetsAt : null;
+      needsUserOK.push(`No allowed worker can start: ${(plan.reasons ?? [plan.reason])[0]?.text ?? 'no allowed lane'} `
+        + `Wait${reset > snapshot.decisionAt ? ` until ${new Date(reset).toISOString()}` : ' for capacity'}, or decide to change the switch. There is no fallback to another provider.`);
+    }
+  } else if (plan.kind !== 'launch' && plan.trace) tellUser.push(companyLaneSummary(plan, snapshot));
   if (t.browserHost) {
     why.push(`Browser host ${t.browserHost}: only Claude-in-Chrome can prove the main mini; ordinary browser runtime readiness is not machine proof.`);
     notes.push(`Run the printed launch on the main mini (${mainMiniHostname}); its loopback proof must match before any browser task action.`);
@@ -140,10 +161,10 @@ export function presentRoute(plan, view, context) {
   if (plan.kind === 'launch' && snapshot.personalPriority?.mode === 'exclusive'
     && company(candidateParts(snapshot, c).account))
     why.push(`company lanes first; personal overflow under the standing routing window ${snapshot.personalPriority.until === null ? 'until revoked' : `until ${snapshot.personalPriority.until}`}`);
-  if (plan.kind === 'launch' && seat?.personalFallback) why.push(seat.personalFallback.text);
+  if (plan.kind === 'launch' && seat?.personalFallback && !providers) why.push(seat.personalFallback.text);
   for (const reviewer of plan.reviewers) if (reviewer.personalFallback?.approvalRef === mandatoryClaudeApprovalRef)
     why.push(`second reviewer: ${reviewer.personalFallback.text}`);
-  if (plan.trace && mandatoryClaudeReview(t) && ![seat, ...plan.reviewers].some(s => s?.personalFallback?.approvalRef === mandatoryClaudeApprovalRef)) {
+  if (plan.trace && !providers && mandatoryClaudeReview(t) && ![seat, ...plan.reviewers].some(s => s?.personalFallback?.approvalRef === mandatoryClaudeApprovalRef)) {
     const preferred = (plan.trace?.candidates ?? []).filter(r => mandatoryClaudeSeat(t, r.candidate, candidateParts(snapshot, r.candidate).account));
     const causes = [...new Set(preferred.flatMap(r => r.predicates.filter(p => !p.ok).map(p => p.reason.code)
       .concat(r.estimate.stalled ? ['ETA_STALLED'] : [])))];
@@ -365,12 +386,17 @@ export function presentRoute(plan, view, context) {
       const review = /^(?:review(?:-high)?|second-opinion)$/.test(task.category);
       const browserScope = ['browser', 'ui-browser'].includes(task.category);
       const reportFile = `${taskDir}/report${suffix}.md`;
-      const claudePrompt = `${claudeWorkspacePreamble(cwd, review)} ${browserScope ? `Allowed browser origins (--browser-origins): ${task.allowedOrigins.join(',')}. ` : ''}${prompt}\n\n${reportInstruction(reportFile)}${review ? `\n\n${reviewInstructions}` : ''}`;
+      const unproven = !providers ? '' : task.category === 'computer-use'
+        ? `Allowed desktop apps: ${task.allowedApps.join(',')}. First check that this session has a computer-use tool; without one, report BLOCKED and do not substitute another method.`
+        : task.category === 'image-gen' ? 'Claude has no image-generation model. Draw the image with code (SVG, HTML or a plotting library) when that meets the brief; otherwise report BLOCKED.' : '';
+      if (unproven) notes.push(`${task.category}: ${unproven}`);
+      const signing = task.flags.signing ? `${CLAUDE_SIGNING_NOTE} ` : '';
+      const claudePrompt = `${claudeWorkspacePreamble(cwd, review)} ${signing}${browserScope ? `Allowed browser origins (--browser-origins): ${task.allowedOrigins.join(',')}. ` : ''}${unproven ? `${unproven} ` : ''}${prompt}\n\n${reportInstruction(reportFile)}${review ? `\n\n${reviewInstructions}` : ''}`;
       const metadata = JSON.stringify({ name, model: c.modelId, effort: c.effort, project: task.project, owner, task: f.task ?? name, reportFile, replace: !!f.replace,
         ...(browserScope ? { browserOrigins: task.allowedOrigins, browserKind: task.browserKind, browserHost: task.browserHost, routeArgs } : {}) });
       if (browserScope) out.routeArgs = routeArgs;
       out.command=`${audit} && cd ${shellQuote(taskDir)} && ${command([process.execPath,`${root}/scripts/launch-claude-worker.mjs`,metadata,
-        'claude','--bg','--remote-control',...(browserScope ? ['--chrome'] : []),'--permission-mode','bypassPermissions','-n',name,'--model',c.modelId,'--effort',c.effort,claudePrompt])}`;
+        'claude',...claudeWorkerFlags,...(browserScope ? ['--chrome'] : []),'-n',name,'--model',c.modelId,'--effort',c.effort,claudePrompt])}`;
       return out;
     }
     const args=['--account',an,'start','--cwd',cwd,'--model',launchModel,'--effort',c.effort,'--sandbox',launchSandbox,'--name',name,

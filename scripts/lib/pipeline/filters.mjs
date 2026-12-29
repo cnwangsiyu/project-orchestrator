@@ -16,10 +16,22 @@ import { standingPersonalPriority, windowIncludes, exclusiveCodexTask } from './
 import { liveAttempts, liveAttemptText } from './live-attempt.mjs';
 import { unavailableDayQuota, previousReleaseFallback, independentReleasePool } from './release-fallback.mjs';
 import { rejectedQualityAttempt } from '../worker-result.mjs';
+import { switchApprovalRef, switchLine } from '../worker-providers.mjs';
 
 const pass = (id) => result(id);
 const deny = (id, code, text, c, extra) => result(id, code, text, [c.id], extra);
 const effortIndex = (e) => EFFORTS.indexOf(e);
+// The provider switch can leave one vendor. Independence then means a fresh
+// session instead of another model family.
+export const singleVendor = s => !!s.workerProviders
+  && new Set(s.accounts.flatMap(a => (known(a.catalog) ?? []).map(familyOf))).size === 1;
+// Capacity kept back for the orchestrators; unreadable usage is not a shortage.
+export const claudeQuotaShort = (s, a) => !!s.workerProviders && a?.kind === 'claude' && known(a.budget)?.room === 0;
+const claudeRungs = ['haiku', 'sonnet', 'opus', 'fable'];
+// Tools without positive Claude evidence. The switch still sends the work to
+// Claude; its launch tells the worker to check for the tool first.
+export const switchUnprovenTools = ['desktop-tool', 'image-generation'];
+const switchedClaude = (s, a) => !!s.workerProviders && a?.kind === 'claude';
 const sameSet = (a, b) => stable([...a].sort()) === stable([...b].sort());
 export function approvalScope(t, c, action) {
   return { taskId: t.taskId, constraintHash: t.constraintHash, roles: [t.role], action, accounts: [c.accountId], models: [c.modelId],
@@ -49,7 +61,7 @@ export function approvalIdentityMatches(t, record, scope, aliases) {
 }
 
 export function matchingApproval(t, s, c, action, bypass = false) {
-  if (action === 'personal-quota' && (['image-gen','claude-tools'].includes(t.category))) return true;
+  if (action === 'personal-quota' && !s.workerProviders && (['image-gen','claude-tools'].includes(t.category))) return true;
   return s.approvals.find((a) => t.approvalRefs.includes(a.id) && !a.revoked && (action !== 'reset-redemption' || !a.consumed && a.userDecisionRef)
     && a.grantedAt <= s.decisionAt && s.decisionAt < a.expiresAt && a.scopes.some((p) => approvalIdentityMatches(t, a, p)
       && p.roles.includes(t.role) && p.action === action && p.accounts.includes(c.accountId)
@@ -146,7 +158,7 @@ export function pCapabilities(t, s, c) {
     || !cursorModelAllowed(t.tier, c.modelId)
     || t.contentLabels.some(label => ['security', 'adversarial', 'attack-material', 'policy-blocked'].includes(label))))
     return deny('pCapabilities', 'CURSOR_ONE_SHOT_SCOPE', 'Cursor is for scoped one-shot tasks with workspace or read-only access.', c);
-  if (t.needsRes && a?.kind === 'claude')
+  if (t.needsRes && a?.kind === 'claude' && !s.workerProviders)
     return deny('pCapabilities', 'CAPABILITY_RES_SANDBOX', 'This launcher has no sandbox with a scoped res state directory.', c);
   if (t.browserHost && !supportsBrowserHostProof(t.browserHost, a, c))
     return deny('pCapabilities', 'BROWSER_HOST_PROOF_REQUIRED', `Browser host ${t.browserHost} requires target-machine proof; this harness cannot provide it.`, c);
@@ -155,20 +167,20 @@ export function pCapabilities(t, s, c) {
     if (runtime?.ready !== true) return deny('pCapabilities', 'BROWSER_RUNTIME_UNAVAILABLE',
       runtime?.why ?? `${a.id} browser runtime readiness is unknown or stale`, c);
   }
-  if (t.category==='computer-use' && !['ttadk','chatgpt'].includes(a?.kind))
+  if (t.category==='computer-use' && !['ttadk','chatgpt'].includes(a?.kind) && !switchedClaude(s, a))
     return deny('pCapabilities','CAPABILITY_DESKTOP_TOOL','Desktop runtime is available only to TTADK and browser-ready ChatGPT.',c);
-  for (const cap of t.capabilitiesNeeded) if ([a, m, l].some((part) => known(part?.capabilities?.[cap]) !== true))
+  for (const cap of t.capabilitiesNeeded) if (!(switchedClaude(s, a) && switchUnprovenTools.includes(cap)) && [a, m, l].some((part) => known(part?.capabilities?.[cap]) !== true))
     return deny('pCapabilities', `CAPABILITY_${cap.toUpperCase().replaceAll('-', '_')}`, `Missing positive ${cap} evidence in the model/account/harness intersection.`, c);
   if (t.category === 'computer-use' && !t.allowedApps.length) return deny('pCapabilities', 'APP_SCOPE_REQUIRED', 'Desktop work requires explicit app scope.', c);
   if (['browser', 'ui-browser'].includes(t.category) && !t.allowedOrigins.length) return deny('pCapabilities', 'ORIGIN_SCOPE_REQUIRED', 'Browser work requires explicit origin scope.', c);
-  for (const scope of [...t.allowedApps.map((v) => `app:${v}`), ...t.allowedOrigins.map((v) => `origin:${v}`)])
+  for (const scope of [...(switchedClaude(s, a) ? [] : t.allowedApps).map((v) => `app:${v}`), ...t.allowedOrigins.map((v) => `origin:${v}`)])
     if ([a, l].some((part) => known(part?.capabilities?.[scope]) !== true)) return deny('pCapabilities', 'CAPABILITY_SCOPE', `Exact target access is missing: ${scope}.`, c);
   return pass('pCapabilities');
 }
 export function pTierFloor(t, s, c, context = {}) {
   const { account, lane } = candidateParts(s,c);
   const rung = policyModel(c.modelId);
-  const browser = claudeBrowserPolicy(t);
+  const browser = claudeBrowserPolicy(t, s);
   if (c.family === 'claude' && browser) {
     // Page operations have a fixed qualified tuple; general effort/tier or
     // budget preferences cannot turn browser work into an Opus launch.
@@ -214,6 +226,12 @@ export function dominates(c, previous, s) {
   if (!EFFORTS.includes(effort) || !id) return false;
   if (id === c.modelId) return effortIndex(c.effort) >= effortIndex(effort);
   const previousRung = policyModel(id);
+  if (s.workerProviders) {
+    // Another vendor's attempt has no comparable floor. A failed task already
+    // left the simple class, so its retry uses the ordinary or hard model.
+    if (!s.accounts.some(a => known(a.catalog)?.some(m => familyOf(m) === familyOf(id)))) return true;
+    if (c.family === 'claude' && claudeRungs.indexOf(c.modelId) > claudeRungs.indexOf(id)) return true;
+  }
   if (['astra', 'sol'].includes(previousRung) && c.family === 'gpt') {
     if (previousRung === 'sol' && isAstra(c.modelId)) return effortIndex(c.effort) >= effortIndex(effort);
     return newestRelease([id, c.modelId], previousRung) === c.modelId && effortIndex(c.effort) >= effortIndex(effort);
@@ -331,6 +349,13 @@ export function pModelFit(t, s, c, context = {}) {
 export function pSigning(t, s, c) {
   if (!t.flags.signing) return pass('pSigning');
   const a = candidateParts(s,c).account;
+  if (switchedClaude(s, a)) {
+    // Bypass is Claude's full access and has no sandbox behind it, so the
+    // declared task must itself be a writing one. switchModels picks opus.
+    if (t.sandbox !== 'danger-full-access' || !t.writes || isReview(t))
+      return deny('pSigning','SIGNING_FULL_ACCESS_REQUIRED','Registered own-test signing on Claude uses a writing worker in Bypass mode; a read-only or review task cannot sign.',c);
+    return pass('pSigning');
+  }
   if (c.family === 'claude' || t.sandbox !== 'danger-full-access')
     return deny('pSigning','SIGNING_FULL_ACCESS_REQUIRED','Registered own-test signing uses an ordinary full-access Codex-family worker; quota permission follows its actual account.',c);
   // --signing declares the registered own-test workflow. The worker must check
@@ -349,7 +374,10 @@ export function pDevice(t, s, c) {
 }
 export function pScopedApproval(t, s, c, context = {}) {
   const a = candidateParts(s, c).account;
-  const personalPriority = mandatoryClaudeSeat(t, c, a) ? {
+  const quotaShort = claudeQuotaShort(s, a);
+  const personalPriority = switchedClaude(s, a) ? (quotaShort ? null : {
+    approvalRef: switchApprovalRef(s.workerProviders), quotaApproved: true, text: switchLine(s.workerProviders, s.decisionAt)
+  }) : mandatoryClaudeSeat(t, c, a) ? {
     approvalRef: mandatoryClaudeApprovalRef, quotaApproved: true,
     text: `Codex-authored mandatory class ${t.reviewClass} review uses Claude Opus 5.5 medium under the standing user decision of ${mandatoryClaudeDecision}.`
   } : standingPersonalPriority(t, s, c, a);
@@ -365,7 +393,8 @@ export function pScopedApproval(t, s, c, context = {}) {
       text: `Personal ${a.id} approved for a proper-tier route ahead of a company downgrade under the user decision of ${tierDecision}.` };
   }
   const requirements = [];
-  if (!company(a) && (a.kind==='claude'||companyDevice(s)) && !personalFallback?.quotaApproved) requirements.push(['personal-quota', 'PERSONAL_QUOTA_OK_REQUIRED', 'Current scoped personal-quota approval is required.', context.companyEligible || context.companyUnknown]);
+  if (!company(a) && (a.kind==='claude'||companyDevice(s)) && !personalFallback?.quotaApproved) requirements.push(['personal-quota', 'PERSONAL_QUOTA_OK_REQUIRED', quotaShort
+    ? 'Claude quota is short: only the share kept for the orchestrators is left. Using it needs a scoped user approval.' : 'Current scoped personal-quota approval is required.', context.companyEligible || context.companyUnknown]);
   if (isAstra(c.modelId) && a?.kind==='chatgpt' && !personalFallback?.astraApprovalRef) requirements.push(['astra','PERSONAL_ASTRA_OK_REQUIRED',`use ${c.modelId} on personal account ${a.id}?`]);
   if (c.effort === 'max' && !company(a)) requirements.push(['max-effort', 'MAX_EFFORT_OK_REQUIRED', 'Max effort on a personal account requires its own scoped approval.']);
   if (c.modelId === 'fable') requirements.push(['fable', 'FABLE_OK_REQUIRED', 'Fable requires a separate scoped decision.']);
@@ -400,16 +429,17 @@ export function pReviewerSet(t, s, c, context = {}) {
   const author = t.previousAttempts.find((a) => a.id === (t.authorAttemptId ?? t.againstAttemptId)) ?? context.author;
   if ((t.authorAttemptId || t.againstAttemptId) && (!author?.actual || author.actualStatus !== 'KNOWN'))
     return deny('pReviewerSet', 'AUTHOR_ATTEMPT_UNKNOWN', 'Independent review needs the attested author/against attempt.', c);
-  if (author?.actual && (author.id === context.attemptId || familyOf(author.actual.modelId ?? author.actual.model) === c.family))
+  const sameVendor = singleVendor(s);
+  if (author?.actual && (author.id === context.attemptId || !sameVendor && familyOf(author.actual.modelId ?? author.actual.model) === c.family))
     return deny('pReviewerSet', 'REVIEWER_NOT_INDEPENDENT', 'Reviewer must be a fresh attempt from another family.', c);
-  if (context.primary && c.family === context.primary.family) return deny('pReviewerSet', 'REVIEWER_NOT_INDEPENDENT', 'The second reviewer must use another family.', c);
-  if ((t.flags.author === 'claude' || t.flags.against === 'claude') && c.family === 'claude') return deny('pReviewerSet', 'REVIEWER_VENDOR_CONFLICT', 'Review must respect the explicit other-vendor constraint.', c);
-  if ((t.flags.author === 'codex' || t.flags.against === 'codex') && c.family === 'gpt')
+  if (!sameVendor && context.primary && c.family === context.primary.family) return deny('pReviewerSet', 'REVIEWER_NOT_INDEPENDENT', 'The second reviewer must use another family.', c);
+  if (!sameVendor && (t.flags.author === 'claude' || t.flags.against === 'claude') && c.family === 'claude') return deny('pReviewerSet', 'REVIEWER_VENDOR_CONFLICT', 'Review must respect the explicit other-vendor constraint.', c);
+  if (!sameVendor && (t.flags.author === 'codex' || t.flags.against === 'codex') && c.family === 'gpt')
     return deny('pReviewerSet', 'REVIEWER_VENDOR_CONFLICT', 'Review must respect the explicit other-vendor constraint.', c);
   if (context.primary && !adversarial(t) && !['gpt', 'claude'].includes(c.family) && !['gpt', 'claude'].includes(context.primary.family))
     return deny('pReviewerSet', 'REVIEWER_STRONG_FAMILY_REQUIRED', 'Ordinary acceptance needs an independent GPT/Claude reviewer.', c);
   if (context.reviewers !== undefined && needsReviewer(t,s)) {
-    if (context.reviewers.some((r) => r.candidate.family === c.family || r.task.artifactRevision !== t.artifactRevision
+    if (context.reviewers.some((r) => !sameVendor && r.candidate.family === c.family || r.task.artifactRevision !== t.artifactRevision
       || (adversarial(t) && r.candidate.family === 'gpt'))) return deny('pReviewerSet', 'REVIEWER_NOT_INDEPENDENT', 'Reviewer set violates family or artifact requirements.', c);
   }
   return pass('pReviewerSet');

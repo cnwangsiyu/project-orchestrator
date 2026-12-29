@@ -288,7 +288,7 @@ rounds, actual model or reviewer yield; do not manually re-register each complet
 <a id="permission-plan"></a>**Predict permission boundaries before dispatch** (user,
 2026-11-05/13). Codex-family writers default to full access; reviewers are read-only, with
 `--runs-tests` allowing only generated files in workspace-write. Claude workers use explicit
-Remote Control/Bypass. Full access is not external-action approval. Dependencies/build tools
+Bypass and start without Remote Control; main conversations keep it. Full access is not external-action approval. Dependencies/build tools
 from normal package managers/registries install into task workspaces/user caches directly,
 without a card (user, 2026-11-15). Login, secrets, production mutations, unapproved personal quota
 and system security boundaries remain.

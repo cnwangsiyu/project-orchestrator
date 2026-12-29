@@ -21,7 +21,7 @@ import { suiteCpuProfile, suiteMemoryGiB } from './lib/suite-memory.mjs';
 import { RES_SUITE_TIMEOUTS } from './res/test/run.mjs';
 import { confirmsUsage, resReadbacks, smokeEntries } from './lib/landing-smoke.mjs';
 import { runLandingGate, suiteCancellation } from './lib/suite-lifecycle.mjs';
-import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts, passingRemoteRow } from './lib/suite-receipts.mjs';
+import { suiteInputSnapshots, findSuiteReceipts, saveSuiteReceipts, saveSuiteFailures, passingRemoteRow } from './lib/suite-receipts.mjs';
 import { processIdentityActive } from './lib/process-identity.mjs';
 import { landingChainFile, followLandingChain, ownLandingChain, watchLandingChain } from './lib/landing-chain.mjs';
 import { registerLanding, claimLandingBatch, finishLandingBatch, isolateLandingBatch,
@@ -360,7 +360,8 @@ async function runGate(root, live, run, base, tip, opts, round, signal, plan, ev
   const env = { ...process.env };
   delete env.KIT_LAND;
   for (const name of Object.keys(env)) if (name.startsWith('SUITE_') && name !== 'SUITE_CLAIM_TIMEOUT_MIN') delete env[name];
-  const r = pending.length ? await executeGate(root, argv.slice(1), env, signal) : { status: 0 };
+  const gateEnv = { ...env, SUITE_WIDEN: '1' }; // The planned width is a first estimate, not a cap.
+  const r = pending.length ? await executeGate(root, argv.slice(1), gateEnv, signal) : { status: 0 };
   signal.throwIfAborted();
   if (r.error?.code === 'ETIMEDOUT') throw retryableGate(`run-all timed out; receipt: ${report}`);
   const executed = pending.length ? readGateRows(report) : [];
@@ -372,8 +373,10 @@ async function runGate(root, live, run, base, tip, opts, round, signal, plan, ev
   // skips. Preserve those passes before returning the retryable failure.
   const preservePasses = outcome => {
     if (!outcome.error && !outcome.signal && (outcome.status === 0 || outcome.status === 1 || outcome.status === 75 && infraDetail(rows, suiteTarget))
-        && head(root) === tip && !git(root, 'status', '--porcelain'))
+        && head(root) === tip && !git(root, 'status', '--porcelain')) {
+      saveSuiteFailures(receipts, tip, snapshots, rows);
       saveSuiteReceipts(receipts, tip, snapshots, rows, opts.subjects);
+    }
   };
   preservePasses(r);
   const explain = opts['no-explain-failures'] !== true && opts['explain-failures'] !== false;
@@ -395,7 +398,7 @@ async function runGate(root, live, run, base, tip, opts, round, signal, plan, ev
       continuationArgs[continuationArgs.indexOf('--files') + 1] = skipped.join(',');
       continuationArgs[continuationArgs.indexOf('--report') + 1] = continuationReport;
       result('SUITES', 'CONTINUE', `${skipped.join(', ')}; receipt: ${continuationReport}`);
-      const continued = await executeGate(root, continuationArgs, env, signal);
+      const continued = await executeGate(root, continuationArgs, gateEnv, signal);
       signal.throwIfAborted();
       const remaining = readGateRows(continuationReport);
       const missing = new Set(skipped);

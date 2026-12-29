@@ -2,7 +2,7 @@
 import { reviewArgs, fixtureReviewBrief } from './helpers/review-intent.mjs';
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
-// User, 2026-11-13: explicit Claude Bypass/Remote Control and >=2-day SSO notice.
+// Explicit Claude Bypass without Remote Control for workers (user 2026-12-28) and >=2-day SSO notice.
 // Synthetic homes/settings/quota only; never launch a worker or read live credentials.
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
@@ -109,7 +109,7 @@ try {
   const claudeLaunch = (pick) => {
     assert.equal(pick.vendor, 'claude');
     assert.equal(pick.launcher, 'claude-bg');
-    assert.match(pick.command, /claude --bg --remote-control --permission-mode bypassPermissions /);
+    assert.match(pick.command, /claude --bg --settings '\{"remoteControlAtStartup":false\}' --permission-mode bypassPermissions /);
     assert.ok(pick.command.includes(` --model ${pick.model} --effort ${pick.effort} `));
   };
 
@@ -125,7 +125,7 @@ try {
       assert.equal(design.secondOpinion, null);
     }
   }
-  console.log('ok   Claude primary/second-opinion launches use Remote Control and Bypass for every default/override');
+  console.log('ok   Claude primary/second-opinion launches use Bypass without Remote Control for every default/override');
 
   for (const [mode, sandbox] of [[[], 'danger-full-access'], [['--mode', 'default'], 'danger-full-access'],
     [['--mode', 'acceptEdits'], 'danger-full-access'], [['--mode', 'bypassPermissions'], 'danger-full-access']]) {

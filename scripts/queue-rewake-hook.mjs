@@ -14,10 +14,12 @@ import { isCompanyStatusWake, isLegacyCompanyOutageWake, LOGIN_ALERT_OWNER } fro
 import { deliverCompanyLoginOutages } from './lib/company-login-delivery.mjs';
 
 import { lockWakeRequest, readWakeRequest, recoveryForStop } from './lib/session-health-paths.mjs';
+import { hookStartedAt, releaseHandover } from './lib/release-handover.mjs';
 
-const startedAt = Date.now();
+const startedAt = hookStartedAt();
 
-async function listen(input) {
+async function listen(raw) {
+  const input = JSON.parse(raw);
   const owner = input.session_id;
   if (input.hook_event_name !== 'Stop' || !validOwner(owner)) return;
   const seen = await readSeen().catch(() => ({}));
@@ -27,7 +29,10 @@ async function listen(input) {
     try { return continuationProject(input, seen); } catch { return null; }
   };
   const recovery = () => recoveryForStop(owner, startedAt);
-  const cancelled = () => recovery()?.claimed === true;
+  // Only the live release may judge a reminder. While it cannot load, hold every reminder: each one stays in its store.
+  const handover = releaseHandover(import.meta.url, { raw, startedAt });
+  let live = 'current';
+  const cancelled = () => recovery()?.claimed === true || live === 'ready';
   const withWake = async (emit, skipped) => {
     if (recovery()) return skipped;
     const release = lockWakeRequest(owner);
@@ -37,6 +42,7 @@ async function listen(input) {
   };
   let project = boardOwner ? resolveProject() : null;
   const check = boardOwner ? async () => {
+    if (live !== 'current') return '';
     project ??= resolveProject();
     return withWake(async () => {
       const reason = await nudgeContinuation(project, Date.now(), { owner }).catch(() => '');
@@ -67,6 +73,8 @@ async function listen(input) {
       check, cancelled,
       queueTick: async () => {
         if (recovery()) return 2000;
+        live = handover.state();
+        if (live !== 'current') return 2000;
         if (boardOwner && await withWake(() => deliverCompanyLoginOutages(owner, writeReason).catch(() => false), false)) return 0;
         const state = await snapshot();
         if (hasNotice(state)) return withWake(async () => {
@@ -87,6 +95,7 @@ async function listen(input) {
     });
     if (reason || queueWake) process.exitCode = 2;
   } finally { release(); }
+  if (live === 'ready' && !recovery()?.claimed) handover.replace();
 }
 
 try {
@@ -95,5 +104,5 @@ try {
     raw += chunk;
     if (Buffer.byteLength(raw) > 65536) throw Error('large input');
   }
-  await listen(JSON.parse(raw));
+  await listen(raw);
 } catch {}

@@ -858,6 +858,35 @@ console.log('PASS mini2 transport, admission, alarm, identity and cleanup contra
     scan(name, Buffer.from(text));
   assert.throws(() => scan('npm/npmrc', Buffer.from('_password=c2VjcmV0UGFzczEyMzQ=\n')), /npm-credential/);
 }
+// An npm credential whose whole value is one environment or CI variable reference is not a secret.
+{
+  const { configContentFindings } = await import('../lib/devbox-transfer-check.mjs');
+  const file = 'pipelines/publish.yaml', scan = (text, options) => checkSourceContent(file, Buffer.from(text), options);
+  const literal = 'fake' + 'Literal00', key = '_auth' + 'Token';
+  const keys = [key, '_auth', '_pass' + 'word', '//registry.invalid/:' + key, '//registry.invalid/:_pass' + 'word', "'//registry.invalid/:" + key];
+  const references = ['$FAKE_NAME', '${FAKE_NAME}', '${{ secrets.FAKE_NAME }}', '${{env.FAKE_NAME}}'];
+  for (const name of keys) for (const reference of references) {
+    for (const value of [reference, `"${reference}"`, `'${reference}'`, ` ${reference}`]) {
+      for (const tail of ['', '\n', '\r\n', "'", "' \\\n  && echo done\n", ' \\\n', ';\n', "' &&\n", '" | \\\n', ' \t\n']) {
+        const text = `steps:\n  ${name}=${value}${tail}`;
+        assert.doesNotThrow(() => scan(text), text);
+        assert.doesNotThrow(() => scan(text, { snapshot: true }), text);
+        assert.deepEqual(configContentFindings(file, Buffer.from(text)), [], text);
+      }
+    }
+  }
+  const refused = [literal, `"${literal}"`, `${literal}$FAKE_NAME`, `$FAKE_NAME-${literal}`, `\${FAKE_NAME}${literal}`,
+    `$FAKE_NAME''${literal}`, `$FAKE_NAME ${literal}`, `$FAKE_NAME; ${literal}`, `$FAKE_NAME$FAKE_OTHER`,
+    `\${FAKE_NAME:-${literal}}`, `\${FAKE_NAME:=${literal}}`, `\${FAKE_NAME-${literal}}`, '${FAKE_NAME:-}',
+    '$(fake-command)', '"$(fake-command)"', '`fake-command`', `$FAKE_NAME\\\n${literal}`, `"$FAKE_NAME"\\\n${literal}`,
+    "${{ '" + literal + "' }}", `\${{ secrets.FAKE_NAME || '${literal}' }}`, `\${{ secrets.FAKE_NAME }}${literal}`, '$1', '$', '${}'];
+  for (const name of keys) {
+    for (const value of refused) assert.throws(() => scan(`  ${name}=${value}\n`), /\(npm-credential(?:-config)?\)$/, `${name}=${value}`);
+    for (const lines of [['$FAKE_NAME', literal], [literal, '$FAKE_NAME']]) {
+      assert.throws(() => scan(lines.map(value => `  ${name}=${value}\n`).join('')), /\(npm-credential(?:-config)?\)$/);
+    }
+  }
+}
 
 // Exercise the format-1 gate, transfer bytes and relocation against the embedded remote helper.
 const offline = fs.mkdtempSync(path.join(os.tmpdir(), 'mini2-offline-'));

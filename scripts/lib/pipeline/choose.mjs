@@ -3,7 +3,7 @@ import { unavailableDayQuota, previousReleaseFallback, releaseUnavailable, indep
 import { candidateParts } from './candidates.mjs';
 import { matchingApproval, needsReviewer } from './filters.mjs';
 import { companyServesInfraRetry, laneTransportDemoted, usesExclusiveInfraOverflow } from './estimate.mjs';
-import { modelPreference, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels, traeStrongFallbackModel, traeSolPreferredModel, hardAstraQueueSol, QUEUE_NO_WORK_DEADLINE_MIN, WATCHER_START_PREFERENCE_MIN } from './policy.mjs';
+import { modelPreference, switchModels, hardPreference, companyDowngrade, normalTierOverflow, mandatoryClaudeSeat, TIERS, SOL, ASTRA, traeStrongSince, traeStrongRetry, traeStrongModels, traeStrongFallbackModel, traeSolPreferredModel, hardAstraQueueSol, QUEUE_NO_WORK_DEADLINE_MIN, WATCHER_START_PREFERENCE_MIN } from './policy.mjs';
 import { personalLaunchChoice, personalLaunchExplanation } from '../personal-launch.mjs';
 import { companyRowCanServe, normalCompanyOrder, normalCompanyRank, normalCompanyCanServe, grantedAlternativeCanStart, measuredLowStart, unmeasuredLowProgress } from './company-service.mjs';
 export const prefersPersonalCodex = task => ['lookup','extract','analysis','implement','implement-hard','debug','science','review','draft','build-run','image-gen','second-opinion'].includes(task.category);
@@ -72,6 +72,11 @@ export function orderCandidates(task, snapshot, rows) {
   const stageKey=(c)=>`${c.accountId}:${c.modelId}`;
   for (const { candidate: c } of rows) minimum.set(stageKey(c), Math.min(minimum.get(stageKey(c)) ?? Infinity, EFFORTS.indexOf(c.effort)));
   let cohort = rows.filter(({ candidate: c }) => EFFORTS.indexOf(c.effort) === minimum.get(stageKey(c)));
+  // The provider switch orders models by task size, before any ETA comparison.
+  const onClaude = r => candidateParts(snapshot, r.candidate).account.kind === 'claude';
+  const mapped = switchModels(task, { kind: 'claude' }, snapshot) ?? [];
+  const mappedModel = mapped.find(id => cohort.some(r => r.ok && r.candidate.modelId === id));
+  if (mappedModel) cohort = cohort.filter(r => !onClaude(r) || r.candidate.modelId === mappedModel);
   // The mandatory-review decision precedes ETA/quota preferences, but never admission.
   const mandatoryClaude = cohort.filter(r => r.ok && !r.estimate.stalled && !r.estimate.capacityReset
     && mandatoryClaudeSeat(task, r.candidate, candidateParts(snapshot, r.candidate).account));

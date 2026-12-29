@@ -42,7 +42,8 @@ const check = (view, model, effort) => {
   assert.equal(view.blocked, false, JSON.stringify(view.why)); assert.equal(view.pick.vendor, 'claude');
   assert.equal(view.pick.model, model); assert.equal(view.pick.effort, effort);
   const args = launchArgs(view);
-  for (const flag of ['--bg', '--remote-control', '--chrome']) assert.ok(args.includes(flag));
+  for (const flag of ['--bg', '--chrome']) assert.ok(args.includes(flag));
+  assert.ok(!args.includes('--remote-control')); assert.equal(value(args, '--settings'), '{"remoteControlAtStartup":false}');
   assert.equal(value(args, '--permission-mode'), 'bypassPermissions');
   assert.equal(value(args, '--model'), model); assert.equal(value(args, '--effort'), effort);
   assert.match(view.pick.command, /launch-audit\.mjs/); assert.match(view.pick.command, /launch-claude-worker\.mjs/);

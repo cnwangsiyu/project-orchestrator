@@ -85,7 +85,8 @@ done
 - `/history?at=<ISO>` 用按文件增量维护的字节偏移索引读取目标行，返回目标时间之前、相差不超过 10 分钟的最近快照。页面和 JSON 响应都使用 `Cache-Control: no-store`。
 - 每个来源最多等 10 秒；失败只让自己的 block 进入 stale，并保留该 block 上一份可用数据。机器和设备仍显示上次成功的数据，并标出距该次采集的时长和当前失败原因；首次采集失败则标为暂无数据。其他来源继续更新。
 - 额度先等 `quota.mjs --json` 1 秒；冷读在 collector 后台继续（同一时间只运行一次，最多 5 分钟）。等待期间比较最近成功值和共享 `quota.json` 的采样时间，取较新的；缓存超过 3 分钟才提示。额度显示个人 main 和 b 的 5 小时、本周和重置卡；Claude 有 5 小时数据时才显示该行。
-- 任务基本状态来自 `quota.mjs --running --json`；项目 `board.json`/任务 `brief.md` 补标题和下一步。`worker-events.jsonl` 提供进展、近 30 分钟失败任务、生命周期事件和队列通知；`route-log.jsonl` 提供路由理由及改派事件。达到提醒时间但队列仍在前进时显示“排队中 · 已提醒”。观测到队列没有前进或超过路由等待阈值时标记异常；“卡住”标签链接到当前排队时段已发送的通知，并计入顶部统计。上一段排队的通知不计入。可复制任务详情中的状态查询文本给对应项目主对话。
+- 任务基本状态来自 `quota.mjs --running --json`，它合并 Codex/TRAE hub 和 Claude 后台会话；项目 `board.json`/任务 `brief.md` 补标题和下一步。`worker-events.jsonl` 提供进展、近 30 分钟失败任务、生命周期事件和队列通知；`route-log.jsonl` 提供路由理由及改派事件。达到提醒时间但队列仍在前进时显示“排队中 · 已提醒”。观测到队列没有前进或超过路由等待阈值时标记异常；“卡住”标签链接到当前排队时段已发送的通知，并计入顶部统计。上一段排队的通知不计入。可复制任务详情中的状态查询文本给对应项目主对话。
+- Claude worker 每轮读一次 `claude agents --json --all`（5 秒超时，见 `scripts/lib/claude-workers.mjs`）：只算工作目录在 `<项目>/tasks/<任务>` 或 `_shared/tasks/<任务>` 下的后台会话，以及用 `board.mjs link <任务> --thread <会话 id 或 8 位短 id>` 关联的会话（以关联的任务为准，不看目录和名称）；主对话除外。`busy`/`working` 为运行中；`blocked` 或 `waiting` 显示「等你」和固定原因；`idle`/`done` 不显示。进程已退出且超过 3 天无活动的待答会话视为已放弃。模型、强度和最近活动取自会话记录末尾的元数据，不读取消息内容。读取失败时单独把 `claudeWorkers` 标为过期，显示上次已知数量或「未知」，不显示 0。Stop hook 只读快照里 5 分钟内的这份清单；没有时在提醒里注明 Claude 状态未知。任务仍未关闭时，对应会话结束一轮或退出后，主对话的下一次 Stop/空闲提醒会说明该 worker 已结束、结果待处理；同一次结束只提醒一次（记录在 `_shared/board/claude-finishes/`），继续工作后再次结束会重新提醒。
 - “项目跟进”按主对话显示待办及等待时长，旧项目名合并到现有主对话，已停用项目不显示。无待办的主对话合为一行；需要你决定的事项高亮置顶，其他事项按等候时间排序，每组首屏显示五项。只显示非零统计，提醒达到三次才提示；工作指令和内部标识不进入跟进明细。
 - 各项目主对话按[卡片日志流程](#card-event-logging)写入 `cards.ndjson`。最新事件为 `asked` 的卡保持开放，超过 `defaultAt` 后仍显示并标为默认已经生效，直到 `answered` 或 `withdrawn`。采集器跳过未来事件，时间相同时优先取关闭事件，其余按追加顺序取最后一条。旧的无时间戳关闭事件按追加位置处理，显示提出时间或未知。开放卡显示项目、标题、提出时间、等待时长、默认动作和生效时间。没有开放卡时显示“没有等你的事”和折叠的最近回答三张。无法解析的行被忽略，并在 block 提示中计数。
 - 用 `node scripts/board/cards.mjs [--data DIR]` 只读列出开放卡片。命令和采集器使用同一套判定逻辑，默认读取 `~/.claude/orchestrator/_shared/board/cards.ndjson`。
@@ -95,7 +96,7 @@ done
 - 上次 PPE 周期来自 `_shared/nightly/vak-ppe-release/cycle-events.jsonl` 的最新记录。上次夜间回归来自 `_shared/nightly/vak-web/runs/*/report.json` 中按 run 目录倒序找到的最新有结果或计划数的记录：页面显示通过数/总数、结束时间和待处理单元。同目录的[项目负责人 `triage.json`](../../references/devbox-run.md#vak-nightly-triage) 覆盖全部失败和缺失单元时，显示「已处理」且不计入健康告警；部分覆盖仍告警并列出剩余单元。其他项目没有可比较的状态文件，不显示伪造的发布数据。
 - “最近发生的事”合并最近 12 小时、最多 40 条：`worker-events.jsonl` 的完成/失败/中断/明确改派、`route-log.jsonl` 的改派 fallback、相邻 `history/*.ndjson` 快照推导的额度用完/重置、`references/global-rules.md` 第二行版本及文件修改时间、VAK PPE history 发布，以及卡片提出/回答。列表按小时分组、新到旧排序，并跟随项目筛选。
 - `hosts.json` 的键是 `res devbox-registry` 的稳定 registry slot 别名（每台机器挑一个），值是板上显示的简称。`local` 和 `mini2-exec-1` 单独用于两台 mini。增加机器时选一个不含地址、邮件或设备标识的 registry slot 别名，添加一个唯一的中文简称。不把原始 host、target 或 registry 描述写入快照。
-- 验证：`KIT_LOCAL_SUITE=1 node scripts/test/run-all.mjs --files board-scenarios.mjs,board-reconcile-scenarios.mjs`。
+- 验证：`KIT_LOCAL_SUITE=1 node scripts/test/run-all.mjs --files board-scenarios.mjs,board-reconcile-scenarios.mjs,claude-workers-scenarios.mjs`。
 
 ### 状态自动核对
 

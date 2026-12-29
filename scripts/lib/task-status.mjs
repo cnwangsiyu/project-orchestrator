@@ -8,9 +8,10 @@ import { workerFacts, refreshBoard, visibleBoard, boardProjects, launchProject }
 import { continuationCounts, readContinuation } from './continuation.mjs';
 import { readQueue, queueOpen } from './user-queue.mjs';
 import { sharedDir, iso, timeOf, oneLine } from './task-storage.mjs';
-import { RUNNING_GRACE_MS, workerStatus } from './board-reconcile.mjs';
+import { RUNNING_GRACE_MS, workerMatches, workerStatus } from './board-reconcile.mjs';
 import { readBoardAliases } from './board-projects.mjs';
 import { workerKey } from './worker-events.mjs';
+import { CLAUDE_SOURCE } from './claude-workers.mjs';
 
 export const parseResourceHolds = (text, project) => String(text).split('\n').flatMap(line => {
   const identity = line.match(/\(([^()/\s]+)(?:\/[^()\s]+)?\)\s+\d{4}-\d\d-\d\d \d\d:\d\d/);
@@ -40,12 +41,13 @@ export const resourceStatus = project => {
   return result.status === 0 && !result.error ? { state: 'KNOWN', holds: parseResourceHolds(result.stdout, project) }
     : { state: 'UNKNOWN', holds: [], reason: 'res status unavailable' };
 };
-export const statusMismatches = ({ board, live, unknown = [], queue, now = Date.now() }) => {
+export const statusMismatches = ({ board, live, unknown = [], claudeWorkers, queue, now = Date.now() }) => {
   const aliases = readBoardAliases();
   const mismatches = [], linked = worker => board.tasks.some(task => task.auto.workers.some(row => workerKey(row) === workerKey(worker))
+    || workerMatches(worker, task, board.project, aliases) && worker.basis === CLAUDE_SOURCE
     || task.links?.some(link => link.thread === worker.thread && (!link.account || link.account === worker.account)));
   for (const task of board.tasks.filter(task => !task.aliasOf)) {
-    const state = workerStatus({ threads: live, unresolved: unknown }, task, board.project, aliases);
+    const state = workerStatus({ threads: live, unresolved: unknown, claudeWorkers }, task, board.project, aliases);
     const lastActivity = Math.max(timeOf(task.stateUpdatedAt ?? task.updatedAt), ...task.auto.workers.map(worker => timeOf(worker.lastActivityAt)));
     if (task.state === 'running' && state !== 'live' && lastActivity > 0 && now - lastActivity > RUNNING_GRACE_MS)
       mismatches.push({ kind: state === 'unknown' ? 'running-unverified' : 'running-without-worker', task: task.id,
@@ -76,8 +78,8 @@ export const projectStatus = async (project, { facts, queue = readQueue(), resou
       lastActivityAt: Math.max(worker.lastActivityAt, timeOf(auto?.lastActivityAt)) };
   }), items = queue.filter(item => sameBoardProject(item.project, project));
   const continuation = await readContinuation(project, { board, now }).then(continuationCounts).catch(() => null);
-  return { schemaVersion: 1, project, continuation, at: iso(now), board, liveWorkers: live, unknownWorkers: facts.live.unresolved.filter(belongs),
-    userQueue: items.filter(queueOpen), resources: resources ?? resourceStatus(project), mismatches: statusMismatches({ board, live, unknown: facts.live.unresolved, queue: items, now }) };
+  return { schemaVersion: 1, project, continuation, at: iso(now), board, liveWorkers: live, unknownWorkers: facts.live.unresolved.filter(belongs), claudeWorkers: facts.live.claudeWorkers,
+    userQueue: items.filter(queueOpen), resources: resources ?? resourceStatus(project), mismatches: statusMismatches({ board, live, unknown: facts.live.unresolved, claudeWorkers: facts.live.claudeWorkers, queue: items, now }) };
 };
 export const allStatusProjects = (facts, queue) => [...new Set([...boardProjects(), ...facts.launches.map(launchProject),
   ...facts.events.map(event => event.project), ...queue.filter(queueOpen).map(item => item.project)].filter(Boolean).map(canonicalBoardProject).filter(project => !retiredBoardProject(project)))].sort();
@@ -91,10 +93,12 @@ export const statusText = pages => pages.map(page => {
   lines.push('Live Workers:');
   for (const worker of page.liveWorkers) {
     const auto = page.board.tasks.flatMap(task => task.auto.workers).find(row => workerKey(row) === workerKey(worker));
-    lines.push(`  ${worker.name ?? '-'} ${worker.account}/${worker.model ?? '?'} ${worker.effort ?? '?'} thread=${worker.followerCommand === 'exec' ? 'exec' : worker.thread ?? '-'} owner=${worker.owner ?? '?'} task=${worker.task ?? '?'} started=${iso(worker.startedAt)} active=${iso(worker.lastActivityAt)} ${auto?.currentStep ?? ''}${worker.queueStalled ? ` | ${worker.queueStalled}` : ''}`);
+    lines.push(`  ${worker.name ?? '-'} ${worker.account}/${worker.model ?? '?'} ${worker.effort ?? '?'} thread=${worker.followerCommand === 'exec' ? 'exec' : worker.thread ?? '-'} owner=${worker.owner ?? '?'} task=${worker.task ?? '?'} started=${iso(worker.startedAt)} active=${iso(worker.lastActivityAt)} ${auto?.currentStep ?? ''}${worker.queueStalled ? ` | ${worker.queueStalled}` : ''}${worker.attention ? ` | needs attention: ${worker.attention}` : ''}`);
   }
   for (const worker of page.unknownWorkers) lines.push(`  UNKNOWN ${worker.account}/${worker.thread}: ${worker.reason}`);
-  if (!page.liveWorkers.length && !page.unknownWorkers.length) lines.push('  none');
+  const claudeUnknown = page.claudeWorkers?.state === 'unknown';
+  if (claudeUnknown) lines.push(`  UNKNOWN claude: ${page.claudeWorkers.reason}`);
+  if (!page.liveWorkers.length && !page.unknownWorkers.length && !claudeUnknown) lines.push('  none');
   lines.push('User Queue:');
   for (const item of page.userQueue) lines.push(`  ${item.id} ${item.status}${item.cardedAt ? '/carded' : ''}${item.task ? ` task=${item.task}` : ''}: ${oneLine(item.question, 150)} | default: ${oneLine(item.default, 100)} | deadline=${item.deadline}`);
   if (!page.userQueue.length) lines.push('  none');

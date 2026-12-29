@@ -10,6 +10,7 @@ import { traeQuota } from './state.mjs';
 import { nodeCliCommand, nodeCliEnv } from './node-cli-env.mjs';
 import { currentWorkerEntry, reconcileHubDispatch } from './hub-dispatch.mjs';
 import { claimProbes, probeArgs } from './trae-health.mjs';
+import { providerAllowed, readWorkerProviders } from './worker-providers.mjs';
 
 const runFile = promisify(execFile);
 
@@ -118,6 +119,8 @@ export const runHubForeground = async ({ account, profile, hub, script, entry = 
     reconcile();
     const tickTrae = () => {
       if (profile?.kind !== 'trae' || !profile.home || process.env.TRAE_PROBE === '0') return;
+      // Recovery and queue probes are model turns. A bad setting also stops them.
+      try { if (!providerAllowed(readWorkerProviders(), profile.kind)) return; } catch { return; }
       const models = profile.models?.map(model => profile.modelIds?.[model] ?? model) ?? Object.values(profile.modelIds ?? {});
       for (const probe of claimProbes(profile.home, Date.now(), models, { planOnly: true }))
         void runFile(process.execPath, [dispatchScript, '--account', name, ...probeArgs(probe)], { timeout: 195000 }).catch(() => {});

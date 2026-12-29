@@ -143,7 +143,7 @@ async function command(bin, args, signal) {
   assert.ok(signal instanceof AbortSignal);
   if (bin === process.execPath) {
     if (args.includes('--running')) {
-      const body = JSON.stringify({ unresolved: [], threads: [w, quotaQueued, inactive, tooling, flatQueued, reroutedNew, ...queueCases] });
+      const body = JSON.stringify({ claudeWorkers: { state: 'ok' }, unresolved: [], threads: [w, quotaQueued, inactive, tooling, flatQueued, reroutedNew, ...queueCases] });
       if (fault === 'workers-noise') return `UNKNOWN claude/fixture: follower gone\n${body}\nquota-warning fixture: unavailable\n`;
       if (fault === 'workers-invalid') return `UNKNOWN claude/fixture: follower gone\n${body.slice(0, -100)}\n`;
       if (fault === 'workers-shape') return '{"threads":null}\n';

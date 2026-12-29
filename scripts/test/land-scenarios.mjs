@@ -22,7 +22,7 @@ function assertPlan(count, hosts, expected, cpu, limits) {
 assertPlan(42, cores => cores <= 6 ? 2 : 0, { shards: 2, parallel: 6 });
 assertPlan(42, cores => cores <= 3 ? 2 : cores <= 4 ? 1 : 0, { shards: 2, parallel: 3 });
 assertPlan(42, cores => cores <= 2 ? 1 : 0, { shards: 1, parallel: 2 });
-assert.match(assertPlan(3, () => null, { shards: 1, parallel: 1 }), /no live admitted width/);
+assert.match(assertPlan(3, () => 0, { shards: 1, parallel: 1 }), /no live admitted width/);
 assertPlan(230, cores => cores <= 36 ? 1 : 0, { shards: 1, parallel: 36 });
 assertPlan(230, cores => cores <= 4 ? 1 : 0, { shards: 1, parallel: 4 });
 assertPlan(230, cores => cores <= 16 ? 3 : 0, { shards: 3, parallel: 16 });
@@ -38,7 +38,7 @@ assertPlan(230, cores => cores <= 20 ? 3 : 0, { shards: 3, parallel: 7 }, expens
 assertPlan(230, cores => cores <= 20 ? 3 : 0, { shards: 1, parallel: 7 }, expensiveCpu, { shards: 1, parallel: 21 });
 assertPlan(230, cores => cores <= 16 ? 3 : 0, { shards: 2, parallel: 16 }, undefined, { shards: 2 });
 assertPlan(230, cores => cores <= 16 ? 3 : 0, { shards: 1, parallel: 16 }, undefined, { parallel: 48 });
-assertPlan(1, () => null, { shards: 1, parallel: 1 });
+assert.match(assertPlan(1, () => null, { shards: 1, parallel: 1, probeFailed: 'no answer' }), /capacity probe failed/);
 const candidates = ['large', 'small'].map(host => ({ machine: `devbox:${host}`, eligible: true, reason: 'open', spareCores: 1 }));
 assertPlan(230, cores => admittedSuiteSlots(candidates, {
   large: { gate: 'headroom', claims: Math.floor(36 / cores) },

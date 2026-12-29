@@ -130,12 +130,18 @@ const binaryUrlCredentials = new RegExp(urlScheme
   + String.raw`(?:(?![/:@$])[\x21-\x7e])+:` + notPlaceholder
   + String.raw`(?:(?![/@{}$])[\x21-\x7e]){6,}@`
   + `(?<host>\\[[0-9a-f:.]+\\]|${dnsHost})${hostEnd}`, 'i');
+// An npm credential value that is exactly one environment or CI variable reference is not a secret. The reference may
+// be quoted, and only quotes, blanks, shell separators or a line continuation may follow it on the line. The
+// continuation needs a blank before it: `$NAME\` would join the next line to the value.
+const variableReference = String.raw`(?:\$[a-z_]\w*|\$\{[a-z_]\w*\}|\$\{\{[ \t]*(?:secrets|vars|env)\.[a-z_]\w*[ \t]*\}\})`;
+const notVariableReference = String.raw`(?![ \t]*["']?${variableReference}["' \t;&|]*(?:(?<=[ \t])\\)?[ \t]*$)`;
 // High-confidence secret formats: applied to every uploaded blob.
 const contentRules = [
   ['private-key-block', privateKeyBlock],
   // Narrow npm form for every blob; the wide form (quoted keys, ':' separators, bare _password) is a data rule so
   // source code such as SwiftUI `_password = State(...)` still crosses (round-2 review SHOULD 1).
-  ['npm-credential', /^[ \t]*(?:_auth(?:Token)?|\/\/[^\r\n]*?:(?:_auth(?:Token)?|_password))[ \t]*=/im],
+  ['npm-credential', new RegExp(String.raw`^[ \t]*(?:_auth(?:Token)?|\/\/[^\r\n]*?:(?:_auth(?:Token)?|_password))[ \t]*=`
+    + notVariableReference, 'im')],
   ['aws-access-key-id', /(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])/],
   ['slack-token', /xox[baprs]-/],
   ['github-token', /gh[pousr]_[A-Za-z0-9]{30,}/],
@@ -201,7 +207,8 @@ const dataRules = (source, language, binary = false) => {
   const keyBoundary = binary ? '(?<![A-Za-z0-9_$])' : '';
   const structuredValue = binary ? String.raw`[\x21\x23-\x7e]{12,}` : '[^\\s"]{12,}';
   return [
-    ['npm-credential-config', /^[ \t]*(?:export[ \t]+)?(?:[^\s=]*:)?["']?_(?:auth(?:token)?|password)["']?[ \t]*[:=][ \t]*\S/im],
+    ['npm-credential-config', new RegExp(String.raw`^[ \t]*(?:export[ \t]+)?(?:[^\s=]*:)?["']?_(?:auth(?:token)?|password)["']?[ \t]*[:=]`
+      + notVariableReference + String.raw`[ \t]*\S`, 'im')],
     ['credential-assignment', new RegExp('(?:password|passwd|secret|api[_-]?key|access[_-]?token)\\s*[:=]\\s*[\'"]' + notPlaceholder + '[^\'"\\s]{12,}[\'"]', 'i')],
     ['structured-credential', new RegExp(keyBoundary + structuredCredential(spacing)
       + (language === 'objc' ? '(?!' + objcMessage + ')' : '') + '"?' + notPlaceholder + structuredValue, 'i')],

@@ -82,9 +82,11 @@ If a browser worker has no browser tool, re-run `route.mjs browser --browser-ori
 Use the full printed Claude command, including `--chrome`, model, effort and Bypass mode;
 never select a Claude browser model by hand. The [browser row](model-evidence.md) defines the lane policy.
 
-Claude commands start in the task directory, explicitly name the workspace in the prompt, and include `--bg --remote-control --permission-mode
-bypassPermissions`, plus the routed model/effort. Remote Control/Bypass are user decisions of
-2026-11-13, independent of settings/defaultMode; `--mode` is compatibility-only. If Claude rejects task-directory
+Claude commands start in the task directory, explicitly name the workspace in the prompt, and include
+`--bg --settings '{"remoteControlAtStartup":false}' --permission-mode bypassPermissions`, plus the routed model/effort.
+Workers run in Bypass (user decision 2026-11-13) and without Remote Control (user decision 2026-12-28). The override is
+needed because the user's settings turn Remote Control on at startup for main conversations, which keep it; the launcher
+merges it with its own hook settings. Both are independent of settings/defaultMode; `--mode` is compatibility-only. If Claude rejects task-directory
 trust, the user decides whether to grant it. Do not construct a
 replacement command that omits its audit or digest injection. Codex writers default full access;
 reviewers stay read-only, test-generated files may use workspace-write, and explicit narrower sandboxes

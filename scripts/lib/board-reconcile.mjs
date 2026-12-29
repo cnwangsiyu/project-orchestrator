@@ -13,6 +13,7 @@ import { iso, jsonLines, oneLine, orchRoot, sharedDir, timeOf, withLock } from '
 import { readWorkerItems } from './worker-disposition.mjs';
 import { hubTerminalStatus, workerKey, workerRunStates } from './worker-events.mjs';
 import { foldQueue, queueOpen, reconcileQueueChecks } from './user-queue.mjs';
+import { claudeWorkerMatches } from './claude-workers.mjs';
 import { kerberosTicketExpiry, queueCheck } from './queue-check.mjs';
 
 const exec = promisify(execFile);
@@ -36,6 +37,7 @@ const sameTurn = (event, item) => event.account === item.account && (event.threa
 
 export function workerMatches(row, task, project, aliases) {
   return Boolean(row.project && aliases.same(row.project, project) && boardTaskId(project, row.task ?? row.name, aliases) === task.id
+    || claudeWorkerMatches(row, task, project, aliases)
     || (task.auto?.workers ?? []).some(worker => identityMatches(worker, row))
     || row.thread && task.links?.some(link => link.thread === row.thread && (!link.account || link.account === row.account)));
 }
@@ -43,7 +45,7 @@ export function workerMatches(row, task, project, aliases) {
 export function workerStatus(census, task, project, aliases) {
   const matches = row => workerMatches(row, task, project, aliases);
   if (census?.threads?.some(matches)) return 'live';
-  return !Array.isArray(census?.unresolved) || census.unresolved.some(matches) ? 'unknown' : 'absent';
+  return !Array.isArray(census?.unresolved) || census.claudeWorkers?.state === 'unknown' || census.unresolved.some(matches) ? 'unknown' : 'absent';
 }
 
 export function runningChange(task, events, items, now) {
