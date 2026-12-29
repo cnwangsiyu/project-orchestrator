@@ -25,7 +25,7 @@ const base = path.join(root, 'scripts/test');
 const sharedState = process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
 const memoryHistory = path.join(sharedState, 'suite-memory');
 const args = process.argv.slice(2), listFailing = args.includes('--list-failing'), stopOnFailure = args.includes('--stop-on-failure');
-const usage = 'usage: run-all.mjs [--list-suites] [--list-failing] [--stop-on-failure] [--no-claim] [--no-local-retry] [--priority] [--on local|devbox] [--files NAME,... | --changed [--base REF]] [--report FILE] [--shards N] [--parallel N] [--receipt-dir DIR] [--fixture-clock night|noon]';
+const usage = 'usage: run-all.mjs [--list-suites] [--list-failing] [--stop-on-failure | --stop-after N] [--no-claim] [--no-local-retry] [--priority] [--on local|devbox] [--files NAME,... | --changed [--base REF]] [--report FILE] [--shards N] [--parallel N] [--receipt-dir DIR] [--fixture-clock night|noon]';
 if (args.includes('--help') || args.includes('-h')) { console.log(usage); process.exit(0); }
 const noLocalRetry = args.includes('--no-local-retry');
 const priority = args.includes('--priority');
@@ -39,7 +39,7 @@ const receiptAt = args.indexOf('--receipt-dir'), receiptDir = receiptAt < 0 ? nu
 const reportAt = args.indexOf('--report'), report = reportAt < 0 ? null : args[reportAt + 1];
 const clockAt = args.indexOf('--fixture-clock'), fixtureClock = clockAt < 0 ? null : args[clockAt + 1];
 const onAt = args.indexOf('--on'), onArg = onAt < 0 ? null : args[onAt + 1];
-const shardsAt = args.indexOf('--shards'), parallelAt = args.indexOf('--parallel');
+const shardsAt = args.indexOf('--shards'), parallelAt = args.indexOf('--parallel'), stopAt = args.indexOf('--stop-after');
 const positiveLimit = (at, flag) => {
   if (at < 0) return null;
   const value = args[at + 1];
@@ -48,6 +48,12 @@ const positiveLimit = (at, flag) => {
 };
 const requestedShards = positiveLimit(shardsAt, '--shards');
 const requestedParallel = positiveLimit(parallelAt, '--parallel');
+const stopAfter = positiveLimit(stopAt, '--stop-after');
+if (stopOnFailure && stopAfter) throw Error('--stop-on-failure and --stop-after are mutually exclusive');
+// Suites that have not started when this many have failed are not run. A few
+// failures still let the plan finish, so one run finds them all and leaves
+// receipts for the rest; a broadly broken change still stops early.
+const failureLimit = stopOnFailure ? 1 : stopAfter ?? Infinity;
 // Explicit widths are operator caps. A landing gate passes its first estimate
 // instead, and lets this runner widen past it.
 const widthLimits = process.env.SUITE_WIDEN === '1' ? {} : { shards: requestedShards, parallel: requestedParallel };
@@ -63,7 +69,7 @@ if (clockAt >= 0 && !Object.hasOwn(FIXTURE_EPOCHS, fixtureClock)) throw Error('-
 if (fixtureClock && receiptDir) throw Error('--fixture-clock cannot reuse suite receipts');
 if (report && fs.existsSync(report)) throw Error('--report refuses to overwrite an existing file');
 if (onAt >= 0 && !['local', 'devbox'].includes(onArg)) throw Error('--on needs local or devbox');
-if (args.some((arg, index) => !['--list-failing', '--stop-on-failure', '--no-claim', '--no-local-retry', '--files', '--report', '--on', '--shards', '--parallel', '--changed', '--base', '--receipt-dir', '--priority', '--fixture-clock'].includes(arg) && ![filesAt, reportAt, onAt, shardsAt, parallelAt, baseAt, receiptAt, clockAt].some(at => at >= 0 && index === at + 1))) throw Error(usage);
+if (args.some((arg, index) => !['--list-failing', '--stop-on-failure', '--stop-after', '--no-claim', '--no-local-retry', '--files', '--report', '--on', '--shards', '--parallel', '--changed', '--base', '--receipt-dir', '--priority', '--fixture-clock'].includes(arg) && ![filesAt, reportAt, onAt, shardsAt, parallelAt, baseAt, receiptAt, clockAt, stopAt].some(at => at >= 0 && index === at + 1))) throw Error(usage);
 if (report) fs.mkdirSync(path.dirname(path.resolve(report)), { recursive: true });
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'project-orchestrator-tests-'));
 const fixtureEnv = directory => {
@@ -238,6 +244,7 @@ const remoteCommand = (place, names, parallel) => {
   if (fixtureClock) remoteArgs.push('--fixture-clock', fixtureClock);
   if (listFailing) remoteArgs.push('--list-failing');
   if (stopOnFailure) remoteArgs.push('--stop-on-failure');
+  if (stopAfter) remoteArgs.push('--stop-after', String(stopAfter));
   if (parallel > 1) remoteArgs.push('--parallel', String(parallel));
   return `SUITE_REMOTE_CHILD=1 SUITE_LOCATION=${place} SUITE_RESULT_STDOUT=1 SUITE_NO_CLAIM_REASON=${quote(place + ' lease owns remote resources')} ${['node', ...remoteArgs].map(quote).join(' ')}`;
 };
@@ -263,7 +270,7 @@ function readRemoteBatch(place, names, output, status) {
   return rows.map(result => ({ ...result, place }));
 }
 
-let failedFast = false;
+let failedFast = false, remoteFailures = 0;
 async function runRemote(place, remoteSuites, mini2Mode = 'shared') {
   const names = remoteSuites.map(suite => suite.name), limits = limitsFor(place, mini2Mode);
   // Split by the width this run may reach, not only by its first layout.
@@ -296,7 +303,8 @@ async function runRemote(place, remoteSuites, mini2Mode = 'shared') {
     const batch = await runRemoteGroups(place, groups, parallel, out, reason, mini2Mode);
     for (const [file, row] of batch.results) results.set(file, row);
     for (const file of batch.missing) missing.add(file);
-    if (stopOnFailure && [...batch.results.values()].some(isFailure)) failedFast = true;
+    remoteFailures += [...batch.results.values()].filter(isFailure).length;
+    if (remoteFailures >= failureLimit) failedFast = true;
     else if (batch.unavailable) {
       // The transport is down for every slot. Do not queue again for the rest.
       const [lost] = batch.results.values();
@@ -629,12 +637,12 @@ async function runAll() {
     const queue = ordered([...byName.keys()]);
     let next = 0;
     const worker = async () => {
-      while (next < queue.length && !(failed && stopOnFailure)) record(await runSuite(byName.get(queue[next++])));
+      while (next < queue.length && failed < failureLimit) record(await runSuite(byName.get(queue[next++])));
     };
     await Promise.all(Array.from({ length: Math.min(parallelism, queue.length) }, worker));
   } else {
     for (const suite of suites) {
-      if (failed && stopOnFailure) break;
+      if (failed >= failureLimit) break;
       record(await runSuite(suite));
     }
   }

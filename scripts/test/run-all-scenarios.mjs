@@ -700,6 +700,28 @@ assert.equal(result.status,1,result.stderr);
 const stopped=JSON.parse(fs.readFileSync(failFastReport)).results;
 assert.equal(stopped[0].pass,false); assert.equal(stopped[1].status,'NOT RUN'); assert.equal(stopped[1].reason,'prior-failure');
 assert.match(result.stdout,/FAIL with NOT RUN:/);
+for (const [args, message] of [[['--stop-after', '0'], /--stop-after needs 1\.\.64/], [['--stop-after'], /--stop-after needs 1\.\.64/],
+  [['--stop-after', '2', '--stop-on-failure'], /mutually exclusive/]]) {
+  const refused = run(['--on', 'local', '--files', firstFile, ...args], {}, [failFast]);
+  assert.notEqual(refused.status, 0); assert.match(refused.stderr, message);
+}
+// A failure below the limit is still a failure, but the plan finishes.
+const limitPreload = path.join(tmp, 'stop-after.mjs');
+fs.writeFileSync(limitPreload, `import cp from 'node:child_process'; import {syncBuiltinESMExports} from 'node:module';
+const original=cp.spawn; cp.spawn=(exe,args,opts)=>{
+ const name=args.at(-1)?.split('/').at(-1);
+ if(name==='${firstFile}')return original(process.execPath,['-e','process.exit(1)'],opts);
+ if(name==='${laterFile}')return original(process.execPath,['-e',''],opts);
+ return original(exe,args,opts);
+};syncBuiltinESMExports();`);
+for (const [limit, later] of [['1', 'NOT RUN'], ['2', undefined]]) {
+  const limited = path.join(tmp, `stop-after-${limit}.json`);
+  result = run(['--on', 'local', '--files', `${firstFile},${laterFile}`, '--stop-after', limit, '--report', limited], {}, [limitPreload]);
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  const rows = JSON.parse(fs.readFileSync(limited)).results;
+  assert.deepEqual(rows.map(row => [row.file, row.pass, row.status]), [[firstFile, false, undefined], [laterFile, limit === '2', later]]);
+}
+console.log('PASS --stop-after finishes the plan below its limit and never hides the failure');
 console.log('PASS all queue batches are required for a complete suite receipt');
 console.log('PASS full-suite claim, release, no-claim guard and small-selection bypass');
 console.log('PASS shard retries: pinned commit, flaky and persistent verdicts, list-failing and reports');

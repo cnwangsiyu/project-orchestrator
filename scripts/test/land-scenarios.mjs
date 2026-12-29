@@ -250,7 +250,8 @@ console.log('usage: good');
   assert.match(done.lines, new RegExp(`RESOLVE OK ${normal.sha}`));
   assert.match(done.lines, /^INTEGRATE OK .*\nSMOKE_PRECHECK OK scripts\/good\.mjs --help\n[\s\S]*^SUITES RUN /m);
   assert.match(done.lines, /--shards 1 --parallel 1/);
-  assert.ok(JSON.parse(log(normal.dir,'gate-args').trim()).includes('--stop-on-failure'));
+  const normalArgs = JSON.parse(log(normal.dir,'gate-args').trim());
+  assert.equal(normalArgs[normalArgs.indexOf('--stop-after') + 1], '3', 'one or two failures let the plan finish');
   assert.equal(normal.remoteHead(), normal.sha);
   assert.equal(log(path.join(normal.dir, 'bare.git'), 'kit-land-receipt'), 'marked\n');
   assert.equal(g(normal.live, 'rev-parse', 'HEAD'), normal.sha);
@@ -391,7 +392,8 @@ export const landingSuites = () => ${JSON.stringify(nativeNames)};
   const continuedArgs = log(stoppedFlake.dir, 'gate-args').trim().split('\n').map(line => JSON.parse(line));
   assert.equal(continuedArgs.length, 4);
   assert.equal(continuedArgs.at(-1)[continuedArgs.at(-1).indexOf('--files') + 1], 'other-scenarios.mjs');
-  assert.ok(!continuedArgs.at(-1).includes('--stop-on-failure'));
+  assert.ok(continuedArgs[0].includes('--stop-after'));
+  assert.ok(!continuedArgs.at(-1).includes('--stop-after'));
   const partialContinuation = fixture('R-flake-stop-partial-infra', 'flake-stop-partial-infra', 'task.txt', undefined,
     { 'scripts/test/mini2-scenarios.mjs': '' });
   const incompleteContinuation = await partialContinuation.invoke({
@@ -455,9 +457,9 @@ export const landingSuites = () => ${JSON.stringify(nativeNames)};
     for (const args of baselines) {
       assert.equal(args[args.indexOf('--shards') + 1], '1');
       assert.equal(args[args.indexOf('--parallel') + 1], '1');
-      assert.ok(!args.includes('--stop-on-failure'));
+      assert.ok(!args.includes('--stop-after'));
     }
-    assert.equal(candidate.includes('--stop-on-failure'), !keepGoing);
+    assert.equal(candidate.includes('--stop-after'), !keepGoing);
     assert.equal(failing.remoteHead(), failing.previous);
   }
   for (const accepted of [undefined,'pipeline-invariants.mjs','mini2-scenarios.mjs']) {
