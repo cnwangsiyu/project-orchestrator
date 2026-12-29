@@ -116,7 +116,7 @@ try {
   fs.chmodSync(profile.envFile, 0o600);
   assert.equal((await startProxy()).unavailable, undefined);
   const request = (session, model = MODELHUB_MODEL) => fetch(base + '/responses', {
-    method: 'POST', headers: { 'content-type': 'application/json', session_id: session, authorization: 'Bearer ignored' },
+    method: 'POST', headers: { 'content-type': 'application/json', 'session-id': session, authorization: 'Bearer ignored' },
     body: JSON.stringify({ model, input: 'fixture' }),
   });
   assert.equal((await request('wrong', 'gpt-6.2-astra')).status, 400);

@@ -165,7 +165,7 @@ async function forwardModelhub(req, res, body, payload, signal) {
     return '';
   });
   const input = Math.ceil(Buffer.byteLength(text) / 3) + images * 16384;
-  const session = req.headers.session_id ?? req.headers['x-codex-thread-id'];
+  const session = req.headers['session-id'] ?? req.headers['thread-id'] ?? req.headers.session_id;
   const worker = typeof session === 'string' ? createHash('sha256').update(session).digest('hex').slice(0, 16) : null;
   const deadline = Date.now() + MODELHUB_WAIT_MS;
   if (queued >= MODELHUB_LIMITS.pacedQpm) return denied(res, MODELHUB_WAIT_MS);
