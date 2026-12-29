@@ -254,6 +254,7 @@ source for the generator:
 - <!-- brief:git-commit --> Local commits only on the task branch; no push and no attribution or tool trailers.
 - <!-- brief:git-readonly --> Do not commit; no push.
 - <!-- brief:device-lease --> Take and return the device through `res` with a lease of at most 2 hours; yield when another project queues, restoring and reading back the declared baseline before return.
+- <!-- brief:worker-ending --> End with a statement, never with a question: a question at the end leaves the session waiting for the user. Put open decisions in report.md under "For the orchestrator".
 
 A task keeps brief.md/report.md; the report opens with `DONE` or `BLOCKED`, then `## Summary` (at most 20 lines): outcome, changes/commits,
 verification, user decisions and risks. Final starts `[<id>] DONE | QUESTION | BLOCKED | FAILED`,

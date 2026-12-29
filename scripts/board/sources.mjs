@@ -98,7 +98,8 @@ function worker(row, state, startedAt = row.startedAt, aliases = readBoardAliase
     runningTools: number(queue.runningTools ?? row.runningTools) ?? 0,
     taskDir: string(row.taskDir) || null, outFile: string(row.outFile) || null,
     finishedNotExited: object(row.finishedNotExited) ? row.finishedNotExited : null,
-    ...(row.basis === CLAUDE_SOURCE && { basis: row.basis, attention: string(row.attention) || null, sessionShortId: string(row.sessionShortId) || null }),
+    ...(row.basis === CLAUDE_SOURCE && { basis: row.basis, attention: string(row.attention) || null, sessionShortId: string(row.sessionShortId) || null,
+      assigned: row.assigned === true, open: Number.isSafeInteger(row.pid) }),
   };
 }
 const claudeRow = row => row.basis === CLAUDE_SOURCE;

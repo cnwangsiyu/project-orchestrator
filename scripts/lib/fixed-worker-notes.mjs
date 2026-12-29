@@ -44,6 +44,8 @@ export const WORKER_NOTES = Object.freeze({
   completionWait: 'Run long preflights, builds, device runs and repeated suites through one detached watched wrapper with a log and an atomic exit-code file. Reuse scripts/devbox-run.mjs or scripts/mini2-run.mjs for remote commands and scripts/heavy-build.sh for local builds. End the turn when completion notification is armed, or block on one completion wait: node <skill>/scripts/wait-done.mjs <exit-file> --timeout <seconds>. Never use sleep/poll loops or repeated short status checks across model turns. Preserve the wrapper parent watch, resource returns and PID-only cleanup; mask task logs before reading them.',
   audit: 'launch audit: every launch must match its route/actual task identity; --user-ok is only a reference to a real scoped decision, never inferred from urgency.',
 });
+// The same sentence as brief:worker-ending in references/worker-operations.md, for launches without a generated brief.
+export const CLAUDE_WORKER_ENDING = 'End with a statement, never with a question: a question at the end leaves the session waiting for the user. Put open decisions in report.md under "For the orchestrator".';
 // Printed only in a Claude --signing launch; WORKER_NOTES entries go to every worker.
 export const CLAUDE_SIGNING_NOTE = 'Registered own-test signing (--signing): follow the global worker rule "Allowed with the user\'s 2026-11-13 authorization" exactly. Sign only a package registered by manifest and hash in ~/.claude/orchestrator/_shared/user-signing/registry.json, with an identity on the ~/.claude/orchestrator/_shared/user-signing/identities.json allowlist; check both at action time, immediately before signing, and treat both files as read-only. Pass secrets only as that rule allows, never in argv, env or logs; mask the logs and scan them. Re-lock the keychain unless another registered signing run is active, and write a receipt under user-signing/receipts/. Anything else is BLOCKED.';
 export const FF_MAIN_WORKER_NOTE = "full access: you may land your verified work yourself as a plain fast-forward push to main after the project's landing gate passes; never force-push, never create merge commits on main, never push other branches' work; commits carry no co-author/tool trailer";
@@ -85,7 +87,7 @@ export const fixedWorkerInstructions = ({ workerLanding, vendor } = {}) => [
   '- For background work: ' + WORKER_NOTES.background,
   '- For independent reviewer sets: ' + WORKER_NOTES.reviewers,
   ...(vendor === 'claude'
-    ? ['- Write questions for the orchestrator in report.md (or the report path named in the brief). If a decision blocks the task, end the turn BLOCKED and name the decision.']
+    ? ['- Write questions for the orchestrator in report.md (or the report path named in the brief). If a decision blocks the task, report BLOCKED and name the decision there. ' + CLAUDE_WORKER_ENDING]
     : ['- For worker talkback: ' + WORKER_NOTES.talkback, '- For worker talkback: ' + WORKER_NOTES.talkbackIdentity]),
   '- For shared global CLIs: ' + (vendor === 'claude'
     ? WORKER_NOTES.sharedCli.replace('with codex-worker note --kind risk', 'in your report') : WORKER_NOTES.sharedCli),
