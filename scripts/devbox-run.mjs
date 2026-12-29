@@ -1248,7 +1248,7 @@ if d.get('reuseAllowed') and result['present'] and all(item['present'] for item 
     if result['sameRefClean']:
         result['sameRefClean']=old.get('repository')==d['repository'] and old.get('slot')==d['slot'] and not old.get('untracked')
         if result['sameRefClean']:
-            meta.write_text(json.dumps({'slot':d['slot'],'repository':d['repository'],'lastUsed':time.time(),'untracked':[],'job':d['job'],'holder':d['holder'],'runId':d['runId'],'affinity':d.get('affinity'),'origin':d.get('archiveOrigin')}))
+            meta.write_text(json.dumps({'slot':d['slot'],'repository':d['repository'],'lastUsed':time.time(),'untracked':[],'job':d['job'],'holder':d['holder'],'runId':d['runId'],'affinity':d.get('affinity'),'origin':d.get('archiveOrigin'),'commit':d['commit']}))
             for name in ['gradle','npm','pnpm','ccache','pip','toolchains']: (root/'shared'/name).mkdir(parents=True,exist_ok=True)
 print(json.dumps(result))
 `,
@@ -1270,10 +1270,11 @@ if d.get('repair') and not (ws.exists() and any(ws.iterdir())): sys.exit(0) # A 
 with open(str(repo)+'.lock','a') as lock:
     fcntl.flock(lock,fcntl.LOCK_EX)
     if d.get('repair'):
-        # Same cleaning as before a run, at the commit that is already checked out.
-        slot_gitdir(ws,repo); d['commit']=slot_git(ws,'rev-parse','HEAD').decode().strip()
+        # Same cleaning as before a run, at the last commit that was prepared here. HEAD can be the commit that failed.
+        slot_gitdir(ws,repo)
         if meta.is_symlink(): raise ValueError('unsafe slot receipt or gitfile: '+str(ws))
         kept=json.loads(meta.read_text()) if meta.is_file() else {}
+        d['commit']=slot_last_commit(ws,kept)
         d.update({name:kept.get(name) for name in ('affinity','job','holder','runId')},archiveOrigin=kept.get('origin'),
                  previousOwner={name:kept.get(name) for name in ('job','runId','holder')})
     require_pinned_objects(repo,d['commit'],'worktree')
@@ -1333,9 +1334,9 @@ with open(str(repo)+'.lock','a') as lock:
                 if target.is_file(): target.unlink()
         slot_git(ws,'reset','--hard',d['commit'])
         # BC-117: drop untracked leftovers of earlier runs (not ignored build caches) so each run sees only its own overlay.
-        slot_clean(ws,'-e','.data/')
+        slot_clean(ws,*SLOT_KEEP)
         # The new commit can change ignore rules or retire a module, which exposes further repositories.
-        if slot_clear_nested([ws],ws,d,planned): slot_clean(ws,'-e','.data/')
+        if slot_clear_nested([ws],ws,d,planned): slot_clean(ws,*SLOT_KEEP)
         def restore_existing(tree,parent_gd):
             for rel,pin in slot_links(tree):
                 child=slot_child(tree,rel)
@@ -1344,13 +1345,13 @@ with open(str(repo)+'.lock','a') as lock:
                 restore_existing(child,child_gd)
         restore_existing(ws,gd)
         nested_warn(ws)
-        slot_refuse_dirty('slot still dirty',ws,slot_status(ws,'--','.',':(exclude).data'))
+        slot_refuse_dirty('slot still dirty',ws,slot_leftovers(ws))
     else:
         if ws.exists() and any(ws.iterdir()): raise ValueError('unowned partial checkout: '+str(ws))
         ws.parent.mkdir(parents=True,exist_ok=True)
         subprocess.run(['git','--git-dir='+str(repo),'worktree','add','--detach',str(ws),d['commit']],check=True,stdout=subprocess.DEVNULL)
     if d.get('lfsFiles'): print('DEVBOX_LFS='+json.dumps(slot_lfs_place(ws,slot_gitdir(ws,repo),d['lfsFiles'])),flush=True)
-    meta.write_text(json.dumps({'slot':d['slot'],'repository':d['repository'],'lastUsed':time.time(),'untracked':d['untracked'],'job':d.get('job','unknown'),'holder':d['holder'],'runId':d['runId'],'affinity':d.get('affinity'),'origin':d.get('archiveOrigin')}))
+    meta.write_text(json.dumps({'slot':d['slot'],'repository':d['repository'],'lastUsed':time.time(),'untracked':d['untracked'],'job':d.get('job','unknown'),'holder':d['holder'],'runId':d['runId'],'affinity':d.get('affinity'),'origin':d.get('archiveOrigin'),'commit':d['commit']}))
     exclude=pathlib.Path(subprocess.check_output(['git','-C',str(ws),'rev-parse','--path-format=absolute','--git-path','info/exclude'],text=True).strip())
     exclude.parent.mkdir(parents=True,exist_ok=True)
     previous=exclude.read_bytes() if exclude.exists() else b''
@@ -2235,6 +2236,30 @@ export async function storeIdentity(repo, project, state, originOverride) {
   if (project) return repositoryId('project:' + project);
   if (originOverride !== undefined) return repositoryId('origin:' + normalizedOrigin(originOverride, repo));
   return (await checkoutIdentity(repo, state)).id;
+}
+
+// Most projects use many repositories under one name. A project registered in the kit config uses one: under another
+// repository's commit the ignore rules differ, and its earlier output on the slot would turn into leftovers.
+function registeredRepository(project) {
+  try {
+    const projects = JSON.parse(fs.readFileSync(new URL('../references/kit-config.json', import.meta.url), 'utf8')).singleRepositoryProjects || {};
+    return Object.hasOwn(projects, project) ? projects[project] : undefined;
+  } catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
+}
+
+async function checkProjectRepository(opts, state) {
+  const registered = registeredRepository(opts.project), { scanOrigin, sourceCommit, commit } = opts.snapshot;
+  if (!registered || scanOrigin === registered.origin) return;
+  if (!scanOrigin || path.isAbsolute(scanOrigin)) {
+    console.warn(`WARNING: --repo ${opts.repo} has no network origin, so it is not checked against ${registered.origin}, the registered repository of project ${opts.project}`);
+    return;
+  }
+  // Forks and moved remotes have another origin, but the same first commit. A shallow clone does not have it.
+  const roots = checked(await execute('git', ['-C', opts.repo, 'rev-list', '--max-parents=0', sourceCommit || commit, '--'],
+    { state, env: offlineGitEnv(process.env) }), 'source root commits').trim().split('\n');
+  if (!roots.includes(registered.rootCommit))
+    throw Error(`--repo ${opts.repo} has origin ${scanOrigin}, but project ${opts.project} uses only ${registered.origin} (singleRepositoryProjects in references/kit-config.json), and they share no first commit. `
+      + 'No checkout was changed. Use a separate --project name for this repository, or pass the right --repo. For a shallow clone of a fork, run git fetch --unshallow first');
 }
 
 async function scanTransfer(snapshot, scope, bases, state, env = process.env) {
@@ -5328,6 +5353,7 @@ async function main(args) {
       opts.parentClaim = { slot: row.slot, host: row.host, pid: process.ppid };
     }
     opts.snapshot = await snapshot(opts, temp, state);
+    await checkProjectRepository(opts, state);
     await prepareSeeds(opts,temp,state);
     if (state.cancel) return state.cancel;
     if (opts.autoQueueTimeout) {

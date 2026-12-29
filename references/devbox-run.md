@@ -442,7 +442,7 @@ experiment through the snapshot. Cleanup is an acquisition gate, not a release h
 - **Quarantined:** everything else, including linked checkouts, repositories that contain other repositories, and a group in which one borrows objects. The whole directory is renamed to `ROOT/nested-quarantine/<UTC time>-<id>/payload` on the same disk. `source.json` beside it records the original path, reason, size and previous job.
 - **Left in place:** a symlinked path or `.git`, files of another user, another filesystem, or a full quarantine. The slot then counts as dirty.
 
-The log has one line for each repository, and `nestedRepositories` in the attempt has the same data. Registered submodules, planned modules, ignored build caches and `.data` are not touched.
+The log has one line for each repository, and `nestedRepositories` in the attempt has the same data. Registered submodules, planned modules, ignored build caches and `.data` are not touched. In the slot root's repository this covers `.data/` at every depth, also when the new commit does not ignore it: it can be the only copy of a job's output, so it is kept and does not make the slot dirty. Only the top-level `.data` has a scoped cleanup. **A nested `.data`, like any ignored file, stays visible to later jobs of the same project on that slot,** so a job must not trust one that it did not write.
 
 The quarantine holds at most 12 entries and 40 GiB per runner root. Entries never expire, because each can be the only copy. The hourly cold archive does not cover them: it accepts only browser evidence files. The owner reviews an entry and removes it by hand.
 
@@ -450,7 +450,7 @@ When a quarantine is over half of either limit, each run that prepares a slot th
 
 Verified LFS files move to the slot's `devbox-lfs/` store before this step and move back after the dirty check, so they are never leftovers and never quarantined. If a preparation stops in between, the content stays in the store or in the checkout, and the next run uses it. A repair leaves pointer text in the checkout and keeps all stored content, also below the disk limit.
 
-If a checkout is still dirty, the error names at most 10 leftover paths and prints the repair command. `devbox-dirty-slots.json` in the shared state marks that slot for this project and source store. Placement then skips it for them, and other projects can still use it. The repair takes the slot's own lease, runs the same cleaning at the current commit, and clears the mark only if the checkout is clean:
+If a checkout is still dirty, the error names at most 10 leftover paths and prints the repair command. `devbox-dirty-slots.json` in the shared state marks that slot for this project and source store. Placement then skips it for them, and other projects can still use it. The repair takes the slot's own lease, resets to the last commit that was prepared there successfully (from the slot receipt, or the reflog for a receipt without `commit`), runs the same cleaning, and clears the mark only if the checkout is clean:
 
 ```sh
 node scripts/devbox-run.mjs repair-slot --slot devbox-cn-1
@@ -1019,8 +1019,17 @@ root without following symlinks in parent directories.
 It applies the patch to both the remote index and checkout,
 so the next reset also removes staged additions. It uploads a tar of `git ls-files --others
 --exclude-standard`. Keep generated caches ignored by Git so they do not
-become upload overlays. Each project name selects one repository identity, including across linked
-worktrees. Without a project, the runner hashes the normalized origin (host in
+become upload overlays. Each project name selects one source store, including across linked worktrees.
+The store id is a hash of the project name only, so all repositories under one
+name share the store and the slot checkouts. That is normal for most projects.
+A project in `singleRepositoryProjects` in `references/kit-config.json` uses one
+repository: `origin` is its normalized origin (host and path, without transport,
+user or `.git`) and `rootCommit` is its first commit. For such a project the
+runner refuses, before it takes a slot, a `--repo` with another network origin
+that does not contain `rootCommit`. Use a separate project name for it. URL forms,
+forks and moved remotes pass. A shallow clone passes only with the registered
+origin. A repository without a network origin passes with one warning line.
+Without a project, the runner hashes the normalized origin (host in
 lowercase, without transport, user or trailing `.git`). With no origin it hashes
 the real path of the Git common directory. On a box with an older basename
 store, the runner records a matching store in place when it can verify shared

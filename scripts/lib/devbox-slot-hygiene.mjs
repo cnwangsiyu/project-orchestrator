@@ -49,6 +49,16 @@ def slot_gitdir(tree,repo,parent=None):
         raise ValueError('hidden index entries in slot checkout: '+slot_display(tree))
     return gd
 
+def slot_last_commit(ws,receipt):
+    """The commit of the last preparation that succeeded. A failed one can leave HEAD on another commit."""
+    if receipt.get('commit'): return receipt['commit']
+    # An older receipt has no commit, but the first later move of HEAD started there.
+    log=slot_gitpath(ws,'--absolute-git-dir')/'logs/HEAD'
+    if receipt.get('lastUsed') and log.is_file():
+        for line in log.read_text(errors='replace').splitlines():
+            if int(line.split('\t')[0].split()[-2])>receipt['lastUsed']: return line.split()[0]
+    return slot_git(ws,'rev-parse','HEAD').decode().strip()
+
 def slot_child(parent,rel):
     path=pathlib.PurePosixPath(rel)
     if not path.parts or path.is_absolute() or '..' in path.parts or '.git' in path.parts:

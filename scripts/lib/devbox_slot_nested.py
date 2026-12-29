@@ -12,11 +12,16 @@ def nested_git(root, *args):
                                    env=env, stderr=subprocess.DEVNULL, timeout=120)
 
 
+# Cleaning and the dirty check must exempt the same paths: `.data/` of the slot root at every depth. When another
+# commit no longer ignores a nested one, it can be the only copy of a job's output.
+SLOT_KEEP = ('-e', '.data/')
+
+
 def nested_roots(tree, ws, skip):
     """Outermost untracked, nonignored repositories. Never enters registered modules or .data."""
-    paths = ['--', '.']+([':(exclude).data'] if tree == ws else [])
+    keep = ['-x', SLOT_KEEP[1]] if tree == ws else []
     roots, tracked = [], {}
-    for raw in slot_git(tree, 'ls-files', '--others', '--exclude-standard', '-z', *paths).split(b'\0'):
+    for raw in slot_git(tree, 'ls-files', '--others', '--exclude-standard', *keep, '-z').split(b'\0'):
         parts = pathlib.PurePosixPath(os.fsdecode(raw)).parts
         # Git prints a repository as `name/`. One without a commit can be listed file by file.
         for depth in range(1, len(parts)+(1 if raw.endswith(b'/') else 0)):
@@ -170,6 +175,12 @@ def slot_refuse_dirty(label, tree, names):
     print(json.dumps({'dirty': {'paths': names[:10], 'total': len(names)}}), flush=True)
     more = f' and {len(names)-10} more' if len(names) > 10 else ''
     raise RuntimeError(f'{label}: {slot_display(tree)}; left: '+', '.join(json.dumps(name) for name in names[:10])+more)
+
+
+def slot_leftovers(ws):
+    """What is left after the slot root was reset and cleaned with SLOT_KEEP."""
+    untracked = slot_git(ws, 'ls-files', '--others', '--exclude-standard', '-x', SLOT_KEEP[1], '--directory', '--no-empty-directory', '-z')
+    return slot_status(ws, '--untracked-files=no')+[os.fsdecode(name) for name in untracked.split(b'\0') if name]
 
 
 def slot_status(tree, *args):
