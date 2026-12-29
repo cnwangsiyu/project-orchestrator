@@ -590,6 +590,27 @@ sampled RSS. These are best-effort limits. Short spikes can go undetected,
 and summed RSS counts shared pages once per process. CPU usage receipts
 include sampled process-tree CPU time.
 
+### Disk writes
+
+New files stay in memory until the kernel flushes them, about 30 s later and in
+one piece. A single dependency install fills a devbox disk this way, and every
+commit of every other job then waits in its queue. The supervisor therefore
+writes the new files of its own run (workspace and `TMPDIR`) back earlier, in
+8 MB chunks, at 120 MB/s per disk for all runs on the host together. It starts
+when the host has 64 MB of unwritten data and leaves out files changed in the
+last three seconds. Runs take turns through a lock per disk in `ROOT/write-back/`;
+the kernel releases the lock of a process that died. After ten seconds without a
+turn, a run leaves that chunk to the kernel. Commands never wait for any of this
+and are never stopped, so a run takes as long as before.
+
+The shard log ends with one `paced write-back` line when something was written
+early. `runtimeResources.writeBack` has the limit, bytes, chunks, waiting time
+for other runs, skipped bytes and scan time. The limit covers files created or
+grown during the command. It does not cover source preparation, a file rewritten
+in place in a directory without recent changes, commands that call `fsync` themselves, or
+what is still unwritten when the command ends. It is not a cgroup limit: the
+devboxes run cgroup v1 and delegate only cpu, memory and pids to the user.
+
 The outer lease also uses the generous memory ceiling, with a verified systemd
 scope when available. The supervisor always samples summed process-tree RSS; a
 sustained two-second overage ends the lease even when it has a systemd scope.
@@ -947,8 +968,17 @@ It restores each LFS entry's `skip-worktree` and `assume-unchanged` flags.
 Sparse paths therefore remain in the committed tree, and local edits hidden by
 these flags remain excluded from the overlay. Pointer findings in those
 committed paths produce a warning rather than changing the index flags.
-Hydrated LFS files therefore carry their working-tree bytes,
-including when Git's normal clean filter would hide a difference from HEAD.
+A hydrated file whose bytes match its committed pointer (SHA-256 and size) is not
+part of the patch. The slot keeps such files between runs: checkout moves the
+verified files into `devbox-lfs/` in the slot's Git worktree directory, resets
+the tree, then checks their SHA-256 again and moves them back. Only content the
+slot lacks is sent, as one compressed archive (`lfsContent` phase). The working
+tree and index end up as if a binary patch had been applied. Runs on an exact
+ref get pointer text and leave the kept files in place. Content that no run used
+for seven days is deleted, and unneeded content at once below 73 GiB free disk.
+`attempts[].lfs` records `files`, `bytes`, `sentFiles` and `sentBytes`.
+Edited LFS files still travel in the patch. Hydrated LFS files therefore carry
+their working-tree bytes, including when Git's normal clean filter would hide a difference from HEAD.
 These settings are command-scoped; other clean filters still run and the
 source repository's index and configuration are preserved. Unhydrated LFS
 pointers in ordinary tracked or nonignored untracked worktree files are refused before

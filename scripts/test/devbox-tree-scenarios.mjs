@@ -386,7 +386,7 @@ with patch.object(pathlib.Path,'iterdir',iterdir), patch.object(os,'readlink',re
   const legacyWire = value => value.replaceAll('|[A-Za-z0-9][A-Za-z0-9_.-]*-[1-9][0-9]*', '');
   const hash = value => createHash('sha256').update(legacyWire(value)).digest('hex');
   const coldOps = ['cold-plan', 'cold-read', 'cold-record', 'cold-retire'];
-  const nonRun = Object.fromEntries(Object.entries(remoteScripts).filter(([operation]) => !['run', 'submodule', 'checkout', 'inspect', 'cleanup', 'reconnect', 'input-map', 'input-exists', 'probe', 'gc', 'units', 'inputs', 'inputs-ready', 'seed', 'upload-probe', 'toolchains', 'metrics', ...coldOps].includes(operation)));
+  const nonRun = Object.fromEntries(Object.entries(remoteScripts).filter(([operation]) => !['run', 'submodule', 'checkout', 'lfs', 'inspect', 'cleanup', 'reconnect', 'input-map', 'input-exists', 'probe', 'gc', 'units', 'inputs', 'inputs-ready', 'seed', 'upload-probe', 'toolchains', 'metrics', ...coldOps].includes(operation)));
   // Only the age field was added to legacy GC inventory; retain the baseline for everything else.
   const inventoryAge = ",'lastUsed':row['lastUsed']";
   assert.ok(nonRun.inventory.includes(inventoryAge));
@@ -418,8 +418,8 @@ os.statvfs=fixture_statvfs
   assert.equal(hash(remoteScripts.probe), '0e588ca49c9990b44d630e7387c462e5a2438463e70e6f9f245866a018c36869', 'hardware probe measures the registered root and reports OS/architecture for placement');
   assert.equal(hash(remoteScripts['input-exists']), '0262de5525e89179996e8ed57e591d620d36ca53c7754ee894705b98bb7a0d2e', 'input creation diagnostic uses validated paths and stat-only existence checks');
   assert.equal(hash(remoteScripts.inspect), 'a956c1db29a8a35a0c6802df9d2f0dc40c461e92d70c89064694c2afa6c69440', 'inspect wire snapshot preserves workspace origin on clean reuse');
-  assert.equal(hash(remoteScripts.checkout), '6c3520b4c86738fdde5731f8686e149dbc1bad309e01945ee6011a086b492bc4', 'checkout preserves the owned store across registered root aliases');
-  assert.equal(hash(remoteScripts.submodule), '9eba022d4172281f5d190b6252ad40ee12ad83d5587205368668030fdd065305', 'submodule wire snapshot shares the slot hygiene helpers');
+  assert.equal(hash(remoteScripts.checkout), 'f47a4c688f49b521dcbba2dc08c2e18b9f16a03964c1850ec720effbb30706b8', 'checkout keeps the owned store across root aliases and hydrated LFS files across resets');
+  assert.equal(hash(remoteScripts.submodule), '9948b1f32a8c703e50eef49b0647da4d7298121194da94021ae394e35fc06caf', 'submodule wire snapshot shares the slot hygiene helpers');
   assert.match(remoteScripts.run, /scope_command\(scope,weight_cores,d\['memoryBytes'\],scope_receipt\)/);
   assert.match(remoteScripts.run, /save\('done\.json',[^\n]+?runtimeResources[^\n]+?observedUsage/);
   assert.match(remoteScripts.run, /print\('DEVBOX_LIVE_USAGE='\+usage,file=sys\.stderr/);
