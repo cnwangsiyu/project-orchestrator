@@ -255,7 +255,9 @@ valid payload records `Stop` or `SessionStart` only after actual-history and wor
 confirms recovery after a respawn attempt. Exceeding 1 MiB retains the activity heartbeat but cannot deliver or acknowledge results.
 Recognition uses a bounded 4 KiB per-session index of the actual history, tied to the history file's generation,
 and rechecks the source at least every 30 seconds. Archived retired titles are checked even when an input supplies
-a different title. Old heartbeat files never establish identity. The inbox waits at most 80 ms for this recognition read; rules delivery
+a different title. Old heartbeat files never establish identity. At Stop the inbox waits at most 80 ms for this recognition read.
+SessionStart may use the hook's own budget less 250 ms: only it can export `ORCHESTRATOR_OWNER`, and no later Stop repairs a
+missed export. It writes that line as soon as the identity is proven, before any inbox or rules work. Rules delivery
 history reads get 15 ms, ancestry probes share 20 ms, and worker-rule network probes cannot extend the deadline.
 Pending inbox results take priority over worker-rule pushes; the tracked watcher retries pushes, and the hook names
 the explicit `codex-worker rules-push --owner <id>` retry when a push is deferred.

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeHookHeartbeat } from './lib/hook-heartbeat.mjs';
 import { readHookInbox } from './lib/hook-inbox.mjs';
-import { readInboxIdentity } from './lib/hook-session.mjs';
+import { HOOK_IDENTITY_BUDGET_MS, readInboxIdentity } from './lib/hook-session.mjs';
 import { readHookInput } from './lib/hook-input.mjs';
 import { validRulesSession, readSeen, withRulesDelivery, hookOutput, cleanupRulesDelivery } from './lib/rules-delivery.mjs';
 import { validOwner, deliverAsync, hasWatcherAsync, hookEventLine, followerAlive } from './lib/worker-events.mjs';
@@ -43,7 +43,16 @@ try {
     await inputStamp;
     process.exit(0);
   }
-  const identity = await readInboxIdentity(input, { beforeHistory: inputStamp });
+  // Only SessionStart can export the owner, and no later Stop repairs a missed export. Let its identity check use the
+  // hook's own budget, less the time to deliver, instead of giving up at the short Stop limit on a loaded machine.
+  const start = input.hook_event_name === 'SessionStart';
+  const identity = await readInboxIdentity(input, { beforeHistory: inputStamp,
+    ...(start && { budgetMs: Math.max(HOOK_IDENTITY_BUDGET_MS, deadlineAt - Date.now() - 250) }) });
+  if (start && identity.deliver && process.env.CLAUDE_ENV_FILE) {
+    // Export before any other work can spend the budget or fail. Whatever proves delivery to this session also proves
+    // its own ID. Append only the public owner ID; never read or copy the environment file.
+    await fs.appendFile(process.env.CLAUDE_ENV_FILE, `\nexport ORCHESTRATOR_OWNER='${input.session_id}'\n`).catch(() => {});
+  }
   const identityStamp = identity.reason ? Promise.resolve(inputStamp).then(() =>
     writeHookHeartbeat(input.session_id, 'identityUnknown', startedAt, { identityReason: identity.reason })) : inputStamp;
   if (!identity.deliver) {
@@ -63,7 +72,7 @@ try {
   clearTimeout(rulesTimer);
   const useRules = rulesAvailable;
   await captureStopTasks(input).catch(() => {});
-  const owner = input.session_id, start = input.hook_event_name === 'SessionStart';
+  const owner = input.session_id;
   const scanned = await readHookInbox(owner, { deadlineAt: Math.min(Date.now() + 60, deadlineAt - 110) });
   const snapshot = scanned.snapshot;
   // A continuation never blocks or acknowledges again. Remember the registry so the next Stop can recognise a reported exit.
@@ -71,10 +80,6 @@ try {
     await stopBackgroundState(owner, input.background_tasks, snapshot, { ancestryDeadline: Math.min(Date.now() + 20, deadlineAt - 100), partial: !scanned.complete });
     if (scanned.complete) await stampSuccess();
     process.exit(0);
-  }
-  if (start && !identity.reason && process.env.CLAUDE_ENV_FILE) {
-    // Append only the public owner ID; never read or copy the environment file.
-    await fs.appendFile(process.env.CLAUDE_ENV_FILE, `\nexport ORCHESTRATOR_OWNER='${owner}'\n`);
   }
   let deliveryFailed = false;
   const deliveryAction = async (rules) => {

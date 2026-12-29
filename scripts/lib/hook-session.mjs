@@ -34,7 +34,7 @@ async function cacheSession(file, entry) {
 }
 
 // Cache only the actual rules-history row, tied to its source generation and a short recheck interval.
-async function indexedHistory(owner, beforeHistory) {
+async function indexedHistory(owner, beforeHistory, attempts = 3) {
   const generation = await stamp();
   if (!generation) return null;
   const file = sessionIndexFile(owner);
@@ -44,7 +44,8 @@ async function indexedHistory(owner, beforeHistory) {
   }
   if (generation !== 'absent') await beforeHistory;
   const history = generation === 'absent' ? {} : await readSeen();
-  if (await stamp() !== generation) return null;
+  // Another hook replaced the history during the read, as the rules hook does beside every SessionStart: read the new one.
+  if (await stamp() !== generation) return attempts > 1 ? indexedHistory(owner, beforeHistory, attempts - 1) : null;
   const previous = history[owner];
   const row = previous ? { title: previous.title, orchestrator: previous.orchestrator, version: previous.version } : null;
   // Deriving this tiny index cannot delay recognition once the source row has been checked.
