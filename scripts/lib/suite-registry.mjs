@@ -9,12 +9,13 @@ const sorted = (dir, include) => fs.readdirSync(dir).filter(include).sort();
 // themselves are simulated. Keep their native tool contract on macOS.
 export const suitePlacements = Object.freeze({
   'worker-process-scenarios.mjs': { place: 'mini2', reason: 'Darwin original parent generation and native cwd inspection' },
+  'cpu-use-scenarios.mjs': { place: 'mini2', reason: 'libproc CPU totals of exited children' },
   'mini2-scenarios.mjs': { place: 'mini2', reason: 'sandbox-exec and nested Darwin sandboxes' },
   'device-kit-ios-borrower-replacement-scenarios.mjs': { place: 'mini2', reason: 'fresh-launch WDA retry verifies the native Darwin lsof listener ownership' },
   'mini2-isolated-sim-scenarios.mjs': { place: 'mini2', mini2Mode: 'simulator', targeted: true,
     reason: 'owns a fresh CoreSimulator set and boots a blank iPhone simulator' },
   ...Object.fromEntries(['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenarios.mjs',
-    'device-kit-ios-tap-scenarios.mjs', 'device-kit-one-shot-scenarios.mjs',
+    'device-kit-ios-location-alert-scenarios.mjs', 'device-kit-ios-tap-scenarios.mjs', 'device-kit-one-shot-scenarios.mjs',
     'device-kit-permission-scenarios.mjs', 'device-kit-ios-interaction-scenarios.mjs',
     'device-kit-read-concurrency-scenarios.mjs', 'device-kit-ios-springboard-lag-scenarios.mjs'].map(name => [name,
     { place: 'mini2', reason: 'Darwin iOS device tools and native process inspection' }])),
@@ -52,6 +53,8 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // on shared Mini2, and took 658s in the parallel native batch.
       // The individual native and WDA read budgets stay bounded.
       ...(f === 'device-kit-ios-alert-scenarios.mjs' ? { timeout: 960_000 } : {}),
+      // 170s beside two other suites on the loaded main mini.
+      ...(f === 'device-kit-ios-location-alert-scenarios.mjs' ? { timeout: 420_000 } : {}),
       // The native-focus matrix cold-starts and cleans up a dedicated runner per case.
       // It took 430s alone and 475s in the parallel native batch.
       ...(f === 'device-kit-ios-tap-scenarios.mjs' ? { timeout: 720_000 } : {}),

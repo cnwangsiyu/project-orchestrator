@@ -26,6 +26,9 @@ if '__file__' in globals():
         test_prompt_button = _alert_policy['test_prompt_button']
         promo_prompt = _alert_policy['promo_prompt']
         foreign_permission_title = _alert_policy['foreign_permission_title']
+        exact_location_title = _alert_policy['exact_location_title']
+        broad_grants = _alert_policy['broad_grants']
+        precise_off = _alert_policy['precise_off']
     if 'owned_tree' not in globals():
         _tree_policy = run_path(str(Path(__file__).resolve().with_name('device-interaction.py')))
         owned_tree = _tree_policy['owned_tree']
@@ -1239,10 +1242,15 @@ class SystemAlert(TestTap):
         title, *body = lines or ['']
         if not title or test_prompt_block(title, body, labels) or foreign_permission_title(title, req['name']):
             return 'unverified-prompt', None
-        kinds = ('camera', 'microphone', 'local-network', 'photos', 'notifications', 'bluetooth')
-        kind = exact_permission_kind(title, req['name'], kinds)
-        if kind == 'photos' and not promo_prompt(title, body):
-            for choice in ('Allow Full Access', 'Allow Access to All Photos', '允许完全访问', '允许访问所有照片'):
+        kinds = ('camera', 'microphone', 'local-network', 'photos', 'notifications', 'bluetooth', 'contacts', 'calendar')
+        kind = ('location' if exact_location_title(title, req['name'])
+                else exact_permission_kind(title, req['name'], kinds))
+        if kind in broad_grants and not promo_prompt(title, body):
+            choices = broad_grants[kind]
+            if kind == 'location' and req.get('button') is None:
+                # Turn Precise on first; the prompt stays up for the grant itself.
+                choices = precise_off + choices
+            for choice in choices:
                 if choice in labels:
                     return kind, choice if labels.count(choice) == 1 and req.get('button') in (None, choice) else None
         return kind or 'test-prompt', test_prompt_button(title, body, labels, req.get('button'))

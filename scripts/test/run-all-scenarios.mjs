@@ -489,6 +489,7 @@ const formerLocal = ['devbox-run-scenarios.mjs', 'devbox-tree-scenarios.mjs', 'w
 assert.deepEqual(formerLocal.map(suiteTarget), Array(4).fill('devbox'));
 assert.equal(suiteTarget('mini2-scenarios.mjs'), 'mini2');
 for (const name of ['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenarios.mjs',
+  'device-kit-ios-location-alert-scenarios.mjs',
   'device-kit-ios-borrower-replacement-scenarios.mjs',
   'device-kit-ios-tap-scenarios.mjs', 'device-kit-one-shot-scenarios.mjs', 'device-kit-permission-scenarios.mjs']) {
   assert.equal(suiteTarget(name), 'mini2', `${name} exercises the native Darwin device tools`);
