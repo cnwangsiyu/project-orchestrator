@@ -103,7 +103,7 @@ try {
 
   // Keep: quiet until the date, for a whole item or for one member of a group.
   const keep = fields => keepItem({ project: 'alpha', item: 'alpha-gone.md', until: '2027-01-12', reason: 'waiting for review', ...fields }, { shared, now, config });
-  for (const bad of [{ reason: ' ' }, { until: '2026-12-01' }, { until: 'soon' }, { project: 'nobody' }, { item: '' }]) assert.throws(() => keep(bad));
+  for (const bad of [{ reason: ' ' }, { until: '2026-12-01' }, { until: 'soon' }, { project: 'nobody' }, { item: '' }, { item: '3' }]) assert.throws(() => keep(bad));
   keep(); keep({ item: 'p1' });
   const quiet = (await scan({ now: now + 8 * DAY, config: { ...config, limits: { ...config.limits, itemsPerOwner: 50 } } })).owners.alpha;
   assert.ok(!codes(quiet).includes('missing-file:alpha-gone.md'));
