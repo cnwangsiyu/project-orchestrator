@@ -2067,11 +2067,15 @@ async function nestedResidueScenarios() {
     // The real controller: a hard exclusion moves the host row to its next lease name.
     const f=fixture({dynamic:true,canonical:true});
     const first=await run(f);ok(first);const slot=first.summary.shards[0].slot, ws=workspace(f,'192.0.2.1',slot);
-    const target=nest(f.dir,'elsewhere'), left=path.join(ws,'left');fs.mkdirSync(left);fs.writeFileSync(path.join(left,'a'),'a');fs.symlinkSync(path.join(target,'.git'),path.join(left,'.git'));
-    assert.notEqual((await run(f)).code,0);assert.equal(marks(f)[0].slot,slot);
-    const next=await run(f);ok(next);assert.notEqual(next.summary.shards[0].slot,slot);
-    fs.unlinkSync(path.join(left,'.git'));
-    const fixed=await repair(f,slot);assert.equal(fixed.code,0,fixed.text);assert.deepEqual(marks(f),[]);
+    const target=nest(f.dir,'elsewhere'), spoil=tree=>{const left=path.join(tree,'left');fs.mkdirSync(left);fs.writeFileSync(path.join(left,'a'),'a');fs.symlinkSync(path.join(target,'.git'),path.join(left,'.git'));};
+    spoil(ws);const spoiled=await run(f);assert.notEqual(spoiled.code,0);assert.equal(marks(f)[0].slot,slot);
+    assert.equal(spoiled.summary.shards[0].attempts[0].nestedRepositories.length,1,'a refused repository is reported once');
+    const next=await run(f);ok(next);const second=next.summary.shards[0].slot;assert.notEqual(second,slot);
+    // The second name is not listed while the first is free. Its exact repair must still resolve.
+    spoil(workspace(f,'192.0.2.1',second));assert.notEqual((await run(f)).code,0);assert.deepEqual(marks(f).map(mark=>mark.slot).sort(),[slot,second].sort());
+    const third=await run(f);ok(third);assert.ok(![slot,second].includes(third.summary.shards[0].slot));
+    for(const name of [second,slot]){fs.unlinkSync(path.join(workspace(f,'192.0.2.1',name),'left/.git'));const fixed=await repair(f,name);assert.equal(fixed.code,0,fixed.text);}
+    assert.deepEqual(marks(f),[]);
   };
   await Promise.all([legacy(),dynamic()]);
   console.log('PASS nested residue is quarantined; a slot that stays dirty is marked, skipped, named with its repair command and repaired under its lease');

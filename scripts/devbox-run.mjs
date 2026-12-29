@@ -330,7 +330,9 @@ function slotReport(stdout) {
   const report = { hygiene: null, nested: [], dirty: null };
   for (const line of stdout.split('\n')) {
     let record; try { record = JSON.parse(line); } catch { continue; }
-    if (Array.isArray(record?.nested)) report.nested.push(...record.nested);
+    // Checkout looks before and after its reset, so it can report one refused repository twice.
+    if (Array.isArray(record?.nested)) report.nested.push(...record.nested.filter(item => item.action !== 'left'
+      || !report.nested.some(seen => seen.action === 'left' && seen.path === item.path)));
     else if (record?.dirty) report.dirty = record.dirty;
     else if (record?.patches) report.hygiene = record;
   }
@@ -3500,8 +3502,8 @@ async function collectGarbage({ rows, days = 7, host, state, emit = text => proc
 async function repairSlot(slot, state) {
   const marks = Object.values(dirtyMarks()).filter(mark => mark.slot === slot);
   if (!marks.length) { console.log(`${slot}: no checkout is marked dirty; nothing to repair`); return 0; }
-  const row = devboxLeaseRows().find(item => item.slot === slot);
-  if (!row) throw Error('repair-slot requires a registered devbox slot with user@ip');
+  // The listing has only the next free lease name of a dynamic host. Resolve this exact name.
+  const row = devboxLeaseRows().find(item => item.slot === slot) || resolveSlot(sharedDir(), slot);
   const by = `devbox-repair-${process.pid}-${randomUUID()}`;
   const returnSlot = async () => checked(await executeRes(['return', slot, '--by', by], { state, cancellable: false, timeout: 30000 }), 'repair slot return');
   const take = await executeRes(['take', slot, '--by', by, '--project', 'devbox-run', '--task', 'repair-slot', '--for', 'dirty slot repair',
