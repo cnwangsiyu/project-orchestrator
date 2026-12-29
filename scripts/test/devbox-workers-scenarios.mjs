@@ -100,6 +100,22 @@ try {
   assert.equal(same.leases.length, 2);
   release(same.leases, 'isolated');
 
+  // A signal can land just after bash reaps the child that won the batch, losing
+  // its status. The cancelled caller must not keep any of the batch leases.
+  const lostStatus = path.join(root, 'lost-status.sh'), lostWon = path.join(root, 'lost-won');
+  fs.writeFileSync(lostStatus, `wait() {
+  [ "$1" = "\${POOL_CHILD_PID:-}" ] || { builtin wait "$@"; return; }
+  [ -z "\${LOST_ONCE:-}" ] || return 127
+  LOST_ONCE=1; builtin wait "$1" && ls "$RES_DIR/locks" > "$LOST_WON"
+  kill -s TERM "$$"
+  return 127
+}
+`);
+  const lost = spawnSync(res, admission('lost'), { env: { ...env, BASH_ENV: lostStatus, LOST_WON: lostWon }, encoding: 'utf8', timeout: 15000 });
+  assert.equal(lost.status, 143, lost.stderr);
+  assert.equal(fs.readFileSync(lostWon, 'utf8').match(/\.d$/gm).length, 2, 'the child won both leases before the signal');
+  assert.deepEqual(fs.readdirSync(path.join(root, 'locks')).filter(name => name.endsWith('.d')), [], 'no batch lease left');
+
   fs.writeFileSync(file, JSON.stringify(request));
   fixtureCapacity(5);
   const split = result(invoke(...admission('split')));

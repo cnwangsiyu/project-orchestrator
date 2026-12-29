@@ -87,13 +87,21 @@ if [ "$placement" = local ] && [ -n "$runners" ]; then
 fi
 child='' watcher='' spawning=0 acquiring=0 acquiring_id='' output='' modern=1 build_held=0 lane_held=0 lane='' cancel_status=0 returning=0
 dynamic_bind='' dispatch_fifo='' remote_running=0 local_candidate=0 lease_kept=0
+holds_lease() {
+  [ -f "$1" ] && grep -Fxq "$(printf 'by\t%s' "$by")" "$1" && grep -Fxq "$(printf 'pid\t%s' "$$")" "$1"
+}
 stop_group() {
   [ -n "$1" ] || return 0
   kill -TERM -- "-$1" 2>/dev/null || true
   if [ "$remote_running" = 1 ] && [ "$1" = "$child" ]; then
     wait "$1" 2>/dev/null
     # devbox-run exits 76 when its stop left a lease held; keep that visible.
-    [ "$?" -ne 76 ] || lease_kept=1
+    case "$?" in
+      76) lease_kept=1 ;;
+      # The interrupted wait reaped the runner but lost its status. After the
+      # handoff the runner returns the lease itself, so ask the lease instead.
+      -1|127) if [ -e "$output.handoff" ] && holds_lease "$RES_DIR/locks/${devbox_lease:-}.d/info"; then lease_kept=1; fi ;;
+    esac
     return 0
   fi
   # Give an interrupted controller time to publish/return its owned directories.
@@ -110,8 +118,12 @@ cleanup() {
   [ "${BASHPID:-$(exec /bin/sh -c 'printf "%s" "$PPID"')}" = "$$" ] || return "$status"
   [ "$cancel_status" -eq 0 ] || status="$cancel_status"
   if [ "$spawning" -eq 1 ] && [ -z "$child" ]; then child="${!:-}"; fi
-  stop_group "$watcher"
+  # A trapped signal can make wait reap a child yet lose its status. Waiting for
+  # that child again blocks until every other child exits, so tell the watcher to
+  # stop, end the workload, and only then wait for the watcher.
+  [ -z "$watcher" ] || kill -TERM -- "-$watcher" 2>/dev/null || true
   stop_group "$child"
+  stop_group "$watcher"
   [ "$lease_kept" -eq 0 ] || status=76
   [ -z "$dispatch_fifo" ] || rm -f "$dispatch_fifo"
   # The capture child masks before every write, including interrupted runs.
@@ -124,8 +136,7 @@ cleanup() {
     # The runner is responsible only after it hands the claim to a shard.
     # Before then no remote workload can exist; recover even if stdout was interrupted.
     for info in "$RES_DIR"/locks/devbox-cn-*.d/info; do
-      [ -f "$info" ] || continue
-      grep -Fxq "$(printf 'by\t%s' "$by")" "$info" && grep -Fxq "$(printf 'pid\t%s' "$$")" "$info" || continue
+      holds_lease "$info" || continue
       slot=${info%/info}; slot=${slot##*/}; "$res" return "${slot%.d}" --by "$by" || status=1
     done
   fi
@@ -285,7 +296,11 @@ if [ "$modern" -eq 1 ]; then
       --pool "$pool" --out "$HEAVY_BUILD_DEVBOX_OUT" --need "$HEAVY_BUILD_NEED" \
       ${devbox_artifact[@]+"${devbox_artifact[@]}"} -- "$HEAVY_BUILD_DEVBOX_COMMAND" &
     child=$!; spawning=0
-    wait "$child"; status=$?; child=''
+    wait "$child"; status=$?
+    # Record a kept lease before forgetting the runner: a signal during the log
+    # copy below must not replace 76.
+    [ "$status" -ne 76 ] || lease_kept=1
+    child=''
     if [ -n "$build_log" ] && [ -f "$HEAVY_BUILD_DEVBOX_OUT/shard-1.log" ] && ! [ "$HEAVY_BUILD_DEVBOX_OUT/shard-1.log" -ef "$build_log" ]; then
       cp "$HEAVY_BUILD_DEVBOX_OUT/shard-1.log" "$build_log" || exit 1
     fi

@@ -115,6 +115,18 @@ try {
     const child = start(signal); await until(() => waiters().length === 1 && child.text.includes('retry in'), child);
     child.kill(signal); eq(await child.done, code); eq(waiters(), []);
   }
+  // A background child ignores SIGINT until its interpreter installs handlers.
+  // Cancelling in that window must still end it, not wait out the pool timeout.
+  const slowBin = path.join(root, 'slow-bin'), slowMark = path.join(root, 'slow-python'); fs.mkdirSync(slowBin);
+  const slowPython = spawnSync('/bin/sh', ['-c', 'command -v python3'], { env, encoding: 'utf8' }).stdout.trim();
+  fs.writeFileSync(path.join(slowBin, 'python3'), `#!/bin/bash
+case "$*" in *RES_POOL_WAIT_SOURCE*) touch "$SLOW_MARK"; /bin/sleep 1 ;; esac
+exec "$SLOW_PYTHON" "$@"
+`, { mode: 0o755 });
+  const early = start('early-int', { PATH: `${slowBin}:${env.PATH}`, SLOW_MARK: slowMark, SLOW_PYTHON: slowPython });
+  await until(() => fs.existsSync(slowMark), early); early.kill('SIGINT');
+  const earlyTimer = setTimeout(() => early.kill('SIGKILL'), 30000);
+  eq(await early.done, 130, 'an early SIGINT ends the pool wait'); clearTimeout(earlyTimer); eq(waiters(), []);
   eq(acquire('timeout').code, 2); eq(waiters(), []);
   const log = fs.readFileSync(path.join(state, 'log.tsv'), 'utf8');
   for (const event of ['start', 'acquire', 'timeout', 'rejoin']) ok(log.includes(`\twaiter-${event}\tdevbox-cn-any\t`));

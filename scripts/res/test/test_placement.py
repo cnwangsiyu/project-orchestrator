@@ -267,6 +267,41 @@ for _ in $(seq 100); do sleep 0.1; done
             self.assertTrue((self.root/f"locks/{slot}.d").exists())
             shutil.rmtree(self.root/f"locks/{slot}.d")
 
+        # Bash can reap the runner and lose its status to the cancelling signal,
+        # and a signal can also land while the finished runner's log is copied.
+        lost = self.root/"lost-runner.sh"
+        lost.write_text('''wait() {
+  case "$0" in */heavy-build.sh) ;; *) builtin wait "$@"; return ;; esac
+  [ -n "${LOSE_RUNNER:-}" ] && [ "$remote_running" = 1 ] && [ "$1" = "$child" ] || { builtin wait "$@"; return; }
+  [ -z "${lost_once:-}" ] || return 127
+  lost_once=1; builtin wait "$1"; kill -TERM "$$"; return 127
+}
+''')
+        copy = self.root/"cp"
+        copy.write_text('#!/bin/sh\n[ -z "${SIGNAL_COPY:-}" ] || kill -TERM "$PPID"\nexec /bin/cp "$@"\n')
+        copy.chmod(0o755)
+        (self.root/"out").mkdir(exist_ok=True)
+        (self.root/"out/shard-1.log").write_text("fixture\n")
+        for name, kept, handoff, extra, expected in (
+                ("lost, lease kept", True, True, dict(LOSE_RUNNER="1"), 76),
+                ("lost, lease returned", False, True, dict(LOSE_RUNNER="1"), 143),
+                ("lost before handoff", True, False, dict(LOSE_RUNNER="1"), 143),
+                ("signal during log copy", True, True, dict(SIGNAL_COPY="1", HEAVY_BUILD_LOG=str(self.root/"copy.log")), 76)):
+            with self.subTest(name):
+                node.write_text(f'''#!/bin/bash
+case "$1" in */devbox-run.mjs) ;; *) exit 0 ;; esac
+[ {int(handoff)} = 0 ] || : > "$7"
+printf '%s\\n' "$3" > "$RES_DIR/devbox-ran"
+[ {int(kept)} = 1 ] || rm -r "$RES_DIR/locks/$3.d"
+exit {76 if kept and handoff else 0}
+''')
+                result = subprocess.run([str(wrapper),"--","false"],env={**env,"BASH_ENV":str(lost),**extra},
+                                        capture_output=True,text=True,timeout=20)
+                self.assertEqual(result.returncode,expected,result.stderr)
+                slot = (self.root/"devbox-ran").read_text().strip()
+                self.assertEqual((self.root/f"locks/{slot}.d").exists(),kept and handoff)
+                shutil.rmtree(self.root/f"locks/{slot}.d",ignore_errors=True)
+
     def test_signing_and_device_pins_record_the_reason(self):
         import subprocess
         self.configure()
