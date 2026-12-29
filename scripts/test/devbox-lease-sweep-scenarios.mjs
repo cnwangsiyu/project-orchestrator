@@ -56,6 +56,8 @@ if (op === 'metrics') {
 } else if (op === 'dead-slot') {
   const clean = data.slot !== 'devbox-cn-7';
   console.log(JSON.stringify({ clean, count: clean ? 0 : 1 }));
+} else if (op === 'cleanup-pending') {
+  console.log(JSON.stringify({ clean: !data.control.endsWith('2') }));
 } else if (op === 'probe') {
   console.log(JSON.stringify({ root: '/fixtures/devbox-run', user: data.user, cores: 16, probedAt: new Date().toISOString() }));
 } else process.exit(98);
@@ -126,6 +128,17 @@ if (op === 'metrics') {
   assert.equal(batch.filter(exists).length, 2);
   await sweep(now + 27 * 3600_000);
   assert.equal(batch.some(exists), false);
+
+  // Retained leases need their own recorded run confirmed gone; a live one stays held.
+  const retained = [['devbox-cn-20', 1], ['devbox-cn-21', 2]];
+  registry(retained.map(([slot]) => row(slot, '192.0.2.1')));
+  for (const [slot, id] of retained) {
+    hold(slot, slot, { retained: true, age: 3600_000 });
+    const holder = Object.fromEntries(read(`locks/${slot}.d/info`).trim().split('\n').map(line => line.split('\t')));
+    store(`devbox-run-holds/${slot}.json`, { slot, holder, control: `/fixtures/devbox-run/runs/00000000-0000-4000-8000-00000000000${id}` });
+  }
+  await sweep(now + 28 * 3600_000);
+  assert.deepEqual(retained.map(([slot]) => exists(slot)), [false, true]);
   console.log('PASS periodic devbox sweep: bounded confirmed recovery, retained notices and stale metrics with scratch-only SSH');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
