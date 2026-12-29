@@ -14,6 +14,8 @@ import time
 
 if 'slot_patch_check' not in globals():
     from devbox_slot_edit_store import slot_patch_check, slot_patch_link, slot_patch_unlink
+if 'nested_usage' not in globals():
+    from devbox_nested_usage import nested_usage
 
 UUID = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
 EDIT = re.compile(r'slot-edits/[a-f0-9]{16}-[a-f0-9]{32}\.(?:patch|untracked\.zlist|json)')
@@ -553,11 +555,15 @@ def main(mode, request):
             except (OSError, ValueError):
                 continue
         usage = os.statvfs(root)
+        try:
+            nested = nested_usage(root/'nested-quarantine')
+        except (OSError, ValueError, KeyError):
+            nested = None
         rows.sort()
         limit = request['maxRuns']
         print(json.dumps({'free': usage.f_bavail*usage.f_frsize, 'total': usage.f_blocks*usage.f_frsize,
                           'coldBytes': total, 'runs': rows[:limit], 'more': len(rows) > limit,
-                          'earlier': earlier, 'deferred': deferred}))
+                          'earlier': earlier, 'deferred': deferred, 'nestedQuarantine': nested}))
         return
     run = request['run']
     if not UUID.fullmatch(run):

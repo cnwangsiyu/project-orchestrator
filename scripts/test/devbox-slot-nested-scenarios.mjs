@@ -34,7 +34,7 @@ function fixture() {
       runId: randomUUID(), previousOwner: { job: 'fixture/earlier', runId: 'earlier-run', holder: 'earlier' }, ...extra };
     const result = spawnSync('python3', ['-c', remoteScripts.checkout, Buffer.from(JSON.stringify(data)).toString('base64')], { env, encoding: 'utf8' });
     const records = result.stdout.split('\n').filter(Boolean).map(line => JSON.parse(line));
-    return { code: result.status, stderr: result.stderr, dirty: records.find(record => record.dirty)?.dirty,
+    return { code: result.status, stderr: result.stderr, dirty: records.find(record => record.dirty)?.dirty, quarantine: records.find(record => record.quarantine)?.quarantine,
       nested: Object.fromEntries(records.flatMap(record => record.nested || []).map(row => [row.path, row])) };
   };
   f.ok = extra => { const result = f.checkout(extra); assert.equal(result.code, 0, result.stderr); assert.equal(git(workspace, 'status', '--porcelain'), ''); return result; };
@@ -158,6 +158,10 @@ try {
   {
     const f = fixture(), store = quarantineOf(f); fs.mkdirSync(store, { mode: 0o700 });
     const entry = (i, bytes) => { const dir = path.join(store, 'entry-' + i); fs.mkdirSync(path.join(dir, 'payload'), { recursive: true }); fs.writeFileSync(path.join(dir, 'source.json'), JSON.stringify({ bytes })); return dir; };
+    for (let i = 0; i < 6; i++) entry('half-' + i, 1);
+    assert.equal(f.checkout().quarantine, undefined, 'exactly half is not over half');
+    entry('half-6', 1); assert.deepEqual(f.checkout().quarantine, { path: store, entries: 7, entryLimit: 12, bytes: 7, byteLimit: 40 * 1024 ** 3, overHalf: true });
+    for (let i = 0; i < 7; i++) fs.rmSync(path.join(store, 'entry-half-' + i), { recursive: true });
     const entries = Array.from({ length: 12 }, (_, i) => entry(i, 1)), repo = f.nest('unique', { pushed: false });
     const full = f.checkout();
     assert.notEqual(full.code, 0); assert.match(full.nested.unique.reason, /quarantine full: 12 entries/); assert.deepEqual(full.dirty.paths, ['unique/']);

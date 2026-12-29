@@ -176,6 +176,13 @@ def write_health(shared, host, status, cold):
     return row
 
 
+def warn_quarantine(shared, host):
+    use = (read_json_file(shared/'archive'/'metrics'/(host+'.json'), 65536) or {}).get('nestedQuarantine')
+    if isinstance(use, dict) and use.get('overHalf'):
+        emit(f'NESTED QUARANTINE ALERT {host}: {use["path"]} is over half full: {use["entries"]} of {use["entryLimit"]} entries, '
+             f'{use["bytes"]/2**30:.1f} of {use["byteLimit"]/2**30:.0f} GiB; nothing there expires, so the owner must review it', err=True)
+
+
 class Sweep:
     def __init__(self, shared, scratch):
         self.shared, self.scratch = shared, scratch
@@ -271,6 +278,7 @@ class Sweep:
             status = 'failed'
             emit(f'archive {host} sweep failed: {type(error).__name__}', err=True)
         write_health(self.shared, host, status, cold)
+        warn_quarantine(self.shared, host)
         if status == 'yielded':
             emit(f'archive {host} yielded to browser-cold waiter')
         return status != 'failed'

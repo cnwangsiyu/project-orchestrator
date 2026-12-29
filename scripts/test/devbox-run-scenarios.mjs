@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -175,7 +176,7 @@ const op=command.match(/^# devbox-run:([\w-]+)/)?.[1];
 if(!op)throw Error('unmarked SSH');
 if(!args.includes('BatchMode=yes')||!args.includes('ServerAliveInterval=15')||!args.includes('ServerAliveCountMax=4'))throw Error('missing SSH guard');
 if(['upload-probe','seed','artifacts','fetch-artifact','artifact-range'].includes(op)&&(!args.includes('Ciphers=^aes128-gcm@openssh.com')||!args.includes('Compression=no')||args.includes('-c')))throw Error('bulk cipher must be preferred, not required, and compression disabled');
-if(['run','cleanup','reconnect','result','artifact-range','dead-slot','cleanup-pending','checkout','bundle','patch','upload','seed','upload-probe'].includes(op) || (op==='probe'&&args.includes('ControlMaster=no'))) {
+if(['run','cleanup','reconnect','result','artifact-range','dead-slot','cleanup-pending','checkout','bundle','patch','lfs','upload','seed','upload-probe'].includes(op) || (op==='probe'&&args.includes('ControlMaster=no'))) {
  if(!args.includes('ControlMaster=no')||!args.includes('ControlPath=none'))throw Error('supervisor/recovery SSH must remain independent');
 } else if(!((c.muxMessage||c.postStartMessage)&&args.includes('ControlMaster=no')&&args.includes('ControlPath=none'))&&(!args.includes('ControlMaster=auto')||!args.includes('ControlPersist=60')))throw Error('control SSH must reuse task connection');
 let d={};if(op!=='upload')d=JSON.parse(Buffer.from(command.match(/'([A-Za-z0-9+/=]+)'$/)[1],'base64').toString());
@@ -2806,6 +2807,43 @@ async function dynamicScenarios() {
   console.log('PASS dynamic runner: actual allocator, opaque IDs, reservation CPU budget, prewarm, GC and retained cleanup');
 }
 
+async function lfsSlotScenario() {
+  const f = fixture(), bytes = Buffer.alloc(200000, 'lfs content ');
+  const oid = createHash('sha256').update(bytes).digest('hex');
+  fs.writeFileSync(path.join(f.repo, '.gitattributes'), '*.bin filter=lfs\n');
+  fs.writeFileSync(path.join(f.repo, 'model.bin'), `version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize ${bytes.length}\n`);
+  git(f.repo, 'add', '.'); git(f.repo, 'commit', '-qm', 'LFS pointer');
+  fs.writeFileSync(path.join(f.repo, 'model.bin'), bytes);
+  const command = `python3 -c "import hashlib;print('OID',hashlib.sha256(open('model.bin','rb').read()).hexdigest())"`;
+  for (const sentFiles of [1, 0]) {
+    const result = await run(f, ['--ref', 'worktree'], command); ok(result); returned(f);
+    assert.ok(result.stdout.includes('OID ' + oid), 'the command reads the content');
+    assert.deepEqual(result.summary.shards[0].attempts[0].lfs, { files: 1, bytes: bytes.length, sentFiles, sentBytes: sentFiles * bytes.length });
+    assert.match(result.stdout, sentFiles ? /LFS content: 0 files kept .* 1 sent/ : /LFS content: 1 files kept .* 0 sent/);
+  }
+  assert.equal(f.events().filter(event => event.op === 'lfs').length, 1);
+  assert.equal(f.events().filter(event => event.op === 'patch').length, 0);
+  // The runner reads the content line and the JSON records from one checkout, and warns about a filling quarantine.
+  const ws = workspace(f), nested = path.join(ws, 'deps/a'), store = path.join(ws, '../../../../nested-quarantine');
+  fs.mkdirSync(nested, { recursive: true }); git(nested, 'init', '-q'); fs.writeFileSync(path.join(nested, 'only'), 'unique'); git(nested, 'add', '.'); git(nested, 'commit', '-qm', 'unique');
+  fs.mkdirSync(store, { mode: 0o700 });
+  for (let i = 0; i < 6; i++) { fs.mkdirSync(path.join(store, `old-${i}/payload`), { recursive: true }); fs.writeFileSync(path.join(store, `old-${i}/source.json`), '{"bytes":1}'); }
+  const pin = ['--ref', 'worktree', '--exclude-host', '192.0.2.2'];
+  const both = await run(f, pin, command + ' && test ! -e deps'); ok(both); returned(f);
+  const attempt = both.summary.shards[0].attempts[0];
+  assert.equal(attempt.lfs.sentFiles, 0); assert.deepEqual(attempt.nestedRepositories.map(row => row.action), ['quarantined']);
+  assert.ok(attempt.slotHygiene.untracked.length); assert.match(both.stdout, /WARNING: .*nested-quarantine on 192\.0\.2\.1 is over half full: 7 of 12 entries/);
+  // Marked dirty, repaired, and used again without sending the content a second time.
+  const left = path.join(ws, 'left'); fs.mkdirSync(left); fs.writeFileSync(path.join(left, 'a'), 'a'); fs.symlinkSync(path.join(f.repo, '.git'), path.join(left, '.git'));
+  const refused = await run(f, pin); assert.notEqual(refused.code, 0); assert.equal(refused.summary.shards[0].attempts[0].dirtySlot.total, 1);
+  fs.unlinkSync(path.join(left, '.git'));
+  const repaired = spawnSync(process.execPath, [script, 'repair-slot', '--slot', 'devbox-cn-1'], { env: f.env, encoding: 'utf8' });
+  assert.equal(repaired.status, 0, repaired.stdout + repaired.stderr); assert.match(repaired.stdout, /over half full/);
+  const after = await run(f, pin, command); ok(after); returned(f); assert.ok(after.stdout.includes('OID ' + oid));
+  assert.equal(after.summary.shards[0].attempts[0].lfs.sentFiles, 0); assert.equal(f.events().filter(event => event.op === 'lfs').length, 1);
+  console.log('PASS runner sends LFS content to a slot once and records what it kept');
+}
+
 async function reviewRegressions() {
   for(const mode of ['success','retirement-failure','acquisition-failure']) {
     const retirementFailure=mode==='retirement-failure', retirementAcquireFailure=mode==='acquisition-failure';
@@ -3010,6 +3048,7 @@ async function scenarios() {
   if (!only || only === 'employee-disk-reserve') { await employeeDiskReserveScenarios(); if (only) return; }
   if (!only || only === 'toolchains') { await toolchainScenarios(); if (only) return; }
   if (!only || only === 'parent-slot') { await parentSlotScenario(); if (only) return; }
+  if (!only || only === 'lfs-slot') { await lfsSlotScenario(); if (only) return; }
   if (!only || only === 'cli-entry') { await cliEntryScenarios(); if (only) return; }
   if (!only || only === 'workers') { await workerScenarios(); if (only) return; }
   if (!only || only === 'dynamic-review') { await reviewRegressions(); if (only) return; }

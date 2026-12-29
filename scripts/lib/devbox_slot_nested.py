@@ -1,11 +1,8 @@
 
 # Untracked Git repositories that an earlier job left inside a slot checkout.
 # `git clean -fd` skips them by design, so they would keep the slot dirty.
-# Embedded after devbox_slot_edit_store.py (fcntl, hashlib, os, pathlib, re, stat).
+# Embedded after devbox_slot_edit_store.py (fcntl, hashlib, os, pathlib, re, stat) and devbox_nested_usage.py.
 import shutil, uuid
-
-NESTED_ENTRIES = 12
-NESTED_BYTES = 40*1024**3
 
 
 def nested_git(root, *args):
@@ -104,10 +101,9 @@ def nested_quarantine(root, ws, d, size, reason):
     if info.st_dev != source.st_dev: raise ValueError('quarantine is on another disk')
     with os.fdopen(os.open(store/'.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'rb') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        kept = [path for path in store.iterdir() if os.path.lexists(path/'payload')]
-        used = sum(json.loads((path/'source.json').read_text())['bytes'] for path in kept)
-        if len(kept) >= NESTED_ENTRIES or used+size > NESTED_BYTES:
-            raise ValueError(f'quarantine full: {len(kept)} entries, {used} bytes in {store}')
+        use = nested_usage(store)
+        if use['entries'] >= NESTED_ENTRIES or use['bytes']+size > NESTED_BYTES:
+            raise ValueError(f'quarantine full: {use["entries"]} entries, {use["bytes"]} bytes in {store}')
         record = store/(time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())+'-'+uuid.uuid4().hex[:12])
         record.mkdir(mode=0o700)
         with (record/'source.json').open('x') as out:
@@ -123,6 +119,12 @@ def nested_quarantine(root, ws, d, size, reason):
         slot_patch_sync(record)
         slot_patch_sync(root.parent)
     return str(record)
+
+
+def nested_warn(ws):
+    try: use = nested_usage(ws.parents[3]/'nested-quarantine')
+    except (OSError, ValueError, KeyError): return  # A damaged receipt already stops the next quarantine move, with its reason.
+    if use['overHalf']: print(json.dumps({'quarantine': use}), flush=True)
 
 
 def slot_clear_nested(trees, ws, d, skip=()):

@@ -67,13 +67,16 @@ def slot_links(tree,pin=None):
 `;
 
 export const slotHygienePython = slotScopePython + fs.readFileSync(new URL('./devbox_slot_edit_store.py', import.meta.url), 'utf8')
-  + fs.readFileSync(new URL('./devbox_slot_nested.py', import.meta.url), 'utf8') + String.raw`
+  + fs.readFileSync(new URL('./devbox_nested_usage.py', import.meta.url), 'utf8') + fs.readFileSync(new URL('./devbox_slot_nested.py', import.meta.url), 'utf8') + String.raw`
 
 slot_lfs_pointer=re.compile(rb'version https://git-lfs.github.com/spec/v1\noid sha256:([a-f0-9]{64})\nsize (0|[1-9][0-9]{0,19})\n')
 
+slot_lfs_raw=['-c','filter.lfs.clean=','-c','filter.lfs.process=','-c','filter.lfs.required=false']
+
 
 def slot_changes(tree,base,flags):
-    data=slot_git(tree,'diff',*flags,'--no-ext-diff','--no-textconv','--no-renames','--raw','--no-abbrev','-z',base,'--').split(b'\0')
+    # Compare raw bytes: with git-lfs installed, its clean filter would hide hydrated files.
+    data=slot_git(tree,*slot_lfs_raw,'diff',*flags,'--no-ext-diff','--no-textconv','--no-renames','--raw','--no-abbrev','-z',base,'--').split(b'\0')
     if data.pop()!=b'' or len(data)%2:
         raise ValueError('invalid slot diff records')
     return {os.fsdecode(path):tuple(header[1:].split()) for header,path in zip(data[::2],data[1::2])}
@@ -158,7 +161,7 @@ def slot_archive(tree,ws,d,saved,untracked,origin=None):
     # Preserve the index even when the worktree reverted the staged edit.
     same_index=bool(keep_index and keep_worktree and omit_index==omit_worktree and
                     not slot_git(tree,'diff','--no-ext-diff','--no-textconv','--name-only','--ignore-submodules=dirty','-z','--'))
-    if not names and not keep_worktree and not keep_index and not equivalent: return
+    if not names and not keep_worktree and not keep_index and not equivalent: return []
     root=pathlib.Path(d['root']).resolve(); ctl=pathlib.Path(d['control']); folder=ctl/'slot-edits'
     if ctl.parent.resolve()!=root/'runs' or folder.resolve()!=root/'runs'/ctl.name/'slot-edits':
         raise ValueError('unsafe patch directory: '+str(folder))
@@ -194,6 +197,57 @@ def slot_archive(tree,ws,d,saved,untracked,origin=None):
         current=slot_changes(tree,base,['--cached'])
         if any(current.get(path)!=staged[path] for path in omit_index):
             raise RuntimeError('LFS-equivalent index changed during slot capture')
+    # Files just proven to hold the content of their pointer, not the pointer text.
+    return [(row['path'],row['oid']) for row in equivalent
+            if row['path'] in stamps and row['size']>256 and stamps[row['path']].st_size==row['size']]
+
+
+# Hydrated LFS files survive a checkout by rename. Without this every run would write them again.
+# The store is in the slot's own worktree directory, so removing the worktree removes it too.
+def slot_lfs_store(gd):
+    keep=gd/'devbox-lfs'; keep.mkdir(mode=0o700,exist_ok=True)
+    if keep.resolve()!=keep: raise ValueError('unsafe LFS store: '+str(keep))
+    return keep
+
+
+def slot_lfs_keep(ws,gd,hydrated):
+    keep=slot_lfs_store(gd); disk=os.statvfs(keep)
+    wanted={item['oid'] for item in d.get('lfsFiles',[])}
+    # A repair leaves pointer text in the tree. It keeps all content for the next run, however full the disk is.
+    repair=bool(d.get('repair'))
+    # Content no recent run used, or the disk needs the room.
+    old=0 if disk.f_bavail*disk.f_frsize<73*1073741824 else 7*86400
+    for file in keep.iterdir():
+        if not repair and file.name not in wanted and file.lstat().st_ctime<=time.time()-old: file.unlink()
+    if keep.lstat().st_dev!=ws.lstat().st_dev: return
+    for rel,oid in hydrated:
+        if (old or repair or oid in wanted) and (ws/rel).lstat().st_nlink==1: os.replace(ws/rel,keep/oid)
+
+
+def slot_lfs_place(ws,gd,files):
+    keep=slot_lfs_store(gd); missing=[]; placed=[]
+    for i,item in enumerate(files):
+        target=ws/pathlib.PurePosixPath(item['path']); source=keep/item['oid']
+        if not re.fullmatch('[a-f0-9]{64}',item['oid']) or not target.is_relative_to(ws) or target.resolve()!=target:
+            raise ValueError('unsafe LFS path: '+item['path'])
+        pointer=slot_lfs_pointer.fullmatch(target.read_bytes()) if target.is_file() and target.lstat().st_size<=256 else None
+        if not pointer or pointer[1].decode()!=item['oid'] or int(pointer[2])!=item['size']:
+            raise ValueError('checkout has no matching LFS pointer: '+item['path'])
+        if source.is_symlink() or not source.is_file() or source.stat().st_size!=item['size']:
+            missing.append(item['oid']); continue
+        with source.open('rb') as f: digest=hashlib.file_digest(f,'sha256').hexdigest()
+        if digest!=item['oid']: source.unlink(); missing.append(item['oid']); continue
+        shared=any(other['oid']==item['oid'] for other in files[i+1:])
+        if shared or source.lstat().st_dev!=target.lstat().st_dev:
+            shutil.copyfile(source,target)
+            if not shared: source.unlink()
+        else: os.replace(source,target)
+        target.chmod(0o755 if item['mode']=='100755' else 0o644); placed.append(item['path'])
+    if placed:
+        # The same index state that applying a binary patch leaves: the content, not the pointer.
+        subprocess.run(['git',*slot_lfs_raw,'-C',str(ws),'update-index','-z','--stdin'],check=True,
+                       input=b''.join(os.fsencode(rel)+b'\0' for rel in placed))
+    return missing
 
 def slot_clean_module(tree,pin):
     # An unchanged detached HEAD does not imply a populated worktree: resetting

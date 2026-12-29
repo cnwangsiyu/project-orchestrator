@@ -325,15 +325,18 @@ async function setDirtyMark(workspace, host, mark, state) {
   }, undefined, state);
 }
 
-// Slot preparation prints one JSON record per line: saved edits, nested repositories, leftovers.
+// Slot preparation prints one record per line: DEVBOX_LFS= has the content to send, and plain JSON has
+// saved edits, nested repositories, leftovers and a quarantine that fills up.
 function slotReport(stdout) {
-  const report = { hygiene: null, nested: [], dirty: null };
+  const report = { hygiene: null, nested: [], dirty: null, quarantine: null, missingLfs: [] }, lfs = 'DEVBOX_LFS=';
   for (const line of stdout.split('\n')) {
+    if (line.startsWith(lfs)) { report.missingLfs = JSON.parse(line.slice(lfs.length)); continue; }
     let record; try { record = JSON.parse(line); } catch { continue; }
     // Checkout looks before and after its reset, so it can report one refused repository twice.
     if (Array.isArray(record?.nested)) report.nested.push(...record.nested.filter(item => item.action !== 'left'
       || !report.nested.some(seen => seen.action === 'left' && seen.path === item.path)));
     else if (record?.dirty) report.dirty = record.dirty;
+    else if (record?.quarantine) report.quarantine = record.quarantine;
     else if (record?.patches) report.hygiene = record;
   }
   return report;
@@ -342,6 +345,8 @@ function slotReport(stdout) {
 const leftText = ({ paths, total }) => `left: ${paths.map(name => JSON.stringify(name)).join(', ')}${total > paths.length ? ` and ${total - paths.length} more` : ''}`;
 const nestedLine = item => `nested repository ${JSON.stringify(item.path)} ${item.action}: ${item.reason}`
   + (item.quarantine ? `; kept in ${item.quarantine} (${(item.bytes / GiB).toFixed(3)} GiB, never expires)` : '');
+const quarantineLine = (host, use) => `WARNING: ${use.path} on ${host} is over half full: ${use.entries} of ${use.entryLimit} entries, `
+  + `${(use.bytes / GiB).toFixed(1)} of ${(use.byteLimit / GiB).toFixed(0)} GiB. Nothing there expires; the owner must review it`;
 
 function quarantinedHosts(dir) {
   let health;
@@ -1033,6 +1038,7 @@ def require_pinned_objects(repo,commit,kind):
             raise ValueError(kind+' donor has incomplete pinned objects; refusing to borrow: '+commit+' in '+str(repo))
 `;
 
+const writeBackPython = fs.readFileSync(path.join(here, 'lib/devbox_write_back.py'), 'utf8') + '\n';
 const unitWorkerCode = pythonHeader + fs.readFileSync(path.join(here, 'lib/devbox-unit-workers.py'), 'utf8');
 const unitWorkersScript = unitWorkerCode + '\nrun(d)\n';
 
@@ -1288,7 +1294,10 @@ with open(str(repo)+'.lock','a') as lock:
                     retire.append(child/'.git')
         inspect_children(ws,d['commit'])
         origin=old.get('origin') if old.get('origin')==d.get('archiveOrigin') else None
-        for tree in trees: slot_archive(tree,ws,d,saved,untracked,origin)
+        # Verified LFS files leave the checkout first, so the nested pass, the reset and the dirty check never see them.
+        for tree in trees:
+            hydrated=slot_archive(tree,ws,d,saved,untracked,origin)
+            if tree==ws: slot_lfs_keep(ws,gd,hydrated)
         planned={ws/item['parent']/item['relative'] for item in d.get('modules',[])}
         if saved or untracked:
             owner=d.get('previousOwner') or {}
@@ -1320,11 +1329,13 @@ with open(str(repo)+'.lock','a') as lock:
                 child_gd=slot_gitdir(child,repo,parent_gd); slot_clean_module(child,pin)
                 restore_existing(child,child_gd)
         restore_existing(ws,gd)
+        nested_warn(ws)
         slot_refuse_dirty('slot still dirty',ws,slot_status(ws,'--','.',':(exclude).data'))
     else:
         if ws.exists() and any(ws.iterdir()): raise ValueError('unowned partial checkout: '+str(ws))
         ws.parent.mkdir(parents=True,exist_ok=True)
         subprocess.run(['git','--git-dir='+str(repo),'worktree','add','--detach',str(ws),d['commit']],check=True,stdout=subprocess.DEVNULL)
+    if d.get('lfsFiles'): print('DEVBOX_LFS='+json.dumps(slot_lfs_place(ws,slot_gitdir(ws,repo),d['lfsFiles'])),flush=True)
     meta.write_text(json.dumps({'slot':d['slot'],'repository':d['repository'],'lastUsed':time.time(),'untracked':d['untracked'],'job':d.get('job','unknown'),'holder':d['holder'],'runId':d['runId'],'affinity':d.get('affinity'),'origin':d.get('archiveOrigin')}))
     exclude=pathlib.Path(subprocess.check_output(['git','-C',str(ws),'rev-parse','--path-format=absolute','--git-path','info/exclude'],text=True).strip())
     exclude.parent.mkdir(parents=True,exist_ok=True)
@@ -1412,13 +1423,26 @@ if shutil.which('docker'): subprocess.run(['docker','image','prune','--force'],c
 after=os.statvfs(root)
 print(json.dumps({'reclaimedBytes':after.f_bavail*after.f_frsize-before}))
 `,
+  lfs: pythonHeader + 'import subprocess, fcntl, tarfile\n' + slotHygienePython + `
+ws,repo=slot_paths(d); wanted={item['oid']:item['size'] for item in d['lfsFiles']}
+with open(str(repo)+'.lock','a') as lock:
+    fcntl.flock(lock,fcntl.LOCK_EX)
+    gd=slot_gitdir(ws,repo); keep=slot_lfs_store(gd)
+    with tarfile.open(fileobj=sys.stdin.buffer,mode='r|gz') as archive:
+        for member in archive:
+            if not member.isreg() or wanted.get(member.name)!=member.size: raise ValueError('unexpected LFS content: '+member.name)
+            with (keep/(member.name+'.partial')).open('wb') as out: shutil.copyfileobj(archive.extractfile(member),out,1048576)
+            os.replace(keep/(member.name+'.partial'),keep/member.name)
+    missing=slot_lfs_place(ws,gd,d['lfsFiles'])
+    if missing: raise ValueError('LFS content failed verification: '+', '.join(missing))
+`,
   patch: pythonHeader + `import subprocess
 os.chdir(d['workspace'])
 sys.exit(subprocess.run(['git','apply','--index','--binary','--whitespace=nowarn','-'], input=sys.stdin.buffer.read()).returncode)
 `,
   // The SSH-owned supervisor is a Linux subreaper OUTSIDE the command group.
   // It continuously reaps adopted children and owns cancellation/start arbitration.
-  run: unitWorkerCode + retentionPython + runDataCleanupPython + runTmpdirPython + vakInstallPython + inputsDiskPython + `import ctypes, resource, subprocess, shlex, shutil
+  run: unitWorkerCode + retentionPython + runDataCleanupPython + runTmpdirPython + vakInstallPython + inputsDiskPython + writeBackPython + `import ctypes, resource, subprocess, shlex, shutil
 if d.get('root'):
     if not d.get('cleanupOnly'): check_inputs_disk()
     disk=os.statvfs(d.get('workspace') or d['root'])
@@ -1480,7 +1504,7 @@ if d.get('stream') and not cancelled and not (ctl/'cancel').exists():
     try: save('data-cleanup.json',data_cleanup)
     except Exception: print('devbox-run: data cleanup receipt warning',file=sys.stderr,flush=True)
 proc=None; leader_start=None; result=1; command_start=None
-memory_over_since=None; peak_rss=0; peak_cpu=0; scope_receipt=ctl/'scope.json'; scoped=False
+memory_over_since=None; peak_rss=0; peak_cpu=0; scope_receipt=ctl/'scope.json'; scoped=False; write_back=None
 def adopted():
     ids=pathlib.Path('/proc/'+str(os.getpid())+'/task/'+str(os.getpid())+'/children').read_text().split()
     return [int(pid) for pid in ids if not proc or int(pid)!=proc.pid]
@@ -1529,6 +1553,10 @@ try:
         leader_start=stat(proc.pid)[19]
         save('group.json',{'pid':proc.pid,'start':leader_start,'workspace':d['workspace'],'slot':d['slot']})
         if d.get('commandMarker'): print(d['commandMarker'],flush=True)
+        if d.get('root') and not d.get('cleanupOnly'):
+            try:
+                write_back=WriteBack(d['root'],[d['workspace'],d['env']['TMPDIR']]); write_back.start()
+            except Exception as error: print('devbox-run: paced write-back unavailable: '+str(error),file=sys.stderr,flush=True)
         while True:
             reap(); status=exited()
             if status:
@@ -1555,6 +1583,7 @@ try:
             if time.monotonic()>=deadline: result=124; break
             time.sleep(.05)
 finally:
+    if write_back: write_back.stopping.set()
     stop_group(signal.SIGTERM)
     limit=time.monotonic()+10
     while time.monotonic()<limit:
@@ -1565,6 +1594,7 @@ finally:
     reap()
     gone=(not proc or exited() is not None) and not adopted()
     if gone and proc: proc.wait()
+    if write_back: write_back=write_back.close()
     if command_start is not None:
         usage=resource.getrusage(resource.RUSAGE_CHILDREN)
         peak_cpu=max(peak_cpu,(usage.ru_utime-before_usage.ru_utime+usage.ru_stime-before_usage.ru_stime)/max(.001,time.monotonic()-command_start))
@@ -1577,6 +1607,9 @@ finally:
     try:
         if scoped and scope_receipt.exists(): runtime_resources=json.loads(scope_receipt.read_text())
     except (OSError, ValueError): pass
+    if write_back:
+        runtime_resources['writeBack']=write_back
+        if write_back['flushedBytes'] or write_back['skippedBytes'] or write_back.get('error'): print(write_back_line(write_back),file=sys.stderr,flush=True)
     observed_usage={'cores':peak_cpu,'rssBytes':peak_rss} if command_start is not None else None
     save('done.json',{'gone':gone,'exit':result if gone else 70,'peakRssBytes':peak_rss,'commandDurationSec':time.monotonic()-command_start if command_start is not None else 0,'runtimeResources':runtime_resources,'observedUsage':observed_usage})
 sys.exit(result if gone else 70)
@@ -2373,6 +2406,35 @@ function worktreeLfsEnv(env, mode) {
   return scoped;
 }
 
+// Hydrated files that still have exactly the content their committed pointer names. The slot can keep these
+// between runs, so they travel as a list instead of a binary patch. The copies (clones on APFS) are what is
+// hashed and sent, so a later edit in the worktree cannot change them.
+async function unchangedLfsFiles(repo, commit, names, temp, state, env) {
+  const files = [], dir = path.join(temp, 'lfs');
+  let room = 16384; // The list is part of an SSH command line.
+  for (const name of names) {
+    const entry = checked(await execute('git', ['-C', repo, 'ls-tree', '-z', commit, '--', ':(top,literal)' + name], { state, env }), 'LFS tree entry');
+    const [, mode, blob] = /^(100644|100755) blob ([a-f0-9]+)\t/.exec(entry) || [];
+    if (!blob || Number(checked(await execute('git', ['-C', repo, 'cat-file', '-s', blob], { state, env }), 'LFS pointer size')) > 256) continue;
+    const pointer = checked(await execute('git', ['-C', repo, 'cat-file', 'blob', blob], { state, env, rawCapture: true }), 'LFS pointer');
+    const [, oid, size] = /^version https:\/\/git-lfs\.github\.com\/spec\/v1\noid sha256:([a-f0-9]{64})\nsize (0|[1-9][0-9]{0,14})\n$/.exec(pointer) || [];
+    const file = { path: name, oid, size: Number(size), mode };
+    room -= JSON.stringify(file).length;
+    if (!oid || file.size <= 256 || room < 0) continue;
+    const source = path.join(repo, name), info = fs.lstatSync(source, { throwIfNoEntry: false });
+    if (!info?.isFile() || info.size !== file.size || Boolean(info.mode & 0o100) !== (mode === '100755')) continue;
+    const copy = path.join(dir, randomUUID());
+    fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(source, copy, fs.constants.COPYFILE_FICLONE);
+    const hash = createHash('sha256');
+    for await (const chunk of fs.createReadStream(copy)) hash.update(chunk);
+    if (hash.digest('hex') !== oid) { fs.unlinkSync(copy); continue; }
+    fs.renameSync(copy, path.join(dir, oid));
+    files.push(file);
+  }
+  return files;
+}
+
 export async function snapshot(opts, temp, state, ancestors = new Set(), parentObjects = []) {
   const pinnedSubmodule = ancestors.size > 0 && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(opts.ref);
   let scanAlternates = parentObjects;
@@ -2383,6 +2445,7 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   const commit = pinnedSubmodule ? opts.ref
     : (await git(['rev-parse', '--verify', '--end-of-options', `${opts.ref === 'worktree' ? 'HEAD' : opts.ref}^{commit}`])).trim();
   let indexFlags = [];
+  const lfsPaths = new Set();
   if (opts.ref === 'worktree') {
     indexFlags = (await git(['ls-files', '-v', '-z'])).split('\0').filter(Boolean)
       .map(row => ({ name: row.slice(2), skip: row[0].toUpperCase() === 'S', assume: row[0] !== row[0].toUpperCase() }));
@@ -2390,7 +2453,6 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
     const names = entries.map(entry => entry.slice(entry.indexOf('\t') + 1));
     const attrs = checked(await execute('git', ['-C', opts.repo, 'check-attr', '-z', '--stdin', 'filter'],
       { input: names.length ? names.join('\0') + '\0' : '', state, env: gitEnv }), 'LFS attributes').split('\0');
-    const lfsPaths = new Set();
     for (let i = 0; i + 2 < attrs.length; i += 3) if (attrs[i + 2] === 'lfs') lfsPaths.add(attrs[i]);
     if (lfsPaths.size) {
       const index = (await git(['rev-parse', '--path-format=absolute', '--git-path', 'index'])).trim();
@@ -2516,12 +2578,15 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
   const exportCommit = squash ? await squashSnapshotCommit(exportRepo, commit, tree, state, 'devbox-run') : commit;
   checked(await execute('git', ['--git-dir', exportRepo, 'update-ref', 'refs/heads/export', exportCommit], { state }), 'bundle export ref');
   let patchFile, extra;
-  if (changed.length) {
+  const lfsFiles = opts.mini2Source || ancestors.size ? []
+    : await unchangedLfsFiles(opts.repo, commit, changed.filter(name => lfsPaths.has(name)), temp, state, gitEnv);
+  if (changed.length > lfsFiles.length) {
     patchFile = path.join(temp, 'worktree.patch');
     // Large hydrated LFS files can take time to compress before emitting bytes.
     // Bound idle time rather than the total duration of a progressing patch.
     const idleMs = 300000;
-    const result = await execute('git', ['-C', opts.repo, 'diff', '--binary', ...diffOptions, commit],
+    const result = await execute('git', ['-C', opts.repo, 'diff', '--binary', ...diffOptions, commit,
+      ...(lfsFiles.length ? ['--', '.', ...lfsFiles.map(file => ':(top,literal,exclude)' + file.path)] : [])],
       { outputFile: patchFile, state, env: gitEnv, timeout: idleMs, onBytes: () => idleMs });
     checked(result, result.timedOut ? 'worktree binary diff stalled (no patch output for 5 minutes)' : 'worktree binary diff');
   }
@@ -2570,7 +2635,7 @@ export async function snapshot(opts, temp, state, ancestors = new Set(), parentO
     for (const file of mod.files) transferFiles.add(path.posix.join(mod.parent, mod.relative, file));
   }
   return { commit: exportCommit, ...(squash ? { sourceCommit: commit, snapshotCommit: exportCommit } : {}),
-    anchors, storeKey, modules, untracked, files: [...transferFiles], exportRepo, patchFile, extra, temp,
+    anchors, storeKey, modules, untracked, files: [...transferFiles], exportRepo, patchFile, lfsFiles, extra, temp,
     sourceRepo: opts.repo, mode, scanId: transferId, scanOrigin, scanAlternates, mini2Source: opts.mini2Source,
     allowLfsPointers: Boolean(opts.allowLfsPointers), lfsPointers: lfs };
 }
@@ -3529,8 +3594,9 @@ async function repairSlot(slot, state) {
       const result = await ssh(row, 'checkout', data, { state, timeout: 1800000 });
       const cleanup = await ssh(row, 'cleanup', { ...data, started: false }, { state, cancellable: false, timeout: 35000 });
       clean = cleanup.code === 0 && cleanup.stdout.includes('group-gone');
-      const { nested, dirty } = slotReport(result.stdout);
+      const { nested, dirty, quarantine } = slotReport(result.stdout);
       for (const item of nested) console.log(`${slot}: ${nestedLine(item)}`);
+      if (quarantine) console.log(`${slot}: ${quarantineLine(row.host, quarantine)}`);
       if (!clean) throw Error(`BLOCKED: repair cleanup unconfirmed; retaining ${slot}`);
       if (result.code) {
         failures++;
@@ -4008,7 +4074,8 @@ async function shard(opts) {
         data = { root, workspace, repository, slot: row.slot, runId: opts.runId, ...(tree || state.treeSettings[row.host] ? { treeConfig: tree ? state.treeSettings[row.host] : null, ...tree } : {}), dataInputPaths: opts.inputs.filter(input=>input.path).map(input=>input.path), job: `${opts.project}/${opts.task}`, affinity:opts.affinity, holder:by, slotRepository:repository, previousOwner:previousWorkspaceOwner(row,workspace), control: `${root}/runs/${randomUUID()}`, commit: opts.snapshot.commit, untracked: opts.snapshot.untracked };
         data.archiveOrigin = companyOrigin(opts.snapshot.scanOrigin);
         data.modules = opts.snapshot.modules.map(mod => ({ repository: `${root}/repos/submodules/${mod.storeKey}`, commit: mod.commit, parent: mod.parent, relative: mod.relative }));
-        data.reuseAllowed = !opts.snapshot.extra && !(opts.snapshot.patchFile && fs.statSync(opts.snapshot.patchFile).size) && !opts.snapshot.untracked.length;
+        const lfsFiles = opts.snapshot.lfsFiles || [];
+        data.reuseAllowed = !opts.snapshot.extra && !lfsFiles.length && !(opts.snapshot.patchFile && fs.statSync(opts.snapshot.patchFile).size) && !opts.snapshot.untracked.length;
         recordRun(row, data);
         let inspection = JSON.parse(checked(await phases.measure('inspect', () => ssh(row, 'inspect', data, { state, timeout: Math.min(60000, remaining()) })), 'workspace inspection'));
         data.previousOwner = inspection.previousOwner || data.previousOwner;
@@ -4050,18 +4117,32 @@ async function shard(opts) {
             if (inspection.sameRefClean) break;
             // Report what was moved or removed even when a later step of the preparation fails.
             const checkPreparation = async (result, label) => {
-              const { hygiene, nested, dirty } = slotReport(result.stdout);
+              const { hygiene, nested, dirty, quarantine, missingLfs } = slotReport(result.stdout);
               if (hygiene) { attempt.slotHygiene = hygiene; emit(`[shard ${opts.shard}] slot hygiene=${JSON.stringify(hygiene)}\n`); }
               if (nested.length) (attempt.nestedRepositories ||= []).push(...nested);
               for (const item of nested) emit(`[shard ${opts.shard}] ${nestedLine(item)}\n`);
-              if (!result.code || !dirty) return checked(result, label);
+              if (quarantine) emit(`[shard ${opts.shard}] ${quarantineLine(row.host, quarantine)}\n`);
+              if (!result.code || !dirty) { checked(result, label); return missingLfs; }
               await setDirtyMark(workspace, row.host, { slot: row.slot, project: opts.project, storeKey: opts.snapshot.storeKey,
                 root, repository, ...(tree ? { treeRoot: tree.treeRoot } : {}), ...dirty, runId: opts.runId }, state);
               attempt.dirtySlot = { slot: row.slot, workspace, ...dirty, repair: repairCommand(row.slot) };
               throw Object.assign(Error(`${label} failed (${result.code}): slot still dirty; ${leftText(dirty)}; placement now skips this slot for ${opts.project}; repair: ${repairCommand(row.slot)}`), { code: result.code });
             };
-            await checkPreparation(await phases.measure('checkout', () => ssh(row, 'checkout', data, { state, timeout: remaining() })), `worktree checkout ${workspace} (${provenance})`);
+            const missing = await checkPreparation(await phases.measure('checkout', () => ssh(row, 'checkout', lfsFiles.length ? { ...data, lfsFiles } : data, { state, timeout: remaining() })), `worktree checkout ${workspace} (${provenance})`);
             if (opts.snapshot.patchFile && fs.statSync(opts.snapshot.patchFile).size) checked(await phases.measure('patch', () => ssh(row, 'patch', data, { inputFile: opts.snapshot.patchFile, state, timeout: remaining() })), 'worktree patch');
+            if (lfsFiles.length) {
+              const sent = lfsFiles.filter(file => missing.includes(file.oid));
+              const bytes = files => files.reduce((sum, file) => sum + file.size, 0);
+              attempt.lfs = { files: lfsFiles.length, bytes: bytes(lfsFiles), sentFiles: sent.length, sentBytes: bytes(sent) };
+              emit(`[shard ${opts.shard}] LFS content: ${lfsFiles.length - sent.length} files kept in the slot (${bytes(lfsFiles) - bytes(sent)} bytes), ${sent.length} sent (${bytes(sent)} bytes)\n`);
+              if (sent.length) {
+                const archive = path.join(opts.snapshot.temp, `lfs-${randomUUID()}.tar.gz`);
+                try {
+                  checked(await execute('tar', ['-C', path.join(opts.snapshot.temp, 'lfs'), '-czf', archive, ...new Set(missing)], { state, timeout: Math.min(600000, remaining()), env: { ...process.env, COPYFILE_DISABLE: '1' } }), 'LFS content archive');
+                  checked(await phases.measure('lfsContent', () => ssh(row, 'lfs', { ...data, lfsFiles: sent }, { inputFile: archive, state, timeout: remaining() })), 'LFS content upload');
+                } finally { fs.rmSync(archive, { force: true }); }
+              }
+            }
             if (opts.snapshot.extra) checked(await phases.measure('overlay', () => ssh(row, 'upload', data, { inputFile: opts.snapshot.extra, state, timeout: remaining() })), 'untracked upload');
             for (const mod of opts.snapshot.modules) {
               const target = { ...data, repository: `${root}/repos/submodules/${mod.storeKey}`, commit: mod.commit,

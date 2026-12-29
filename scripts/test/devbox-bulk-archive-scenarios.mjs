@@ -38,6 +38,13 @@ try {
   assert.deepEqual(later.runs, []);
   assert.equal(later.coldBytes, point[0][2], 'cursor does not hide cold bytes from the metric');
   assert.deepEqual(request('list', { blocked: [run] }).runs, []);
+  // The hourly list also reports how full the nested-repository quarantine is.
+  assert.deepEqual([later.nestedQuarantine.entries, later.nestedQuarantine.overHalf], [0, false]);
+  const nested = path.join(dir, 'nested-quarantine/entry'); fs.mkdirSync(path.join(nested, 'payload'), { recursive: true });
+  fs.writeFileSync(path.join(nested, 'source.json'), JSON.stringify({ bytes: 21 * 2 ** 30 }));
+  assert.deepEqual([request('list').nestedQuarantine.bytes, request('list').nestedQuarantine.overHalf], [21 * 2 ** 30, true]);
+  fs.writeFileSync(path.join(nested, 'source.json'), '{'); assert.equal(request('list').nestedQuarantine, null, 'a damaged receipt does not stop the sweep');
+  fs.rmSync(path.dirname(nested), { recursive: true });
   const pendingRoot = path.join(dir, 'runs', pending);
   fs.mkdirSync(pendingRoot);
   write(pendingRoot, 'inputs.json', JSON.stringify({ input: path.join(ctl, 'output.log') }));
@@ -459,6 +466,14 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
 for host in sweep['HOSTS']:
     row = json.loads((health/'archive/sweep-status'/(host+'.json')).read_text())
     assert row['host'] == host and row['status'] == 'ok' and row['coldBytes'] == 12345
+# The sweep log names a quarantine that is over half full, and stays silent otherwise.
+host = sweep['HOSTS'][0]; (health/'archive/metrics').mkdir()
+for use, expected in ((None, ''), (dict(overHalf=False), ''), (dict(overHalf=True, path='/r/nested-quarantine', entries=7, entryLimit=12, bytes=2**30, byteLimit=40*2**30),
+        f'NESTED QUARANTINE ALERT {host}: /r/nested-quarantine is over half full: 7 of 12 entries, 1.0 of 40 GiB')):
+    (health/'archive/metrics'/(host+'.json')).write_text(json.dumps(dict(nestedQuarantine=use)))
+    heard = []; sweep['warn_quarantine'].__globals__['emit'] = lambda text, **options: heard.append(text)
+    sweep['warn_quarantine'](health, host)
+    assert len(heard) == bool(expected) and all(text.startswith(expected) for text in heard), heard
 stop = threading.Event(); errors = []
 def read_cache():
     while not stop.is_set():

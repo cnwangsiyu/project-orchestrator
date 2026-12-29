@@ -34,7 +34,7 @@ from lib.devbox_archive_waiters import YIELDED, browser_waiting
 _relay_spec = importlib.util.spec_from_file_location('devbox_archive_relay', HERE/'lib/devbox_archive_relay.py')
 relay = importlib.util.module_from_spec(_relay_spec)
 _relay_spec.loader.exec_module(relay)
-REMOTE = (HERE/'lib/devbox_slot_edit_store.py').read_text() + '\n' + (HERE/'lib/devbox-archive-remote.py').read_text()
+REMOTE = '\n'.join((HERE/'lib'/name).read_text() for name in ('devbox_slot_edit_store.py', 'devbox_nested_usage.py')) + '\n' + (HERE/'lib/devbox-archive-remote.py').read_text()
 REF = 'refs/heads/runs'
 ORIGIN = 'git@code.byted.org:wangsiyu.chris/devbox-archive.git'
 URL = 'https://code.byted.org/wangsiyu.chris/devbox-archive'
@@ -656,6 +656,8 @@ class Archive:
         record = {'host': self.host, 'root': self.root, 'coldBytes': point['coldBytes'], 'freeBytes': point['free'], 'sampledAt': stamp()}
         if isinstance(point.get('total'), int):
             record['totalBytes'] = point['total']
+        if point.get('nestedQuarantine'):
+            record['nestedQuarantine'] = point['nestedQuarantine']
         suffix = '-retired' if self.args.root else ''
         atomic_json(dir/f'{self.host}{suffix}.json', record)
 
