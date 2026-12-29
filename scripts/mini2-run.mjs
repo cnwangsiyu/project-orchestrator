@@ -132,7 +132,7 @@ function addBuildSetting(opts, assignment) {
 
 // The controller reports a queued claim while it waits; show it then, not after the claim ends.
 export function showWaiting(line) {
-  if (!/^mini2: (?:waiting|notice): /.test(line)) return false;
+  if (!line.startsWith('mini2: waiting: ')) return false;
   console.error('mini2-run: ' + line.slice('mini2: '.length));
   return true;
 }
