@@ -36,5 +36,8 @@ if shutil.which('systemctl') and pathlib.Path('/run/systemd/system').is_dir():
         result=subprocess.run(['systemctl',*scope,'list-units','--state=active,activating,deactivating','--no-pager','--plain','--no-legend'],capture_output=True,text=True,timeout=max(.01,min(2,deadline-time.monotonic())))
         if result.returncode: raise RuntimeError('cleanup pending unit probe unavailable')
         units+=sum(bool(pattern.search(line.split()[0])) for line in result.stdout.splitlines() if line.split())
-print(json.dumps({'clean':not processes and units==0,'count':len(processes),'units':units,'run':run,'pgid':pgid,'launched':launched}))
+containers=None; container_error=None
+try: containers=len(containers_left(ctl,min(3,deadline-time.monotonic())))
+except Exception as error: container_error=str(error) or type(error).__name__
+print(json.dumps({'clean':not processes and units==0 and containers==0,'count':len(processes),'units':units,'run':run,'pgid':pgid,'launched':launched,'containers':containers,**({'containerError':container_error} if container_error else {})}))
 `;

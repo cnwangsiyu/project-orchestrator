@@ -29,6 +29,7 @@ import { cleanupEvidencePython } from './lib/devbox-cleanup-pending.mjs';
 import { readStopEvidence, runnerSettled, stopBudgetMs } from './lib/devbox-stop-evidence.mjs';
 import { processIdentity } from './lib/process-identity.mjs';
 import { runTmpdirPython } from './lib/devbox-tmpdir.mjs';
+import { cleanupEvidence, containerLabelKey, containerLabelVariable, containerPython, containerReason, notableContainers, recordContainers } from './lib/devbox-containers.mjs';
 import { vakInstallPython } from './lib/devbox-vak-install.mjs';
 import { slotScopePython, slotHygienePython } from './lib/devbox-slot-hygiene.mjs';
 import { gcTreeId, treeGitRetentionPython, treeSettings, treePreference, treeScript } from './lib/devbox-trees.mjs';
@@ -1078,7 +1079,7 @@ if d.get('diagnostic') and not (tools['clang++'] or {}).get('version'):
 print(json.dumps(receipt))
 `,
   'upload-probe': pythonHeader + uploadProbePython,
-  'cleanup-pending': pythonHeader + cleanupEvidencePython,
+  'cleanup-pending': pythonHeader + containerPython + cleanupEvidencePython,
   'list-retained': pythonHeader + retentionPython + `print(json.dumps(retained_inventory(d['root'])))\n`,
   'retire-artifacts': pythonHeader + retentionPython + `ctl=artifact_control(d['root'],d['receipt'])\nprint(json.dumps({'receipt':d['receipt'],'retiredBytes':retire_payload(ctl),'remainingBytes':payload_bytes(ctl)}))\n`,
   'expire-artifacts': pythonHeader + retentionPython + `print(json.dumps({'reclaimedBytes':expire_payloads(d['root'])}))\n`,
@@ -1410,7 +1411,7 @@ if d.get('docker') and shutil.which('docker'):
 after=os.statvfs(root)
 print(json.dumps({'reclaimedBytes':after.f_bavail*after.f_frsize-before,**branch}))
 `,
-  maintenance: pythonHeader + retentionPython + `import subprocess, fcntl, shutil
+  maintenance: pythonHeader + retentionPython + containerPython + `import subprocess, fcntl, shutil
 root=pathlib.Path(d['root']); before=os.statvfs(root); before=before.f_bavail*before.f_frsize
 expire_payloads(root)
 for repo in (root/'repos').glob('*/*'):
@@ -1420,8 +1421,13 @@ for repo in (root/'repos').glob('*/*'):
         subprocess.run(['git','--git-dir='+str(repo),'worktree','prune'],check=True)
         subprocess.run(['git','-c','gc.autoDetach=false','--git-dir='+str(repo),'gc','--auto'],check=True)
 if shutil.which('docker'): subprocess.run(['docker','image','prune','--force'],check=True)
-after=os.statvfs(root)
-print(json.dumps({'reclaimedBytes':after.f_bavail*after.f_frsize-before}))
+after=os.statvfs(root); audit={}
+# Report only. Nobody has proven who owns an old stopped container.
+try:
+    stale=stale_containers(time.monotonic()+10)
+    if stale: audit={'staleContainers':stale}
+except Exception as error: audit={'staleContainersError':str(error)}
+print(json.dumps({'reclaimedBytes':after.f_bavail*after.f_frsize-before,**audit}))
 `,
   lfs: pythonHeader + 'import subprocess, fcntl, tarfile\n' + slotHygienePython + `
 ws,repo=slot_paths(d); wanted={item['oid']:item['size'] for item in d['lfsFiles']}
@@ -1534,7 +1540,7 @@ try:
     if cancelled or (ctl/'cancel').exists(): result=143
     else:
         if d.get('validateVakInstall'): validate_vak_install(d['workspace'])
-        d['env']={**d['env'],'TMPDIR':create_run_tmpdir(ctl)}
+        d['env']={**d['env'],'TMPDIR':create_run_tmpdir(ctl),'${containerLabelVariable}':'${containerLabelKey}='+ctl.name}
         bootstrap='${devboxBootstrap}'
         exports='; '.join('export '+key+'='+shlex.quote(value) for key,value in d['env'].items())
         parallel=('export GRADLE_OPTS="'+'\u0024{GRADLE_OPTS:+\u0024GRADLE_OPTS }-Dorg.gradle.workers.max='+str(d['cpus'])+'"') if d.get('cpus') else ''
@@ -1614,7 +1620,7 @@ finally:
     save('done.json',{'gone':gone,'exit':result if gone else 70,'peakRssBytes':peak_rss,'commandDurationSec':time.monotonic()-command_start if command_start is not None else 0,'runtimeResources':runtime_resources,'observedUsage':observed_usage})
 sys.exit(result if gone else 70)
 `,
-  'dead-slot': pythonHeader + `import re, subprocess
+  'dead-slot': pythonHeader + containerPython + `import re, subprocess
 if not re.fullmatch(r'devbox-cn-(?:[0-9]+|light(?:-[0-9]+)?|[A-Za-z0-9][A-Za-z0-9_.-]*-[1-9][0-9]*)',d['slot']): sys.exit(70)
 root=pathlib.Path(d['root'])
 # Every project/store path for this named slot, including legacy holders.
@@ -1642,11 +1648,18 @@ for proc in pathlib.Path('/proc').iterdir():
     except FileNotFoundError: continue
     except (PermissionError,OSError): sys.exit(70)
     if any(cwd==p or cwd.startswith(p+'/') or re.search(r'(?<![\\w/.-])'+re.escape(p)+r'(?=/|[\\s\\x00\\x22\\x27]|$)',args) for p in paths): count+=1
-print(json.dumps({'clean':count==0,'count':count,'worktrees':len(paths)}))
+try: containers=sum(row['state'] in ('running','paused','restarting') and any(container_mounts(row,p) for p in paths) for row in container_rows(time.monotonic()+3))
+except Exception: sys.exit(70)
+print(json.dumps({'clean':count==0 and containers==0,'count':count,'containers':containers,'worktrees':len(paths)}))
 `,
-  reconnect: pythonHeader + remoteRunIdentity + runTmpdirPython + `done=ctl/'done.json'; owner=ctl/'owner.json'; group=ctl/'group.json'
+  reconnect: pythonHeader + remoteRunIdentity + runTmpdirPython + containerPython + `def containers_checked():
+    try: left=len(containers_left(ctl,4))
+    except Exception: left=None
+    if left!=0: print('containers-left'); sys.exit(0) # The cleanup operation removes them.
+    containers_clear(ctl)
+done=ctl/'done.json'; owner=ctl/'owner.json'; group=ctl/'group.json'
 if done.exists() and read_own(done)['gone'] and group_gone():
-    cleanup_run_tmpdir(ctl)
+    containers_checked(); cleanup_run_tmpdir(ctl)
     receipt=read_own(done)
     resources=receipt.get('runtimeResources'); usage=receipt.get('observedUsage')
     if resources: print('DEVBOX_RUNTIME_RESOURCES='+json.dumps(resources), file=sys.stderr)
@@ -1655,7 +1668,7 @@ if done.exists() and read_own(done)['gone'] and group_gone():
 elif owner.exists() and alive(read_own(owner)) or group.exists() and not group_gone():
     print('group-running')
 elif group.exists() and owner.exists() and not done.exists():
-    cleanup_run_tmpdir(ctl)
+    containers_checked(); cleanup_run_tmpdir(ctl)
     print('group-gone')
 else: sys.exit(70)
 `,
@@ -1674,7 +1687,7 @@ if output.exists():
         log.seek(offset); tail=log.read(1024*1024)
 print(json.dumps({'exit':record['exit'] if record else None,'tail':base64.b64encode(tail).decode(),'offset':offset+len(tail),'more':output.exists() and output.stat().st_size>offset+len(tail)}))
 `,
-  cleanup: pythonHeader + remoteRunIdentity + runTmpdirPython + `ctl.mkdir(parents=True, exist_ok=True)
+  cleanup: pythonHeader + remoteRunIdentity + runTmpdirPython + containerPython + `ctl.mkdir(parents=True, exist_ok=True)
 for file in ('owner.json','group.json','done.json'):
     if (ctl/file).exists(): read_own(ctl/file)
 (ctl/'cancel').touch()
@@ -1720,6 +1733,9 @@ while time.monotonic()<limit:
     pgid=group['pid'] if group else None
     value=status()
     if not value['count'] and not value['ownerAlive']:
+        # Only now can no process of this job start another container.
+        value.update(remove_run_containers(ctl,min(limit+10,time.monotonic()+15)))
+        if value['containers']!=0 or value.get('containerError'): report(value); sys.exit(70)
         cleanup_run_tmpdir(ctl)
         done=ctl/'done.json'
         receipt=read_own(done) if done.exists() else {}
@@ -1965,7 +1981,7 @@ async function reconnectRun(row, data, state, attempt, requireAccess = false) {
     if (delay) await pause(delay);
     const result = await ssh(row, 'reconnect', { control: data.control }, { state, cancellable: false, timeout: 8000, noRetry: true });
     const status = result.stdout.trim();
-    if (result.code === 0 && ['group-gone', 'group-running'].includes(status)) {
+    if (result.code === 0 && ['group-gone', 'group-running', 'containers-left'].includes(status)) {
       if (status === 'group-gone') recordRuntimeResources(attempt, result.stderr);
       return status;
     }
@@ -4333,12 +4349,14 @@ async function shard(opts) {
             }
           }
           // An unexpected drop leaves a live job alone; a stopped run must be cancelled.
-          if (!clean && !attempt.authenticationBlocked && (!attempt.sshDropped || state.cancel)) {
+          if (!clean && !attempt.authenticationBlocked && (!attempt.sshDropped || state.cancel || attempt.sshRecovery === 'containers-left')) {
             try {
               // Callers wait 90 seconds for a signalled runner to finish this.
               await retryCleanup(async timeout => {
                 const cleanup = await ssh(row, 'cleanup', { ...data, started: launched || attempt.seedStarted },
                   { cancellable: false, state, timeout, noRetry: true });
+                attempt.containerCleanup = notableContainers(cleanupEvidence(cleanup.stderr, path.posix.basename(data.control)));
+                if (attempt.containerCleanup) emit(`[shard ${opts.shard}] containers=${JSON.stringify(attempt.containerCleanup)}\n`);
                 if (cleanup.code !== 0 || !cleanup.stdout.includes('group-gone')) throw Error('remote cleanup unconfirmed');
                 recordRuntimeResources(attempt, cleanup.stderr);
               }, attempt.sshDropped ? 30000 : 60000);
@@ -4373,7 +4391,7 @@ async function shard(opts) {
                 emit(`[shard ${opts.shard}] immediate stop receipt unavailable; see the final summary\n`);
               }
             }
-            const message = attempt.remoteJobStillRunning ? 'remote job still running' : 'remote cleanup unconfirmed';
+            const message = (attempt.remoteJobStillRunning ? 'remote job still running' : 'remote cleanup unconfirmed') + containerReason(attempt.containerCleanup);
             emit(`[shard ${opts.shard}] BLOCKED: ${message}; retaining ${attempt.slot}${attempt.stopCommand ? `; to stop: ${attempt.stopCommand}` : ''}\n`);
           }
           if (clean && launched && attempt.unseededInputs?.length) {
@@ -4632,17 +4650,18 @@ async function settleRemoteJob(row, item, result, { state, deadline, limited }) 
     if (reply.code) throw Error(`stop process confirmation failed (SSH exit=${reply.code})`);
     const evidence = JSON.parse(reply.stdout);
     Object.assign(result, { pgid: evidence.pgid ?? result.pgid, count: evidence.count, units: evidence.units });
+    recordContainers(result, evidence);
     if (evidence.run !== path.posix.basename(control) || typeof evidence.launched !== 'boolean') throw Error('invalid stop process confirmation');
     return { gone: evidence.clean === true && evidence.count === 0 && evidence.units === 0, launched: evidence.launched };
   });
   const cancel = () => limited(async () => {
     const cleanup = await remote('cleanup', 35000);
-    const diagnostic = /DEVBOX_CLEANUP=(\{[^\n]*\})/.exec(cleanup.stderr);
-    if (diagnostic) {
-      const evidence = JSON.parse(diagnostic[1]);
-      if (evidence.run === path.posix.basename(control)) Object.assign(result, { pgid: evidence.pgid, count: evidence.count, ownerAlive: evidence.ownerAlive });
+    const evidence = cleanupEvidence(cleanup.stderr, path.posix.basename(control));
+    if (evidence) {
+      Object.assign(result, { pgid: evidence.pgid, count: evidence.count, ownerAlive: evidence.ownerAlive });
+      recordContainers(result, evidence);
     }
-    if (cleanup.code !== 0 || cleanup.stdout.trim() !== 'group-gone') throw Error(`remote cleanup unconfirmed (SSH exit=${cleanup.code})`);
+    if (cleanup.code !== 0 || cleanup.stdout.trim() !== 'group-gone') throw Error(`remote cleanup unconfirmed (SSH exit=${cleanup.code})${containerReason(evidence)}`);
   });
   await retryCleanup(async () => {
     let evidence = await probe();
@@ -4653,7 +4672,7 @@ async function settleRemoteJob(row, item, result, { state, deadline, limited }) 
     }
     // Cancelling an unlaunched control also refuses a launch still on its way.
     if (!evidence.gone || !evidence.launched) { await cancel(); evidence = await probe(); }
-    if (!evidence.gone) throw Error('remote processes/units still present');
+    if (!evidence.gone) throw Error(`remote processes/units still present${containerReason(result)}`);
     result.status = evidence.launched ? 'confirmed-gone' : 'never-launched';
   }, deadline - Date.now());
 }

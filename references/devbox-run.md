@@ -1279,7 +1279,7 @@ runner can still start work. `DIR/stop-result.json` gives each attempt one statu
 
 | `status` | Meaning |
 | --- | --- |
-| `confirmed-gone` | The job ran; no group, supervisor or UUID-specific process or unit is left |
+| `confirmed-gone` | The job ran; no group, supervisor, UUID-specific process or unit, or container of the job is left |
 | `never-launched` | No job was started. A prepared control is also cancelled, so a late launch is refused |
 | `unconfirmed` | Still running, unreachable, or the evidence is missing or unreadable |
 
@@ -1301,7 +1301,7 @@ KEPT LEASE: lease=HOLDER host=IP slot=SLOT remote cleanup unconfirmed; finish wi
 ```
 
 Run COMMAND to finish; it is safe to repeat. The lease and the cleanup-pending
-marker stay until the remote processes are confirmed gone. `summary.json` lists
+marker stay until the remote processes and containers are confirmed gone. `summary.json` lists
 `keptLeases` and keeps the original code in `stopExit`; `stop-result.json` lists
 `kept`. A run that ends on its own keeps its own exit code but prints the same
 line. Exit 70 from `stop` means that something is `unconfirmed` but no lease is
@@ -1333,6 +1333,44 @@ cancellation, unless the run itself was stopped: `ssh` also exits 255 when
 the runner signals it, so a stopped run always requests cleanup. An explicit `stop` can use the retained run receipt after the
 local runner exits. It verifies the slot holder, requests remote cleanup and
 returns the slot after confirmation.
+
+### Docker containers of a job
+
+A container belongs to the Docker daemon, so ending the job's processes does not end
+it. After every job (normal end, signal, timeout, `stop`) and before the slot is
+returned, cleanup removes the containers of that job: `docker stop -t 4`, then
+`docker rm -f`. Volumes are kept. **A job must label each container it starts:**
+
+```sh
+docker run --label "$DEVBOX_RUN_CONTAINER_LABEL" ...
+docker create --label "$DEVBOX_RUN_CONTAINER_LABEL" ...
+```
+
+The runner exports `DEVBOX_RUN_CONTAINER_LABEL` as `devbox-run.control=UUID`. The UUID
+is the job's control directory, not the `runId`: shards of one run can share a host.
+In a script that also runs elsewhere, use
+`${DEVBOX_RUN_CONTAINER_LABEL:+--label "$DEVBOX_RUN_CONTAINER_LABEL"}`. Do not put it on
+an image (`docker build --label`), because every container of that image inherits it.
+
+| Evidence | Action |
+| --- | --- |
+| Label of this job | Removed, in any state |
+| No label, bind mount from this job's run directory | Removed |
+| No label, bind mount from the slot workspace, created while this job ran | Removed |
+| Label of another job | Never touched |
+| Anything else: a mount of a parent directory, a similar name, created before or after the job | Never touched. Listed if created during the job or mounted from its workspace |
+
+`stop-result.json` and `containerCleanup` in the run summary give `containers` (still
+left; `null` means unknown), `removedContainers`, `unownedContainers` (up to 20) and
+`containerError`. If Docker does not answer or a container cannot be removed within 15
+seconds, cleanup is unconfirmed: the lease is kept, as for a process. The lease sweep
+and `check-cleanup-pending` only count containers; they never remove one. `dockerAccessDenied`
+means that this user cannot open the Docker socket, so containers started with `sudo`
+were not checked. Without a Docker socket no command is run.
+
+No job in this kit leaves a container for a later step, so there is no opt-out.
+`gc` maintenance lists containers in state `created` or `exited` that are older than
+a day as `staleContainers`. It does not delete them.
 
 ### Retain Artifacts For Devbox Consumers
 
@@ -1846,7 +1884,7 @@ This command prints the dead local PID, hold age threshold and confirmed zero re
 
 The session-health lease sweep makes the same read-only check for dead holders
 older than 15 minutes, including leases marked as requiring remote cleanup. It
-never signals remote work: if processes are still running, only `stop` can finish
+never signals remote work: if processes or containers are left, only `stop` can finish
 the cleanup. Leases it cannot confirm are reported to the owner after a day.
 
 ### Declare files and directories by their input hash
