@@ -143,7 +143,7 @@ if (explicitOn && !['local', 'devbox'].includes(explicitOn)) throw Error('SUITE_
 const location = process.env.SUITE_LOCATION || 'local';
 const originalSuites = suites;
 let remoteResults = [];
-let snapshots, receiptRevision, receiptRows, receiptStore;
+let snapshots, receiptRevision, receiptRows, receiptStore, finalRows, writeReport;
 let remoteHead, mini2Source;
 const remoteChild = Boolean(process.env.SUITE_REMOTE_CHILD);
 const requireOffload = !remoteChild && (!selected || suites.length > 3);
@@ -272,8 +272,25 @@ function readRemoteBatch(place, names, output, status) {
       expected.size) throw Error(`${place} suite returned duplicate, invalid or incomplete results`);
   if (rows.some(row => row.status === 'NOT RUN' && (row.pass || row.exit !== null || row.error !== null || row.durationSec !== 0 || row.reason !== 'prior-failure')))
     throw Error(`${place} suite returned invalid NOT RUN results`);
-  if (status !== 0 && rows.every(result => result.pass || result.status === 'NOT RUN')) throw Error(`${place} suite transport failed after passing results (exit ${status})`);
   return rows.map(result => ({ ...result, place }));
+}
+
+const noneFailed = rows => rows.every(result => result.pass || result.status === 'NOT RUN');
+// A pass counts only when the place that ran it was cleaned up. The suite runs
+// again, and the results of the other places stay usable.
+const unconfirmedRow = ({ file, place }) => ({ file, place, pass: false, status: infraStatus,
+  reason: 'cleanup-unconfirmed', exit: null, error: null, durationSec: 0, log: null });
+
+// mini2-run repeats a failed final clean-up once. It still exits 1 when the
+// second attempt succeeds, but its receipts then prove a clean, finished run.
+function mini2CleanedLate(out) {
+  try {
+    const [summary, clean] = ['summary.json', 'clean.json'].map(name => JSON.parse(fs.readFileSync(path.join(out, name), 'utf8')));
+    const { receipt } = summary;
+    return /^(?:mini2 finish failed \(|retained: cleanup unproved)/.test(summary.error) && summary.clean === true && clean.clean === true &&
+      typeof summary.runId === 'string' && [clean.runId, receipt.runId].every(id => id === summary.runId) &&
+      receipt.exit === 0 && receipt.cleanupReady === true && receipt.failure === null && receipt.remaining.length === 0;
+  } catch { return false; }
 }
 
 let failedFast = false, remoteFailures = 0;
@@ -424,6 +441,7 @@ async function runRemoteGroups(place, groups, parallel, out, reason, mini2Mode) 
   };
   const details = path.join(out, 'summary.json');
   const receipts = place === 'devbox' && fs.existsSync(details) ? JSON.parse(fs.readFileSync(details, 'utf8')).shards ?? [] : [];
+  const lostShards = shards > 1 && run.status !== 0 && receipts.length === shards && receipts.every(row => row.exit === 0);
   const results = new Map();
   const missing = new Set();
   let unavailable = true;
@@ -434,6 +452,10 @@ async function runRemoteGroups(place, groups, parallel, out, reason, mini2Mode) 
     const status = shards > 1 ? receipt?.exit ?? null : run.status;
     const reserveInfra = place === 'devbox' && receipt?.exit === 75 && receipt.outcome === 'infra' && receipt.reason === 'employee_disk_reserve';
     const rows = reserveInfra ? null : readRemoteBatch(place, group, output, status);
+    // A command that failed although no suite did was lost after the suites.
+    const lost = rows && noneFailed(rows) && (status !== 0 || lostShards) && !(place === 'mini2' && mini2CleanedLate(out));
+    if (lost) console.warn(`WARNING: ${place} suite transport failed after passing results (exit ${status || run.status}); these suites must run again; evidence: ${out}`);
+    else if (rows && status !== 0 && noneFailed(rows)) console.warn(`mini2 clean-up succeeded at the second attempt; its results count; evidence: ${out}`);
     if (rows || reserveInfra) unavailable = false;
     if (reserveInfra) {
       for (const file of group) results.set(file, { file, place, pass: false, status: infraStatus, reason: receipt.reason,
@@ -453,14 +475,11 @@ async function runRemoteGroups(place, groups, parallel, out, reason, mini2Mode) 
         for (const name of group) missing.add(name);
       }
     }
-    for (const result of rows ?? []) results.set(result.file, result);
+    for (const result of rows ?? []) results.set(result.file, lost ? unconfirmedRow(result) : result);
     process.stdout.write(output.split('\n').filter(line => !line.startsWith('SUITE_RESULT_JSON=') &&
       !(rows ?? []).some(result => line.startsWith(`${result.status ?? (result.pass ? 'PASS' : 'FAIL')} [${place}] ${result.file}:`))).join('\n'));
   }
   process.stderr.write(run.stderr ?? '');
-  if (shards > 1 && run.status !== 0 && receipts.length === shards && receipts.every(row => row.exit === 0)) {
-    throw Error(`${place} suite transport failed after passing results (exit ${run.status})`);
-  }
   return { results, missing, unavailable };
 }
 
@@ -623,7 +642,7 @@ async function runAll() {
       git('worktree', 'remove', '--force', retryTree);
     }
   }
-  const writeResults = () => {
+  const writeResults = writeReport = () => {
     fs.writeFileSync(path.join(tmp, 'results.json'), JSON.stringify(results, null, 2) + '\n');
     if (report) fs.writeFileSync(report, JSON.stringify({ platform: process.platform, node: process.version, revision: receiptRevision ?? (fixtureClock ? remoteHead : undefined), ...(fixtureClock ? { fixtureClock } : {}), results }, null, 2) + '\n', { mode: 0o600 });
   };
@@ -664,8 +683,24 @@ async function runAll() {
     console.log(`Full suite: ${results.filter(row => row.pass).length}/${originalSuites.length} passed; attempted=${results.length - notRun.length - unavailable - reusedCount}${unavailable ? `; infra-retryable=${unavailable}` : ''}${reusedCount ? `; reused=${reusedCount}` : ''}${flaky ? `; FLAKY-SHARD=${flaky}` : ''}; fixture logs: ${tmp}`);
     if (notRun.length) console.log(`${failed ? 'FAIL' : 'PASS'} with NOT RUN: ${notRun.map(row => row.file).join(', ')}`);
   }
+  finalRows = results;
   if (snapshots) receiptRows = results;
   return failed ? 1 : unavailable ? 75 : 0;
+}
+
+// The broker could not confirm that a remote place is clean. Withdraw the
+// passes of that place only; without a full list of places, withdraw them all.
+function withdrawUnclean() {
+  if (!finalRows) return;
+  let unclean = null;
+  try {
+    const places = JSON.parse(fs.readFileSync(path.join(tmp, 'cleanup-status.json'), 'utf8')).filter(row => row.clean !== true).map(row => row.place);
+    if (places.length && places.every(place => ['devbox', 'mini2'].includes(place))) unclean = new Set(places);
+  } catch { /* No usable list. */ }
+  for (const [index, row] of finalRows.entries())
+    if (row.pass && row.status !== 'REUSED' && (!unclean || unclean.has(row.place))) finalRows[index] = unconfirmedRow(row);
+  writeReport();
+  if (finalRows.some(row => row.pass && row.status !== 'REUSED')) recordReceipts();
 }
 
 try {
@@ -676,7 +711,8 @@ try {
   console.error(`suite run cancelled: ${signal.reason.message}; evidence: ${tmp}`);
 } finally {
   try {
-    await broker.close();
+    try { await broker.close(); }
+    catch (error) { withdrawUnclean(); throw error; }
     recordReceipts();
   }
   catch (error) {

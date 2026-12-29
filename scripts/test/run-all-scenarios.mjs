@@ -137,7 +137,7 @@ if (process.env.FAKE_SHARD_RESERVE) {
     return { shard: index + 1, exit: results.some(row => !row.pass) ? 1 : 0 };
   });
   fs.writeFileSync(out + '/summary.json', JSON.stringify({ shards }));
-  process.exitCode = shards.some(row => row.exit) ? 1 : 0;
+  process.exitCode = shards.some(row => row.exit) || process.env.FAKE_QUEUE_LOST ? 1 : 0;
 } else {
   const flag = name => process.argv[process.argv.indexOf(name) + 1];
   const count = Number(flag('--shards')), out = flag('--out');
@@ -202,6 +202,14 @@ if (process.env.FAKE_MINI2_UNCLEAN) fs.writeFileSync(path.join(out,'summary.json
 if (process.env.FAKE_MINI2_MATCH_COMMAND) {
   results.length = 0;
   results.push(...wanted.map(file => ({ file, pass: true, exit: 0, error: null, durationSec: 0.1, log: '/remote/fixture.log' })));
+}
+if (process.env.FAKE_MINI2_LATE) {
+  // What mini2-run leaves behind when its first final clean-up fails.
+  const runId = '829c85f2-44fa-4321-b7a2-5200c8533426', change = JSON.parse(process.env.FAKE_MINI2_LATE);
+  fs.writeFileSync(path.join(out, 'summary.json'), JSON.stringify({ runId, clean: true,
+    error: 'mini2 finish failed (remote-operation-failed, exit 1); inspect named masked operation log', ...change.summary,
+    receipt: { runId, exit: 0, cleanupReady: true, failure: null, remaining: [], ...change.receipt } }));
+  if (change.clean !== null) fs.writeFileSync(path.join(out, 'clean.json'), JSON.stringify({ runId, clean: true, ...change.clean }));
 }
 fs.writeFileSync(path.join(out, 'build.log'), 'PASS [mini2] mini2-scenarios.mjs: duration=0.100s exit=0\\nSUITE_RESULT_JSON=' + Buffer.from(JSON.stringify(results)).toString('base64') + '\\n');
 process.exitCode = Number(process.env.FAKE_MINI2_EXIT || 0);
@@ -609,9 +617,28 @@ for (const rows of [[], [{ file: 'foreign', pass: true, durationSec: 1 }], [{ fi
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /mini2 suite returned duplicate, invalid or incomplete results/);
 }
-result = run(['--on', 'devbox', '--files', 'mini2-scenarios.mjs'], { FAKE_MINI2_EXIT: '1' });
-assert.notEqual(result.status, 0);
-assert.match(result.stderr, /mini2 suite transport failed after passing results/);
+const lostReport = path.join(tmp, 'mini2-lost.json');
+result = run(['--on', 'devbox', '--files', 'mini2-scenarios.mjs', '--report', lostReport], { FAKE_MINI2_EXIT: '1' });
+assert.equal(result.status, 75, result.stderr);
+assert.match(result.stderr, /mini2 suite transport failed after passing results \(exit 1\)/);
+assert.match(result.stdout, /INFRA RETRYABLE \[mini2\] mini2-scenarios\.mjs: reason=cleanup-unconfirmed/);
+assert.doesNotMatch(result.stdout, /^PASS \[mini2\] mini2-scenarios\.mjs/m);
+assert.deepEqual(JSON.parse(fs.readFileSync(lostReport, 'utf8')).results.map(row => [row.file, row.pass, row.status]), [['mini2-scenarios.mjs', false, 'INFRA RETRYABLE']]);
+// Suites that never started cannot make a lost place look complete.
+result = run(['--on', 'devbox', '--files', 'mini2-scenarios.mjs'], { FAKE_MINI2_EXIT: '1', FAKE_MINI2_RESULTS: JSON.stringify([
+  { file: 'mini2-scenarios.mjs', pass: false, status: 'NOT RUN', reason: 'prior-failure', exit: null, error: null, durationSec: 0 }]) });
+assert.equal(result.status, 75, result.stderr);
+// A second clean-up attempt that succeeded confirms the place, but only with complete evidence.
+result = run(['--on', 'devbox', '--files', 'mini2-scenarios.mjs'], { FAKE_MINI2_EXIT: '1', FAKE_MINI2_LATE: '{}' });
+assert.equal(result.status, 0, result.stderr);
+assert.match(result.stderr, /clean-up succeeded at the second attempt/);
+assert.match(result.stdout, /PASS \[mini2\] mini2-scenarios\.mjs/);
+for (const change of [{ clean: null }, { clean: { clean: false } }, { clean: { runId: 'other' } }, { receipt: { runId: 'other' } }, { receipt: { exit: 1 } },
+  { receipt: { cleanupReady: false } }, { receipt: { failure: 'new-surviving-processes' } }, { receipt: { remaining: [{ pid: 42 }] } },
+  { summary: { error: 'mini2 build settings receipt mismatch' } }]) {
+  result = run(['--on', 'devbox', '--files', 'mini2-scenarios.mjs'], { FAKE_MINI2_EXIT: '1', FAKE_MINI2_LATE: JSON.stringify(change) });
+  assert.equal(result.status, 75, JSON.stringify(change) + result.stderr);
+}
 const selection = path.join(tmp, 'selection');
 const source = (file, text) => {
   const target = path.join(selection, file);
@@ -669,6 +696,15 @@ for (const failing of ['', 'contracts-notices', 'contracts-recovery', 'part-3'])
   assert.equal(row.durationSec, queueSplits.length);
   assert.deepEqual(row.parts.map(part => part.file), queueSplits.map(part => `${queueSuite}:${part}`));
   assert.deepEqual(row.parts.filter(part => !part.pass).map(part => part.file), failing ? [`${queueSuite}:${failing}`] : []);
+}
+{
+  const report = path.join(tmp, 'queue-parts-lost.json');
+  result = run(['--on', 'devbox', '--files', queueSuite, '--shards', '4', '--parallel', '1', '--no-local-retry', '--report', report], {
+    SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_QUEUE_PARTS: '1', FAKE_QUEUE_LOST: '1' });
+  assert.equal(result.status, 75, result.stderr);
+  assert.match(result.stderr, /devbox suite transport failed after passing results \(exit 1\)/);
+  const [row] = JSON.parse(fs.readFileSync(report)).results;
+  assert.deepEqual([row.file, row.pass, row.reason], [queueSuite, false, 'cleanup-unconfirmed']);
 }
 for (const state of [{held:1,pending:0,queued:0,reason:'open'}, {held:0,pending:1,queued:0,reason:'open'},
   {held:0,pending:0,queued:1,reason:'open'}, {held:0,pending:0,queued:0,reason:'load5'}]) {
@@ -967,6 +1003,25 @@ result = runReceipt(['--on','devbox','--no-local-retry','--files','mini2-scenari
 assert.equal(result.status,70,result.stderr);
 assert.match(result.stderr,/suite cleanup UNVERIFIED/);
 assert.equal(fs.existsSync(uncleanCache),false,'unverified cleanup cannot publish a passing receipt');
+
+// Losing mini2 after its suites passed keeps the devbox results, whether the
+// clean-up is only unknown (75) or known to be unconfirmed (70). The next run
+// repeats mini2 alone.
+for (const [name, failure, status] of [['lost', { FAKE_MINI2_EXIT: '1' }, 75], ['unclean', { FAKE_MINI2_EXIT: '1', FAKE_MINI2_UNCLEAN: '1' }, 70]]) {
+  const store = path.join(tmp, `${name}-place-receipts`), report = path.join(tmp, `${name}-place.json`);
+  const both = ['--on','devbox','--no-local-retry','--files','resource-scenarios.mjs,mini2-scenarios.mjs','--receipt-dir',store];
+  result = runReceipt([...both,'--report',report], { SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_PASSES: 'resource-scenarios.mjs', ...failure });
+  assert.equal(result.status, status, result.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(report,'utf8')).results.map(row => [row.file, row.pass, row.reason]),
+    [['resource-scenarios.mjs', true, undefined], ['mini2-scenarios.mjs', false, 'cleanup-unconfirmed']]);
+  assert.deepEqual(fs.readdirSync(store).map(file => JSON.parse(fs.readFileSync(path.join(store, file), 'utf8')).suite), ['resource-scenarios.mjs']);
+  const before = fs.readFileSync(devboxCalls,'utf8');
+  result = runReceipt(both, { SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_EMPTY: '1' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /REUSED \[devbox\] resource-scenarios\.mjs/);
+  assert.match(result.stdout, /PASS \[mini2\] mini2-scenarios\.mjs/);
+  assert.equal(fs.readFileSync(devboxCalls,'utf8'), before, 'the devbox suites did not run again');
+}
 console.log('PASS immutable reuse dispatches only missing suites and excludes unverified cleanup');
 
 // A plain remote run records receipts for the landing gate. The transport is

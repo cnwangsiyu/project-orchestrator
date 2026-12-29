@@ -134,7 +134,10 @@ preflight for a pinned task commit included in the candidate’s task history. O
 module expressions and Python sibling imports use conservative wider closures.
 Missing files also enter the fingerprint. The runner publishes reusable receipts only after its cleanup broker confirms completion. Mutable, tampered, unrelated-history,
 failed, local, flaky and NOT RUN receipts cannot supply a passing result. Verified passes
-are saved even when other suites leave the aggregate gate infrastructure-incomplete. A partial
+are saved even when other suites leave the aggregate gate infrastructure-incomplete. This includes
+a place whose run fails after its suites passed: they become `INFRA RETRYABLE` with reason
+`cleanup-unconfirmed` and run again, and the results of the other places are kept. When mini2's
+second clean-up attempt succeeds and its receipts prove it, its results count. A partial
 native gate therefore reuses passing devbox suites and still dispatches the missing
 native checks; owner acceptance remains necessary for resource-busy native skips.
 

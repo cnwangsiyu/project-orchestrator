@@ -379,8 +379,12 @@ async function runGate(root, live, run, base, tip, opts, round, signal, plan, ev
   fs.writeFileSync(report, JSON.stringify({ revision: tip, results: rows }, null, 2) + '\n', { mode: 0o600 });
   // A complete aggregate report can contain verified passes alongside infra
   // skips. Preserve those passes before returning the retryable failure.
+  // After an unconfirmed clean-up (exit 70) run-all has withdrawn the passes of
+  // that place; a report without such a row comes from a runner that does not.
   const preservePasses = outcome => {
-    if (!outcome.error && !outcome.signal && (outcome.status === 0 || outcome.status === 1 || outcome.status === 75 && infraDetail(rows, suiteTarget))
+    const withdrawn = rows.some(row => row.status === 'INFRA RETRYABLE' && row.reason === 'cleanup-unconfirmed');
+    if (!outcome.error && !outcome.signal && (outcome.status === 0 || outcome.status === 1 || outcome.status === 75 && infraDetail(rows, suiteTarget)
+          || outcome.status === 70 && withdrawn)
         && head(root) === tip && !git(root, 'status', '--porcelain')) {
       saveSuiteFailures(receipts, tip, snapshots, rows);
       saveSuiteReceipts(receipts, tip, snapshots, rows, opts.subjects);

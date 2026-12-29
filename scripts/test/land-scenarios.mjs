@@ -148,6 +148,12 @@ if (behavior==='mini2-unavailable' || (behavior==='flake-stop-unavailable' && re
    reason:'host-unreachable',exit:null,error:'REMOTE_UNAVAILABLE',durationSec:0,place:'mini2'}))}));
  process.exit(75);
 }
+if (behavior.startsWith('place-lost')) {
+ fs.writeFileSync(report, JSON.stringify({results:names.map(file=>file==='mini2-scenarios.mjs'
+  ? {file,pass:false,status:'INFRA RETRYABLE',reason:behavior==='place-lost-old-runner'?'resource-busy':'cleanup-unconfirmed',exit:null,error:null,durationSec:0,place:'mini2'}
+  : {file,pass:true,exit:0,error:null,durationSec:1,place:'devbox'})}));
+ process.exit(behavior==='place-lost'?75:70);
+}
 if (behavior==='baseline-unavailable' && !candidate) process.exit(3);
 if (behavior==='baseline-dirty' && !candidate) fs.appendFileSync('task.txt','fixture dirty baseline\\n');
 if (behavior==='isolation-unavailable' && candidate && !first) process.exit(3);
@@ -464,6 +470,15 @@ export const landingSuites = () => ${JSON.stringify(nativeNames)};
     } else assert.match(verdict.lines, /other-scenarios.mjs: pre-existing/);
     assert.equal(log(task.dir, 'gate-log').match(/gate/g).length, count, 'only observed suite failures get a baseline');
     assert.equal(task.remoteHead(), task.previous, 'incomplete or failing gate never pushes');
+  }
+  for (const [behavior, kept] of [['place-lost', ['other-scenarios.mjs']], ['place-lost-unclean', ['other-scenarios.mjs']], ['place-lost-old-runner', []]]) {
+    const lost = fixture(`R-${behavior}`, behavior, 'task.txt', undefined, { 'scripts/test/mini2-scenarios.mjs': '' });
+    const verdict = await lost.invoke({ suites: 'other-scenarios.mjs,mini2-scenarios.mjs', 'no-switch': true });
+    assert.equal(verdict.error?.exitCode, 75, verdict.lines);
+    assert.match(verdict.lines, /GATE RETRY.*mini2: (?:cleanup-unconfirmed|resource-busy)/);
+    const store = path.join(lost.shared, 'kit-landings/receipts');
+    assert.deepEqual((fs.existsSync(store) ? fs.readdirSync(store) : []).map(file => JSON.parse(fs.readFileSync(path.join(store, file))).suite), kept, behavior);
+    assert.equal(lost.remoteHead(), lost.previous, 'a lost place never pushes');
   }
   for (const behavior of ['isolation-unavailable', 'isolation-dirty']) {
     const uncertain = fixture(`R-${behavior}`, behavior);
