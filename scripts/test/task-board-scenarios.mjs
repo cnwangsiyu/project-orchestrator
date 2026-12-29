@@ -391,6 +391,24 @@ try {
   appendEvent({ ...event('worker-project', 'worker-name', 'live-fixture', 'message', Date.now()), kind: 'info', text: 'Fixture info' });
   const observed = await workerFacts(); assert.ok(observed.events.length); assert.equal(observed.live.threads.length, 0);
   console.log('PASS codex-worker task lifecycle/result integration, provisional collapse, refresh failure fail-open, no hub reads');
+
+  // Inbox notices have a run id and a name, but no worker behind them. They leave the board alone, new row or old.
+  const noticeAt = Date.now(), noticeProject = 'notice-project', real = launch(noticeProject, 'real-task', 'real-worker', 'real-thread', noticeAt - 5000);
+  setTask(noticeProject, 'nightly-review-2026-12-29', { state: 'done' }, noticeAt - 4000);
+  const notice = (runId, name, extra = {}) => ({ id: runId, runId, name, owner, event: 'message', kind: 'info', wake: false, t: noticeAt - 1000, text: 'Fixture notice', ...extra });
+  const notices = [notice('nightly/2026-12-29/fixture/state-hygiene', 'nightly-review-2026-12-29'), notice('nightly/2026-12-30/fixture/findings', 'nightly-review-2026-12-30'),
+    notice('company-cli:ttadk:ttadk:status-timeout:2026-12-30', 'company-cli', { account: 'ttadk', kind: 'risk', wake: true }),
+    notice('login-incident', 'company-login', { account: 'ttadk', kind: 'risk', wake: true })];
+  const quietBoard = fs.readFileSync(boardFile(noticeProject), 'utf8');
+  // The owner's launch gives a notice without a project this project, as on a real board.
+  await refreshBoard(noticeProject, { facts: facts([], notices.map(row => ({ ...row, project: noticeProject }))) });
+  assert.equal(fs.readFileSync(boardFile(noticeProject), 'utf8'), quietBoard, 'notices change nothing on the board');
+  await refreshBoard(noticeProject, { facts: facts([real], [...notices, event(noticeProject, 'real-worker', 'real-thread', 'finished', noticeAt - 500),
+    { ...event(noticeProject, 'exec-worker', null, 'running', noticeAt - 900), runId: 'exec-run', followerCommand: 'exec' },
+    event(noticeProject, 'noted-worker', 'noted-thread', 'message', noticeAt - 800, { kind: 'info', text: 'Only a progress note is left' })]) });
+  assert.deepEqual(readBoard(noticeProject).tasks.map(row => row.id).sort(), ['exec-worker', 'nightly-review-2026-12-29', 'noted-worker', 'real-task'], 'real workers still get their rows');
+  assert.equal(taskOf(noticeProject, 'real-task').state, 'review', 'a real finish lands on its task');
+  assert.equal(taskOf(noticeProject, 'nightly-review-2026-12-29').state, 'done');
   const primary = 'orchestrator', repo = 'project-orchestrator', migrationAt = Date.now();
   const legacyDir = path.join(root, repo), legacyFile = path.join(legacyDir, 'board.json');
   const staleAt = migrationAt - 8 * 86400000;

@@ -50,6 +50,7 @@
   "scripts/session-health.mjs": ["--help"],
   "scripts/skill-autoupdate.mjs": ["--status"],
   "scripts/state-hygiene.mjs": ["--help"],
+  "scripts/state-review.mjs": ["--help"],
   "scripts/status.mjs": ["--help"],
   "scripts/test/run-all.mjs": ["--help"],
   "scripts/tiktok-unattended.mjs": ["--help"],

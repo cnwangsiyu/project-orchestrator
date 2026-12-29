@@ -5,7 +5,7 @@ import { boardTaskId, canonicalBoardProject, nightlyReviewTask, readBoardAliases
 import { archiveFile, persistBoardImports, readBoardSnapshot } from './board-state.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { isOwnerAlert, readEvents, workerKey } from './worker-events.mjs';
+import { isOwnerAlert, processWorker, readEvents, workerKey } from './worker-events.mjs';
 import { rolloutReadPath } from './rollout-redaction.mjs';
 import { acquireLock } from './shared-file.mjs';
 import { OWNER_VERIFY_BLOCKER, typedBlocker, validateBoardBlocker, workerBlocker } from './board-blocker.mjs';
@@ -323,6 +323,9 @@ export const workerFacts = async ({ launches = readLaunches(), events = readEven
   const live = await runningWorkers({ rows: events, profiles, knownThread: async () => { throw Error('passive board: no hub probe'); } });
   return { launches, events, live };
 };
+// Messages under a run id that no launch, session or lifecycle event stands behind: an inbox notice, not a worker.
+const noticeOnly = (events, launch) => !launch && events.length > 0
+  && events.every(event => event.event === 'message' && !event.followerCommand && processWorker(event));
 const refreshOnce = async (project, { thread, account, facts, now = Date.now() } = {}) => {
   facts ??= await workerFacts();
   project = resolveProject(project, facts.launches);
@@ -342,6 +345,7 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
     const removed = history.filter(row => row.action === 'remove');
     for (const [key, events] of groups) {
       const launch = launchMap.get(key), defaults = launch?.defaults ?? {}, latest = events.at(-1);
+      if (noticeOnly(events, launch)) continue;
       const base = latest ?? launch; if (!base) continue;
       const manual = board.tasks.find(task => task.links?.some(link => link.thread === base.thread && (!link.account || link.account === base.account)));
       const existing = board.tasks.find(task => task.auto.workers.some(worker => workerKey(worker) === key || base.runId && worker.runId === base.runId));

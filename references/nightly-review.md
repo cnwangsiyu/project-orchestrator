@@ -4,7 +4,8 @@ Worker launchers automatically redact their log, final output and Codex rollout 
 The existing 03:07 local schedule runs `scripts/nightly-review.sh`. The launcher computes the daily numbers in
 code, compares them with explicit thresholds, and publishes the report before requesting model analysis.
 A model runs only for model-requiring findings or the Monday weekly review (user approved 2026-11-16). The lane/devbox imbalance check and its inbox advice are script-only. A quiet night
-ends with the script table and no messages. No scheduler, launchd or settings change is part of this workflow.
+ends with the script table and no messages. The same entry point first starts the [reading of memory, boards and
+ledgers](state-hygiene.md#the-nightly-reading) and does not wait for it. No scheduler, launchd or settings change is part of this workflow.
 
 ## Stages and ownership
 

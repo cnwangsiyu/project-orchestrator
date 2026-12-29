@@ -81,7 +81,7 @@ workers and reattaches followers without duplicates; [operations](references/wor
 commands and migration. Use `scripts/status.mjs` instead of copied task ledgers or status-only
 model turns. Each orchestrator raises its own user cards directly and records their answers with
 `scripts/user-queue.mjs`; the existing session hook delivers answers once. The morning
-`State check` message lists untidy memory, board and ledger items of your own: see [state hygiene](references/state-hygiene.md).
+`State review` message lists what last night's reading found wrong in your own memory, board and ledger, with exact texts; `State check` is the script's list when nobody read. See [state hygiene](references/state-hygiene.md).
 
 Map resources lazily: checkouts/worktrees, owned and shared branches, MRs, documents, tickets,
 pipelines, devices, tools and skills. Delegate wide discovery. On every wake/patrol, cheaply
