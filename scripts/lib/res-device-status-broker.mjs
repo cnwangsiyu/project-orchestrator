@@ -7,7 +7,7 @@ import { execFile, execFileSync } from 'node:child_process';
 
 const res = fileURLToPath(new URL('../res/res', import.meta.url));
 const profiles = new URL('../../references/device-profiles.json', import.meta.url);
-const kitDirs = ['../', '../../references/'].map(dir => fileURLToPath(new URL(dir, import.meta.url)));
+const kitDirs = [new URL('../', import.meta.url), new URL('../../references/', import.meta.url)].map(url => fileURLToPath(url));
 const { O_WRONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
 
 // Opening a device's FIFO for reading is the entire request. There is no

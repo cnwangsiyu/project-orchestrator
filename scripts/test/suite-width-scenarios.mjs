@@ -167,7 +167,8 @@ const once = (result, names = files) => {
   assert.deepEqual(result.rows.map(row => row.file).sort(), names.toSorted(), 'every suite is reported exactly once');
 };
 // A landing passes its first estimate as explicit widths.
-const landing = { args: ['--shards', '1', '--parallel', '1', '--stop-on-failure'], env: { SUITE_WIDEN: '1' } };
+const landing = { args: ['--shards', '1', '--parallel', '1', '--stop-after', '3'], env: { SUITE_WIDEN: '1' } };
+const failFast = { args: [...landing.args.slice(0, -2), '--stop-on-failure'], env: landing.env };
 
 let result = run([[1], [40]], landing);
 assert.equal(result.status, 0, result.stderr + result.stdout);
@@ -210,11 +211,11 @@ once(result);
 assert.deepEqual(result.widths, [8], 'suites are not held back when the longest one decides the end');
 
 // Two hosts admit three workers each; later the run fits one wide slot.
-result = run([[3, 3], 'fail', [3, 3], [40]], landing);
+result = run([[3, 3], 'fail', [3, 3], [40]], failFast);
 assert.equal(result.status, 0, result.stderr + result.stdout);
 once(result);
 assert.deepEqual(result.widths, [6, 6, 6, 6]);
-result = run([[3, 3], 'fail', [40]], landing);
+result = run([[3, 3], 'fail', [40]], failFast);
 assert.equal(result.status, 0, result.stderr + result.stdout);
 once(result);
 assert.deepEqual(result.widths, [6, 6, 12]);
@@ -223,7 +224,22 @@ assert.deepEqual(result.calls.map(call => call.shards), [2, 2, 1]);
 console.log('PASS a failed later probe keeps the last layout, and freed cores widen a sharded run');
 
 const [failing] = files.filter(name => durations[name] > 120);
+// One failure leaves the gate's plan running, and it is still the verdict.
 result = run([[1], [3, 3]], { ...landing, env: { ...landing.env, WIDTH_FAIL: failing } });
+assert.equal(result.status, 1, result.stderr + result.stdout);
+once(result);
+assert.deepEqual(result.rows.filter(row => !row.pass).map(row => [row.file, row.exit]), [[failing, 1]]);
+// The third failure, counted across waves, stops the suites that have not started.
+result = run([[1], [1], [1], [40]], { ...landing, env: { ...landing.env, WIDTH_FAIL: files.slice(4).join(',') } });
+assert.equal(result.status, 1, result.stderr + result.stdout);
+assert.equal(new Set(result.started).size, result.started.length);
+assert.ok(result.rows.filter(row => row.exit === 1).length >= 3);
+assert.deepEqual(result.rows.filter(row => row.status === 'NOT RUN').map(row => row.file).sort(),
+  files.filter(name => !result.started.includes(name)).sort());
+assert.ok(result.rows.some(row => row.status === 'NOT RUN'), 'a broadly broken change does not finish its plan');
+console.log('PASS the gate finishes its plan after one failure and stops after three');
+
+result = run([[1], [3, 3]], { ...failFast, env: { ...failFast.env, WIDTH_FAIL: failing } });
 assert.equal(result.status, 1, result.stderr + result.stdout);
 assert.deepEqual(result.widths, [1, 6]);
 assert.equal(new Set(result.started).size, result.started.length);
@@ -236,7 +252,7 @@ assert.deepEqual(result.rows.filter(row => row.status === 'NOT RUN').map(row => 
 assert.ok(result.rows.some(row => row.status === 'NOT RUN'), 'fail-fast stops the next wave');
 
 for (const stop of [true, false]) {
-  result = run([[1], [3, 3]], { args: stop ? landing.args : landing.args.slice(0, -1), env: { ...landing.env, WIDTH_DOWN_AT: '2' } });
+  result = run([[1], [3, 3]], { args: stop ? failFast.args : failFast.args.slice(0, -1), env: { ...landing.env, WIDTH_DOWN_AT: '2' } });
   assert.equal(result.status, 1, result.stderr + result.stdout);
   assert.equal(result.calls.length, 2, 'a lost transport is not queued again for the rest');
   assert.deepEqual(result.rows.map(row => row.file).sort(), files.toSorted());

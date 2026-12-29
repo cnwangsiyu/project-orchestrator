@@ -20,11 +20,59 @@ const placementInputs = {
     'scripts/res/simulator-costs.json', 'scripts/res/sim_devices.py', 'scripts/res/sim_boot_cost.py'],
 };
 
+const testFile = /^scripts\/(?:res\/|resource-cleanup\/)?test[/_]/;
+// These modules name suites and inputs in tables. They do not load them.
+const nameTables = new Set([driver, 'scripts/lib/suite-registry.mjs', 'scripts/lib/suite-selection.mjs', 'scripts/lib/suite-receipts.mjs']);
+// Computed paths in runner and transport modules that were read by hand. Any
+// other computed path makes every production file an input of each suite.
+const reviewedReferences = new Set([
+  // The file list is literal, in the statement above.
+  'scripts/mini2-run.mjs: path.join(here, file)',
+  // A local `root` below RES_DIR, not the kit root of the same name.
+  'scripts/lib/queue-stall-watch.mjs: path.join(root, pool)',
+  'scripts/lib/queue-stall-watch.mjs: path.join(root, pool, name, \'info\')',
+]);
+const escaped = value => value.replace(/[$]/g, '\\$&');
+
+// Paths a runner or transport module builds from its own location but that no
+// literal names. `named` tells whether a text names a tracked file.
+function computedReferences(name, source, named) {
+  const found = new Set();
+  const add = (pattern, accept = () => false) => {
+    for (const [text] of source.matchAll(pattern)) if (!accept(text)) found.add(`${name}: ${text.trim().replace(/\s+/g, ' ')}`);
+  };
+  if (js.test(name)) {
+    add(/new URL\((?!\s*(['"`])[^'"`$]*\1\s*,)(?:[^;()]|\([^()]*\))*,\s*import\.meta\.url\s*\)/g);
+    // A module may import itself, a file named in the call, or a file outside the kit.
+    add(/\b(?:import|require)\((?!\s*['"])[^;]*/g, text => named(text) || /^import\(\$\{JSON\.stringify\(import\.meta\.url\)/.test(text) || /^import\(\$\{JSON\.stringify\(path\.join\(chromePlugin\b/.test(text));
+    // Names bound to this module's location, and names derived from them.
+    const handles = new Set([...source.matchAll(/\b([\w$]+)\s*=\s*[^;\n]*import\.meta\.(?:url|dirname|filename)/g)].map(match => match[1]));
+    for (let size = -1; size !== handles.size;) {
+      size = handles.size;
+      for (const [, derived, from] of source.matchAll(/\b([\w$]+)\s*=\s*(?:fs\.realpathSync(?:\.native)?\(|path\.(?:dirname|join|resolve)\()+([\w$]+)/g))
+        if (handles.has(from)) handles.add(derived);
+    }
+    for (const handle of handles) {
+      add(new RegExp(`path\\.(?:join|resolve)\\(\\s*${escaped(handle)}\\s*,(?!\\s*['"])[^)]*\\)`, 'g'));
+      add(new RegExp(`\\$\\{${escaped(handle)}\\}[\\w./-]*/[\\w.-]*\\$\\{[^}\\n]*\\}`, 'g'));
+    }
+  } else if (name.endsWith('.py')) {
+    add(/^.*\b(?:run_path|spec_from_file_location|import_module|__import__)\(.*$/gm, named);
+    const handles = ['__file__', ...[...source.matchAll(/^\s*(\w+)\s*=.*__file__/gm)].map(match => match[1])].join('|');
+    const from = `(?<!\\w)(?:${handles})(?!\\w)(?:\\.\\w+(?:\\([^()\\n]*\\))?|\\[\\w+\\]|\\))*`;
+    add(new RegExp(`^.*${from}(?:\\s*/\\s*(?!\\s|['"])|\\.with_name\\((?!\\s*['"])).*$`, 'gm'));
+    add(new RegExp(`^.*\\bjoin\\((?:[\\w.]+\\()*${from}\\s*,\\s*(?!\\s|['"]).*$`, 'gm'));
+  } else add(/\bdirname\b[^\n]*\)"?\/"?\$[^\s;]*/g);
+  return found;
+}
+
 // Use Git objects, never mtimes or the candidate's mutable working directory.
 // Literal imports, URLs, subprocess paths and fixture files join the closure.
 // Opaque JS imports conservatively include production JS inputs. Markdown stays
 // out of the fingerprint, so an upstream prose change does not regate a landing
 // in progress; `documents` covers it for receipts reused from another run.
+// The runner and the transport are inputs of every suite, with each file they
+// name, read by URL or import, in JavaScript, Python or shell.
 export function suiteInputSnapshots(root, revision, suites) {
   if (!suites.length) return new Map();
   const entries = new Map(git(root, 'ls-tree', '-rz', '--full-tree', revision).split('\0').filter(Boolean).map(row => {
@@ -32,7 +80,8 @@ export function suiteInputSnapshots(root, revision, suites) {
     return [row.slice(tab + 1), row.slice(0, tab)];
   }));
   const text = new Map(), closures = new Map();
-  const scripts = [...entries].filter(([name, metadata]) => scriptText.test(name) && metadata.startsWith('100'));
+  const scripts = [...entries].filter(([name, metadata]) => metadata.startsWith('100') &&
+    (scriptText.test(name) || metadata.startsWith('100755') && !path.posix.extname(name)));
   const oids = [...new Set(scripts.map(([, metadata]) => metadata.split(' ')[2]))];
   if (oids.length) {
     const blobs = spawnSync('git', ['cat-file', '--batch'], { cwd: root, input: oids.join('\n') + '\n',
@@ -53,7 +102,7 @@ export function suiteInputSnapshots(root, revision, suites) {
   }
   // Index the tree once. Every suite walks much of the same graph, so scanning
   // all entries for each literal made a full-registry snapshot take minutes.
-  const byName = new Map(), under = new Map(), nextFiles = new Map();
+  const byName = new Map(), under = new Map(), nextFiles = new Map(), runtime = new Map(), unresolved = new Set();
   const add = (map, key, entry) => map.has(key) ? map.get(key).push(entry) : map.set(key, [entry]);
   for (const entry of entries.keys()) {
     add(byName, path.posix.basename(entry), entry);
@@ -62,7 +111,7 @@ export function suiteInputSnapshots(root, revision, suites) {
   const documents = [...entries.keys()].filter(entry => documentation.test(entry));
   function references(name) {
     if (nextFiles.has(name)) return nextFiles.get(name);
-    const found = new Set(), source = text.get(name) ?? '';
+    const found = new Set(), source = scriptText.test(name) ? text.get(name) ?? '' : '';
     const include = files => { for (const file of files ?? []) found.add(file); };
     for (const match of source.matchAll(/['"`]([^'"`\n]+)['"`]/g)) {
       const value = match[1];
@@ -97,6 +146,35 @@ export function suiteInputSnapshots(root, revision, suites) {
     nextFiles.set(name, found);
     return found;
   }
+  // Files a runner or transport module uses beside its imports. Tests are left
+  // out: they reach the runner only as suite names, and each suite has its own.
+  function runtimeFiles(name) {
+    if (runtime.has(name)) return runtime.get(name);
+    const found = new Set(), source = text.get(name) ?? '', dir = path.posix.dirname(name);
+    runtime.set(name, found);
+    if (testFile.test(name)) return found;
+    const near = value => [value, path.posix.join(dir, value), path.posix.join('scripts', value)].map(file => path.posix.normalize(file)).filter(file => entries.has(file));
+    const namedFiles = source => [...source.matchAll(/[\w./-]*\w\.[a-zA-Z]\w*/g)].flatMap(([value]) => {
+      const files = near(value);
+      return files.length ? files : byName.get(path.posix.basename(value)) ?? [];
+    }).concat([...source.matchAll(/['"`]([\w./-]+)['"`]/g)].flatMap(([, value]) => near(value)))
+      .filter(file => !testFile.test(file) && !documentation.test(file));
+    if (js.test(name)) for (const [, , value] of source.matchAll(/new URL\(\s*(['"`])([^'"`$]*)\1\s*,\s*import\.meta\.url/g)) {
+      const target = path.posix.normalize(path.posix.join(dir, value)).replace(/\/$/, '');
+      if (entries.has(target)) found.add(target);
+      // `scripts` and the kit root are bases for names, which are followed above.
+      else if (target !== '.' && target !== 'scripts') for (const file of under.get(target) ?? [target]) if (!documentation.test(file)) found.add(file);
+    }
+    if (!nameTables.has(name)) for (const file of namedFiles(source)) found.add(file);
+    if (name.endsWith('.py')) for (const [, module] of source.matchAll(/(?:^|[;\n])\s*(?:from|import)\s+([\w.]+)/g))
+      for (const file of [path.posix.join(dir, `${module}.py`), `scripts/res/${module}.py`]) if (entries.has(file)) found.add(file);
+    for (const reference of computedReferences(name, source, text => namedFiles(text).length > 0)) {
+      if (reviewedReferences.has(reference)) continue;
+      unresolved.add(reference);
+      for (const file of entries.keys()) if (!testFile.test(file) && !documentation.test(file)) found.add(file);
+    }
+    return found;
+  }
   function closure(start, harness = false) {
     const id = JSON.stringify([start, harness]);
     if (closures.has(id)) return closures.get(id);
@@ -117,6 +195,7 @@ export function suiteInputSnapshots(root, revision, suites) {
         // than treating those tables or the transport's CLI examples as tests.
         for (const [, value] of source.matchAll(modulePath))
           queue.push(path.posix.normalize(path.posix.join(path.posix.dirname(name), value)));
+        for (const file of runtimeFiles(name)) queue.push(file);
         if (name !== start) continue;
         for (const [, value] of source.matchAll(/['"]([\w./-]+)['"]/g)) {
           for (const file of [value, path.posix.normalize(path.posix.join(path.posix.dirname(name), value))]) {
@@ -134,19 +213,21 @@ export function suiteInputSnapshots(root, revision, suites) {
     closures.set(id, found);
     return found;
   }
-  const runner = closure(driver, true).files;
-  return new Map(suites.map(suite => {
+  const runner = closure(driver, true);
+  const snapshots = new Map(suites.map(suite => {
     const place = suite.place ?? 'devbox';
-    const placement = (placementInputs[place] ?? []).flatMap(file => closure(file, true).files);
+    const harness = [runner, ...(placementInputs[place] ?? []).map(file => closure(file, true))];
     const own = closure(suite.source);
-    const inputs = [...new Map([...runner, ...placement, ...own.files].map(row => [row[0], row])).values()]
+    const inputs = [...new Map([...harness, own].flatMap(found => found.files).map(row => [row[0], row])).values()]
       .filter(([file]) => !documentation.test(file)).sort((a, b) => a[0].localeCompare(b[0]));
     const contract = { version: 3, suite: suite.name, source: suite.source, args: suite.args,
       overrides: suite.overrides ?? {}, timeout: suite.timeout ?? null, platform: place,
       node: process.version, inputs };
     return [suite.name, { fingerprint: hash(JSON.stringify(contract)), place: contract.platform, inputs,
-      documents: hash(JSON.stringify(own.documents)) }];
+      documents: hash(JSON.stringify([...new Map([...harness, own].flatMap(found => found.documents))].sort((a, b) => a[0].localeCompare(b[0])))) }];
   }));
+  snapshots.unresolved = [...unresolved].sort();
+  return snapshots;
 }
 
 export function passingRemoteRow(row) {

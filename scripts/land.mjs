@@ -203,6 +203,9 @@ function readGateRows(file) {
   return null;
 }
 
+// Each failure may cost a serial baseline and isolation run, so a broadly
+// broken candidate must not finish its plan.
+const gateFailureLimit = 3;
 const ranAndFailed = (row, suiteTarget) => row?.pass === false && row.status !== 'NOT RUN' && row.status !== 'INFRA RETRYABLE'
   && ['devbox', 'mini2'].includes(row.place) && suiteTarget(row.file) === row.place && !row.signal
   && (row.exit === null && row.error === 'ETIMEDOUT' || Number.isInteger(row.exit) && row.exit !== 0 && !row.error);
@@ -326,6 +329,7 @@ function planGate(root, run, base, tip, opts, evidence) {
   const expected = list ?? registry.filter(s => !s.targeted).map(s => s.name);
   const receipts = path.join(path.dirname(run), 'receipts');
   const snapshots = suiteInputSnapshots(root, tip, registry.filter(suite => expected.includes(suite.name)));
+  for (const reference of snapshots.unresolved) result('SUITES', 'UNRESOLVED', `${reference}; every production file is an input of each suite`);
   for (const name of expected) if (!snapshots.has(name)) throw Error(`unknown suite ${name}; see run-all.mjs --list-suites`);
   const reused = new Map();
   for (const [name, snapshot] of snapshots) {
@@ -353,7 +357,7 @@ async function runGate(root, live, run, base, tip, opts, round, signal, plan, ev
   const argv = ['scripts/test/run-all.mjs', '--on', 'devbox', '--no-local-retry', '--report', report,
     ...gatePlanArgs(live, pending, suiteTarget)];
   if (opts.priority) argv.push('--priority');
-  if (!opts['keep-going']) argv.push('--stop-on-failure');
+  if (!opts['keep-going']) argv.push('--stop-after', String(gateFailureLimit));
   argv.push('--files', pending.join(','));
   if (pending.length) result('SUITES', 'RUN', `node ${argv.join(' ')}`);
   else result('SUITES', 'SKIP', 'all required inputs have passing receipts');
@@ -394,7 +398,9 @@ async function runGate(root, live, run, base, tip, opts, round, signal, plan, ev
     if (skipped.length) {
       // A recovered flake must not strand suites stopped by the original fail-fast run.
       const continuationReport = path.join(run, `continuation-${round}.json`);
-      const continuationArgs = argv.slice(1).filter(arg => arg !== '--stop-on-failure');
+      const continuationArgs = argv.slice(1);
+      const stopAt = continuationArgs.indexOf('--stop-after');
+      if (stopAt >= 0) continuationArgs.splice(stopAt, 2);
       continuationArgs[continuationArgs.indexOf('--files') + 1] = skipped.join(',');
       continuationArgs[continuationArgs.indexOf('--report') + 1] = continuationReport;
       result('SUITES', 'CONTINUE', `${skipped.join(', ')}; receipt: ${continuationReport}`);
