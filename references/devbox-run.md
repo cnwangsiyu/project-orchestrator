@@ -1214,21 +1214,35 @@ A wrapper can cancel its run by saving the UUID printed as `runId=...` at
 launch and calling `node scripts/devbox-run.mjs stop --out DIR --run-id UUID`.
 The runner also writes the UUID to `DIR/run.json`. Use a fresh directory for each
 run. The stop command checks the receipt and writes a UUID-specific request.
-Active shard receipts are written before remote launch; retained receipts and
+Active shard receipts are written before remote launch and list every control
+directory the shard used, across retries and seed commands. Retained receipts and
 UUID-matched durable cleanup-pending/hold records also support recovery after
-a local holder dies. Stop visits every recorded shard, opens an independent
-SSH connection, signals the recorded group with TERM, waits two seconds, then
-uses KILL as needed within a 20-second confirmation window. Identity checks
-match the recorded leader start time and session before signalling. It confirms
-zero group processes, supervisor processes and UUID-specific processes/units
-before clearing that run's pending marker and returning its unchanged hold.
-A missing or replaced lease still permits cleanup of the recorded run, while
-the new holder's lease is preserved. One shard's failure does not skip others.
-`DIR/stop-result.json` records per-shard host, PGID, process count, confirmation
-and return status; unreachable evidence is reported as `unknown`. The wrapper
-should wait for stop and the runner to finish cleanup and return their leases.
+a local holder dies.
 
-Unconfirmed cleanup is tried up to four times (within 75 seconds for `stop`,
+Stop accounts for **every attempt**, even if its slot was already returned. It first
+reads the job's own control directory and run UUID. Only if that job is still
+running does it signal the recorded group: TERM, two seconds, then KILL as needed
+within a 20-second window. Identity checks match the recorded leader start time
+and session before signalling. A slot's new holder, its processes and its lease
+are never touched. Stop also waits for the runner to finish, because a live
+runner can still start work. `DIR/stop-result.json` gives each attempt one status:
+
+| `status` | Meaning |
+| --- | --- |
+| `confirmed-gone` | The job ran; no group, supervisor or UUID-specific process or unit is left |
+| `never-launched` | No job was started. A prepared control is also cancelled, so a late launch is refused |
+| `unconfirmed` | Still running, unreachable, or the evidence is missing or unreadable |
+
+If no job was started at all, stop exits 0, sets `nothingLaunched` and prints
+`nothing launched: run UUID started no remote job`. Runs from older runners recorded
+less: an earlier attempt, or a run without a summary, is `unconfirmed`.
+
+A lease is returned only when every job this run put on that slot is gone. One
+shard's failure does not skip others. At most six stop connections are open per
+host, and remote confirmation ends after 80 seconds, so that lease returns also fit
+in the two minutes that suite brokers allow. What was not reached is `unconfirmed`.
+
+Unconfirmed cleanup is tried up to four times (within 80 seconds for `stop`,
 60 for the runner). If a lease is still held after that, `stop`, and a runner that
 was signalled or hit a time limit, **exit 76** and print one line per lease:
 
@@ -1240,8 +1254,8 @@ Run COMMAND to finish; it is safe to repeat. The lease and the cleanup-pending
 marker stay until the remote processes are confirmed gone. `summary.json` lists
 `keptLeases` and keeps the original code in `stopExit`; `stop-result.json` lists
 `kept`. A run that ends on its own keeps its own exit code but prints the same
-line. Exit 70 from `stop` means another failure, such as unreadable evidence or a
-failed lease return. `heavy-build.sh` passes 76 through when it is cancelled.
+line. Exit 70 from `stop` means that something is `unconfirmed` but no lease is
+held, or that a lease return failed. `heavy-build.sh` passes 76 through when it is cancelled.
 
 `run-all.mjs` and `land.mjs` pass TERM, INT, HUP and timeout through an
 owned cancellation path. The detached suite cleanup broker keeps the runner's

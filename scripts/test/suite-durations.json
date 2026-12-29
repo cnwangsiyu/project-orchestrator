@@ -54,6 +54,7 @@
   "devbox-scan-template-ref-scenarios.mjs": 0.1,
   "devbox-seed-staging-scenarios.mjs": 2.9,
   "devbox-state-lock-scenarios.mjs": 2.2,
+  "devbox-stop-evidence-scenarios.mjs": 32,
   "devbox-stop-group-scenarios.mjs": 2.5,
   "devbox-tmpdir-scenarios.mjs": 2.0,
   "devbox-transfer-check-scenarios.mjs": 4.5,
