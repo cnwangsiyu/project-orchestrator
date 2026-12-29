@@ -1691,7 +1691,9 @@ BC-160 also persists `devbox-cleanup-pending/SLOT.json` outside the lease
 directory, with the remote run UUID, run-group UUID, registered host/user and
 observation time. Returning/reclaiming a lease does not erase this marker.
 The next `res take`/`wait-pool` acquirer runs one bounded read-only UUID-specific
-process/unit probe before admission. Confirmed gone clears the marker; live,
+process/unit probe before admission. Later polls of a pool wait share the last
+probe of that slot by any waiter for 30 seconds (`devbox-cleanup-checks/`); a
+first poll and `res take` always probe. Confirmed gone clears the marker; live,
 unavailable or mismatched evidence skips the slot. `res status` reports cleanup
 pending without SSH. Markers never expire by time, and acquirers never signal
 the prior run. The final admission recheck rejects a newly appeared marker.

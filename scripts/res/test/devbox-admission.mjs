@@ -69,8 +69,15 @@ function ageWaiter(by, agedSeconds, nextLoad, nextMemory) {
   const real = spawnSync('/bin/sh', ['-c', 'command -v python3'], { encoding: 'utf8' }).stdout.trim();
   fs.writeFileSync(shim, `#!/bin/sh
 [ "$1" != -B ] || shift
-if [ "$3" = wait ] && [ "$6" = 2 ]; then
-  "$REAL_PYTHON" -B "$AGE_INJECT" "$2" "$4" "$7" || exit 1
+if [ "$1" = -c ] && [ "$4" = wait ]; then
+  shift 2
+  exec "$REAL_PYTHON" -B -c 'import os
+source, step = os.environ["RES_POOL_WAIT_SOURCE"], "    sys.argv[5] = str(delay)\\n"
+assert source.count(step) == 1
+exec(source.replace(step, step + """    if delay == 2:
+        import subprocess
+        subprocess.run([os.environ["REAL_PYTHON"], "-B", os.environ["AGE_INJECT"], root, pool, sys.argv[6]], check=True)
+"""))' "$@"
 fi
 exec "$REAL_PYTHON" -B "$@"
 `, { mode: 0o755 });
