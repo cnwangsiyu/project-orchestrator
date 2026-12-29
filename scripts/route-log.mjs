@@ -11,6 +11,7 @@ migrate  split the never-rotated log and drop its unused candidate traces; the o
          Without --apply it only reports.`;
 
 function main([command, ...flags]) {
+  if (command === '--help' || command === '-h') { console.log(usage); return 0; }
   const allowed = { rotate: '--dry-run', migrate: '--apply' }[command];
   if (!allowed || flags.length > 1 || flags.length && flags[0] !== allowed) { console.error(usage); return 2; }
   const migrate = command === 'migrate', dryRun = migrate ? !flags.length : flags.length > 0;

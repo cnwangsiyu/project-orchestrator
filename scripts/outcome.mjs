@@ -22,6 +22,10 @@ import { ROUTE_LOG, outcomeOwns, isReviewDecision, dedupeOutcomes, effectiveFirs
 import { environmentOutcome } from './lib/worker-result.mjs';
 
 const argv = process.argv.slice(2), opts = {};
+if (argv.includes('--help') || argv.includes('-h')) {
+  console.log('usage: outcome.mjs --project SLUG --name NAME --result pass|rework|fail|transport-failed [--rounds N] [--cause CAUSE] [--reviewed] [--note TEXT] (all options: see the header of this file)');
+  process.exit(0);
+}
 for (let i = 0; i < argv.length; i++) if (argv[i].startsWith('--')) {
   const k = argv[i].slice(2);
   const v = ['reviewed', 'correct'].includes(k) || argv[i + 1] === undefined || argv[i + 1].startsWith('--') ? true : argv[++i];
