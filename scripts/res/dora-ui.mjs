@@ -29,8 +29,18 @@ export function hierarchyFailure(data) {
   if (!output.trim()) return 'EMPTY_OUTPUT';
   if (/could not get idle state/i.test(output)) return 'NO_IDLE_STATE';
   if (/null root node/i.test(output)) return 'NULL_ROOT';
+  if (/<hierarchy\b[^>]*\/>/.test(output)) return 'EMPTY_HIERARCHY';
   if (!output.includes('</hierarchy>')) return 'HIERARCHY_NOT_RETURNED_OR_TRUNCATED';
   return 'MALFORMED_OR_UNEXPECTED_HIERARCHY_OUTPUT';
+}
+
+// Sizes only: enough to tell noise, truncation and an empty tree apart without
+// copying screen text into a receipt.
+export function hierarchyShape(data) {
+  const bytes = Buffer.from(data), end = bytes.lastIndexOf('</hierarchy>');
+  const [start] = ['<?xml', '<hierarchy'].map(mark => bytes.indexOf(mark)).filter(at => at >= 0).sort((a, b) => a - b);
+  return { bytes: bytes.length, ...(start !== undefined && { leadingBytes: start }),
+    ...(end >= 0 && { trailingBytes: bytes.length - end - '</hierarchy>'.length }) };
 }
 
 export async function readHierarchy(read, retry = { available: true }) {
@@ -41,6 +51,26 @@ export async function readHierarchy(read, retry = { available: true }) {
     return read();
   }
   return data;
+}
+
+// Read an unparsable observation once more. This only repeats the read, never input.
+export async function observeHierarchy(read, parse, retry = { available: true }) {
+  const data = await readHierarchy(read, retry);
+  try { return parse(data); }
+  catch (error) {
+    if (!retry.available) throw error;
+    retry.available = false;
+    await delay(500);
+    return parse(await read());
+  }
+}
+
+export function parseAndroidUi(mode, bundle, name, data) {
+  try { return parseDoraUi(mode, bundle, name, data); }
+  catch (error) {
+    if (error instanceof DoraError) error.doraEvidence = { stage: 'ui-parse', outcome: hierarchyFailure(data), ...hierarchyShape(data) };
+    throw error;
+  }
 }
 
 const androidOcrLabels = ['Allow', 'OK', 'Continue', 'Agree', 'Confirm', 'Got it', 'Open', 'Not Now', 'Later', 'Close',
@@ -83,7 +113,17 @@ async function androidPromptOcr(ops, modal, bundle, name, budget, recognize) {
     point: [Math.round(width * target.x), Math.round(height * target.y)] }) };
 }
 
-export async function androidAlerts(ops, bundle, name, retry = { available: true },
+export async function androidAlerts(ops, bundle, name, retry, options) {
+  const sent = { count: 0 };
+  try { return await handleAndroidAlerts(ops, bundle, name, sent, retry, options); }
+  catch (error) {
+    // A failed prompt check can already have tapped a prompt button.
+    if (error instanceof DoraError && sent.count) error.doraEvidence = { ...error.doraEvidence, promptInputs: sent.count };
+    throw error;
+  }
+}
+
+async function handleAndroidAlerts(ops, bundle, name, sent, retry = { available: true },
   { acceptPrompts = false, recognize = readDoraOcr, pause = delay } = {}) {
   const handled = [], defaultMode = acceptPrompts ? 'test-alert' : 'alert';
   const deadline = performance.now() + (acceptPrompts ? 180_000 : 120_000);
@@ -92,17 +132,14 @@ export async function androidAlerts(ops, bundle, name, retry = { available: true
     Object.defineProperty(handled, 'alertReadback', { value: reason }); return handled;
   };
   let mode = defaultMode;
-  const read = async () => {
-    const xml = await readHierarchy(async () => {
-      await ops.checkpoint();
-      return ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], budget(18_000));
-    }, retry);
-    return parseDoraUi(mode, bundle, name, xml);
-  };
+  const read = () => observeHierarchy(async () => {
+    await ops.checkpoint();
+    return ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], budget(18_000));
+  }, xml => parseAndroidUi(mode, bundle, name, xml), retry);
   const tap = async point => {
     await ops.checkpoint();
     const result = await ops.device(['shell', ['input', 'tap', ...point].map(shellQuote).join(' ')], budget(8000),
-      { operation: true, packageReply: true });
+      { operation: true, packageReply: true, onDispatch: () => { sent.count++; } });
     need(!androidCommandRejected({ code: result.code, stdout: result.output, stderr: result.stderr }), 'Dora alert input failed');
   };
   let first = await read();

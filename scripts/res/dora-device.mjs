@@ -273,7 +273,16 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     if (session && operation) await dispatchCheckpoint('after-dispatch');
     return result;
   };
-  const checkpoint = async (cleaning = false) => { await gate(cleaning); await verifyTransport(); };
+  // Lost or unproven ownership, transport or app identity must end the lease,
+  // even if a later read would pass. Other failures can leave it usable.
+  const endsLeaseOnFailure = async check => {
+    try { return await check(); }
+    catch (error) {
+      if (error && typeof error === 'object') error.endsLease = true;
+      throw error;
+    }
+  };
+  const checkpoint = (cleaning = false) => endsLeaseOnFailure(async () => { await gate(cleaning); await verifyTransport(); });
   const dispatchCheckpoint = async phase => {
     try { await checkpoint(); }
     catch (error) {
@@ -336,12 +345,19 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     };
     logStream = createLogStream({ device, mark, dir, bundle, uid, since, filter, byteLimit });
     logStream.setDeadline(deadline - now());
-    return logStream.ready();
+    try { return await logStream.ready(); }
+    catch (error) {
+      // The capture is optional. Close it so the lease and its apps stay usable.
+      const { log: partialLog, receipt: partialReceipt, lineCount, lastReceivedEpoch } = await stopLogStream('start-failed');
+      if (error instanceof DoraError) error.doraEvidence = { stage: 'logs-stream-start', outcome: 'NOT_STARTED',
+        log: partialLog, receipt: partialReceipt, startEpoch: since, lineCount, lastReceivedEpoch, ...error.doraEvidence };
+      throw error;
+    }
   };
   const markLogPhase = (bundle, action) => logStream?.bundle === bundle ? logStream.phase(action) : undefined;
   const stopLogStream = async reason => {
     need(logStream, 'Dora lease has no active logcat stream');
-    const result = await logStream.finish(reason);
+    const result = await endsLeaseOnFailure(() => logStream.finish(reason));
     logStream = undefined;
     receipt.logStream = result;
     cleanup.logStream = 'stopped and masked';
@@ -465,19 +481,31 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
     };
     const failed = window.outcome !== 'PASS' ? ['windowFocus', window.outcome]
       : activity.outcome !== 'PASS' ? ['resumedActivity', activity.outcome] : null;
-    if (failed) throw new DoraError(`Dora foreground ${failed[0]}: ${failed[1]}`);
+    const refuse = (message, outcome, owner) => {
+      throw Object.assign(new DoraError(message), { doraEvidence: { outcome,
+        ...(owner?.packageName && { focusedWindow: { ...component(owner), ...(owner.dialog && { dialog: owner.dialog }) } }) } });
+    };
+    if (failed) refuse(`Dora foreground ${failed[0]}: ${failed[1]}`, failed[1]);
     // A null window focus may be valid when the fixture is the resumed activity.
     // The shared parser still gives a real foreign or system window priority.
-    need(unlocked(receipt.foregroundEvidence.screen), 'Dora foreground keyguard or screen is unverified');
+    if (!unlocked(receipt.foregroundEvidence.screen)) refuse('Dora foreground keyguard or screen is unverified', 'SCREEN_NOT_READY');
     if (inFront !== true && anrNames?.length) {
       const details = await dump('anrWindow', 'window', 'windows');
       const dialog = details.outcome === 'PASS' && androidAnrFocus(window.output, details.output, anrNames);
       if (dialog && (!sameWindow || sameWindow === dialog.id)) return { window: dialog.id, anrProcess: dialog.name };
     }
-    need(inFront === true, 'Dora app foreground unverified');
     const current = focus.mCurrentFocus;
-    if (strictWindow) need(current?.user === 0 && current.packageName === bundle && current.window?.id
-      && (!sameWindow || current.window.id === sameWindow), 'Dora app does not own the expected focused window');
+    if (inFront !== true) {
+      const owner = current ?? [focus.mFocusedApp, focus.topResumedActivity].find(row => row?.dialog) ?? focus.mFocusedApp ?? focus.topResumedActivity;
+      refuse('Dora app foreground unverified', owner?.dialog ? 'SYSTEM_DIALOG' : inFront === false ? 'OTHER_APP_WINDOW'
+        : current ? 'UNIDENTIFIED_WINDOW' : 'NO_FOCUSED_WINDOW', owner);
+    }
+    if (strictWindow) {
+      const message = 'Dora app does not own the expected focused window';
+      if (!current) refuse(message, 'NO_FOCUSED_WINDOW');
+      if (current.user !== 0 || current.packageName !== bundle || !current.window?.id) refuse(message, 'UNIDENTIFIED_WINDOW', current);
+      if (sameWindow && current.window.id !== sameWindow) refuse(message, 'WINDOW_CHANGED', current);
+    }
     return current?.window?.id;
   };
   const uninstall = async (cleaning = false) => {
@@ -586,7 +614,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
       const reserve = () => 35_000 + (logStream ? 55_000 : 0) + (screenChanged ? 35_000 : 0) + ownedInstalls.size * 55_000 + ownedStages.size * 25_000;
       const assertBudget = (extra = 0) => need(remaining() > reserve() + extra,
         'Dora lease has insufficient time for the action and verified cleanup');
-      const verify = async bundle => {
+      const verify = bundle => endsLeaseOnFailure(async () => {
         const app = ownedInstalls.get(bundle);
         need(app?.verified, 'package was not verified as installed by this Dora lease');
         await checkpoint();
@@ -594,7 +622,7 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         await installedOnlyForUser0(bundle);
         await verifyApk(bundle, app.sha256);
         return app;
-      };
+      });
       const install = async (options, recheck) => {
         const bytes = artifactBytes(options.artifact), started = now();
         const transport = usesParallelTransfer(bytes) ? 'parallel-adb-push' : 'adb-install';
@@ -725,11 +753,13 @@ export async function runDoraLease({ profile, serial, model, sdk, seconds, fixtu
         need(await absentForAll(bundle), 'quarantined package still present; no removal on a different lease');
         await checkpoint();
       };
-      const nativeInput = async (args, beforeDispatch) => {
+      const nativeInput = async (args, beforeDispatch, mark) => {
         assertBudget(45_000);
         await beforeDispatch?.();
         await checkpoint();
+        mark?.('UNKNOWN');
         await nativeAndroidInput(serial, args);
+        mark?.('SENT');
         await checkpoint();
       };
       const nativeScreen = async () => {
