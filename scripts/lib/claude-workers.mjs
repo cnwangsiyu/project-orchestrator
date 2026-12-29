@@ -17,6 +17,8 @@ export const CLAUDE_CENSUS_TIMEOUT_MS = 5000;
 // The supervisor stops the process of a waiting session after about an hour, so a missing process does not settle an
 // open question. After this long without activity it is an abandoned session, not a task.
 export const CLAUDE_STALE_MS = 3 * 86_400_000;
+// A worker that ended its turn to wait, in a task whose board row does not explain the wait, may have been forgotten.
+export const CLAUDE_IDLE_NOTICE_MS = 2 * 3_600_000;
 const PUBLISHED_MAX_AGE_MS = 5 * 60_000;
 // The supervisor can restart a process that exited in the middle of a turn. Report the exit only if it stays gone.
 const EXIT_GRACE_MS = 5 * 60_000;
@@ -260,22 +262,27 @@ export function publishedClaudeState(snapshot, now = Date.now()) {
 // What the project's orchestrator must hear about its Claude workers. `kind` is
 // - finished or exited: the turn ended, and the task is open or not on the board (`listed` false);
 // - waiting: the worker asks for an answer, which must come from its orchestrator;
-// - open: the task is closed, but the session still has a process or an open question.
+// - open: the task is closed, but the session still has a process or an open question;
+// - idle: the worker has waited for two hours in an open task that is not blocked or parked, and no other session works on it.
 // The key changes only when the session takes another turn, so the later exit of an idle process, or the stop of a
 // waiting one, is the same notice. Sessions that no orchestrator launched or linked are left out.
 export function publishedClaudeFinishes(snapshot, { tasks, project }, aliases, now = Date.now(), archive = []) {
   let archived;
-  return (publishedRows(snapshot, now)?.data ?? []).flatMap(row => {
+  const census = publishedRows(snapshot, now)?.data ?? [];
+  const occupied = (row, ids) => census.some(other => other !== row && ['running', 'needs-attention'].includes(other.state)
+    && other.basis === CLAUDE_SOURCE && aliases.same(other.project, project) && claudeTaskIds(other, aliases).some(id => ids.includes(id)));
+  return census.flatMap(row => {
     if (row.basis !== CLAUDE_SOURCE || !row.assigned || !aliases.same(row.project, project)) return [];
     const at = Date.parse(row.lastActivityAt), age = now - at;
     const ended = row.state === 'needs-attention' ? 'waiting' : row.state === 'finished' ? 'finished'
-      : row.state === 'interrupted' && age > EXIT_GRACE_MS ? 'exited' : null;
+      : row.state === 'interrupted' && age > EXIT_GRACE_MS ? 'exited' : row.state === 'idle' && age >= CLAUDE_IDLE_NOTICE_MS ? 'idle' : null;
     if (!ended || !(age <= CLAUDE_STALE_MS)) return [];
     const ids = claudeTaskIds(row, aliases), key = `${row.id}:${at}`;
     const found = tasks.filter(task => ids.includes(task.id)).map(task => tasks.find(({ id }) => id === task.aliasOf) ?? task);
-    const notice = { key, at, kind: ended, listed: true, name: row.name, session: row.sessionShortId, attention: row.attention };
+    if (ended === 'idle' && occupied(row, ids)) return [];
+    const notice = { key: ended === 'idle' ? `idle:${key}` : key, at, kind: ended, listed: true, name: row.name, session: row.sessionShortId, attention: row.attention };
     const task = found.find(task => !closedTask(task));
-    if (task) return [{ ...notice, task: task.id }];
+    if (task) return ended === 'idle' && ['blocked', 'parked'].includes(task.state) ? [] : [{ ...notice, task: task.id }];
     archived ??= new Map(archive.map(({ task }) => [task?.id, task]));
     const closed = found[0] ?? ids.map(id => archived.get(id)).find(Boolean);
     if (!closed) return [{ ...notice, task: row.task, listed: false }];

@@ -18,6 +18,7 @@ const { addClaudeWorkers, claudeModelLabel, claudeTaskPath, claudeTaskRoots, cla
 const { readBoardAliases } = await import('../lib/board-projects.mjs');
 const { workerStatus } = await import('../lib/board-reconcile.mjs');
 const { continuationReason, continuationIssues, nudgeContinuation, readContinuation } = await import('../lib/continuation.mjs');
+const { isNightMode } = await import('../lib/night-mode.mjs');
 const { linkTask, setTask, readBoard } = await import('../lib/task-board.mjs');
 const { statusMismatches } = await import('../lib/task-status.mjs');
 const { parseClaudeWorkers, parseWorkers } = await import('../board/sources.mjs');
@@ -417,6 +418,50 @@ try {
   const closing = (id, short, tail = '') => `- ${id} — closed on the board, but Claude worker ${id} (session ${short}) is still open and idle${tail} | if nothing is left for it, run: claude stop ${short}`;
   assert.deepEqual((await claudeLines(left)).sort(), [closing('T501', 'cccc0001'), closing('T505', 'cccc0005', '; it waits for an answer: keep the branch?')]);
   assert.deepEqual(await claudeLines(left), []);
+
+  // Two hours idle in an unfinished task: one reminder with what the worker said last.
+  const noon = Date.parse('2026-12-29T20:00:00Z'), night = Date.parse('2026-12-30T08:00:00Z');
+  const quietWorker = async (id, task, quiet, { at = noon, job, ...fields } = {}) => {
+    const row = session(`${dataRoot}/${lynx}/tasks/${task}`, { id, status: 'idle', startedAt: noon - day, ...fields });
+    await transcript(row, [said('claude-opus-5-6', at - quiet)]);
+    await jobState(row, { state: 'working', tempo: 'idle', detail: `${task} waits`, ...job });
+    return row;
+  };
+  const idleLines = async (rows, at = noon) => {
+    const value = await addClaudeWorkers({ threads: [], unresolved: [], byAccount: {} }, { shared, home, now: at, list: async () => JSON.stringify(rows) });
+    const text = JSON.stringify({ version: 1, blocks: { claudeWorkers: { stale: false, updatedAt: iso(at), data: parseClaudeWorkers(value, aliases) } } });
+    assert.doesNotMatch(text, /waits for the go file/, 'the board snapshot does not hold what the worker said');
+    await fs.writeFile(file2, text);
+    return (await nudgeContinuation(lynx, at)).split('\n').filter(line => line.includes('Claude worker '));
+  };
+  const advice = ' | resume it, or set the task to blocked or parked with the reason';
+  for (const [id, state, blocker] of [['T510', 'running'], ['T511', 'blocked', 'external:nightly result'], ['T512', 'parked', 'dep:T510'], ['T513', 'done'], ['T515', 'running'], ['T517', 'running']])
+    setTask(lynx, id, { state, next: 'go on', note: 'fixture', ...(blocker && { blocker }) }, noon - day);
+  const forgotten = await quietWorker('dddd0001', 'T510', 2 * hour - 1, { job: { detail: `waits for the go file\n${'y'.repeat(300)}` } });
+  assert.deepEqual(await idleLines([forgotten]), [], 'not before two hours');
+  await transcript(forgotten, [said('claude-opus-5-6', noon - 2 * hour - 5 * minute)]);
+  const idleLine = time => `- T510 — Claude worker T510 (session dddd0001) has been idle for ${time} in an unfinished task; it last said: waits for the go file ${'y'.repeat(178)}${advice}`;
+  assert.deepEqual(await idleLines([forgotten]), [idleLine('2 h 5 min')]);
+  assert.deepEqual(await idleLines([forgotten], noon + hour), [], 'one idle period is reported once');
+  await transcript(forgotten, [said('claude-opus-5-6', noon + minute)]);
+  assert.deepEqual(await idleLines([forgotten], noon + 2 * hour), [], 'another turn starts a new period');
+  assert.deepEqual(await idleLines([forgotten], noon + 2 * hour + minute), [idleLine('2 h 0 min')]);
+  // Silent: the board explains the wait, the task is closed, a background job runs, another session works on the task,
+  // the worker moved on since the census, or the user started the session.
+  const helper = await quietWorker('dddd0007', 'T515', minute, { status: 'busy' });
+  const silent = [await quietWorker('dddd0002', 'T511', 3 * hour), await quietWorker('dddd0003', 'T512', 3 * hour), await quietWorker('dddd0004', 'T513', 3 * hour),
+    await quietWorker('dddd0005', 'T514', 3 * hour, { status: 'busy' }), await quietWorker('dddd0006', 'T515', 3 * hour), helper,
+    await quietWorker('dddd0008', 'T516', 3 * hour, { job: { tempo: 'active' } }), await quietWorker('dddd0009', 'T517', 3 * hour, { job: own })];
+  assert.deepEqual(await idleLines(silent), []);
+  // Those were held, not consumed: they are reported when the reason ends.
+  setTask(lynx, 'T511', { state: 'running', blocker: '' }, noon);
+  assert.deepEqual((await idleLines(silent.filter(row => row !== helper))).map(line => line.split(' ')[1]), ['T511', 'T515']);
+  // Night mode stops cards, not work: the reminder goes out then too, once, and is not repeated in the morning.
+  assert.equal(isNightMode(night), true);
+  const overnight = await quietWorker('dddd0010', 'T518', 3 * hour, { at: night });
+  assert.deepEqual(await idleLines([overnight], night), [`- T518 — Claude worker T518 (session dddd0010) has been idle for 3 h 0 min in an unfinished task; it last said: T518 waits${advice}`
+    + ` | not on the board; add it: board.mjs set T518 --project ${lynx} --state running --next "<next step>"`]);
+  assert.deepEqual(await idleLines([overnight], night + 7 * hour), []);
 
   // The owner's real Stop hook prints it once.
   const preload = path.join(scratch, 'relax-deadline.mjs');
