@@ -40,6 +40,7 @@
   "devbox-bulk-archive-scenarios.mjs": 6.4,
   "devbox-cleanup-pending-scenarios.mjs": 0.4,
   "devbox-cold-archive-scenarios.mjs": 2.4,
+  "devbox-containers-scenarios.mjs": 40.0,
   "devbox-export-scenarios.mjs": 1.7,
   "devbox-gc-supervisor-scenarios.mjs": 2.0,
   "devbox-inputs-scenarios.mjs": 1.1,

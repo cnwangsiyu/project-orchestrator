@@ -19,7 +19,7 @@ const root = '/fixtures/devbox-run', target = 'runner@192.0.2.1';
 const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const store = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
 
-// Remote state is one file per control: { launched, live, stuck, unreachable, hang }.
+// Remote state is one file per control: { launched, live, stuck, unreachable, hang, containers, dockerDown }.
 const ssh = `#!${process.execPath}
 const fs = require('node:fs'), path = require('node:path');
 const command = process.argv.at(-1), dir = process.env.STOP_FIXTURE;
@@ -35,11 +35,13 @@ setTimeout(() => {
   if (job?.unreachable) { console.error('Connection timed out'); process.exit(255); }
   if (op === 'cleanup') {
     if (job?.stuck) { console.error('DEVBOX_CLEANUP=' + JSON.stringify({ run, pgid: 7, count: 1, ownerAlive: false })); process.exit(70); }
-    fs.writeFileSync(file, JSON.stringify({ ...job, live: false, fenced: true })); console.log('group-gone'); return;
+    if (job?.dockerDown) { console.error('DEVBOX_CLEANUP=' + JSON.stringify({ run, pgid: 7, count: 0, ownerAlive: false, containers: null, removedContainers: [], unownedContainers: [], containerError: 'Docker did not answer in time' })); process.exit(70); }
+    if (job?.containers) console.error('DEVBOX_CLEANUP=' + JSON.stringify({ run, pgid: 7, count: 0, ownerAlive: false, containers: 0, removedContainers: job.containers, unownedContainers: [{ name: 'not-proven' }] }));
+    fs.writeFileSync(file, JSON.stringify({ ...job, live: false, fenced: true, containers: undefined })); console.log('group-gone'); return;
   }
   if (!job && !data.allowMissing) process.exit(1);
-  const live = Boolean(job?.live);
-  console.log(JSON.stringify({ run, clean: !live, count: live ? 1 : 0, units: 0, pgid: job?.launched ? 7 : null, launched: Boolean(job?.launched) }));
+  const live = Boolean(job?.live), containers = job?.dockerDown ? null : job?.containers?.length || 0;
+  console.log(JSON.stringify({ run, containers, clean: !live && containers === 0, count: live ? 1 : 0, units: 0, pgid: job?.launched ? 7 : null, launched: Boolean(job?.launched) }));
 }, job?.hang ? 60000 : Number(process.env.STOP_DELAY || 0));
 `;
 const res = `#!${process.execPath}
@@ -169,6 +171,16 @@ const cases = {
     const mixed = fixture([[{ slot: 'devbox-cn-1', attempt: 1, remote: { ...live, stuck: true } }, { slot: 'devbox-cn-1', attempt: 1, remote: gone, held: true }]]);
     const s = await stop(mixed);
     assert.equal(s.code, 76); assert.deepEqual(mixed.returns(), []); assert.match(s.stderr, /^KEPT LEASE: lease=fixture-s1-1 .* slot=devbox-cn-1 /m);
+  },
+  async 'a container of the run is removed and counted before the lease is returned'() {
+    const left = fixture([[{ slot: 'devbox-cn-1', remote: { ...gone, containers: [{ name: 'mine' }] }, held: true }]]), r = await stop(left);
+    assert.equal(r.code, 0, r.stderr); assert.deepEqual(cleaned(left), [left.jobs[0].run], 'no process was left, only the container');
+    const [row] = r.receipt.results;
+    assert.deepEqual([row.status, row.returned, row.containers, row.removedContainers, row.unownedContainers],
+      ['confirmed-gone', true, 0, [{ name: 'mine' }], [{ name: 'not-proven' }]]);
+    const down = fixture([[{ slot: 'devbox-cn-1', remote: { ...gone, dockerDown: true }, held: true }]]), s = await stop(down, { DEVBOX_STOP_BUDGET_SECONDS: '12' });
+    assert.equal(s.code, 76); assert.deepEqual(down.returns(), []); assert.equal(s.receipt.results[0].containers, null);
+    assert.match(s.stderr, /^KEPT LEASE: .* slot=devbox-cn-1 /m); assert.match(s.stderr, /containers unconfirmed: Docker did not answer in time/);
   },
   async 'a live runner is waited for, because it may still launch'() {
     const f = fixture([[{ slot: 'devbox-cn-1', remote: live }]], { finished: false }), pending = stop(f, { DEVBOX_STOP_BUDGET_SECONDS: '20' });

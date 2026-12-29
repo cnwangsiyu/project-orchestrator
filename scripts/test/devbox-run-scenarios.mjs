@@ -254,7 +254,7 @@ if(op==='cleanup-pending'){
 if(op==='reconnect'){
  if(c.reconnectRetries&&!fs.existsSync(path.join(c.dir,'reconnect-failed'))){fs.writeFileSync(path.join(c.dir,'reconnect-failed'),'1');process.exit(255);}
  if(!c.remoteRunning&&c.runtimeResources)console.error('DEVBOX_RUNTIME_RESOURCES='+JSON.stringify(c.runtimeResources));
- console.log(c.remoteRunning?'group-running':'group-gone');return;
+ console.log(c.remoteRunning?'group-running':c.containers?'containers-left':'group-gone');return;
 }
 if(op==='result'){
  if(c.unreadableResult)process.exit(255);
@@ -355,6 +355,8 @@ if(op==='cleanup'){
   try{process.kill(-JSON.parse(fs.readFileSync(path.join(d.control,'group.json'))).pid,'SIGKILL')}catch(e){if(!['ESRCH','ENOENT'].includes(e.code))throw e;}
  }
  if(c.badCleanup||c.stopFailureHost===host){console.error('DEVBOX_CLEANUP='+JSON.stringify({run:path.basename(d.control),pgid:12345,count:3,ownerAlive:false}));process.exit(70);}
+ if(c.containers)console.error('DEVBOX_CLEANUP='+JSON.stringify({run:path.basename(d.control),pgid:12345,count:0,ownerAlive:false,removedContainers:[],unownedContainers:[],...c.containers}));
+ if(c.containers?.containerError)process.exit(70);
  fs.mkdirSync(d.control,{recursive:true});fs.writeFileSync(path.join(d.control,'cancel'),'');
  fs.writeFileSync(path.join(d.control,'fixture-cleaned'),'');
   const tmpCleanup=cp.spawnSync('python3',['-c',c.tmpdirPython,'cleanup',d.control],{encoding:'utf8'});
@@ -1318,6 +1320,17 @@ async function sshDropScenarios() {
   assert.equal(unconfirmed.summary.shards[0].sshDropRecovered, undefined);
   assert.equal(unreadable.events().filter(e => e.op === 'result').length, 3);
   returned(unreadable);
+
+  const container = fixture({ postStartFailure: true, containers: { containers: 0, removedContainers: [{ name: 'mine' }] } });
+  const swept = await run(container); assert.equal(swept.code, 0, swept.stderr);
+  assert.deepEqual(swept.summary.shards[0].attempts[0].containerCleanup.removedContainers, [{ name: 'mine' }]);
+  const order = container.events().map(e => e.op);
+  assert.ok(order.includes('cleanup') && order.indexOf('cleanup') < order.indexOf('return'), 'a leftover container is removed before the slot is returned');
+  returned(container);
+  const silent = fixture({ postStartFailure: true, containers: { containers: null, containerError: 'Docker did not answer in time' } });
+  const blocked = await run(silent);
+  assert.equal(blocked.summary.shards[0].attempts[0].cleanupUnconfirmed, true); assert.ok(!silent.events().some(e => e.op === 'return'));
+  assert.match(blocked.stdout, /containers unconfirmed: Docker did not answer in time; retaining devbox-cn-/); assert.match(blocked.stderr, /^KEPT LEASE: /m);
 
   const live = fixture({ postStartFailure: true, remoteRunning: true });
   const held = await run(live);

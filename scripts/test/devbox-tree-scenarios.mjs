@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { treeSettings, treePreference, treePython, treeScript } from '../lib/devbox-trees.mjs';
 import { slotRows } from '../devbox-slot-rows.mjs';
+import { containerPython } from '../lib/devbox-containers.mjs';
 import { remoteScripts, runDataCleanupPython } from '../devbox-run.mjs';
 import { retentionPython } from '../lib/devbox-retention.mjs';
 
@@ -396,6 +397,16 @@ with patch.object(pathlib.Path,'iterdir',iterdir), patch.object(os,'readlink',re
     "launched=any((ctl/name).exists() for name in ('owner.json','group.json','done.json'))\n"]) {
     assert.ok(nonRun['cleanup-pending'].includes(added));
     nonRun['cleanup-pending'] = nonRun['cleanup-pending'].replace(added, '');
+  }
+  // Container ownership checks have their own suite (devbox-containers-scenarios.mjs).
+  for (const [operation, changes] of Object.entries({
+    'cleanup-pending': [[/containers=None; container_error=None\n[\s\S]+?type\(error\)\.__name__\n/, ''], [' and containers==0', ''],
+      [",'containers':containers,**({'containerError':container_error} if container_error else {})", '']],
+    'dead-slot': [[/try: containers=sum\([^\n]+\nexcept Exception: sys\.exit\(70\)\n/, ''], [' and containers==0', ''], [",'containers':containers", '']],
+    maintenance: [['; audit={}', ''], [/# Report only\.[\s\S]+?staleContainersError[^\n]+\n/, ''], [',**audit', '']],
+  })) for (const [added, original] of [[containerPython, ''], ...changes]) {
+    const before = nonRun[operation]; nonRun[operation] = before.replace(added, original);
+    assert.notEqual(nonRun[operation], before, operation + ': ' + added);
   }
   assert.equal(hash(JSON.stringify(nonRun)), 'c2f5c53add1b67c07057b23b8f42d1007aff834ebec7dc5f79f3d88cd69b2aca', 'unrelated remote scripts retain land-7 bytes except dynamic lease syntax');
   assert.equal(hash(JSON.stringify(Object.fromEntries(coldOps.map(op => [op, remoteScripts[op]])))), '766e2c7be154a926bb50f9d324ceaf52e583cc6dd085b9b88aefa5cf5e7e2a60', 'cold archive operations pin completed-run proof, exact file reads and alias-aware retirement');
