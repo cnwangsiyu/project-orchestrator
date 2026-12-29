@@ -122,7 +122,7 @@ const prepareTransaction = (ack, rows) => ({ ...nextAck(ack, []), transaction: {
 export const launcherIdentity = (override, env = process.env, cwd = process.cwd()) => {
   const sessionId = resolveOwner(override, env);
   const jobId = typeof env.CLAUDE_JOB_DIR === 'string' ? path.basename(env.CLAUDE_JOB_DIR) : null;
-  return { sessionId, jobId, cwd, env: Object.fromEntries(['CLAUDE_SESSION_ID', 'CLAUDE_JOB_DIR', 'CLAUDECODE', 'CLAUDE_CODE_TASK_ID', 'ORCHESTRATOR_LAUNCH_ID']
+  return { sessionId, jobId, cwd, env: Object.fromEntries(['CLAUDE_SESSION_ID', 'CLAUDE_JOB_DIR', 'CLAUDECODE', 'CLAUDE_CODE_TASK_ID', 'ORCHESTRATOR_LAUNCH_ID', 'ORCHESTRATOR_SCHEDULED_JOB']
     .filter((key) => typeof env[key] === 'string').map((key) => [key, env[key]])) };
 };
 export const resolveOwner = (override, env = process.env) => {
@@ -926,18 +926,22 @@ const readReceipts = (owner) => {
   let files = []; try { files = fs.readdirSync(dir).filter((name) => name === prefix || name.startsWith(`${prefix}.`)); } catch {}
   return files.flatMap((name) => readText(path.join(dir, name)).split('\n').flatMap((line) => { try { return [JSON.parse(line)]; } catch { return []; } }));
 };
+// A scheduled job has no session to notify: it follows its own worker and delivers the result itself. Its launches are not
+// identity gaps and its notices wait for nobody. Records from before the job was named are known by the run name.
+const scheduledJob = row => row.owner ? null : row.launcher?.env?.ORCHESTRATOR_SCHEDULED_JOB
+  ?? (/^routing-nightly-review-\d{4}-\d{2}-\d{2}(?:-|$)/.test(row.name ?? '') ? 'nightly-review' : null);
 export const auditWorkerEvents = (rows = auditRows(), since = 0) => {
   rows = normalizeOwners(rows);
   const owners = new Map();
   for (const row of rows) {
-    const key = row.owner ?? '(unknown)';
+    const job = scheduledJob(row), key = row.owner ?? (job ? `(scheduled: ${job})` : '(unknown)');
     if (!owners.has(key)) owners.set(key, { owner: key, ...(row.ownerResolution&&row.ownerResolution!=='resolved'?{ownerStatus:'UNKNOWN',unresolved:row.ownerResolution,ownerMatches:row.ownerMatches}:{}), launches: 0, launchesWithoutIdentity: 0, unacknowledged: 0,
       totalUnacknowledged: 0, acknowledgedCount: 0, latencyUnknown: 0, delays: [], runs: new Set(), ack: validOwner(row.owner) ? readAck(row.owner) : emptyAck(key),
       receipts: validOwner(row.owner) ? readReceipts(row.owner) : [] });
     const a = owners.get(key);
     if (row.event === 'running') {
-      if (row.t >= since && !a.runs.has(row.runId)) { a.runs.add(row.runId); a.launches++; if (!row.launcher?.sessionId) a.launchesWithoutIdentity++; }
-    } else if (notification(row)) {
+      if (row.t >= since && !a.runs.has(row.runId)) { a.runs.add(row.runId); a.launches++; if (!job && !row.launcher?.sessionId) a.launchesWithoutIdentity++; }
+    } else if (!job && notification(row)) {
       const acked = !['ambiguous','unmatched'].includes(row.ownerResolution) && acknowledged(row, a.ack);
       if (!acked) a.totalUnacknowledged++;
       if (row.t < since) continue;

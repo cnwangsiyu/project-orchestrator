@@ -148,6 +148,8 @@ try {
     { ...candidateRoute, name: 'blocked', routeId: 'route:blocked', kindResult: 'blocked' },
     { ...candidateRoute, name: 'R-route-check', routeId: 'route:check', routeArgs: ['implement', '--name', 'R-route-check'] },
     { ...candidateRoute, name: 'R-route-check', routeId: 'route:task', routeArgs: ['implement', '--task-dir', '/fixture'] },
+    { ...candidateRoute, name: 'route-check', routeId: 'route:scratch', routeArgs: ['implement', '--task-dir', '/h/.claude/jobs/1/tmp/rt'],
+      launchContract: { taskDir: '/h/.claude/jobs/1/tmp/rt' } },
     voidedRoute, { t: now - 1000, kind: 'void', routeId: voidedRoute.routeId },
     { kind: 'launch', t: now - 60000, project: 'p', name: 'candidate',
     routeAt: otherRoute.t, routeId: otherRoute.routeId, ...pick }].map(JSON.stringify).join('\n') + '\n');

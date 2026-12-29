@@ -177,7 +177,7 @@ function fixture(scenario, fixtureDay = day) {
   fs.writeFileSync(path.join(home, 'review-fixture.json'), JSON.stringify(review));
   fs.writeFileSync(path.join(home, 'resource-fixture.json'), JSON.stringify(cleanResources()));
   const baseline = computeNightly({day: fixtureDay, review: cleanReview(), resources: cleanResources()});
-  const previous = new Date(`${fixtureDay}T12:00:00`); previous.setDate(previous.getDate() - 1);
+  const previous = new Date(`${fixtureDay}T12:00:00`); previous.setDate(previous.getDate() - 7);
   const prevDay = `${previous.getFullYear()}-${String(previous.getMonth()+1).padStart(2,'0')}-${String(previous.getDate()).padStart(2,'0')}`;
   fs.mkdirSync(path.join(shared, 'routing-review'), { recursive: true });
   fs.writeFileSync(path.join(shared, 'routing-review', prevDay + '.metrics.json'), JSON.stringify({unknownClasses: baseline.unknownClasses}));

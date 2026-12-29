@@ -89,14 +89,16 @@ export function resourceLogMetrics(logText, registryText, now = Date.now()) {
 }
 
 export function computeNightly({ day, review, resources, usage, agents, roster, resourceLog, resourceRegistry, previousUnknownClasses = [], evidence = {}, config = thresholds, now = Date.now() }) {
-  const metrics = [], findings = [], unknown = new Set();
+  const metrics = [], findings = [], unknown = new Map();
   const pointer = (source, field) => `${evidence[source] ?? source}#${field}`;
+  // Each missing-evidence class keeps its own pointers, so a new class is reported with its evidence only.
+  const markUnknown = (name, source, field) => unknown.set(name, (unknown.get(name) ?? new Set()).add(pointer(source, field)));
   const historyPointer = field => pointer('metrics', `resourceHistory.${field}`);
   const add = (id, value, limit, source, field, { project = null, owner = null, ownerResolution, comparison = 'observe',
     unknownClass = id, sampleCount, triggered = comparison === 'above' ? value > limit : comparison === 'below' ? value < limit
       : comparison === 'at-or-below' ? value <= limit : false } = {}) => {
     const missing = value == null;
-    if (missing && unknownClass) unknown.add(unknownClass);
+    if (missing && unknownClass) markUnknown(unknownClass, source, field);
     const row = { id, project, owner, value, threshold: limit, comparison, status: missing ? 'UNKNOWN' : triggered ? 'FINDING' : 'OK', evidence: [pointer(source, field)] };
     if (sampleCount !== undefined) row.sampleCount = sampleCount;
     if (ownerResolution) row.ownerResolution = ownerResolution;
@@ -112,7 +114,7 @@ export function computeNightly({ day, review, resources, usage, agents, roster, 
     add(`review-share/${project}`, p.dispatches > 0 ? p.reviews / p.dispatches * 100 : null, null, 'review', `reviews.window.byProject.${project}`,
       { project, owner: ownerFor(project), comparison: 'observe', unknownClass: 'review-share' });
     add(`review-yield/${project}`, p.reviews > 0 ? `${p.yield?.blocking ?? 'UNKNOWN'}/${p.yield?.known ?? 'UNKNOWN'} known; ${p.yield?.unknown ?? 'UNKNOWN'} unknown; mandatory ${p.requiredReviews}; second ${p.secondReviewers}; re-review ${p.reReviews}` : 'no reviews', null, 'review', `reviews.window.byProject.${project}.yield`, { project });
-    if (p.reviews > 0 && (!p.yield || p.yield.unknown > 0)) unknown.add('review-yield');
+    if (p.reviews > 0 && (!p.yield || p.yield.unknown > 0)) markUnknown('review-yield', 'review', `reviews.window.byProject.${project}.yield`);
   }
   for (const [id, key, limit] of [['unrouted', 'unrouted', config.unroutedMax], ['mismatches', 'launchMismatches', config.mismatchesMax], ['personal-approval', 'personalQuotaWithoutOK', config.missingPersonalApprovalMax]]) {
     const rows = rules?.[key];
@@ -124,7 +126,7 @@ export function computeNightly({ day, review, resources, usage, agents, roster, 
     }
   }
   add('launch-evidence-gaps', rules?.coverage?.decisionsWithoutLaunchEvidence ?? null, null, 'review', 'globalRules.coverage');
-  if (rules?.coverage?.decisionsWithoutLaunchEvidence > 0) unknown.add('launch-evidence');
+  if (rules?.coverage?.decisionsWithoutLaunchEvidence > 0) markUnknown('launch-evidence', 'review', 'globalRules.coverage');
   const acks = rules?.acknowledgements;
   add('rules-acks', Array.isArray(acks) ? `${acks.filter(a => a.current).length}/${acks.length} current` : null, null, 'review', 'globalRules.acknowledgements');
   const liveSessions = new Map((Array.isArray(agents) ? agents : []).filter(a =>
@@ -156,12 +158,12 @@ export function computeNightly({ day, review, resources, usage, agents, roster, 
     add(`inbox-p90/${i.owner}`, empty ? '—' : p90, config.inboxP90MinutesMax, 'review', 'workerInbox',
       { owner: i.owner, comparison: enough ? 'above' : 'observe', sampleCount, unknownClass: 'inbox-latency' });
     add(`inbox-pending/${i.owner}`, `${i.unacknowledged}/${i.totalUnacknowledged} pending; ${i.launchesWithoutIdentity} identity gaps; ${i.latencyUnknown} latency gaps`, null, 'review', 'workerInbox', { owner: i.owner });
-    if (i.latencyUnknown > 0 || i.launchesWithoutIdentity > 0 || i.ownerStatus === 'UNKNOWN') unknown.add('inbox-identity');
+    if (i.latencyUnknown > 0 || i.launchesWithoutIdentity > 0 || i.ownerStatus === 'UNKNOWN') markUnknown('inbox-identity', 'review', 'workerInbox');
   }
   const coverage = review?.outcomes?.autoCoverage ?? review?.outcomes?.coverage;
   add('auto-outcomes', coverage?.unknownTerminalIdentity > 0 ? null : coverage?.completed > 0 && finite(coverage.autoCompleted) ? coverage.autoCompleted / coverage.completed * 100 : coverage?.completed === 0 ? 100 : null,
     config.autoOutcomeCoveragePctMin, 'review', 'outcomes.autoCoverage', { comparison: 'below' });
-  if (coverage?.unknownTerminalIdentity > 0) unknown.add('outcome-identity');
+  if (coverage?.unknownTerminalIdentity > 0) markUnknown('outcome-identity', 'review', 'outcomes.autoCoverage');
   for (const [vendor, o] of entries(review?.outcomes?.byVendor))
     add(`outcomes/${vendor}`, `${o.firstPass} first pass; ${o.rework} code rework; ${o.nonCodeRework} other rework; ${o.fail} fail; ${o.meanRounds ?? 'UNKNOWN'} mean rounds`, null, 'review', `outcomes.byVendor.${vendor}`);
   const u = resources?.utilisation ?? review?.utilisation;
@@ -211,7 +213,7 @@ export function computeNightly({ day, review, resources, usage, agents, roster, 
     findings.push(finding); metrics.push(finding);
   }
   const accounts = review?.companyHealth;
-  if (!Array.isArray(accounts) || !accounts.length) unknown.add('company-expiry');
+  if (!Array.isArray(accounts) || !accounts.length) markUnknown('company-expiry', 'review', 'companyHealth');
   for (const [index, a] of (accounts ?? []).entries()) {
     add(`sso-expiry-hours/${a.name}`, finite(a.ssoExpiresAt) ? (a.ssoExpiresAt - now) / 3600000 : null, config.expiryWarningHours, 'review', `companyHealth.${index}.ssoExpiresAt`, { comparison: 'at-or-below', unknownClass: 'company-sso-expiry' });
     metrics.at(-1).item = { name: a.name, kind: a.kind ?? null, sampledAt: a.sampledAt ?? null, expiresAt: a.ssoExpiresAt ?? null };
@@ -222,16 +224,16 @@ export function computeNightly({ day, review, resources, usage, agents, roster, 
   for (const metric of metrics.filter(m => m.item)) {
     const finding = findings.find(f => f.id === metric.id); if (finding) finding.item = metric.item;
   }
-  if (review?.quota?.traeReconciliation?.status === 'UNKNOWN') unknown.add('trae-cost-reconciliation');
+  if (review?.quota?.traeReconciliation?.status === 'UNKNOWN') markUnknown('trae-cost-reconciliation', 'review', 'quota.traeReconciliation');
   if (Array.isArray(review?.overdueQuestions)) {
     add('overdue-questions', review.overdueQuestions.length, config.overdueQuestionsMax, 'review', 'overdueQuestions', {comparison: 'above'});
     if (findings.at(-1)?.id === 'overdue-questions') findings.at(-1).items = review.overdueQuestions.map(q =>
       ({ name: q.name ?? q.questionId, owner: q.owner ?? null, project: q.project ?? null }));
   }
   if (review?.catalog) add('catalog-changes', review.catalog.status === 'UNKNOWN' ? null : (review.catalog.codexAdded?.length ?? 0) + (review.catalog.codexRemoved?.length ?? 0), config.catalogChangesMax, 'review', 'catalog', {comparison: 'above'});
-  if (usage === null) unknown.add('orchestrator-usage');
+  if (usage === null) markUnknown('orchestrator-usage', 'usage', 'orchestrators');
   if (usage) {
-    if (!Array.isArray(usage.orchestrators)) unknown.add('orchestrator-usage');
+    if (!Array.isArray(usage.orchestrators)) markUnknown('orchestrator-usage', 'usage', 'orchestrators');
     const activeIds = nightlyRecipients(review, agents, roster).map(r => r.owner).filter(fullSessionId);
     for (const o of Array.isArray(usage.orchestrators) ? usage.orchestrators : []) {
       // The collector now supplies the session ID. Older snapshots only have the job ID;
@@ -247,18 +249,16 @@ export function computeNightly({ day, review, resources, usage, agents, roster, 
         add(`usage-${key}/${o.name}`, finite(o[key]) ? o[key] : null, limit, 'usage', 'orchestrators', {owner, ownerResolution, comparison: 'above', unknownClass: 'orchestrator-usage'});
     }
   }
-  const newUnknownClasses = [...unknown].filter(c => !previousUnknownClasses.includes(c)).sort();
+  const newUnknownClasses = [...unknown.keys()].filter(c => !previousUnknownClasses.includes(c)).sort();
   add('new-unknown-classes', newUnknownClasses.length, config.newUnknownClassesMax, 'review', 'UNKNOWN', { comparison: 'above' });
   if (findings.at(-1)?.id === 'new-unknown-classes') {
     const finding = findings.at(-1);
     finding.classes = newUnknownClasses;
-    finding.evidence = [...new Set(metrics.filter(m => m.status === 'UNKNOWN').flatMap(m => m.evidence)
-      .concat(newUnknownClasses.includes('trae-cost-reconciliation') ? [pointer('review', 'quota.traeReconciliation')] : [],
-        [pointer('review', 'workerInbox'), pointer('review', 'globalRules.coverage')]))];
+    finding.evidence = [...new Set(newUnknownClasses.flatMap(c => [...unknown.get(c)]))];
   }
   const weekly = new Date(`${day}T12:00:00`).getDay() === config.weeklyDay;
   if (weekly) findings.push(...weeklyReviewFindings(day, Object.values(evidence), nightlyRecipients(review, agents, roster)));
-  return { schema: 1, day, collectedAt: now, metrics, findings, resourceHistory, unknownClasses: [...unknown].sort(), newUnknownClasses, weekly, needsModel: findings.some(f => !f.scriptOnly) };
+  return { schema: 1, day, collectedAt: now, metrics, findings, resourceHistory, unknownClasses: [...unknown.keys()].sort(), newUnknownClasses, weekly, needsModel: findings.some(f => !f.scriptOnly) };
 }
 
 export function metricTable(result) {

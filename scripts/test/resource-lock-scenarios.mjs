@@ -375,7 +375,7 @@ try {
       firstCompletionStarts ||= starts.length;
       return readings[label];
     } });
-    assert.equal(firstCompletionStarts, 10); assert.equal(complete.complete, true); assert.deepEqual(complete.failedProbes, []);
+    assert.equal(firstCompletionStarts, 12); assert.equal(complete.complete, true); assert.deepEqual(complete.failedProbes, []);
     assert.ok(complete.durationMs < 600, `parallel completion: ${complete.durationMs}ms`);
     let cpuSignal; starts = [];
     const stalled = await collect({ ...options, probe: async (label, exe, args, { signal }) => {
@@ -383,7 +383,7 @@ try {
       if (label === 'CPU') { cpuSignal = signal; return new Promise(() => {}); }
       await new Promise((r) => setTimeout(r, 150)); return readings[label];
     } });
-    assert.equal(starts.length, 10); assert.equal(cpuSignal.aborted, true);
+    assert.equal(starts.length, 12); assert.equal(cpuSignal.aborted, true);
     assert.deepEqual(stalled.failedProbes, ['CPU']); assert.equal(stalled.processComplete, true); assert.equal(stalled.cwdComplete, true);
     assert.equal(stalled.heavyGate.authoritative, true); assert.equal(stalled.hubs.complete, true); assert.equal(stalled.ccache.complete, true);
     assert.ok(stalled.durationMs < 700, `isolated CPU timeout: ${stalled.durationMs}ms`);

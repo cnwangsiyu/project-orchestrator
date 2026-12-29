@@ -11,6 +11,9 @@ import readline from 'node:readline';
 export const SHARED = path.join(os.homedir(), '.claude/orchestrator/_shared');
 export const LOG = path.join(SHARED, 'resource-log.jsonl');
 export const GIB = 2 ** 30;
+// Boards and ledgers grow with the project; still bounded, because a sampler reads them every five minutes.
+const STATE_BYTES = 16 * 2 ** 20;
+const ROUTE_TAIL_BYTES = 2 ** 21;
 export const TERMINAL = new Set(['done', 'finished', 'completed', 'merged', 'abandoned', 'cancelled', 'canceled']);
 export const within = (file, root) => !!file && !!root && (file === root || file.startsWith(root + path.sep));
 export const safeId = (s) => typeof s === 'string' && /^[a-zA-Z0-9._-]{1,120}$/.test(s) ? s : null;
@@ -145,15 +148,18 @@ export function readTelemetryTail(file, maxBytes = 2 ** 20) {
     return lines.filter((s) => s.trim()).map((s) => JSON.parse(s));
   } finally { fs.closeSync(fd); }
 }
-export async function readJsonl(files, since = -Infinity, end = Infinity) {
+export async function readJsonl(files, since = -Infinity, end = Infinity, { tailBytes = Infinity } = {}) {
   const rows = [], errors = [];
   for (const file of files) {
     if (unsafeFile(file) || !/\.jsonl(?:\.[1-6])?$/.test(file)) { errors.push('non-telemetry path refused'); continue; }
     try {
       if (fs.lstatSync(file).isSymbolicLink() || unsafeFile(fs.realpathSync(file))) { errors.push('symlink/credential-like telemetry refused'); continue; }
-      const input = fs.createReadStream(file), rl = readline.createInterface({ input, crlfDelay: Infinity });
+      const start = Math.max(0, fs.statSync(file).size - tailBytes);
+      let partial = start > 0;
+      const input = fs.createReadStream(file, { start }), rl = readline.createInterface({ input, crlfDelay: Infinity });
       input.on('error', (e) => { errors.push(`${path.basename(file)}: ${e.code ?? 'unreadable'}`); rl.close(); });
       for await (const line of rl) {
+        if (partial) { partial = false; continue; }
         if (!line.trim()) continue;
         try { const r = JSON.parse(line); const t = r.t ?? Date.parse(r.at); if (t >= since && t <= end) rows.push(r); }
         catch { errors.push('invalid JSONL record (content omitted)'); }
@@ -180,12 +186,12 @@ export function readBoardTasks({ roots = [path.join(os.homedir(), '.claude/orche
       if (projects.has(project) || !hasBoard) continue;
       if (fs.existsSync(file)) { const real = fs.realpathSync(file); if (seen.has(real)) continue; seen.add(real); }
       try {
-        const imported = fs.existsSync(file) ? JSON.parse(smallText(file, 16 * 2 ** 20)).importedBoardSlugs ?? [] : [];
+        const imported = fs.existsSync(file) ? JSON.parse(smallText(file, STATE_BYTES)).importedBoardSlugs ?? [] : [];
         for (const source of sources) {
           if (source !== dir && imported.includes(path.basename(source))) continue;
           const boardFile = path.join(source, 'board.json'), archiveFile = path.join(source, 'board-archive.jsonl');
-          if (source !== dir && fs.existsSync(boardFile)) smallText(boardFile, 16 * 2 ** 20);
-          if (fs.existsSync(archiveFile)) smallText(archiveFile, 16 * 2 ** 20).split('\n').filter(s => s.trim()).forEach(s => JSON.parse(s));
+          if (source !== dir && fs.existsSync(boardFile)) smallText(boardFile, STATE_BYTES);
+          if (fs.existsSync(archiveFile)) smallText(archiveFile, STATE_BYTES).split('\n').filter(s => s.trim()).forEach(s => JSON.parse(s));
         }
         const { board, archive } = readBoardSnapshot(project, { root, file, withArchive: true });
         const readiness = boardReadiness(board, archive, now);
@@ -213,7 +219,7 @@ export async function readRegistry({ roots = [path.join(os.homedir(), '.claude/o
       if (!fs.existsSync(ledger)) continue;
       const real = fs.realpathSync(ledger); if (seen.has(real)) continue; seen.add(real);
       try {
-        const text = smallText(ledger), changedAt = fs.statSync(ledger).mtimeMs;
+        const text = smallText(ledger, STATE_BYTES), changedAt = fs.statSync(ledger).mtimeMs;
         const orchestrator = text.match(/Orchestrator session:\s*"([^"]+)"/)?.[1] ?? null;
         projects.push({ project, orchestrator, dir });
         const get = (task) => {
@@ -274,11 +280,13 @@ export async function readRegistry({ roots = [path.join(os.homedir(), '.claude/o
   }
   // Outcomes alone never authorize cleanup: later dispatch/retries reopen tasks, fail is not abandoned.
   if (fs.existsSync(routeFile)) {
-    if (fs.statSync(routeFile).size > 2 ** 21) {
-      errors.push('route history exceeds sampler read budget; ownership state unverified');
-      return { tasks: [...tasks.values()], projects, mappings, errors, complete: false };
+    const read = await readJsonl([routeFile], -Infinity, Infinity, { tailBytes: ROUTE_TAIL_BYTES }); errors.push(...read.errors);
+    // Recent routes are enough to name owners. An older one may have reopened a task, so the registry stays incomplete
+    // and guarded cleanup, which needs a complete one, stays off.
+    if (fs.statSync(routeFile).size > ROUTE_TAIL_BYTES) {
+      const from = read.rows.find(r => Number.isFinite(r.t))?.t;
+      errors.push(`route history read from ${from ? new Date(from).toISOString() : 'UNKNOWN'} only; older task state unverified`);
     }
-    const read = await readJsonl([routeFile]); errors.push(...read.errors);
     const latest = new Map();
     for (const r of read.rows) if ((!r.kind || ['route', 'outcome'].includes(r.kind)) && safeId(r.project) && safeId(r.name)) {
       const project = aliases.resolve(r.project);
