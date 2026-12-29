@@ -37,6 +37,7 @@ const exists = slot => fs.existsSync(path.join(root, 'locks', slot + '.d'));
 const run = (...args) => spawnSync(res, args, { encoding: 'utf8', timeout: 10000 });
 const metrics = age => ({ at: (now - age) / 1000, cores: 8, memAvailableGiB: 20, freeGiB: 100, load5: 1 });
 const sampleFile = index => `devbox-metrics/192.0.2.${index}.json`;
+const wireFixture = fileURLToPath(new URL('./fixtures/devbox-wire.cjs', import.meta.url));
 const sweep = (time = now) => sweepDevboxLeases({ sessions: [{ project: 'fixture', sessionId: owner }], clock: () => time });
 
 try {
@@ -48,7 +49,7 @@ const fs = require('node:fs'), path = require('node:path');
 const args = process.argv.slice(2), command = args.at(-1), target = args.at(-2);
 const op = /^# devbox-run:([^\\n]+)/.exec(command)?.[1];
 if (!op || !args.includes('BatchMode=yes') || !args.includes('ConnectTimeout=15') || !/^runner@192\\.0\\.2\\.[1-4]$/.test(target)) process.exit(99);
-const data = JSON.parse(Buffer.from(/'([A-Za-z0-9+/=]+)'$/.exec(command)[1], 'base64'));
+const { data } = require(${JSON.stringify(wireFixture)})(command);
 fs.appendFileSync(path.join(process.env.RES_DIR, 'ssh.ndjson'), JSON.stringify({ op, target, slot: data.slot }) + '\\n');
 if (op === 'metrics') {
   if (target.endsWith('.3')) process.exit(255);

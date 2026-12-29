@@ -10,6 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { remoteScripts } from '../devbox-run.mjs';
 
+const wireFixture = fileURLToPath(new URL('./fixtures/devbox-wire.cjs', import.meta.url));
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'devbox-gc-supervisor-'));
 const bin = path.join(temp, 'bin'), shared = path.join(temp, 'shared'), root = path.join(temp, 'devbox-run');
 for (const dir of [bin, shared, root, path.join(shared, 'locks'), path.join(temp, 'home')]) fs.mkdirSync(dir, { recursive: true });
@@ -61,12 +62,9 @@ if(a[0]==='take') {
   event('return',{slot:a[1]}); fs.rmSync(lock,{recursive:true});
 } else throw Error('unexpected res operation');
 `, { mode: 0o755 });
-fs.writeFileSync(path.join(bin, 'ssh'), `#!${process.execPath}\n` + common + `const supervisor=${JSON.stringify(Buffer.from(remoteScripts.run).toString('base64'))};\n` + String.raw`
+fs.writeFileSync(path.join(bin, 'ssh'), `#!${process.execPath}\n` + common + `const supervisor=${JSON.stringify(Buffer.from(remoteScripts.run).toString('base64'))},readWire=require(${JSON.stringify(wireFixture)});\n` + String.raw`
 const a=process.argv.slice(2); if(a.includes('-O'))process.exit(0);
-const wire=a.at(-1), op=wire.match(/^# devbox-run:([a-z-]+)/)?.[1];
-const payload=wire.match(/'([A-Za-z0-9+/=]+)'$/)?.[1];
-if(!payload)throw Error('missing payload');
-const d=JSON.parse(Buffer.from(payload,'base64')); event(op,{slot:d.slot,control:d.control});
+const {op,data:d}=readWire(a.at(-1)); event(op,{slot:d.slot,control:d.control});
 if(op==='probe')console.log(JSON.stringify({root,cores:8,fs:root,user:d.user,probedAt:new Date().toISOString()}));
 else if(op==='inventory')console.log(JSON.stringify(a.includes('nobody@192.0.2.1')
   ? [{slot:'devbox-cn-1',workspace:root+'/wt/fixture/id-1234567890abcdef/devbox-cn-1'},{slot:'devbox-cn-2'}]

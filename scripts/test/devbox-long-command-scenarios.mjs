@@ -3,6 +3,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import readWire from './fixtures/devbox-wire.cjs';
 import { remoteCommand, remoteScripts } from '../devbox-run.mjs';
 
 const MAX_ARG = 131072, bytes = text => Buffer.byteLength(text);
@@ -27,4 +29,12 @@ assert.ok(bytes(units.join('')) > 40_000); assert.ok(bytes(job) < MAX_ARG - 4096
 
 // Too long even when packed: refuse with a clear reason before anything is sent.
 assert.throws(() => remoteCommand('run', echo, { text: randomBytes(200_000).toString('hex') }), /too long for the remote shell: \d+ bytes after compression/);
+// Every fake ssh reads both forms through one fixture; a private copy breaks as soon as its operation grows past the limit.
+for (const [command, op, data] of [[plain, 'probe', { text: "it's", code: 3 }], [long, 'probe', { text, code: 7 }]]) {
+  const read = readWire(command); assert.deepEqual([read.op, read.script, read.data], [op, echo, data]);
+}
+assert.equal(readWire(readWire(run).data.command).script, remoteScripts.units);
+const here = new URL('./', import.meta.url), ownParser = "'([A-Za-z0-9+/=]" + "+)'$/";
+assert.deepEqual(fs.readdirSync(here, { recursive: true }).filter(name => /\.[cm]?js$/.test(name)
+  && fs.readFileSync(new URL(name, here), 'utf8').includes(ownParser)), ['fixtures/devbox-wire.cjs'], 'use fixtures/devbox-wire.cjs to read a devbox-run command');
 console.log(`PASS long remote commands: plain when short, packed when long, ${bytes(run)} bytes for a ${units.length}-unit run`);

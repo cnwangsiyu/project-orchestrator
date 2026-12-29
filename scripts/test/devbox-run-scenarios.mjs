@@ -168,6 +168,7 @@ subprocess.run = fixture_run
 run(d)
 `;
 
+const wireFixture = fileURLToPath(new URL('./fixtures/devbox-wire.cjs', import.meta.url));
 const fakeSsh = shimHeader + String.raw`
 (async()=>{
 const args=process.argv.slice(2), command=args.at(-1),target=args.at(-2),host=target.split('@')[1];
@@ -179,12 +180,7 @@ if(['upload-probe','seed','artifacts','fetch-artifact','artifact-range'].include
 if(['run','cleanup','reconnect','result','artifact-range','dead-slot','cleanup-pending','checkout','bundle','patch','lfs','upload','seed','upload-probe'].includes(op) || (op==='probe'&&args.includes('ControlMaster=no'))) {
  if(!args.includes('ControlMaster=no')||!args.includes('ControlPath=none'))throw Error('supervisor/recovery SSH must remain independent');
 } else if(!((c.muxMessage||c.postStartMessage)&&args.includes('ControlMaster=no')&&args.includes('ControlPath=none'))&&(!args.includes('ControlMaster=auto')||!args.includes('ControlPersist=60')))throw Error('control SSH must reuse task connection');
-let d={};if(op!=='upload'){
- let raw=Buffer.from(command.match(/'([A-Za-z0-9+/=]+)'$/)[1],'base64');
- // A long command arrives as compressed [script, data]; see remoteCommand().
- if(raw[0]===0x78)raw=Buffer.from(JSON.parse(require('node:zlib').inflateSync(raw).toString())[1],'base64');
- d=JSON.parse(raw.toString());
-}
+const readWire=require(${JSON.stringify(wireFixture)}), d=op==='upload'?{}:readWire(command).data;
 event(op,{host,target,multiplexed:args.includes('ControlMaster=auto'),slot:d.slot,workspace:d.workspace,control:d.control,treeRoot:d.treeRoot,treeState:d.treeState,offset:d.offset,length:d.length,forceStage:d.forceStage,reuseAllowed:d.reuseAllowed,env:op==='run'?d.env:undefined,nice:op==='run'?d.command.startsWith('nice -n 10 bash -c'):undefined,cpus:d.cpus});
 if(c.assertLegacyWire&&op!=='upload'){
  if(Object.hasOwn(d,'treeConfig'))throw Error('disabled configuration changed SSH payload');
@@ -235,7 +231,7 @@ if(c.diskGc&&host===c.hosts[0]) {
   console.log(JSON.stringify([tree('id-222222222222',20),tree('id-111111111111',c.diskGc.dirtyLastUsed??10)]));return;
  }
  if(op==='run'&&d.cleanupOnly&&d.control.includes('/gc/')) {
-  const tree=d.command.includes('# devbox-run:gc')?JSON.parse(Buffer.from(d.command.match(/'([A-Za-z0-9+/=]+)'$/)[1],'base64')):null;
+  const tree=d.command.includes('# devbox-run:gc')?readWire(d.command).data:null;
   event('gc-job',{tree:tree?.workspace.split('/').at(-2),control:d.control,slot:d.slot});
   if(c.diskGc.stall)await sleep(60000);
   if(tree?.workspace.includes('id-111111111111'))console.log(JSON.stringify({skipped:'uncommitted edits'}));
@@ -314,12 +310,8 @@ if(op==='run') {
  if(c.workerHarness&&d.command.startsWith('# devbox-run:unit-workers')) {
   // Keep the real transport, admission, scheduler and receipts. Replace only
   // the Linux namespace runner on machines where fixtures run without cgroups.
-  const matcher=d.command.match(/'([A-Za-z0-9+/=]+)'$/);
-  const data=JSON.parse(Buffer.from(matcher[1],'base64').toString());
+  const {script:python,encoded,data}=readWire(d.command);
   event('worker-envelope',{workers:data.workers,cpu:data.cpu,memory:data.memory,units:data.units});
-  const delimiter='python3 -c ';
-  const python=d.command.slice(d.command.indexOf(delimiter)+delimiter.length,matcher.index-1)
-    .slice(1,-1).replaceAll("'\\''","'");
   const fixture="\ndef fixture(data):\n    durations=json.loads("+JSON.stringify(JSON.stringify(c.workerDurations||{}))+")\n    def invoke(data, unit, index):\n        start=time.monotonic()\n        code=subprocess.run(['bash','-c',data['command'].replace('{units}',shlex.quote(unit))],cwd=data['workspace']).returncode\n        return dict(unit=unit,exit=code,durationSec=durations.get(unit,time.monotonic()-start))\n    sys.exit(run_workers(data, invoke))\n";
   const source=python.replace(/\n(?:run|fixture)\(d\)\n$/,fixture+'fixture(d)\n');
   if(c.workerHarness==='trees')fs.unlinkSync(path.join(d.workspace,'transfer-excluded.txt'));
@@ -330,7 +322,7 @@ if(op==='run') {
       : data.serialReason
         ? python
         : source.replace('\nfixture(d)\n', "\nd['execution']=dict(mode='sandboxed',width=d['workers'],limits='soft')\nfixture(d)\n");
-  cmd="python3 -c '"+entry.replaceAll("'","'\\''")+"' '"+matcher[1]+"'";
+  cmd="python3 -c '"+entry.replaceAll("'","'\\''")+"' '"+encoded+"'";
  }
  if(c.failHost===host)cmd='exit 7';
  const child=cp.spawn('/bin/bash',['-c',cmd],{cwd:d.workspace,env:{...process.env,...d.env},detached:true,stdio:c.cancelledSshDrops?'ignore':['ignore','inherit','inherit']});

@@ -20,12 +20,13 @@ const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const store = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
 
 // Remote state is one file per control: { launched, live, stuck, unreachable, hang, containers, dockerDown }.
+const wireFixture = fileURLToPath(new URL('./fixtures/devbox-wire.cjs', import.meta.url));
 const ssh = `#!${process.execPath}
 const fs = require('node:fs'), path = require('node:path');
 const command = process.argv.at(-1), dir = process.env.STOP_FIXTURE;
 const op = /^# devbox-run:([\\w-]+)/.exec(command)?.[1];
 if (!['cleanup', 'cleanup-pending'].includes(op) || process.argv.at(-2) !== '${target}') process.exit(99);
-const data = JSON.parse(Buffer.from(/'([A-Za-z0-9+/=]+)'$/.exec(command)[1], 'base64'));
+const { data } = require(${JSON.stringify(wireFixture)})(command);
 const run = path.basename(data.control), file = path.join(dir, 'remote', run + '.json');
 const log = event => fs.appendFileSync(path.join(dir, 'ssh.ndjson'), JSON.stringify({ event, op, run }) + '\\n');
 const job = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file)) : null;
