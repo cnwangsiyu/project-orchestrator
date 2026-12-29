@@ -71,33 +71,21 @@ fs.writeFileSync(signalDriver, `set -T
 hit=0
 target_command="$1"
 export ROLLBACK_CONTROLLER_PID="$$"
-case "$RACE_STAGE" in
-  rollback_startup|rollback_restart)
-    armed_child=
-    armed_startups=0
-    wait() {
-      case "\${FUNCNAME[*]}" in
-        *protected_rollback_created*)
-          if [ "$armed_child" != "$1" ]; then
-            armed_child="$1"
-            armed_startups=$((armed_startups + 1))
-            # Publish readiness outside the DEBUG callback, after child=$!.
-            : > "$RES_DIR/rollback-armed-$armed_startups"
-          fi ;;
-      esac
-      builtin wait "$@"
-    } ;;
-esac
-pause_rollback_verdict() {
-  [ "$RACE_STAGE" = rollback_wait_verdict ] && [ "$BASH_SUBSHELL" -eq 0 ] || return 0
-  case "\${FUNCNAME[*]}" in *protected_rollback_created*) ;; *) return 0 ;; esac
-  case "$1" in
-    'kill -0 '* ) while kill -0 "$child" 2>/dev/null; do /bin/sleep 0.02; done ;;
-  esac
-}
+if [ "$RACE_STAGE" = rollback_lost_status ]; then
+  # Bash can reap a helper in wait and lose its status to a trapped signal. Make
+  # that rare outcome certain: rollback must not trust wait about a dead helper.
+  wait() {
+    local status=0
+    builtin wait "$@" || status=$?
+    case "\${FUNCNAME[*]}" in
+      *protected_rollback_created*) kill -0 "$1" 2>/dev/null || status=127 ;;
+    esac
+    return "$status"
+  }
+fi
 inject_rollback_startup() {
   local cmd="$1" starts=0 group_signal=
-  case "$RACE_STAGE" in rollback_startup|rollback_restart) ;; *) return 0 ;; esac
+  case "$RACE_STAGE" in rollback_startup|rollback_restart|rollback_lost_status) ;; *) return 0 ;; esac
   [ "$BASH_SUBSHELL" -eq 1 ] && [ "$cmd" = "trap '' INT TERM HUP" ] || return 0
   case "\${FUNCNAME[*]}" in *protected_rollback_created*) ;; *) return 0 ;; esac
   [ ! -f "$RES_DIR/rollback-startups" ] || read -r starts < "$RES_DIR/rollback-startups"
@@ -108,8 +96,6 @@ inject_rollback_startup() {
     2) [ "$RACE_STAGE" != rollback_restart ] || group_signal=SIGHUP ;;
   esac
   [ -n "$group_signal" ] || return 0
-  # Stay before the signal shield until the controller has recorded our PID.
-  while [ ! -f "$RES_DIR/rollback-armed-$starts" ]; do /bin/sleep 0.02; done
   printf 'rollback-child-startup=%s\\n' "$starts"
   kill -s "$group_signal" -- "-$$"
 }
@@ -129,7 +115,7 @@ inject_signal() {
     commit) [ "$cmd" = 'TRANSACTION_COMMITTED=1' ] ;;
     final_exit) [ "$cmd" = 'exit 0' ] && [ "\${TRANSACTION_COMMITTED:-0}" -eq 1 ] ;;
     rollback) [ "\${TRANSACTION_CLEANING:-0}" -eq 1 ] && [ "$cmd" = 'protected_rollback_created heavy-build "$BY"' ] ;;
-    rollback_restart) [ "\${TRANSACTION_CLEANING:-0}" -eq 1 ] && [ "$cmd" = 'protected_rollback_created heavy-build "$BY"' ] ;;
+    rollback_restart|rollback_lost_status) [ "\${TRANSACTION_CLEANING:-0}" -eq 1 ] && [ "$cmd" = 'protected_rollback_created heavy-build "$BY"' ] ;;
     rollback_failure) [ "$cmd" = 'TRANSACTION_COMMITTED=1' ] ;;
     *) return 0 ;;
   esac || return 0
@@ -137,11 +123,7 @@ inject_signal() {
   kill -s "$RACE_SIGNAL" "$$"
   [ "$RACE_STAGE" != mkdir_repeat ] || kill -s "$RACE_SECOND_SIGNAL" "$$"
 }
-if [ "$RACE_STAGE" = rollback_wait_verdict ]; then
-  trap 'pause_rollback_verdict "$BASH_COMMAND"' DEBUG
-else
-  trap 'inject_rollback_startup "$BASH_COMMAND"; inject_signal "$BASH_COMMAND"' DEBUG
-fi
+trap 'inject_rollback_startup "$BASH_COMMAND"; inject_signal "$BASH_COMMAND"' DEBUG
 source "$RES_SOURCE" "$@"
 `, { mode: 0o755 });
 const env = { ...process.env, RES_DIR: state, PATH: `${mocks}:${process.env.PATH}`,
@@ -297,11 +279,12 @@ try {
   // Every handoff gap in all four acquisition commands is cancellation-safe.
   const signalCodes = { SIGTERM: 143, SIGINT: 130, SIGHUP: 129 };
   const interruptionCases = [
-    ['take-build', ['slot_mkdir', 'slot_transfer', 'lane_mkdir', 'lane_transfer', 'mkdir_repeat', 'diagnostic', 'result', 'commit', 'final_exit', 'rollback', 'rollback_startup', 'rollback_restart', 'rollback_failure']],
-    ['wait-build', ['slot_mkdir', 'slot_transfer', 'lane_mkdir', 'lane_transfer', 'mkdir_repeat', 'diagnostic', 'result', 'commit', 'final_exit', 'rollback', 'rollback_startup', 'rollback_restart', 'rollback_failure']],
+    ['take-build', ['slot_mkdir', 'slot_transfer', 'lane_mkdir', 'lane_transfer', 'mkdir_repeat', 'diagnostic', 'result', 'commit', 'final_exit', 'rollback', 'rollback_startup', 'rollback_restart', 'rollback_lost_status', 'rollback_failure']],
+    ['wait-build', ['slot_mkdir', 'slot_transfer', 'lane_mkdir', 'lane_transfer', 'mkdir_repeat', 'diagnostic', 'result', 'commit', 'final_exit', 'rollback', 'rollback_startup', 'rollback_restart', 'rollback_lost_status', 'rollback_failure']],
     ['wait-lane', ['lane_mkdir', 'lane_transfer', 'mkdir_repeat', 'diagnostic', 'result', 'commit', 'final_exit', 'rollback_failure']],
     ['wait', ['wait_mkdir', 'wait_after_take', 'mkdir_repeat', 'diagnostic', 'commit', 'final_exit', 'rollback_failure']],
   ];
+  const rollbackStages = ['rollback', 'rollback_startup', 'rollback_restart', 'rollback_lost_status'];
   const interruptionJobs = [];
   let interruptionIndex = 0;
   for (const [command, stages] of interruptionCases) for (const stage of stages) for (const [signal, expected] of Object.entries(signalCodes)) {
@@ -313,10 +296,10 @@ try {
       const argv = command === 'wait' ? [command, 'heavy-build', ...args(), ...explicitPid, '--timeout', '0']
         : [command, ...args(), ...explicitPid, ...(command === 'take-build' ? [] : ['--timeout', '0'])];
       const child = start('/bin/bash', [signalDriver, ...argv], { RES_DIR: caseState, RACE_STAGE: stage, RACE_SIGNAL: signal,
-        RACE_GROUP_SIGNAL: stage === 'rollback_restart' ? 'SIGTERM' : signal,
+        RACE_GROUP_SIGNAL: ['rollback_restart', 'rollback_lost_status'].includes(stage) ? 'SIGTERM' : signal,
         RACE_SECOND_SIGNAL: signal === 'SIGHUP' ? 'SIGTERM' : 'SIGHUP',
         FAIL_ON_ROLLBACK: stage === 'rollback_failure' ? '1' : '0',
-        SELF_RACE_KEY: caseKey, SELF_RACE_LANE: ['rollback', 'rollback_startup', 'rollback_restart'].includes(stage) ? '1' : '0' });
+        SELF_RACE_KEY: caseKey, SELF_RACE_LANE: rollbackStages.includes(stage) ? '1' : '0' });
       let timer, interrupted;
       try {
         // Error probes have no blocking descendants; drain their diagnostic
@@ -338,14 +321,14 @@ try {
         eq(caseHeld, command === 'wait-lane' ? ['heavy-lane-1'] : command === 'wait' ? ['heavy-build'] : ['heavy-build', 'heavy-lane-1']);
         ok(child.text.includes('rollback removal failed'), 'real cleanup error is not hidden by cancellation');
         fs.rmSync(path.join(caseState, 'locks'), { recursive: true });
-      } else if (['rollback', 'rollback_startup', 'rollback_restart'].includes(stage)) {
+      } else if (rollbackStages.includes(stage)) {
         eq(caseHeld, ['heavy-lane-1'], `${command} ${stage} ${signal}`);
         const blockerInfo = fs.readFileSync(path.join(caseState, 'locks/heavy-lane-1.d/info'), 'utf8');
         eq(blockerInfo, 'by\tblocker\nproject\tscratch\ntask\tother\nfor\trollback fixture\npid\t1\nhost\tfixture\nstart\t1\n');
       } else eq(caseHeld, [], `${command} ${stage} ${signal}`);
-      if (['rollback_startup', 'rollback_restart'].includes(stage)) {
+      if (rollbackStages.includes(stage) && stage !== 'rollback') {
         const startups = Number(fs.readFileSync(path.join(caseState, 'rollback-startups'), 'utf8'));
-        eq(startups, stage === 'rollback_restart' ? 3 : (signal === 'SIGINT' ? 1 : 2),
+        eq(startups, stage === 'rollback_restart' ? 3 : 2,
           `${command} ${stage} ${signal}: helper restarts before release`);
         const returns = fs.readFileSync(path.join(caseState, 'log.tsv'), 'utf8').trim().split('\n')
           .map((line) => line.split('\t')).filter((row) => row[1] === 'return').map((row) => row[2]);
@@ -378,8 +361,8 @@ try {
       .map((line) => line.split('\t')).filter((row) => row[1] === 'return').map((row) => row[2]);
     eq(returns, ['heavy-build']);
   }
-  // An interrupted wait is not a failed helper: cleanup may finish and a new
-  // holder acquire the path before the parent checks child liveness.
+  // A signal during cleanup is not a failed helper: cleanup may finish and a
+  // new holder acquire the path before the parent reads the helper's verdict.
   for (const command of ['take-build', 'wait-build']) for (const [signal, expected] of Object.entries(signalCodes))
     for (const replacementBy of ['replacement', 'builder']) {
       const caseKey = `wait-verdict-${command}-${signal}-${replacementBy}`, caseState = path.join(root, caseKey);
@@ -395,7 +378,7 @@ try {
       eq(ids.filter((id) => fs.existsSync(path.join(caseState, 'locks', `${id}.d`))), ['heavy-build', 'heavy-lane-1']);
       eq(fs.readFileSync(path.join(caseState, 'locks/heavy-build.d/info'), 'utf8'),
         `by\t${replacementBy}\nproject\tscratch\ntask\tother\nfor\treacquired slot\npid\t1\nhost\tfixture\nstart\t1\n`);
-      eq(fs.existsSync(path.join(caseState, 'rollback-wait-sent')), true, 'signal interrupted the parent wait');
+      eq(fs.existsSync(path.join(caseState, 'rollback-wait-sent')), true, 'signal reached the parent during cleanup');
       const returns = fs.readFileSync(path.join(caseState, 'log.tsv'), 'utf8').trim().split('\n')
         .map((line) => line.split('\t')).filter((row) => row[1] === 'return').map((row) => row[2]);
       eq(returns, ['heavy-build'], 'the replacement holder is never returned');

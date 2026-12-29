@@ -2400,8 +2400,8 @@ check_holder_after_take() {
 
 # Rollback is run in a signal-shielded child: the controller records a pending
 # cancellation while the child and its rm/log helpers finish releasing the
-# proven-fresh directory. Interrupted waits keep waiting; a helper killed before
-# its shield is armed is relaunched while the fresh directory remains.
+# proven-fresh directory. A helper killed before its shield is armed is
+# relaunched while the fresh directory remains.
 rollback_created_id() {
   local id="$1" by="$2" LOCKS="$LOCKS" LOG="$LOG" REG="$REG"
   case "$LOCKS" in /*) ;; *) LOCKS="$PWD/$LOCKS" ;; esac
@@ -2420,18 +2420,16 @@ rollback_created_id() {
 }
 
 protected_rollback_created() {
-  local id="$1" by="$2" child rc=0
+  local id="$1" by="$2" rc
   while :; do
-    (trap - EXIT; trap '' INT TERM HUP; rollback_created_id "$id" "$by") & child=$!
-    while :; do
-      if wait "$child"; then return 0; else rc=$?; fi
-      if ! kill -0 "$child" 2>/dev/null; then
-        # wait may have been interrupted just as cleanup completed. Read the
-        # child's cached verdict before treating a replacement path as ours.
-        if wait "$child"; then return 0; else rc=$?; fi
-        break
-      fi
-    done
+    rc=0
+    # Run the helper in the foreground, never through the wait builtin. A trapped
+    # signal makes wait jump out even after it has reaped the child, before the
+    # status is stored; the next wait then silently yields -1, which once turned
+    # a helper killed before its shield into "cleanup failed" with the lock left.
+    # A foreground child only defers the trap, so its status is always exact.
+    (trap - EXIT; trap '' INT TERM HUP; rollback_created_id "$id" "$by") || rc=$?
+    [ "$rc" -ne 0 ] || return 0
     [ ! -d "$LOCKS/$id.d" ] && return 0
     [ "$rc" -gt 128 ] || return "$rc"
   done
