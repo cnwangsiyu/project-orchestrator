@@ -115,7 +115,10 @@ export function checkMemoryIndex(dir, { now = Date.now() } = {}) {
       add('index-body-drift', number, file, `${subject}: index ${expected}; body ${[...other].join(' / ')}${other.size > 1 ? ' (which is current?)' : ''}`);
     }
   }
-  for (const file of [...files].sort()) if (!indexed.has(file)) add('unindexed-file', null, file, 'Markdown file is not linked from MEMORY.md');
+  // An index-*.md that MEMORY.md links is a sub-index: its links count too.
+  for (const file of [...indexed]) if (file.startsWith('index-') && files.has(file))
+    for (const [, , target] of read(file).matchAll(link)) indexed.add(target);
+  for (const file of [...files].sort()) if (!indexed.has(file)) add('unindexed-file', null, file, 'Markdown file is not linked from MEMORY.md or one of its index-*.md files');
   for (const [i, entry] of entries.entries()) for (const other of entries.slice(i + 1)) {
     if (entry.file === other.file || !nearTitle(entry.title, other.title)) continue;
     add('near-title', other.number, other.file, `review near-duplicate title on line ${entry.number} (${entry.file})`, { otherFile: entry.file });
