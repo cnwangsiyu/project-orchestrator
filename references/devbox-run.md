@@ -1225,16 +1225,31 @@ before clearing that run's pending marker and returning its unchanged hold.
 A missing or replaced lease still permits cleanup of the recorded run, while
 the new holder's lease is preserved. One shard's failure does not skip others.
 `DIR/stop-result.json` records per-shard host, PGID, process count, confirmation
-and return status; unreachable evidence is reported as `unknown`. Unconfirmed
-cleanup exits 70 and keeps the cleanup-pending marker. The wrapper should wait
-for stop and the runner to finish cleanup and return their leases.
+and return status; unreachable evidence is reported as `unknown`. The wrapper
+should wait for stop and the runner to finish cleanup and return their leases.
+
+Unconfirmed cleanup is tried up to four times (within 75 seconds for `stop`,
+60 for the runner). If a lease is still held after that, `stop`, and a runner that
+was signalled or hit a time limit, **exit 76** and print one line per lease:
+
+```text
+KEPT LEASE: lease=HOLDER host=IP slot=SLOT remote cleanup unconfirmed; finish with: COMMAND
+```
+
+Run COMMAND to finish; it is safe to repeat. The lease and the cleanup-pending
+marker stay until the remote processes are confirmed gone. `summary.json` lists
+`keptLeases` and keeps the original code in `stopExit`; `stop-result.json` lists
+`kept`. A run that ends on its own keeps its own exit code but prints the same
+line. Exit 70 from `stop` means another failure, such as unreadable evidence or a
+failed lease return. `heavy-build.sh` passes 76 through when it is cancelled.
 
 `run-all.mjs` and `land.mjs` pass TERM, INT, HUP and timeout through an
 owned cancellation path. The detached suite cleanup broker keeps the runner's
 pipes open and requests the same cleanup if the suite or gate owner dies.
 Use the `fixture evidence:` directory printed at dispatch: its parent contains
 `cleanup-status.json` for interrupted or retained runs, and the devbox subdirectory
-contains the UUID-specific `stop-*.json` receipts. A failed cleanup check leaves
+contains the UUID-specific `stop-*.json` receipts. The `KEPT LEASE` lines are
+printed again with the `suite cleanup UNVERIFIED` error. A failed cleanup check leaves
 the exact unverified reservation in place; it is not permission to reclaim other
 holders or infer remote cleanup from a missing process on the main mini.
 Sending TERM to a PID recovered from an old file can stop a different task.
@@ -1250,7 +1265,8 @@ up to three read-only reconnects. If the remote process group is confirmed gone,
 the runner returns the slot and preserves the command's transport exit status.
 If it is still running or cleanup cannot be proven, the runner retains the slot
 and records the exact UUID-scoped stop command. The reconnect never requests
-cancellation. An explicit `stop` can use the retained run receipt after the
+cancellation, unless the run itself was stopped: `ssh` also exits 255 when
+the runner signals it, so a stopped run always requests cleanup. An explicit `stop` can use the retained run receipt after the
 local runner exits. It verifies the slot holder, requests remote cleanup and
 returns the slot after confirmation.
 
@@ -1761,6 +1777,11 @@ node scripts/devbox-run.mjs release-dead --slot devbox-cn-1
 ```
 
 This command prints the dead local PID, hold age threshold and confirmed zero remote processes before returning the matching lease. It works independently of the automatic switch and retains the hold on any uncertainty or SSH failure.
+
+The session-health lease sweep makes the same read-only check for dead holders
+older than 15 minutes, including leases marked as requiring remote cleanup. It
+never signals remote work: if processes are still running, only `stop` can finish
+the cleanup. Leases it cannot confirm are reported to the owner after a day.
 
 ### Declare files and directories by their input hash
 

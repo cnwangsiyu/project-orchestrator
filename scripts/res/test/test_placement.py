@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 from pathlib import Path
 import sys
 import time
@@ -233,6 +234,30 @@ printf '%s\\n' "$3" > "$RES_DIR/devbox-ran"
         self.assertIn(f"machine=devbox:{host} lease={slot}",result.stdout)
         self.assertFalse((self.root/f"locks/{slot}.d").exists())
         self.assertNotIn("\ttake\theavy-build",(self.root/"log.tsv").read_text())
+
+        # A cancelled wrapper keeps the runner's "lease still held" exit code.
+        for kept, expected in ((76, 76), (143, 143)):
+            (self.root/"devbox-ran").unlink()
+            node.write_text(f'''#!/bin/bash
+trap 'exit {kept}' TERM
+: > "$7"
+printf '%s\\n' "$3" > "$RES_DIR/devbox-ran"
+for _ in $(seq 100); do sleep 0.1; done
+''')
+            child = subprocess.Popen([str(wrapper),"--","false"],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            try:
+                deadline = time.monotonic()+10
+                while not (self.root/"devbox-ran").exists():
+                    self.assertLess(time.monotonic(),deadline)
+                    self.assertIsNone(child.poll())
+                    time.sleep(.05)
+                child.terminate()
+                self.assertEqual(child.wait(timeout=10),expected)
+            finally:
+                if child.poll() is None: child.kill(); child.wait()
+            slot = (self.root/"devbox-ran").read_text().strip()
+            self.assertTrue((self.root/f"locks/{slot}.d").exists())
+            shutil.rmtree(self.root/f"locks/{slot}.d")
 
     def test_signing_and_device_pins_record_the_reason(self):
         import subprocess

@@ -324,7 +324,7 @@ if(op==='run') {
   cmd="python3 -c '"+entry.replaceAll("'","'\\''")+"' '"+matcher[1]+"'";
  }
  if(c.failHost===host)cmd='exit 7';
- const child=cp.spawn('/bin/bash',['-c',cmd],{cwd:d.workspace,env:{...process.env,...d.env},detached:true,stdio:['ignore','inherit','inherit']});
+ const child=cp.spawn('/bin/bash',['-c',cmd],{cwd:d.workspace,env:{...process.env,...d.env},detached:true,stdio:c.cancelledSshDrops?'ignore':['ignore','inherit','inherit']});
  if(d.commandMarker)console.log(d.commandMarker);
  fs.writeFileSync(path.join(d.control,'group.json'),JSON.stringify({pid:child.pid,run:path.basename(d.control),start:'fixture'}));
  event('group',{pid:child.pid,host});
@@ -1422,17 +1422,18 @@ async function stopCleanupScenarios() {
   const started=events=>events.some(e=>e.op==='group');
   const cleanups=f=>f.events().filter(e=>e.op==='cleanup').length;
   // A signalled ssh client exits 255. The remote job must still be cancelled.
-  for (const cleanupFailures of [0,2]) {
-    const f=fixture({cancelledSshDrops:true,cleanupFailures});
-    const stopped=await run(f,[],'sleep 60',started);
+  const signalled=async cleanupFailures=>{
+    const f=fixture({cancelledSshDrops:true,cleanupFailures}), begun=Date.now();
+    const stopped=await run(f,[],'sleep 300',started);
+    assert.ok(Date.now()-begun<120000,'cleanup ends the job; it does not run out');
     assert.equal(stopped.code,143,stopped.stdout+stopped.stderr); returned(f);
     assert.equal(cleanups(f),cleanupFailures+1);
     assert.ok(!f.events().some(e=>e.op==='reconnect'),'our own signal is not an SSH drop');
     assert.equal(stopped.summary.keptLeases,undefined); assert.deepEqual(keptLines(stopped.stderr),[]);
     for (const e of f.events().filter(e=>e.op==='group')) assert.throws(()=>process.kill(-e.pid,0),/ESRCH/);
-  }
+  };
   // Signal and command timeout: bounded retries, exit 76, held lease, usable command.
-  for (const [timeout,stopExit] of [[undefined,143],['0.035',124]]) {
+  const unconfirmed=async (timeout,stopExit)=>{
     const f=fixture({badCleanup:true});
     const held=await run(f,timeout?['--timeout',timeout]:[],'sleep 60',timeout?undefined:started);
     assert.equal(held.code,76,held.stdout+held.stderr); assert.equal(held.summary.exit,76); assert.equal(held.summary.stopExit,stopExit);
@@ -1443,7 +1444,8 @@ async function stopCleanupScenarios() {
     fs.writeFileSync(path.join(f.dir,'config.json'),JSON.stringify({...f.config,badCleanup:false}));
     const finish=spawnSync('/bin/sh',['-c',line.command],{env:f.env,encoding:'utf8',timeout:60000});
     assert.equal(finish.status,0,finish.stdout+finish.stderr); returned(f);
-  }
+  };
+  await Promise.all([signalled(0),signalled(2),unconfirmed(undefined,143),unconfirmed('0.035',124)]);
   console.log('PASS signal and timeout stops cancel the remote group, retry cleanup, and exit 76 naming each kept lease');
 }
 
