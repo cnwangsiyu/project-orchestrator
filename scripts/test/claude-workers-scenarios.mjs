@@ -18,6 +18,7 @@ const { addClaudeWorkers, claudeModelLabel, claudeTaskPath, claudeTaskRoots, cla
 const { readBoardAliases } = await import('../lib/board-projects.mjs');
 const { workerStatus } = await import('../lib/board-reconcile.mjs');
 const { continuationReason, continuationIssues, nudgeContinuation, readContinuation } = await import('../lib/continuation.mjs');
+const { isNightMode } = await import('../lib/night-mode.mjs');
 const { linkTask, setTask, readBoard } = await import('../lib/task-board.mjs');
 const { statusMismatches } = await import('../lib/task-status.mjs');
 const { parseClaudeWorkers, parseWorkers } = await import('../board/sources.mjs');
@@ -418,8 +419,8 @@ try {
   assert.deepEqual((await claudeLines(left)).sort(), [closing('T501', 'cccc0001'), closing('T505', 'cccc0005', '; it waits for an answer: keep the branch?')]);
   assert.deepEqual(await claudeLines(left), []);
 
-  // Two hours idle in an unfinished task: one reminder with what the worker said last. A fixed daytime clock, since night mode holds it.
-  const noon = Date.parse('2026-12-29T20:00:00Z'), night = Date.parse('2026-12-30T08:00:00Z'), dawn = Date.parse('2026-12-30T15:00:00Z');
+  // Two hours idle in an unfinished task: one reminder with what the worker said last.
+  const noon = Date.parse('2026-12-29T20:00:00Z'), night = Date.parse('2026-12-30T08:00:00Z');
   const quietWorker = async (id, task, quiet, { at = noon, job, ...fields } = {}) => {
     const row = session(`${dataRoot}/${lynx}/tasks/${task}`, { id, status: 'idle', startedAt: noon - day, ...fields });
     await transcript(row, [said('claude-opus-5-6', at - quiet)]);
@@ -455,12 +456,12 @@ try {
   // Those were held, not consumed: they are reported when the reason ends.
   setTask(lynx, 'T511', { state: 'running', blocker: '' }, noon);
   assert.deepEqual((await idleLines(silent.filter(row => row !== helper))).map(line => line.split(' ')[1]), ['T511', 'T515']);
-  // Night mode holds it, because this route can start a turn in the orchestrator's session. A finish still goes out.
+  // Night mode stops cards, not work: the reminder goes out then too, once, and is not repeated in the morning.
+  assert.equal(isNightMode(night), true);
   const overnight = await quietWorker('dddd0010', 'T518', 3 * hour, { at: night });
-  const finishedAtNight = await quietWorker('dddd0011', 'T519', minute, { at: night, state: 'done', job: { state: 'done' } });
-  assert.deepEqual((await idleLines([overnight, finishedAtNight], night)).map(line => line.split(' ')[1]), ['T519']);
-  assert.deepEqual(await idleLines([overnight], dawn), [`- T518 — Claude worker T518 (session dddd0010) has been idle for 10 h 0 min in an unfinished task; it last said: T518 waits${advice}`
+  assert.deepEqual(await idleLines([overnight], night), [`- T518 — Claude worker T518 (session dddd0010) has been idle for 3 h 0 min in an unfinished task; it last said: T518 waits${advice}`
     + ` | not on the board; add it: board.mjs set T518 --project ${lynx} --state running --next "<next step>"`]);
+  assert.deepEqual(await idleLines([overnight], night + 7 * hour), []);
 
   // The owner's real Stop hook prints it once.
   const preload = path.join(scratch, 'relax-deadline.mjs');

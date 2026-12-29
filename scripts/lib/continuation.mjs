@@ -250,10 +250,8 @@ const claudeNoticeLine = (row, project) => {
 };
 
 // Claude workers write no inbox event, so the board reminder reports each finish, question,
-// left-open session and long idle period, once.
+// left-open session and long idle period, once. It alerts no person, so it also goes out in night mode.
 async function claimClaudeFinishes(project, finishes, now, signal) {
-  // This reminder can start a turn in a sleeping orchestrator session. An idle worker can wait for the end of night mode.
-  if (isNightMode(now)) finishes = finishes.filter(row => row.kind !== 'idle');
   if (!finishes.length || projectRenameInProgress(project)) return '';
   const file = path.join(sharedDir(), 'board', 'claude-finishes', `${project}.json`);
   const seen = readJson(file, {});
