@@ -9,7 +9,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { command, DoraError, quotaError } from '../res/dora-common.mjs';
 import { createLogStream } from '../res/dora-android-log-stream.mjs';
-import { serveProjectLease } from '../res/dora-project.mjs';
+import { requestProjectLease, serveProjectLease } from '../res/dora-project.mjs';
+import { projectActions } from '../res/dora-project-actions.mjs';
 import { androidInstallTimeoutFor, doraCli, runDoraLease } from '../res/dora-device.mjs';
 import { androidTransferTimeoutFor, stagedPackageTimeoutFor } from '../res/dora-android-transfer.mjs';
 import { leaseProfiles, profiles } from '../res/device-host.mjs';
@@ -154,7 +155,7 @@ async function scenario(options = {}) {
         if (options.expired) clock = now + 181000;
         return reply(options.installReply);
       }
-      if (command[0] === 'exec-out') { assert.deepEqual(command, ['exec-out', 'screencap', '-p']); add('screenshot'); return png; }
+      if (command[0] === 'exec-out') { assert.deepEqual(command, ['exec-out', 'screencap', '-p']); add('screenshot'); return options.page?.(command) ?? png; }
       if (options.buffer && command[1]?.startsWith("printf 'getLogSize 0")) {
         return reply({ stdout: options.buffer === 'no-read' ? '' : String(logSize) });
       }
@@ -185,11 +186,15 @@ async function scenario(options = {}) {
       const boundedDump = command[1]?.startsWith("'dumpsys' '-t' '5' ");
       if (boundedDump) assert.equal(_timeout, 12_000);
       const shell = command[1]?.replaceAll("'", '').replace(/^dumpsys -t 5 /, 'dumpsys ');
+      const page = options.page?.(command, shell);
+      if (options.stolen) generation = 'other-generation';
+      if (page !== undefined) return packageReply ? reply({ stdout: page }) : answer(page);
       if (options.stream && shell === 'date +%s.%N') return answer(streamClock);
       if (options.stream && shell?.startsWith('log -p i -t ResDoraLogcat ')) {
         const value = shell.split(' ').at(-1), start = value.endsWith(':start');
         assert.match(value, /^[a-f0-9-]{36}:(?:start|stop)$/);
         add(start ? 'stream-start-marker' : 'stream-stop-marker');
+        if (options.stream === 'start-fails') return reply({ code: 1 });
         streamRow(start ? '000010' : '000050', 'shell', 4000, 'ResDoraLogcat', value);
         return reply();
       }
@@ -367,6 +372,7 @@ ${options.duplicateMonitorUser ? '        mCurrentUserId=10\n' : ''}    Automati
           ...(options.coverage && { coverage, coverageEvidence }), ...(options.markerException && { markerException: 'C-marker-fixture' }) },
           options.markerException ? async () => add('markerCardRechecked') : undefined);
         await ops.verify(bundle);
+        if (options.control) return options.control(ops);
         if (options.stream) {
           const started = await ops.startLogStream({ bundle, uid: '10234', dir: root });
           assert.equal(started.readyEpoch, '1796389000.000010');
@@ -479,6 +485,127 @@ for (const stream of ['explicit', 'release', 'expiry']) {
   assert.deepEqual(run.calls.filter(step => /stream|launch|screenshot|uninstall|release/.test(step)), [
     'stream-spawn', 'stream-start-marker', 'launch', 'screenshot', 'stream-stop-marker', 'stream-abort', 'uninstall', 'release',
   ]);
+}
+
+// T494: taps on a real controller, real foreground checks and a fake phone.
+{
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dora-tap-page-')));
+  const context = { by: 'holder', project: 'project', task: 'task', generation: 'f'.repeat(32) };
+  const windows = { entry: [`${bundle}/.EntryActivity`, 'a1'], settings: [`${bundle}/.SettingsActivity`, 'b2'],
+    foreign: ['com.example.foreign/.Home', 'c3'], permission: ['com.android.permissioncontroller/.GrantPermissionsActivity', 'd4'] };
+  const tree = `<?xml version='1.0'?><hierarchy rotation="0"><node package="${bundle}" class="android.widget.FrameLayout" bounds="[0,0][300,600]" enabled="true">`
+    + `<node package="${bundle}" class="android.widget.Button" text="RECORD" bounds="[30,30][100,100]" enabled="true" clickable="true" password="false"/></node></hierarchy>\nUI hierchary dumped to: /dev/tty\n`;
+  const noise = 'Private leading noise\n' + tree;
+  const open = async extra => {
+    const state = { page: 'entry', opens: 'settings', taps: 0, dumps: [], reads: 0, unfocused: 0 };
+    const ready = Promise.withResolvers(), finalized = Promise.withResolvers();
+    const socketFile = `/tmp/res-dora-tap-${randomUUID()}.sock`;
+    const options = { projectLease: true, page(command, shell) {
+      if (command[0] === 'exec-out') return state.brokenScreen ? Buffer.from('not a PNG') : undefined;
+      if (command[1] === '-tt') { state.reads++; return state.dumps.shift() ?? tree; }
+      const [component, id] = windows[state.page];
+      if (shell === 'dumpsys window displays') return state.unfocused-- > 0 ? 'mCurrentFocus=null\nmFocusedApp=null' : `mCurrentFocus=Window{${id} u0 ${component}}`;
+      if (shell === 'dumpsys activity activities') return `topResumedActivity=ActivityRecord{123 u0 ${component} t1}`;
+      if (shell?.startsWith('input ')) {
+        state.taps++;
+        state.page = state.opens;
+        state.onInput?.(options);
+        state.dumps = state.dumpsAfter ?? [];
+        if (state.lostReply) throw Object.assign(new DoraError('private ADB: timed out'), { code: 'TIMEOUT' });
+        return '';
+      }
+    }, async control(ops) {
+      const execute = projectActions({ profile, context, board: dir, dir, ops, ui: { uiPoint: async () => null } });
+      return serveProjectLease({ socketFile, context, ops, execute, assertRunning() {}, publish: ready.resolve, finalized: finalized.promise });
+    }, ...extra };
+    const done = scenario(options);
+    void done.then(run => finalized.resolve(run.result), ready.reject);
+    await ready.promise;
+    const request = (verb, opts = {}) => requestProjectLease(socketFile, { context, options: { verb, generation: context.generation, ...opts } });
+    const act = (verb, opts, changes = {}) => {
+      Object.assign(state, { page: 'entry', opens: 'settings', dumps: [], dumpsAfter: undefined, reads: 0, taps: 0, unfocused: 0, brokenScreen: false, lostReply: false }, changes);
+      return request(verb, { bundle, ...opts });
+    };
+    return { state, request, act, done, options };
+  };
+  const byText = { 'element-text': 'RECORD' }, byPoint = { x: '65', y: '65' };
+  const kept = (reply, inputStatus) => {
+    assert.equal(reply.status, 'FAILED');
+    assert.equal(reply.inputStatus, inputStatus);
+    assert.equal(reply.leaseState, 'KEPT');
+    assert(!JSON.stringify(reply).includes('Private leading noise'));
+    return reply.failureDetails;
+  };
+  try {
+    const lease = await open({ stream: 'start-fails' });
+    const { state, act, request } = lease;
+    // S23: the button opens another activity of the same app, with a moment of no focus.
+    const newPage = await act('tap', byText, { onInput() { state.unfocused = 1; } });
+    assert.equal(newPage.status, 'PASS', newPage.failure);
+    assert.deepEqual([newPage.inputStatus, newPage.window, newPage.windowChanged, state.taps], ['SENT', 'b2', true, 1]);
+    assert.deepEqual(fs.readFileSync(newPage.capture.out), png);
+    state.onInput = undefined;
+    const samePage = await act('tap', byText, { opens: 'entry' });
+    assert.deepEqual([samePage.status, samePage.window, samePage.windowChanged], ['PASS', 'a1', false]);
+    for (const [verb, opts] of [['tap', byPoint], ['swipe', { 'from-x': '1', 'from-y': '9', 'to-x': '1', 'to-y': '2' }]]) {
+      const moved = await act(verb, opts);
+      assert.deepEqual([moved.status, moved.inputStatus, moved.windowChanged], ['PASS', 'SENT', true]);
+    }
+    // S25: the prompt check before a coordinate tap cannot be parsed. It is read twice and nothing is sent.
+    const unread = kept(await act('tap', byPoint, { dumps: [noise, noise, noise] }), 'NOT_SENT');
+    assert.deepEqual([state.reads, state.taps], [2, 0]);
+    assert.equal(unread.stage, 'ui-parse');
+    assert.equal(unread.leadingBytes, 'Private leading noise\n'.length);
+    const recovered = await act('tap', byPoint, { dumps: [noise], dumpsAfter: [noise] });
+    assert.deepEqual([recovered.status, state.reads, state.taps], ['PASS', 4, 1]);
+    kept(await act('tap', byPoint, { dumpsAfter: [noise, noise, noise] }), 'SENT');
+    assert.deepEqual([state.reads, state.taps], [3, 1]);
+    assert(fs.existsSync(kept(await act('tap', byText, { dumpsAfter: [noise, noise] }), 'SENT').capture.out));
+    for (const selector of [byText, byPoint]) {
+      const foreign = kept(await act('tap', selector, { opens: 'foreign' }), 'SENT');
+      assert.equal(foreign.outcome, 'OTHER_APP_WINDOW');
+      assert.equal(foreign.focusedWindow.packageName, 'com.example.foreign');
+      const dialog = kept(await act('tap', selector, { opens: 'permission' }), 'SENT');
+      assert.deepEqual([dialog.outcome, dialog.focusedWindow.dialog], ['SYSTEM_DIALOG', 'RUNTIME_PERMISSION']);
+      assert.equal(kept(await act('tap', selector, { page: 'foreign' }), 'NOT_SENT').outcome, 'OTHER_APP_WINDOW');
+      assert.equal(state.taps, 0, 'a foreign window before the tap is still refused');
+    }
+    kept(await act('tap', byText, { lostReply: true }), 'UNKNOWN');
+    assert.equal(state.taps, 1, 'an input whose reply was lost is never sent again');
+    kept(await act('tap', byText, { brokenScreen: true }), 'SENT');
+    const out = path.join(dir, 'screen.png');
+    kept(await act('screenshot', { out }, { brokenScreen: true }), undefined);
+    assert.equal((await act('screenshot', { out })).status, 'PASS');
+    kept(await act('screenshot', { out: path.join(dir, 'missing', 'screen.png') }), undefined);
+    kept(await act('ui-dump', { out: path.join(dir, 'ui.xml') }, { dumps: [noise, noise] }), undefined);
+    kept(await act('alert', {}, { dumps: [noise, noise] }), undefined);
+    assert.equal((await act('ui-dump', { out: path.join(dir, 'ui.xml') })).status, 'PASS');
+    const stream = kept(await request('logs-stream-start', { bundle }), undefined);
+    assert.deepEqual([stream.stage, stream.outcome], ['logs-stream-start', 'NOT_STARTED']);
+    assert(fs.existsSync(stream.receipt));
+    kept(await request('logs-stream-stop'), undefined);
+    assert.equal((await act('tap', byText)).status, 'PASS', 'the same install stays usable');
+    const released = await request('dora-release');
+    const { result, calls } = await lease.done;
+    assert.equal(released.status, 'PASS');
+    assert.equal(result.packages[0].cleanup, 'ABSENCE_VERIFIED');
+    assert.equal(calls.filter(call => call === 'install').length, 1);
+
+    // Lost ownership, transport or app identity still ends the lease and says what happened to the input.
+    for (const [loss, inputStatus, change] of [
+      ['generation', 'UNKNOWN', options => { options.stolen = true; }],
+      ['app hash', 'SENT', options => { options.installReadbackMismatch = true; }],
+    ]) {
+      const ending = await open();
+      ending.state.onInput = change;
+      const reply = await ending.act('tap', byText, { opens: 'foreign' });
+      const run = await ending.done;
+      assert.deepEqual([reply.leaseState, reply.inputStatus, ending.state.taps], ['ENDED', inputStatus, 1], loss);
+      assert.notEqual(run.result.status, 'PASS', loss);
+      assert.equal(run.result.failureDetails.inputStatus, inputStatus, loss);
+      await assert.rejects(ending.request('dora-status'), /not available/);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
 
 const markerException = await scenario({ projectLease: true, checkJournal: true, markerException: true });

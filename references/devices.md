@@ -491,6 +491,18 @@ Ordinary Dora Android `launch` (including `run-test`) enables `--accept-prompts 
 
 If a standalone Android lease `launch` fails, stop the active log stream and release the same generation immediately. For up to 90 seconds (or until the cleanup reserve), the exact owner can issue only `logs-stream stop` and `dora-release`; otherwise the controller cleans up automatically. Stream finalization can pass with `captureStatus: PARTIAL`. `dora-release` passes only after verified cleanup; `runStatus: FAILED` and the final lease receipt still record the original launch failure.
 
+Every Dora Android `tap`, `swipe` and `text` reply has `inputStatus`, on failure too (also in the final receipt's `failureDetails`). It describes the requested input; `failureDetails.promptInputs` counts prompt buttons already tapped by a prompt check that then failed.
+
+| `inputStatus` | Meaning | Next step |
+| --- | --- | --- |
+| `NOT_SENT` | The input command never started | Safe to repeat |
+| `SENT` | The command returned success; the effect is not proven | Take a screenshot; do not repeat blindly |
+| `UNKNOWN` | It started, but its result was lost or refused | Take a screenshot; do not repeat blindly |
+
+The controller never sends an input again after `SENT` or `UNKNOWN`. A tap may open another page of the same app: the reply gives the focused `window` and `windowChanged`, and a selector tap captures that window. `failureDetails.outcome` is `OTHER_APP_WINDOW` or `SYSTEM_DIALOG` when something else has focus (use `alert` for a permission dialog).
+
+When a `tap`, `swipe`, `text`, `ui-dump`, `screenshot`, `alert` or `logs-stream` command fails, the controller checks the lease generation, the private connection and the installed APK hash again. If they still hold, the reply is `FAILED` with `leaseState: "KEPT"` and the app stays installed, so continue on the same generation. Otherwise the lease is cleaned up and the reply says `ENDED`. An unparsable screen dump is read once more, before input and again after it; `failureDetails` then gives its category and byte counts, never its text. `run-test` still ends at its first failure.
+
 Dora also supports [account vs resource region checks](#check-account-and-resource-region). Use `--region-check` on `run-test` or query only a verified install from your active lease. Android's card-pinned marker exception requires the same `--approved-card` for the standalone query. `--cold-starts` records one check per completed iteration and the last check at `region`.
 
 On iOS, `run-test --region-check` allows a quiet syslog relay and captures a 15-second launch window. If a verified `TTK_UNATTENDED_TEST` build reports signed out and the run accepts a Local Network or Wireless Data prompt, the controller verifies process absence before doing one cold relaunch with a 75-second capture. The final `region` uses only the last launch's PID-scoped `TTK_REGION`. A partial capture retains complete, PID-scoped `TTK_REGION` and `TTK_AUTOLOGIN` records in the launch action; missing account evidence is `UNVERIFIED`, not a match.
@@ -550,7 +562,7 @@ res device logs-stream start dora-android --lease GENERATION --by HOLDER --proje
 res device logs-stream stop dora-android --lease GENERATION --by HOLDER --project PROJECT --task TASK --task-dir /absolute/task
 ```
 
-Start returns after the `logcat -b all` reader sees a fresh device marker. Prefer `--keep-tags` for long captures over Dora: when the exact tags can be expressed by Android, the reader selects them on the phone to avoid saturating ADB with unrelated traffic. The receipt's `wireTags` includes additional control, process-start and diagnostic tags; `null` means an unfiltered reader. Live counters and PID attribution describe what made it over that reader, not every entry in logd. Across a long lease the controller starts the overlapping reader from the previous reader's last observed epoch. Both must see the same device fence for a verified handoff; recovering rows from the replacement does not certify a missed fence.
+Start returns after the `logcat -b all` reader sees a fresh device marker. If the marker does not arrive within six seconds, start fails with `NOT_STARTED`, saves the partial capture and keeps the lease; an unfiltered reader can fall that far behind on a slow link. Prefer `--keep-tags` for long captures over Dora: when the exact tags can be expressed by Android, the reader selects them on the phone to avoid saturating ADB with unrelated traffic. The receipt's `wireTags` includes additional control, process-start and diagnostic tags; `null` means an unfiltered reader. Live counters and PID attribution describe what made it over that reader, not every entry in logd. Across a long lease the controller starts the overlapping reader from the previous reader's last observed epoch. Both must see the same device fence for a verified handoff; recovering rows from the replacement does not certify a missed fence.
 
 The output is a capped masked tail. Within the cap, the first quarter after the most recent `open-url` is reserved so later screenshots or noise do not evict the launch of the deep link. Device markers identify `launch`, `open-url`, `screenshot`, and `terminate` phases for the captured app. Exact tags and UIDs are also checked on the host (AND when combined). A UID never limits the live reader on the device, so shell fences remain visible; control markers are kept regardless of filters, subject to the cap.
 

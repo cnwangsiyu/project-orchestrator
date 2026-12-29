@@ -9,7 +9,7 @@ import { Transform } from 'node:stream';
 import { dora, command, DoraError, need, safeMessage, detail, findOccupied, matchGeneration, readInventory } from './dora-common.mjs';
 import { doraDeviceLock, leaseIdentity, matchesLeaseIdentity, withLeaseOwner, writeNew, taskDirectory } from './dora-lease-common.mjs';
 import { checkCandidateVendor, doraModelPattern, runDoraLease } from './dora-device.mjs';
-import { actionOptions, bundlePattern, evidencePath, grant, idPattern, inspectProjectApk, isFixture, projectActions, requireMarkerCard, shaPattern } from './dora-project-actions.mjs';
+import { actionOptions, bundlePattern, evidencePath, grant, idPattern, inputActions, inspectProjectApk, isFixture, projectActions, requireMarkerCard, shaPattern, withInputStatus } from './dora-project-actions.mjs';
 import { beginAndroidQuarantine, openAndroidQuarantine, requireNoQuarantine } from './dora-android-quarantine.mjs';
 import { idcInstallHistory, deviceIdc, idcSelection, compareIdcSelection } from './dora-idc-health.mjs';
 import { checkIosIdcOptions } from './dora-ios-idc.mjs';
@@ -140,6 +140,10 @@ function socketPath(generation) {
   return path.join(dir, generation + '.sock');
 }
 
+// These can fail while the phone and the app are still ours. The controller
+// proves both again before it keeps the lease.
+const recoverableVerbs = new Set([...inputActions, 'ui-dump', 'screenshot', 'alert', 'logs-stream-start', 'logs-stream-stop']);
+
 function transmit(socket, message) { socket.end(JSON.stringify(message) + '\n'); }
 
 // A single owner process holds the host lock and private ADB for the entire
@@ -155,18 +159,32 @@ export async function serveProjectLease({ socketFile, context, ops, execute, aut
     server.close();
     close(error);
   };
+  const stillOurs = async (error, bundle) => {
+    if (error?.endsLease || !(error instanceof DoraError || error?.syscall)) return false;
+    try {
+      assertRunning();
+      await (bundle ? ops.verify(bundle) : ops.checkpoint());
+      assertRunning();
+      return !interrupted;
+    } catch (lost) {
+      if (error instanceof DoraError) error.doraEvidence = { ...error.doraEvidence, leaseCheck: safeMessage(lost) };
+      return false;
+    }
+  };
   const run = async (socket, line) => {
     let request;
     try { request = JSON.parse(line); } catch { return transmit(socket, { status: 'FAILED', failure: 'invalid Dora request' }); }
     const { verb, generation, ...opts } = request?.options ?? {};
+    const refuse = failure => transmit(socket, { status: 'FAILED', failure, ...(inputActions.has(verb) && { inputStatus: 'NOT_SENT' }) });
     if (closing || busy || generation !== context.generation || !matchesLeaseIdentity(request?.context, context)
       || !Object.hasOwn(allowedOptions, verb) || ['dora-lease', 'dora-reconcile', 'dora-cleanup'].includes(verb)) {
-      return transmit(socket, { status: 'FAILED', failure: 'Dora lease is busy, unavailable or did not match its exact owner' });
+      return refuse('Dora lease is busy, unavailable or did not match its exact owner');
     }
     if (launchFailure && !['logs-stream-stop', 'dora-release'].includes(verb)) {
-      return transmit(socket, { status: 'FAILED', failure: 'Dora launch failed; only stream stop and lease release are available' });
+      return refuse('Dora launch failed; only stream stop and lease release are available');
     }
     busy = true;
+    let result;
     try {
       if (verb === 'dora-release') {
         if (Object.keys(opts).length) return transmit(socket, { status: 'FAILED', failure: 'invalid Dora release options' });
@@ -179,7 +197,6 @@ export async function serveProjectLease({ socketFile, context, ops, execute, aut
         return transmit(socket, receipt);
       }
       assertRunning();
-      let result;
       if (verb === 'dora-status') {
         need(!Object.keys(opts).length, 'invalid Dora status options');
         await ops.checkpoint();
@@ -208,8 +225,15 @@ export async function serveProjectLease({ socketFile, context, ops, execute, aut
         return transmit(socket, failureReply(error));
       }
       if (!interrupted && launchFailure && verb === 'logs-stream-stop') return transmit(socket, failureReply(error));
-      halt(interrupted ?? launchFailure ?? error);
-      transmit(socket, await finalized);
+      const inputStatus = inputActions.has(verb) ? error?.doraEvidence?.inputStatus ?? result?.inputStatus ?? 'NOT_SENT' : undefined;
+      const recoverable = !launchFailure && recoverableVerbs.has(verb);
+      if (recoverable && !interrupted && await stillOurs(error, opts.bundle)) {
+        return transmit(socket, { ...failureReply(error), ...(inputStatus && { inputStatus }), leaseState: 'KEPT',
+          generation: context.generation, expiresAt: new Date(ops.deadline()).toISOString() });
+      }
+      const failure = interrupted ?? launchFailure ?? error;
+      halt(inputStatus ? withInputStatus(failure, inputStatus) : failure);
+      transmit(socket, { ...await finalized, ...(inputStatus && { inputStatus }), ...(recoverable && { leaseState: 'ENDED' }) });
     } finally { busy = false; }
   };
   server = net.createServer({ allowHalfOpen: true }, socket => {
@@ -269,14 +293,15 @@ export async function requestProjectLease(socketFile, request) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(socketFile);
     const timer = setTimeout(() => socket.destroy(new DoraError('Dora response timed out; check the lease receipt')), 31 * 60_000);
-    let output = '';
+    let output = '', requestSent = false;
+    const fail = error => reject(Object.assign(error, { requestSent }));
     socket.setEncoding('utf8');
-    socket.on('connect', () => socket.write(JSON.stringify(request) + '\n'));
-    socket.on('error', error => reject(error instanceof DoraError ? error : new DoraError('Dora lease handle is not available')));
+    socket.on('connect', () => { requestSent = true; socket.write(JSON.stringify(request) + '\n'); });
+    socket.on('error', error => fail(error instanceof DoraError ? error : new DoraError('Dora lease handle is not available')));
     socket.on('data', chunk => { output += chunk; if (output.length > 1024 * 1024) socket.destroy(); });
     socket.on('close', () => {
       clearTimeout(timer);
-      try { resolve(JSON.parse(output)); } catch { reject(new DoraError('Dora lease reply was not verified')); }
+      try { resolve(JSON.parse(output)); } catch { fail(new DoraError('Dora lease reply was not verified')); }
     });
   });
 }
@@ -445,7 +470,16 @@ export async function reconcileAndroid({ root, dir, context, prior, receipt, pro
   return { ...saved, quarantineCleared: true };
 }
 
-export async function doraProjectCli(verb, args, { root, lock, emit, profile, profiles, select = discover, operate }) {
+export async function doraProjectCli(verb, args, deps) {
+  try { return await projectCli(verb, args, deps); }
+  catch (error) {
+    if (!inputActions.has(verb)) throw error;
+    // Without the controller's answer, only an undelivered request proves that nothing was sent.
+    return { status: 'FAILED', failure: safeMessage(error), inputStatus: error?.requestSent ? 'UNKNOWN' : 'NOT_SENT' };
+  }
+}
+
+async function projectCli(verb, args, { root, lock, emit, profile, profiles, select = discover, operate }) {
   const { context, lease, opts } = parse(verb, args);
   const canonicalRoot = path.join(os.homedir(), '.claude/orchestrator/_shared');
   need(os.hostname() === profile.host && fs.realpathSync(root) === fs.realpathSync(canonicalRoot),

@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { backfillT426, t426Receipts } from '../res/dora-idc-backfill.mjs';
 import { idcInstallHistory, installHealthWindowMs, installSizeBucket } from '../res/dora-idc-health.mjs';
+import net from 'node:net';
 import path from 'node:path';
 import { androidInstallGuard, candidateGuard, discover, doraAndroidAppGuard, requestProjectLease, requireProjectRenewal, serveProjectLease, taskDirectory } from '../res/dora-project.mjs';
 import { grant, projectActions } from '../res/dora-project-actions.mjs';
@@ -562,7 +563,7 @@ try {
   timedOut = false;
   badHierarchy = true;
   await assert.rejects(run('ui-dump', { ...scope, out: path.join(root, 'failed.xml') }), error => {
-    assert.deepEqual(error.doraEvidence, { stage: 'uiautomator-parse', outcome: 'NO_IDLE_STATE', exit: 42 }); return true;
+    assert.deepEqual(error.doraEvidence, { stage: 'uiautomator-parse', outcome: 'NO_IDLE_STATE', exit: 42, bytes: 32 }); return true;
   });
   badHierarchy = false;
   const countDumps = () => calls.filter(call => call.includes('uiautomator dump')).length;
@@ -583,7 +584,7 @@ try {
   await assert.rejects(run('tap', { ...scope, 'element-id': `${bundle}:id/button` }), error => {
     assert.match(error.message, /OCCLUDED/);
     assert.deepEqual(error.doraEvidence, { stage: 'window-geometry', outcome: 'UI_TARGET_OCCLUDED', reason: 'covering-window',
-      coveringWindow: { package: 'android', type: 'SYSTEM_DIALOG', notTouchable: false } }); return true;
+      coveringWindow: { package: 'android', type: 'SYSTEM_DIALOG', notTouchable: false }, inputStatus: 'NOT_SENT' }); return true;
   });
   assert.equal(calls.filter(call => call.includes("'input' 'tap'")).length, before);
   occluded = false;
@@ -602,12 +603,22 @@ try {
   const beforeSplitRefusal = calls.filter(call => call.includes("'input' 'tap'")).length;
   failSplit = 'timeout';
   await assert.rejects(realUi('tap', tapOpts), error => {
-    assert.deepEqual(error.doraEvidence, { stage: 'window-geometry:windows', outcome: 'TIMEOUT' }); return true;
+    assert.deepEqual(error.doraEvidence, { stage: 'window-geometry:windows', outcome: 'TIMEOUT', inputStatus: 'NOT_SENT' }); return true;
   });
   failSplit = 'partial';
   wmTransportTimeout = false; // Do not accept either partial dump before its service timeout trailer.
   await assert.rejects(realUi('tap', tapOpts), /UI_WINDOW_UNVERIFIED/);
   assert.equal(calls.filter(call => call.includes("'input' 'tap'")).length, beforeSplitRefusal);
+  failSplit = false;
+  for (const [marks, inputStatus] of [[[], 'NOT_SENT'], [['UNKNOWN'], 'UNKNOWN'], [['UNKNOWN', 'SENT'], 'SENT']]) {
+    let sends = 0;
+    const native = projectActions({ profile, context, board: root, dir: root, ui: { uiPoint: async () => null }, ops: { ...ops,
+      async nativeInput(_args, _before, mark) { sends++; for (const status of marks) mark(status); throw new DoraError('native transport failed'); } } });
+    await assert.rejects(native('tap', { ...tapOpts, transport: 'native' }), error => {
+      assert.equal(error.doraEvidence.inputStatus, inputStatus); return true;
+    });
+    assert.equal(sends, 1);
+  }
   mode = 'editor';
   const textCount = calls.filter(call => call.includes("'input' 'text'")).length;
   atDispatch = () => save({ approved: true, deviceTestTextField: `id:${bundle}:id/other` });
@@ -616,7 +627,7 @@ try {
   atDispatch = undefined;
   save({ approved: true });
   await assert.rejects(run('text', { ...scope, value: '5550123456' }), /non-credential/);
-  await run('text', { ...scope, 'element-id': `${bundle}:id/editor`, value: 'Test sample' });
+  assert.equal((await run('text', { ...scope, 'element-id': `${bundle}:id/editor`, value: 'Test sample' })).inputStatus, 'SENT');
   await run('screenshot', { ...scope, out: capture });
   assert.deepEqual(fs.readFileSync(capture), fakePng);
   await run('logs', { ...scope, out: logFile, tag: 'Fixture' });
@@ -690,6 +701,10 @@ try {
   const accepted = await run('launch', { bundle });
   assert.deepEqual(accepted.alerts, [{ kind: 'test-prompt', button: 'button1', strategy: 'button-id', clearance: 'VERIFIED' }]);
   assert.equal(accepted.alertReadback, 'CLEAR');
+  badHierarchy = true;
+  const unreadPrompt = await run('launch', { bundle });
+  assert.deepEqual([unreadPrompt.alerts, unreadPrompt.alertFailure.outcome], ['UNVERIFIED', 'NO_IDLE_STATE']);
+  badHierarchy = false;
   const feedFixture = JSON.parse(fs.readFileSync(new URL('./fixtures/android-alert-t512-14b-feed.json', import.meta.url)));
   launchPrompt = feedFixture.hierarchy.replaceAll(feedFixture.launch.bundle, bundle);
   const feed = await run('launch', { bundle });
@@ -730,6 +745,13 @@ try {
   assert.equal((await request('dora-release')).cleanup.release, 'generation absent');
   await server;
   await assert.rejects(request('dora-status'), /not available|not verified/);
+  await assert.rejects(request('tap', { bundle }), error => { assert.equal(error.requestSent, false); return true; });
+  {
+    const silent = net.createServer(socket => socket.on('data', () => socket.destroy()).on('error', () => {}));
+    await new Promise(resolve => silent.listen(socketFile, resolve));
+    await assert.rejects(request('tap', { bundle }), error => { assert.equal(error.requestSent, true); return true; });
+    await new Promise(resolve => silent.close(resolve));
+  }
 
   // T512: launch evidence failed, but the partial stream was masked and the
   // final receipt proved uninstall and release. Those outcomes are independent.

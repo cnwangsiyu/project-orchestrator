@@ -3,7 +3,7 @@ import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { classifyIosOcr, noIosPrompt } from '../res/dora-ios-ocr.mjs';
-import { parseDoraUi, androidAlerts, iosAlerts as handleIosAlerts, watchIosAlerts, readHierarchy } from '../res/dora-ui.mjs';
+import { hierarchyFailure, hierarchyShape, observeHierarchy, parseDoraUi, androidAlerts, iosAlerts as handleIosAlerts, watchIosAlerts, readHierarchy } from '../res/dora-ui.mjs';
 
 // Existing immediate-clearance fixtures do not simulate a delayed next prompt.
 const iosAlerts = (...args) => handleIosAlerts(...Array.from({ length: 8 }, (_, i) => args[i]),
@@ -286,6 +286,15 @@ for (const transient of ['', 'ERROR: could not get idle state.', 'ERROR: null ro
 let reads = 0;
 await readHierarchy(async () => { reads++; return Buffer.from(''); });
 assert.equal(reads, 2, 'an empty hierarchy is retried only once');
+for (const [replies, parsed] of [[['bad', 'good'], true], [['bad', 'bad'], false], [['', 'bad'], false]]) {
+  let at = 0;
+  const seen = observeHierarchy(async () => Buffer.from(replies[at++]), data => { if (String(data) !== 'good') throw Error('unparsable'); return true; });
+  if (parsed) assert.equal(await seen, true);
+  else await assert.rejects(seen, /unparsable/);
+  assert.equal(at, 2, 'one extra read in total');
+}
+assert.equal(hierarchyFailure('<hierarchy rotation="0" />'), 'EMPTY_HIERARCHY');
+assert.deepEqual(hierarchyShape('noise<hierarchy></hierarchy>\n'), { bytes: 29, leadingBytes: 5, trailingBytes: 1 });
 
 const modal = (title, controls) => `<hierarchy><node package="${bundle}" class="android.app.Dialog">` +
   `<node package="${bundle}" class="android.widget.TextView" text="${title}"/>` +
