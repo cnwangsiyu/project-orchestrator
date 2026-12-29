@@ -5590,7 +5590,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       if (scoped && !alerts.handled.length) fail('ALERT_NOT_FOUND', 'no matching system permission alert was handled');
       const result = { bundle: app.bundle, alerts: alerts.handled, approvedCard: opts['approved-card'] };
-      if (!systemPromptOnly) return result;
+      // Any handled M-Staff prompt can open a system page, such as contacts access.
+      const handledMStaff = id === 'iphone11' && app.bundle === mStaffBundle && !scoped && alerts.handled.length > 0;
+      if (!systemPromptOnly && !handledMStaff) return result;
       const listed = seen?.foregroundReadback?.alert;
       let clear = listed?.source === 'wda-apps-list' && listed.present === false, systemPage, reasonCode = 'SPRINGBOARD_ACTIVE_WITHOUT_ALERT';
       try { systemPage = await readIosSystemPage(); }

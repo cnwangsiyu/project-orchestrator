@@ -119,11 +119,16 @@ withDeviceFixture(({ lease, register, registryPath, update, pass, blocked, calls
 
   // Accepting a prompt can open the page. The tap stays reported as handled,
   // but the receipt no longer reads as if the screen were clear.
-  const followed = run(ok, accept, { wdaSystemAlerts: [prompt], wdaAfterNamedAlert: covering });
-  assert.equal(followed.output.alerts.length, 1);
-  assert.equal(followed.output.alertReadback, 'UNVERIFIED');
-  assert.equal(followed.output.systemPage.screen, 'SHOWN');
-  assert.match(followed.output.nextStep, /screenshot/i);
+  const contactsPrompt = { title: '“TikTok M-Staff” Would Like to Access Your Contacts', message: 'Fixture purpose',
+    buttons: ['Don’t Allow', 'Continue'], activeApps: [springboard] };
+  for (const args of [accept, ['alert', ...base, '--button', 'Continue']]) {
+    const followed = run(ok, args, { wdaSystemAlerts: [contactsPrompt], wdaAfterNamedAlert: covering });
+    assert.deepEqual(followed.output.alerts.map(entry => entry.button), ['Continue']);
+    assert.equal(followed.clicks, 1);
+    assert.equal(followed.output.alertReadback, 'UNVERIFIED');
+    assert.equal(followed.output.systemPage.screen, 'SHOWN');
+    assert.match(followed.output.nextStep, /screenshot/i);
+  }
 
   // The passive launch check cannot call the same page "no prompt seen".
   const launched = run(refused('SYSTEM_PAGE_PRESENT'), ['launch', id, ...app, '--auto-alerts'], { ...listedApp, alertClearanceLines: page });
