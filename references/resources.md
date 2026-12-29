@@ -911,6 +911,20 @@ resumed worker can see recent flags for its own thread, and a live worker can ge
 For idle leftovers, verify the PID still belongs to the task before stopping it by PID. If sustained-CPU work needs
 rerunning, use `res place`. No change to allocator admission or live config is needed.
 
+The same card's **CPU 占用** section answers a different question: who uses the CPU now. The board collector samples it
+every round (`scripts/lib/cpu-use.mjs`): one `ps` and one libproc helper for all processes, compared with the previous
+round. No LaunchAgent is needed; the first round after a collector restart only sets the baseline.
+
+- CPU is summed over the process tree of each Claude worker, main conversation or Codex task, then over named software.
+  While load is above the core count the card lists the top five and one line for the rest, otherwise only the first.
+- Children that already exited are counted through their parent's totals (**已退出进程**). A detached process keeps the
+  session it was last seen under; otherwise the watchdog's workspace matching or its task directory names the task.
+- A process that both started and exited between two samples after its parent had gone cannot be attributed. It is part
+  of **内核和无法归属的进程**, the measured busy CPU that no listed process explains.
+- High load with idle CPU is stated separately. A failed sample keeps the last result with its time and the failure time.
+
+This section never notifies anyone and does not change the 30-minute rule above.
+
 Configure host telemetry delivery in `<shared>/monitor-owner.json` as `{"owner":"FULL-ORCHESTRATOR-SESSION-ID"}`
 (or set `MONITOR_OWNER` for the monitor process). Sampler, lock telemetry, hub supervisor failures and resource
 freshness timeouts append `stalled`/`failed` worker events. Notifications are limited to one per owner and cause

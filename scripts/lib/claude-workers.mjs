@@ -144,15 +144,18 @@ export async function claudeWorkers({ shared = projectShared(), home = os.homedi
     return { state: 'unknown', reason: `claude agents: ${reason}`, threads: [], unresolved: [], finished: [], sessions: new Map() };
   }
   const [roster, linked] = await Promise.all([orchestratorRoster(shared), links ?? claudeLinks(shared)]), known = new Map();
+  // An explicit link names the task, wherever the session runs. Its own project wins if two boards link it.
+  const placeOf = session => {
+    const located = claudeTaskPath(session.cwd, roots);
+    const attached = [session.sessionId, session.sessionId?.slice(0, 8), session.id].map(id => linked.get(id)).find(Boolean);
+    return attached ? { ...located, ...(attached.find(row => row.project === canonicalProject(located?.project, shared)) ?? attached[0]) } : located;
+  };
   const rows = (await Promise.all(sessions.map(async session => {
     if (session?.kind !== 'background' || typeof session.cwd !== 'string') return null;
     const state = classifyClaudeSession(session);
     if (session.sessionId) known.set(session.sessionId, state);
     if (orchestratorTitle(session.name, roster)) return null;
-    // An explicit link names the task, wherever the session runs. Its own project wins if two boards link it.
-    const located = claudeTaskPath(session.cwd, roots);
-    const attached = [session.sessionId, session.sessionId?.slice(0, 8), session.id].map(id => linked.get(id)).find(Boolean);
-    const place = attached ? { ...located, ...(attached.find(row => row.project === canonicalProject(located?.project, shared)) ?? attached[0]) } : located;
+    const place = placeOf(session);
     if (!place) return null;
     const thread = session.sessionId ?? session.id;
     const file = await findTranscript(projects, session.cwd, session.sessionId);
@@ -169,17 +172,23 @@ export async function claudeWorkers({ shared = projectShared(), home = os.homedi
       ...(state === 'needs-attention' && { attention: claudeAttention(session) }) };
   }))).filter(Boolean).sort((a, b) => a.startedAt - b.startedAt);
   const live = row => liveState(row.state);
-  return { state: 'ok', sessions: known, threads: rows.filter(live), finished: rows.filter(row => row.state === 'finished'),
+  // Every listed session with a process, main conversations and idle ones included, to attribute CPU use on the board.
+  const processes = sessions.filter(session => Number.isSafeInteger(session?.pid) && session.pid > 1).map(session => {
+    const main = orchestratorTitle(session.name, roster), place = main ? null : placeOf(session);
+    return { pid: session.pid, name: String(session.name ?? place?.task ?? 'Claude 会话').slice(0, 80), kind: main ? 'main' : place ? 'worker' : 'session',
+      project: place ? canonicalProject(place.project, shared) : null, task: place?.task ?? null };
+  });
+  return { state: 'ok', sessions: known, processes, threads: rows.filter(live), finished: rows.filter(row => row.state === 'finished'),
     unresolved: rows.filter(row => !live(row) && row.state !== 'finished').map(row => ({ ...row,
       reason: row.state === 'interrupted' ? 'Claude process gone before the turn finished' : 'Claude session state not recognized' })) };
 }
 
 // Add the Claude census to a hub census, in place. It replaces what the event log says about the same session.
 export async function addClaudeWorkers(running, options) {
-  const { state, reason, threads, unresolved, finished, sessions } = await claudeWorkers(options);
+  const { state, reason, threads, unresolved, finished, sessions, processes } = await claudeWorkers(options);
   running.claudeWorkers = { state, ...(reason && { reason }) };
   if (state !== 'ok') return running;
-  running.claudeWorkers.finished = finished;
+  Object.assign(running.claudeWorkers, { finished, processes });
   const logged = new Map([...running.threads, ...running.unresolved].filter(row => row.followerCommand === 'claude').map(row => [row.thread, row]));
   const merge = row => {
     const { owner, project, task, effort, runId } = logged.get(row.thread) ?? {};
