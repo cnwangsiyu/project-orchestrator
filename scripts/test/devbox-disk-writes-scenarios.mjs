@@ -13,6 +13,7 @@ import { snapshot, makeBundle, remoteScripts } from '../devbox-run.mjs';
 const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'devbox-disk-')));
 process.env.RULES_SHARED = path.join(temp, 'shared');
 Object.assign(process.env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' });
+delete process.env.GIT_CONFIG_COUNT; // On a devbox the runner's own LFS filter settings reach this process.
 const git = (repo, ...args) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
   '-C', repo, ...args], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
 const raw = ['-c', 'filter.lfs.clean=', '-c', 'filter.lfs.process=', '-c', 'filter.lfs.required=false'];
