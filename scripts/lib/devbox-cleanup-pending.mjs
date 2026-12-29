@@ -2,7 +2,8 @@ export const cleanupEvidencePython = `import re, subprocess, shutil
 root=pathlib.Path(d['root']); ctl=pathlib.Path(d['control']); run=ctl.name
 if not re.fullmatch(r'[0-9a-f-]{36}',run) or ctl.parent!=root/'runs' or ctl.is_symlink() or not ctl.resolve().is_relative_to(root.resolve()/'runs'):
     raise RuntimeError('cleanup pending receipt outside runner root')
-if not ctl.is_dir(): raise RuntimeError('cleanup pending receipt unavailable; cannot confirm')
+if not ctl.is_dir() and not (d.get('allowMissing') and root.is_dir()): raise RuntimeError('cleanup pending receipt unavailable; cannot confirm')
+launched=any((ctl/name).exists() for name in ('owner.json','group.json','done.json'))
 processes=set(); units=0; deadline=time.monotonic()+5; pgid=None
 for name in ['owner.json','group.json']:
     file=ctl/name
@@ -35,5 +36,5 @@ if shutil.which('systemctl') and pathlib.Path('/run/systemd/system').is_dir():
         result=subprocess.run(['systemctl',*scope,'list-units','--state=active,activating,deactivating','--no-pager','--plain','--no-legend'],capture_output=True,text=True,timeout=max(.01,min(2,deadline-time.monotonic())))
         if result.returncode: raise RuntimeError('cleanup pending unit probe unavailable')
         units+=sum(bool(pattern.search(line.split()[0])) for line in result.stdout.splitlines() if line.split())
-print(json.dumps({'clean':not processes and units==0,'count':len(processes),'units':units,'run':run,'pgid':pgid}))
+print(json.dumps({'clean':not processes and units==0,'count':len(processes),'units':units,'run':run,'pgid':pgid,'launched':launched}))
 `;

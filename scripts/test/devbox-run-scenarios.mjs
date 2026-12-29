@@ -244,8 +244,11 @@ if(op==='inputs'&&d.readOnly&&c.prewarmHashStall===host)await sleep(60000);
 if(op==='seed'&&c.seedDelay)await sleep(c.seedDelay);
 if(op==='cleanup-pending'){
  if(c.pendingUnknown)process.exit(255);
- const running=c.remoteRunning&&!fs.existsSync(path.join(d.control,'fixture-cleaned'));
- console.log(JSON.stringify({run:path.basename(d.control),clean:!running&&!c.pendingUnits,count:running?1:0,units:c.pendingUnits?1:0,pgid:12345}));return;
+ let alive=Boolean(c.remoteRunning);
+ try{process.kill(-JSON.parse(fs.readFileSync(path.join(d.control,'group.json'))).pid,0);alive=true;}catch{}
+ const running=alive&&!fs.existsSync(path.join(d.control,'fixture-cleaned'));
+ const launched=['group.json','done.json','output.log'].some(name=>fs.existsSync(path.join(d.control,name)));
+ console.log(JSON.stringify({run:path.basename(d.control),clean:!running&&!c.pendingUnits,count:running?1:0,units:c.pendingUnits?1:0,pgid:12345,launched}));return;
 }
 if(op==='reconnect'){
  if(c.reconnectRetries&&!fs.existsSync(path.join(c.dir,'reconnect-failed'))){fs.writeFileSync(path.join(c.dir,'reconnect-failed'),'1');process.exit(255);}

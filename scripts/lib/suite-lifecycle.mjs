@@ -201,7 +201,8 @@ async function supervise(directory) {
             const receipt = readJson(path.join(out, 'stop-result.json'));
             kept = result.stderr?.split('\n').filter(line => line.startsWith('KEPT LEASE: '));
             clean = result.status === 0 && receipt?.runId === runId && receipt.exit === 0 &&
-              Array.isArray(receipt.results) && receipt.results.every(row => row.clean === true) && Boolean(await bounded(child.done, 5000));
+              Array.isArray(receipt.results) && (receipt.results.length > 0 || receipt.nothingLaunched === true) &&
+              receipt.results.every(row => row.clean === true) && Boolean(await bounded(child.done, 5000));
           } else if (place === 'mini2' && child.exited && child.pid && summary?.clean !== true) {
             const result = await command(exe, [args[0], 'reconcile', '--out', out, '--by', by, '--dead-pid', String(child.pid)], options, 90_000);
             clean = result.status === 0;
