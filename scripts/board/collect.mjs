@@ -8,6 +8,7 @@ import { parseArgs } from 'node:util';
 import { defaultBoardData, makeQuotaSource, makeSources, pools, projects, sanitize, ticket } from './sources.mjs';
 import { archiveSnapshot, atomic, pruneHistory } from './history.mjs';
 import { makeRouteFeed } from './route-feed.mjs';
+import { makeCpuSource } from '../lib/cpu-use.mjs';
 import { completionAfterActivity, finishedNotExited } from '../lib/finished-not-exited.mjs';
 import { projectForTitle } from '../lib/continuation-context.mjs';
 import { isNightMode } from '../lib/night-mode.mjs';
@@ -26,7 +27,7 @@ const emptySource = (id) => id === 'notes' ? { latest: {}, notes: {}, notices: {
     : id === 'cards' ? { open: [], recent: [], timeline: [], malformed: 0 }
       : id === 'releases' ? { ppe: {}, production: {}, lastCycle: null, nightly: null, productionToday: null,
         productionMalformed: 0, releaseEvents: [] }
-        : id.startsWith('tasks:') || ['routes', 'unclaimedLoad'].includes(id) ? {} : id === 'quota' ? { items: [], hubs: [] } : [];
+        : id.startsWith('tasks:') || ['routes', 'unclaimedLoad', 'cpuUse'].includes(id) ? {} : id === 'quota' ? { items: [], hubs: [] } : [];
 
 function clean(value, field = '', scope = '') {
   if (typeof value === 'string') {
@@ -193,7 +194,7 @@ const sourceLabels = {
   reconciliation: '状态自动核对', sessionHealth: '主对话健康', releases: '发布与回归', activity: '最近事件', quotaHistory: '额度历史',
   audit: '开发机审计', hostMetrics: '调度器机器样本', hostSamples: '共享机器样本',
   devboxLeases: '开发机租约', localLeases: 'mini 租约', devices: '设备', quota: '额度',
-  modelCooldowns: '模型可用性',
+  modelCooldowns: '模型可用性', cpuUse: 'CPU 占用',
 };
 const poolLabels = { 'devbox-cn': '重型', 'devbox-cn-light': '轻型', local: '本机计算',
   'local-light': '轻型', 'local-build': '完整构建', mini2: 'mini2' };
@@ -304,7 +305,7 @@ export function classifyBoardHealth({ sessionHealth = [], continuation = [], mac
   return { sessionHealth: sessions, health: classify(headerIssues) };
 }
 
-function derive(blocks, now, aliases) {
+function derive(blocks, now, aliases, local) {
   const get = (id) => blocks[id]?.data ?? emptySource(id);
   const audit = get('audit');
   const metrics = get('hostMetrics');
@@ -318,6 +319,10 @@ function derive(blocks, now, aliases) {
     ...pools.flatMap((p) => get(`pool:${p}`).map((r) => r.host))]);
   const loadWatch = get('unclaimedLoad');
   if (loadWatch.host && loadWatch.state === 'ok') machineNames.add(loadWatch.host);
+  const cpuFailed = blocks.cpuUse?.stale === true;
+  const cpuUse = !cpuFailed && !['ok', 'warming'].includes(get('cpuUse').state) ? null
+    : { ...get('cpuUse'), ...(cpuFailed && { state: 'stale', failedSince: blocks.cpuUse.since }) };
+  if (cpuUse) machineNames.add(local);
   const machines = [...machineNames].map((name) => {
     const fact = audit.find((r) => r.host === name);
     const schedulerMetric = metrics.find((r) => r.host === name);
@@ -353,6 +358,7 @@ function derive(blocks, now, aliases) {
       held, holders, faults: [...new Set(faults)], fault: faults.length > 0,
       ...(name === loadWatch.host ? { unclaimedLoad: { at: loadWatch.at, offenders: loadWatch.offenders,
         state: blocks.unclaimedLoad?.stale ? 'stale' : loadWatch.state } } : {}),
+      ...(name === local && cpuUse && { cpuUse }),
       claims: Object.fromEntries(Object.entries(capacity).map(([p, r]) => [p, { count: r.claims, gate: r.gate }])) };
   });
   const notes = get('notes');
@@ -393,11 +399,11 @@ function derive(blocks, now, aliases) {
 }
 
 export async function collect({ data = defaultBoardData, now = Date.now(), timeout = 10_000, command, shared, home,
-  labels, sampleFile, sourcePaths, quotaSource, routeFeed, prune = true } = {}) {
+  labels, sampleFile, sourcePaths, quotaSource, routeFeed, cpuSource, prune = true } = {}) {
   const at = new Date(now).toISOString();
   labels ??= JSON.parse(await fs.readFile(hostMap, 'utf8'));
   const before = await readPrevious(data);
-  const sources = makeSources({ data, shared, home, command, labels, now, sampleFile, sourcePaths, quotaSource, routeFeed });
+  const sources = makeSources({ data, shared, home, command, labels, now, sampleFile, sourcePaths, quotaSource, routeFeed, cpuSource });
   const fetch = (id, workers) => block(id, sources[id], before.blocks?.[id], at, timeout, workers);
   const independent = Object.keys(sources).filter((id) => !['routes', 'notes'].includes(id) && !id.startsWith('tasks:'));
   const pending = Object.fromEntries(independent.map((id) => [id, fetch(id)]));
@@ -408,7 +414,7 @@ export async function collect({ data = defaultBoardData, now = Date.now(), timeo
   const projectTabs = Object.fromEntries(Object.keys(projects).map(project => [project, aliases.resolve(project)]));
   for (const id of ['routes', ...new Set(Object.values(projectTabs).map(p => `tasks:${p}`))]) pending[id] = fetch(id, routeWorkers);
   const blocks = Object.fromEntries(await Promise.all(Object.entries(pending).map(async ([id, value]) => [id, await value])));
-  const snapshot = { at, version: 1, projectTabs, ...derive(blocks, now, aliases), blocks };
+  const snapshot = { at, version: 1, projectTabs, ...derive(blocks, now, aliases, labels.local), blocks };
   await fs.mkdir(data, { mode: 0o700, recursive: true });
   const history = path.join(data, 'history');
   snapshot.archived = await archiveSnapshot(history, snapshot, before.archived);
@@ -421,13 +427,13 @@ async function main() {
   const { values } = parseArgs({ options: { data: { type: 'string' }, loop: { type: 'string' } } });
   const interval = values.loop === undefined ? 0 : Number(values.loop) * 1000;
   if (values.loop !== undefined && (!Number.isFinite(interval) || interval < 1000)) throw new Error('invalid interval');
-  const quotaSource = makeQuotaSource(), routeFeed = makeRouteFeed();
+  const quotaSource = makeQuotaSource(), routeFeed = makeRouteFeed(), cpuSource = makeCpuSource();
   let prunedAt = -Infinity;
   do {
     const started = Date.now();
     const prune = started - prunedAt >= HOUR;
     try {
-      await collect({ data: values.data, now: started, prune, quotaSource, routeFeed });
+      await collect({ data: values.data, now: started, prune, quotaSource, routeFeed, cpuSource });
       if (prune) prunedAt = started;
     } catch {
       console.error('board collector: could not publish snapshot or maintain history');

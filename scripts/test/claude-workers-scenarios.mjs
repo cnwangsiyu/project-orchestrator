@@ -117,7 +117,13 @@ try {
   const running = await addClaudeWorkers({ threads: [codex, logged(busy, { owner: 'owner-1', task: 'W1622' }), logged(idle)],
     unresolved: [logged(gone), { ...logged(idle), thread: 'unlisted' }], byAccount: { trae: [codex] } },
   { shared, home, now, list: async () => JSON.stringify(all) });
-  assert.deepEqual(running.claudeWorkers, { state: 'ok', finished: [] });
+  const { processes, ...listed } = running.claudeWorkers;
+  assert.deepEqual(listed, { state: 'ok', finished: [] });
+  // CPU attribution needs every session that has a process, idle ones and main conversations included.
+  assert.equal(processes.length, all.filter(row => row.pid).length);
+  assert.ok(processes.some(row => row.kind === 'worker' && row.project === 'video-agent' && row.task === 'W1622-first-export'));
+  assert.ok(processes.some(row => row.kind === 'main' && row.task === null));
+  assert.ok(processes.every(row => Object.keys(row).join() === 'pid,name,kind,project,task'), 'no directories or session ids');
   assert.equal(running.threads.filter(row => row.thread === busy.sessionId).length, 1);
   assert.deepEqual((({ owner, task }) => [owner, task])(running.threads.find(row => row.thread === busy.sessionId)), ['owner-1', 'W1622']);
   assert.equal(running.threads.some(row => row.thread === idle.sessionId), false);
@@ -229,7 +235,8 @@ try {
   };
   await fs.writeFile(path.join(scratch, 'agents.json'), JSON.stringify([busy, idle, main]));
   const viaCli = await cli(`cat '${path.join(scratch, 'agents.json')}'`);
-  assert.deepEqual([viaCli.claudeWorkers, viaCli.threads.map(row => row.task)], [{ state: 'ok', finished: [] }, ['W1622-first-export']]);
+  assert.deepEqual([viaCli.claudeWorkers.state, viaCli.claudeWorkers.finished, viaCli.threads.map(row => row.task)], ['ok', [], ['W1622-first-export']]);
+  assert.deepEqual(viaCli.claudeWorkers.processes.map(row => row.kind), ['worker', 'worker', 'main']);
   assert.equal((await cli('exit 3')).claudeWorkers.state, 'unknown');
 
   // T521: a session attached with board.mjs link counts by its id, whatever its directory or name.

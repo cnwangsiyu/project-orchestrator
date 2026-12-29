@@ -91,12 +91,13 @@ done
 - 各项目主对话按[卡片日志流程](#card-event-logging)写入 `cards.ndjson`。最新事件为 `asked` 的卡保持开放，超过 `defaultAt` 后仍显示并标为默认已经生效，直到 `answered` 或 `withdrawn`。采集器跳过未来事件，时间相同时优先取关闭事件，其余按追加顺序取最后一条。旧的无时间戳关闭事件按追加位置处理，显示提出时间或未知。开放卡显示项目、标题、提出时间、等待时长、默认动作和生效时间。没有开放卡时显示“没有等你的事”和折叠的最近回答三张。无法解析的行被忽略，并在 block 提示中计数。
 - 用 `node scripts/board/cards.mjs [--data DIR]` 只读列出开放卡片。命令和采集器使用同一套判定逻辑，默认读取 `~/.claude/orchestrator/_shared/board/cards.ndjson`。
 - 机器实时读数优先来自调度与板面共用的 `_shared/host-samples/latest.json`。共享采样器每分钟维护它，host 键与 `res devbox-registry` 一致；成功样本不到 3 分钟时采用并标“共享采样”和年龄，`errorClass: "auth"` 标为“需要登录（Kerberos 票据过期）”。文件缺失或没有可用的新样本时回退到 runner 按任务申请写下的 `_shared/devbox-metrics/<host>.json` 和 `_shared/mini2-metrics.json`，并标“调度器样本”和年龄。board collector 只读，绝不写任何机器样本文件。
+- 主 mini 卡片的「CPU 占用」由采集器自己每轮采样（`scripts/lib/cpu-use.mjs`）：一次 `ps` 加一次 libproc 读取，与上一轮相减，按 Claude/Codex 会话的进程树合计，再列系统和公司软件。已退出的子进程计入父进程。负载高于核数时显示前五名和其余合计，否则只显示第一名；负载高但 CPU 空闲时单独说明。采集器重启后的第一轮只建立基线；采样失败时保留上次结果并标出失败时间。只读进程名、PID、时间和工作目录，不读命令参数，工作目录不写入快照。
 - `res devbox-registry` 把 registry host 映射到 `hosts.json` 简称；`res status`/`status devbox-cn` 提供本机、mini2、开发机和设备租约持有者；`res audit --json` 提供开发机核数、预计余量和租约数；各 `res pool-capacity` 提供申请容量、gate 和链路。调度器 stale-metrics gate 显示“申请时计算”，不当作故障；样本文件缺失/损坏、有租约且样本超过 6 小时、链路未就绪或 res 读取失败才标 amber。未提供负载时不拿租约数冒充 CPU 负载。
 - VAK 当前 PPE 的版本、SCM build 和部署时间来自 `~/code/.claude-data/orchestrator/video-agent/ppe-state.json` 的 `mainPpe`。生产版本、SCM build、短 commit、约略 PT 时间和当天 PT 发布次数来自 `projects.json` 配置的制表符发布台账；最后一条有效数据是当前生产记录，错误行会跳过并计数。台账缺失或没有有效数据时回退到 PPE 状态里的最近事务观测，并明确标为“最近观测（可能过期）”。
 - 上次 PPE 周期来自 `_shared/nightly/vak-ppe-release/cycle-events.jsonl` 的最新记录。上次夜间回归来自 `_shared/nightly/vak-web/runs/*/report.json` 中按 run 目录倒序找到的最新有结果或计划数的记录：页面显示通过数/总数、结束时间和待处理单元。同目录的[项目负责人 `triage.json`](../../references/devbox-run.md#vak-nightly-triage) 覆盖全部失败和缺失单元时，显示「已处理」且不计入健康告警；部分覆盖仍告警并列出剩余单元。其他项目没有可比较的状态文件，不显示伪造的发布数据。
 - “最近发生的事”合并最近 12 小时、最多 40 条：`worker-events.jsonl` 的完成/失败/中断/明确改派、`route-log.jsonl` 的改派 fallback、相邻 `history/*.ndjson` 快照推导的额度用完/重置、`references/global-rules.md` 第二行版本及文件修改时间、VAK PPE history 发布，以及卡片提出/回答。列表按小时分组、新到旧排序，并跟随项目筛选。
 - `hosts.json` 的键是 `res devbox-registry` 的稳定 registry slot 别名（每台机器挑一个），值是板上显示的简称。`local` 和 `mini2-exec-1` 单独用于两台 mini。增加机器时选一个不含地址、邮件或设备标识的 registry slot 别名，添加一个唯一的中文简称。不把原始 host、target 或 registry 描述写入快照。
-- 验证：`KIT_LOCAL_SUITE=1 node scripts/test/run-all.mjs --files board-scenarios.mjs,board-reconcile-scenarios.mjs,claude-workers-scenarios.mjs`。
+- 验证：`KIT_LOCAL_SUITE=1 node scripts/test/run-all.mjs --files board-scenarios.mjs,board-reconcile-scenarios.mjs,claude-workers-scenarios.mjs,cpu-use-scenarios.mjs`。
 
 ### 状态自动核对
 
