@@ -22,7 +22,7 @@ import uuid
 from host_records import decision, evidence, completion
 from host_samples import shared, basis, valid
 from dynamic_capacity import headroom, reservation_totals, smaller_bypass, json_safe, numeric_metric, iso_timestamp, decaying_load1
-from sim_boot_cost import SIM_BOOT_POLICY, sim_boot, sim_boot_active, sim_admission_cost, sim_begin, sim_complete
+from sim_boot_cost import SIM_BOOT_POLICY, sim_boot, sim_boot_active, sim_quiet, sim_admission_cost, sim_begin, sim_complete, sim_boot_kind, sim_default_notice
 from xml.parsers.expat import ExpatError
 
 HOST = "Bytedances-Mac-mini.local"
@@ -521,10 +521,14 @@ def admission(root, cfg, now, disk=0, need=(), qualification=False, cost=None, d
     limits = thresholds(cfg,sample)
     if limits is None: return "hardware-mismatch"
     if details is not None: details["limits"]=[*limits,cfg["minFreeGiB"]]
-    idle_recovery = (cost is not None and decaying_load1(sample, limits[0])
-                     and not lease_holds(root) and not pending_cleanup(root)
-                     and not any((root/"mini2-pending").glob("*/pending.json")))
-    if sample["load5"] > limits[0] and not idle_recovery: return "load5"
+    empty = (not lease_holds(root) and not pending_cleanup(root)
+             and not any((root/"mini2-pending").glob("*/pending.json")))
+    idle_recovery = cost is not None and empty and decaying_load1(sample, limits[0])
+    # A priced boot reserves the whole empty host, so the host's own idle load
+    # is not a competing claim. Quiet means what the boot settle receipt means.
+    quiet_boot = (cost is not None and empty and sim_kind in ("warm", "cold") and sim_quiet(sample)
+                  and sample["load1"] <= limits[0] and metrics_fresh(sample, now, MONITOR_INTERVAL))
+    if sample["load5"] > limits[0] and not idle_recovery and not quiet_boot: return "load5"
     if sample["availableGiB"] < limits[1]: return "memory"
     if sample["freeGiB"]-disk < cfg["minFreeGiB"]: return "disk"
     if sample["pressure"] != 1: return "pressure"
@@ -541,17 +545,74 @@ def admission(root, cfg, now, disk=0, need=(), qualification=False, cost=None, d
             reservations = reservation_totals(leases)
         except ValueError: return "legacy-or-incomplete-hold"
         charged, available, window = basis(root,HOST,sample,reservations,now,leases)
-        if idle_recovery:
+        if idle_recovery or quiet_boot:
             # Only an empty pool may discard the historical CPU burst. Keep
             # the existing conservative memory window and full task costs.
             charged = sample["load1"]
-            window = {**window, "cpuBasis": "load1-idle", "load1": charged}
+            load_basis = "load1-quiet-boot" if quiet_boot else "load1-idle"
+            window = {**window, "cpuBasis": load_basis, "load1": charged}
         if details is not None:
             details.update(evidence(sample,reservations,[*limits,cfg["minFreeGiB"]],window,charged,available))
-            if idle_recovery: details["loadBasis"] = "load1-idle"
-        return headroom(charged,available,sample["freeGiB"],
+            if idle_recovery or quiet_boot: details["loadBasis"] = load_basis
+        return headroom(0 if quiet_boot else charged,available,sample["freeGiB"],
                         (0,0,reservations[2]),cost,limits[0],limits[1],cfg["minFreeGiB"])
     return "open"
+
+
+def waiting_line(root, reason, cost, need, sim_kind, defaulted, details):
+    """One line for a waiter: the closed gate and the numbers that closed it."""
+    sample, reserved = details.get("sample") or {}, details.get("reserved") or (0,0,0)
+    limits = details.get("limits") or (None,None,None)
+    def show(value): return "unknown" if numeric_metric(value) is None else f"{value:.1f}".removesuffix(".0")
+    boot = sim_kind != "none"
+    purpose = " for a simulator boot" if boot else ""
+    text = "waiting: "+reason
+    if reason == "load":
+        text += f", needs {show(cost[0])} cores{purpose}, {show(details.get('chargedCores'))} in use, limit {show(limits[0])}"
+        if boot and cost[0] <= (limits[0] or 0) and not lease_holds(root):
+            text += (f" (an empty host admits a boot when one-minute load is below {SIM_BOOT_POLICY['quietLoad1Below']},"
+                     f" now {show(sample.get('load1'))})")
+    elif reason == "load5":
+        text += f", five-minute load {show(sample.get('load5'))}, limit {show(limits[0])}"
+    elif reason == "memory":
+        available = details.get("availableBeforeFloorGiB")
+        text += (f", needs {show(cost[1])} GiB, {show(sample.get('availableGiB') if available is None else available)}"
+                 f" GiB available, floor {show(limits[1])} GiB")
+    elif reason == "disk":
+        text += (f", needs {show(cost[2])} GiB, {show(sample.get('freeGiB'))} GiB free,"
+                 f" {show(reserved[2])} GiB reserved, floor {show(limits[2])} GiB")
+    elif reason == "pressure":
+        text += f", memory pressure level {show(sample.get('pressure'))}, needs 1"
+    elif reason in ("mini2-not-idle","exclusive-mini2-run"):
+        if reason == "mini2-not-idle": text += f", needs an empty host{purpose}"
+        text += f", {len(lease_holds(root))} leases held, {len(list((root/'mini2-pending').glob('*/pending.json')))} cleanups pending"
+    elif reason == "metrics-stale-or-foreign":
+        text += f", host sample is {show(details.get('metricsAgeSeconds'))} s old"
+    elif reason == "fifo":
+        text += f", needs {show(cost[0])} cores{purpose}, an earlier request is first"
+    elif reason == "capability":
+        text += ", needs "+need
+    if boot and defaulted and reason in ("load","load5","mini2-not-idle","fifo"):
+        text += "; compile only? use --sim-boot none"
+    return text
+
+
+def queue_rows(root, now):
+    """What each live waiter last recorded about its own request, in queue order."""
+    rows=[]
+    for file in (root/"mini2-waiters").glob("*.json"):
+        try:
+            ticket=read(file)
+            if ticket is None: continue
+            for name in ("controller","pid"): os.kill(ticket[name],0)
+            rows.append((not ticket.get("priority",False),file.name,
+                         dict(project=ticket.get("project"),task=ticket.get("task"),cost=ticket["cost"],
+                              waitedSeconds=age(ticket,now),reason=ticket.get("waitReason","not-checked-yet"),
+                              detail=ticket.get("waiting"))))
+        except ProcessLookupError: continue
+        except (ValueError,OSError,KeyError,TypeError):
+            rows.append((True,file.name,dict(reason="invalid-waiter")))
+    return [row for *_,row in sorted(rows,key=lambda item:item[:2])]
 
 
 def journal(root, event, holder, detail="", slot=SLOT):
@@ -610,10 +671,15 @@ def status(root, now=None):
     except FileNotFoundError: pass
     reservations=pending_status(root,now)
     queued=sum(1 for file in (root/"mini2-waiters").glob("*.json") if file.is_file())
+    waiters=queue_rows(root,now)
+    small=reason
+    # "open" is measured for one core. It must not stand for a refused request.
+    if reason == "open" and waiters: reason="queued-"+waiters[0]["reason"]
     return dict(host=HOST, slot=SLOT, pool="mini2", enabled=cfg["enabled"],
                 maintenance=cfg["maintenance"] or link.get("maintenance", True),
                 link=link.get("link", "UNKNOWN") if fresh(link.get("at"), now, MONITOR_INTERVAL) else "UNKNOWN",
                 lastSuccess=link.get("lastSuccess") if iso_timestamp(link.get("lastSuccess")) is not None else None, reason="held" if reason == "open" and held and not dynamic else reason,
+                oneCoreReason="held" if small == "open" and held and not dynamic else small,waiters=waiters,
                 slots=None if dynamic else 1, dynamic=dynamic, held=held,pending=len(reservations), queued=queued,
                 pendingReservations=reservations, currentRuns=live_runs(root,now),
                 capacity=capacity(root,cfg,sample,dynamic), takes24h=takes, metricsAge=age(sample,now),
@@ -705,7 +771,8 @@ def acquire(root, args):
     def check_cancel():
         if cancel_file and Path(cancel_file).exists(): raise ValueError("mini2 admission cancelled")
     if priority and idle_only: raise ValueError("--priority and --idle-only are mutually exclusive")
-    kind=getattr(args,"sim_boot",None) if getattr(args,"sim_boot",None) is not None else ("warm" if SIM_CAP in args.need.split(",") else "none")
+    setting = getattr(args, "sim_boot", None)
+    kind = sim_boot_kind(setting, args.need)
     sim_limit = 1 if SIM_CAP in args.need.split(",") and kind!='none' else 0
     isolated = getattr(args, "isolated_simulators", False)
     if isolated and (not sim_limit or kind != "cold" or idle_only):
@@ -727,16 +794,18 @@ def acquire(root, args):
                          and q.get("by") == args.by and qualification_file.stat().st_mode & 0o077 == 0
                          and fresh(q.get("at"), time.time(), 7200))
         if not qualification: raise ValueError("qualification is absent or expired")
+    sim_default_notice("mini2", setting, args.need)
     queue = root/"mini2-waiters"
     queue.mkdir(parents=True, exist_ok=True)
     ticket = queue/(str(time.time_ns())+"-"+str(uuid.uuid4())+".json")
     deadline = time.monotonic()+args.timeout*60
     atomic(ticket, dict(pid=args.pid, controller=os.getpid(), host=os.uname().nodename, at=time.time(),
-                        cost=cost, need=args.need, bypasses=0, simKind=kind, idleOnly=idle_only,
+                        cost=cost, need=args.need, bypasses=0, project=args.project, task=args.task, simKind=kind, idleOnly=idle_only,
                         isolatedSimulators=isolated, priority=priority))
     required = args.need.split(",") if args.need else []
     refresh_attempted = False
     refresh_error = None
+    announced = None
     try:
         while True:
             check_cancel()
@@ -826,6 +895,8 @@ def acquire(root, args):
                         if idle_only: values["idleOnly"] = True
                         if sim_limit: values["maxBootedSimulators"] = sim_limit
                         if isolated: values["isolatedSimulators"] = True
+                        # The request answered for its simulator use, so the runner can hold it to that.
+                        if kind == "none" and (setting is not None or SIM_CAP in required): values["refuseSimBoot"] = True
                         values["alertOwner"] = cfg["owner"]
                         if boot is not None: values["simBoot"]=boot
                         if details.get("loadBasis"): values["loadBasis"] = details["loadBasis"]
@@ -847,6 +918,12 @@ def acquire(root, args):
                         seconds=f"{sample_age:.0f}s" if sample_age is not None else "unknown"
                         diagnostic=f" (sample_age={seconds}, refresh_error={refresh_error or 'no-fresh-sample'})"
                     raise ValueError("mini2 admission closed: "+reason+diagnostic)
+                line=waiting_line(root,reason,cost,args.need,kind,setting is None,details)
+                queued=read(ticket)
+                if queued.get("waiting") != line: atomic(ticket,{**queued,"waitReason":reason,"waiting":line})
+            if announced != reason:
+                announced=reason
+                print("mini2: "+line,file=sys.stderr,flush=True)
             if os.environ.get("RES_PLACEMENT_REQUEST"):
                 from placement import reconsider
                 reconsider()
@@ -951,6 +1028,7 @@ def main():
     elif args.action in ("status","pool-capacity"):
         value = status(root)
         if args.action == "pool-capacity":
+            value["reason"]=value["oneCoreReason"]
             detail=value["capacity"]; remaining=detail["reserved"]
             count=0
             if value["reason"]=="open" and remaining is not None:
@@ -966,6 +1044,7 @@ def main():
         else:
             rows=value.pop("pendingReservations")
             runs=value.pop("currentRuns")
+            waiters=value.pop("waiters")
             live=[]
             for run in runs:
                 cpu = "UNKNOWN" if run["treeCpuPercent"] is None else f'{run["treeCpuPercent"]:.0f}%'
@@ -975,6 +1054,8 @@ def main():
             print("mini2 "+" ".join(k+"="+str(v) for k,v in value.items()) + (" runs=[" + "; ".join(live) + "]" if live else ""))
             for row in rows:
                 print("  mini2 reservation "+" ".join(f"{k}={json.dumps(v)}" for k,v in row.items()))
+            for row in waiters:
+                print("  mini2 waiter "+" ".join(f"{k}={json.dumps(v)}" for k,v in row.items()))
     elif args.action == "pending-candidate":
         with guard(root):
             if args.pid is not None:

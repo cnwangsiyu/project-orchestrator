@@ -192,6 +192,13 @@ class RemoteTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"launch admission"): m.launch_gate({**sample,**change},data)
         with self.assertRaisesRegex(RuntimeError,"launch admission"): m.launch_gate(sample,{**data,"loadBasis":"load5"})
 
+    def test_quiet_boot_launch_rechecks_the_same_quiet_rule(self):
+        data=dict(dynamic=True,limits=dict(loadLimit=10,memoryFloorGiB=4,diskFloorGiB=20),loadBasis="load1-quiet-boot",cores=8)
+        sample=dict(load5=12,load1=3.9,load1WindowSeconds=60,availableGiB=20,pressure=1)
+        m.launch_gate(sample,data)
+        for change in (dict(load1=4),dict(load1=None),dict(load1WindowSeconds=None),dict(availableGiB=3.9),dict(pressure=2)):
+            with self.assertRaisesRegex(RuntimeError,"launch admission"): m.launch_gate({**sample,**change},data)
+
     def test_concurrent_guards_isolate_runs_and_respect_legacy_lock(self):
         with tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
             runs=[m.location(str(uuid.uuid4())) for _ in range(3)]
@@ -246,6 +253,73 @@ class RemoteTests(unittest.TestCase):
                 result = subprocess.run([tool, "simctl", *override, "list"], env=env, capture_output=True)
                 self.assertEqual(result.returncode, 64)
                 self.assertEqual(result.stdout, b"")
+
+    def test_declared_compile_only_run_cannot_boot_a_simulator(self):
+        with tempfile.TemporaryDirectory(prefix="mini2 refuse ") as temp:
+            run = Path(temp)
+            env = {**os.environ, **m.isolation(run, refuse_simulators=True)}
+            fake = run / "fake-tool"
+            fake.write_text('#!/bin/bash\nprintf "%s\\0" "$@"\n')
+            fake.chmod(0o700)
+            for name in ("xcrun", "xcodebuild"):
+                tool = run / "bin" / name
+                tool.write_text(tool.read_text().replace("/usr/bin/"+name, shlex.quote(str(fake))))
+            simulator = ["-destination", "platform=iOS Simulator,id=FIXTURE"]
+            def invoke(args):
+                (run/m.REFUSED_BOOT).unlink(missing_ok=True)
+                result = subprocess.run([run/"bin"/args[0], *args[1:]], env=env, capture_output=True)
+                return result, (run/m.REFUSED_BOOT).exists()
+            for args in (["xcrun", "simctl", "boot", "FIXTURE"], ["xcrun", "simctl", "--set", "/other", "boot", "FIXTURE"],
+                         ["xcrun", "simctl", "bootstatus", "FIXTURE", "-b"],
+                         ["xcodebuild", "-scheme", "App", *simulator, "test"],
+                         ["xcodebuild", "-scheme", "App", "-destination", "id=FIXTURE", "test"],
+                         ["xcodebuild", "-xctestrun", "a.xctestrun", *simulator, "test-without-building"],
+                         ["xcrun", "xcodebuild", "-scheme", "App", *simulator, "test"]):
+                with self.subTest(args=args):
+                    result, refused = invoke(args)
+                    self.assertEqual((result.returncode, result.stdout, refused), (64, b"", True))
+                    self.assertIn(b"sim-boot none", result.stderr)
+            for args in (["xcrun", "simctl", "list", "devices"], ["xcrun", "simctl", "bootstatus", "FIXTURE"],
+                         ["xcrun", "--find", "clang"], ["xcrun", "xcodebuild", "-scheme", "App", *simulator, "build"],
+                         ["xcodebuild", "-scheme", "App", *simulator, "build"],
+                         ["xcodebuild", "-scheme", "App", *simulator, "build-for-testing"],
+                         ["xcodebuild", "-project", "iphonesimulator.xcodeproj", "-destination", "platform=macOS", "test"]):
+                with self.subTest(args=args):
+                    result, refused = invoke(args)
+                    self.assertEqual((result.returncode, refused), (0, False), result.stderr)
+                    received = result.stdout.decode().split("\0")[:-1]
+                    self.assertEqual(received[:len(args)-1], args[1:])
+            for other in (run/"default", run/"isolated"):
+                other.mkdir()
+            m.isolation(run/"default")
+            m.isolation(run/"isolated", isolated_simulators=True)
+            self.assertFalse((run/"default/bin/xcrun").exists())
+            for file in ("default/bin/xcodebuild", "isolated/bin/xcodebuild", "isolated/bin/xcrun"):
+                self.assertNotIn("refuse", (run/file).read_text())
+
+    @unittest.skipUnless(sys.platform == "darwin", "the supervisor reads Darwin process identities")
+    def test_supervisor_fails_a_run_that_ignored_the_refused_boot(self):
+        handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+        sample = dict(at=0, load1=1)
+        for refuse, command, code in ((True, "xcrun simctl boot kit-fixture-device || true", 1), (True, "true", 0), (False, "true", 0)):
+            with self.subTest(refuse=refuse, command=command), tempfile.TemporaryDirectory() as temp, \
+                 patch.object(m, "ROOT", Path(temp)/"runner"), patch.dict(os.environ, HOME=temp), \
+                 patch.object(m, "metrics", return_value=sample), patch.object(m, "disk_gate", return_value=sample), \
+                 patch.object(m, "launch_limits", return_value=dict(diskFloorGiB=0)), patch.object(m, "launch_gate"):
+                (Path(temp)/".mini2-env.sh").touch()
+                run = m.location(str(uuid.uuid4())); run.mkdir(); (run/"work").mkdir()
+                data = dict(runId=run.name, slot="mini2-exec-1", dynamic=True, cores=1, limits={}, diskGiB=1, timeoutSec=30,
+                            commit="fixture", command=command, uploads={}, **({"refuseSimBoot": True} if refuse else {}))
+                m.atomic(run/"intent.json", data)
+                try:
+                    with patch.object(m, "checkout_source", return_value=run/"work"), contextlib.redirect_stdout(io.StringIO()):
+                        m.execute_owned(data)
+                finally:
+                    for sig, handler in handlers.items(): signal.signal(sig, handler)
+                receipt = json.loads((run/"receipt.json").read_text())
+                self.assertEqual((receipt["exit"], receipt.get("simBootRefused", False)), (code, code == 1),
+                                 (run/"build.log").read_text())
+                self.assertEqual("refused simctl boot" in (run/"build.log").read_text(), code == 1)
 
     def test_xcodebuild_only_adds_isolation_flags_to_build_actions(self):
         with tempfile.TemporaryDirectory(prefix="mini2 wrapper ") as temp:

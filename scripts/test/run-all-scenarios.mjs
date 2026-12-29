@@ -12,7 +12,8 @@ import { suiteTarget } from '../lib/suite-placement.mjs';
 import { candidateSuites } from '../lib/suite-candidate.mjs';
 import { runLandingGate } from '../lib/suite-lifecycle.mjs';
 import { selectChangedSuites } from '../lib/suite-selection.mjs';
-import { suiteRegistry } from '../lib/suite-registry.mjs';
+import { landingSuites, suiteRegistry } from '../lib/suite-registry.mjs';
+import { RES_SUITE_TIMEOUTS } from '../res/test/run.mjs';
 import { suiteInputSnapshots, findSuiteReceipts, landingReceiptDirectory } from '../lib/suite-receipts.mjs';
 import { saveSuiteUsage, suiteMemoryGiB, suiteMemory, suiteCpuProfile } from '../lib/suite-memory.mjs';
 
@@ -242,6 +243,27 @@ assert.equal(candidateRun.status, 0, candidateRun.stderr);
 assert.deepEqual(JSON.parse(fs.readFileSync(candidateReport, 'utf8')).results.map(row => [row.file, row.place]),
   [['new-native-scenarios.mjs', 'mini2']]);
 assert.ok(JSON.parse(fs.readFileSync(mini2Calls, 'utf8').trim()).args.includes('--isolated-simulators'));
+// A suite that reaches its limit on the devbox is a timeout. The measuring
+// parent's own exit code (120) must not hide that.
+fs.writeFileSync(path.join(candidateRoot, 'scripts/lib/suite-registry.mjs'), `
+export const suitePlacements = {};
+export const suiteRegistry = () => ['pipeline-invariants.mjs', 'stuck-scenarios.mjs'].map(name => ({
+ name, source: 'scripts/test/' + name, exe: process.execPath, args: ['scripts/test/' + name], timeout: 1500 }));
+export const landingSuites = () => ['stuck-scenarios.mjs'];
+`);
+fs.writeFileSync(path.join(candidateRoot, 'scripts/test/stuck-scenarios.mjs'), "console.log('reached the stuck step'); setTimeout(() => {}, 60_000);");
+fs.copyFileSync(path.join(root, 'scripts/lib/suite-measure.py'), path.join(candidateRoot, 'scripts/lib/suite-measure.py'));
+candidateGit('add', '.');
+candidateGit('-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'stuck suite');
+const stuckReport = path.join(tmp, 'stuck-suite.json');
+const stuckRun = await runLandingGate(runner, ['--on', 'local', '--files', 'stuck-scenarios.mjs', '--report', stuckReport], {
+  cwd: root, env: runEnv({ SUITE_GATE_SOURCE: candidateRoot, SUITE_REMOTE_CHILD: '1', SUITE_LOCATION: 'devbox', SUITE_NO_CLAIM_REASON: 'fixture lease' }),
+}, new AbortController().signal);
+assert.equal(stuckRun.status, 1, stuckRun.stderr);
+const [stuckRow] = JSON.parse(fs.readFileSync(stuckReport, 'utf8')).results;
+assert.deepEqual([stuckRow.pass, stuckRow.exit, stuckRow.error], [false, null, 'ETIMEDOUT']);
+assert.ok(stuckRow.durationSec < 20, `stopped at its limit, not after ${stuckRow.durationSec} s`);
+assert.match(fs.readFileSync(stuckRow.log, 'utf8'), /reached the stuck step[\s\S]*the suite did not finish in its 1\.5 s limit and was stopped/);
 fs.writeFileSync(calls, '');
 fs.writeFileSync(mini2Calls, '');
 
@@ -604,6 +626,24 @@ assert.deepEqual(selectChangedSuites(selection, names, ['scripts/lib/inner.mjs',
   'scripts/res/test/test_local_control.py']), names.slice(0, 4));
 assert.deepEqual(selectChangedSuites(selection, names, ['references/external.md']), ['external-scenarios.mjs']);
 assert.deepEqual(selectChangedSuites(selection, names, ['README.md']), []);
+{
+  const kitRegistry = suiteRegistry(root, RES_SUITE_TIMEOUTS), sweep = kitRegistry.filter(suite => !suite.targeted).map(suite => suite.name);
+  const family = sweep.filter(name => /^(?:devbox-.*-scenarios\.mjs|res-scenarios\.mjs|res:.*)$/.test(name));
+  for (const name of ['devbox-reservation-scenarios.mjs', 'devbox-tree-scenarios.mjs', 'res-scenarios.mjs', 'res:test_placement.py']) assert.ok(family.includes(name), name);
+  const missing = files => { const selected = landingSuites(kitRegistry, files, root); return selected && family.filter(name => !selected.includes(name)); };
+  // The changed code of the two landings that broke main on 2026-12-18:
+  // 56b788ac broke devbox-reservation and 96aad0ff broke devbox-tree.
+  assert.deepEqual(missing(['scripts/board/page.html', 'scripts/board/sources.mjs', 'scripts/lib/unclaimed-load.mjs', 'scripts/res/res',
+    'scripts/res/test/dynamic-leases.mjs', 'scripts/res/test/warm-placement.mjs', 'scripts/test/board-scenarios.mjs', 'scripts/test/unclaimed-load-watch-scenarios.mjs']), []);
+  assert.deepEqual(missing(['scripts/devbox-run.mjs', 'scripts/res/devbox_disk.py', 'scripts/res/host-sampler.py', 'scripts/res/host_probe.py', 'scripts/res/host_records.py',
+    'scripts/res/res', 'scripts/res/test/test_dynamic_fix.py', 'scripts/test/devbox-run-scenarios.mjs']), []);
+  for (const file of ['scripts/devbox-run.mjs', 'scripts/lib/devbox-trees.mjs', 'scripts/lib/devbox_nested_usage.py', 'scripts/res/placement.py',
+    'scripts/res/test/build.mjs', 'scripts/res/test/fixtures/ps']) assert.deepEqual(missing([file]), [], file);
+  // Everything else keeps its own, smaller selection.
+  assert.deepEqual(landingSuites(kitRegistry, ['scripts/res/README.md'], root), ['pipeline-invariants.mjs']);
+  assert.deepEqual(landingSuites(kitRegistry, ['scripts/test/devbox-tree-scenarios.mjs'], root), ['devbox-tree-scenarios.mjs']);
+  assert.deepEqual(landingSuites(kitRegistry, ['scripts/lib/suite-receipts.mjs'], root).filter(name => family.includes(name)), []);
+}
 assert.match(run(['--changed', '--files', 'resource-scenarios.mjs']).stderr, /mutually exclusive/);
 assert.match(run(['--base', 'main']).stderr, /requires --changed/);
 assert.match(run(['--on', 'local']).stderr, /must be offloaded/);

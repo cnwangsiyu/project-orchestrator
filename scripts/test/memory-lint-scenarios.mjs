@@ -56,5 +56,12 @@ try {
   const limited = checkMemoryIndex(dir, { now });
   assert.match(limited.find(row => row.code === 'index-truncated').message, /; 2 entries/);
   assert.deepEqual(limited.filter(row => row.code === 'entry-conflict').map(row => [row.file, row.otherFile]), [['second.md', 'first.md']]);
+
+  // Notes behind a linked sub-index are reachable; a note that no index names is not.
+  put('MEMORY.md', '- [Builds](index-build.md) — read before a build');
+  put('index-build.md', '- [First](first.md) — a\n- [Gone](gone.md) — b'); put('second.md', 'x');
+  const nested = checkMemoryIndex(dir, { now }), files = code => nested.filter(row => row.code === code).map(row => row.file);
+  assert(!files('unindexed-file').includes('first.md') && files('unindexed-file').includes('second.md'));
+  assert.deepEqual(nested.filter(row => row.code === 'missing-link' && row.file === 'index-build.md').length, 1);
 } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 console.log('ok   memory lint reports broken links, orphaned notes, stale labels, near titles and index/body drift without writing');

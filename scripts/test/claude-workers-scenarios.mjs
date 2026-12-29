@@ -315,6 +315,72 @@ try {
   assert.doesNotMatch(await nudgeContinuation(project, now), /Claude worker another-name/);
   setTask(project, 'T522', { state: 'blocked', blocker: 'resource:Claude session' }, now);
 
+  // Lynx T491 (2026-12-29): the worker ended with a question, and its task was not on the board. Job state as the supervisor wrote it.
+  const lynx = 'lynx-view', jobs = path.join(home, '.claude/jobs'), question = 'decide whether to push f3208da7df9 on f/t491-record-music-start';
+  const launch = (thread = uuid(900)) => ['--permission-mode', 'bypassPermissions', '-n', 'worker', '--settings', JSON.stringify({ remoteControlAtStartup: false,
+    hooks: { Stop: [{ hooks: [{ type: 'command', command: `exec '/node' '/kit/scripts/hooks/claude-worker-process.mjs' '${thread}' '${uuid(901)}' '/shared'` }] }] } })];
+  const jobState = async (row, fields) => {
+    await fs.mkdir(path.join(jobs, row.id), { recursive: true });
+    await fs.writeFile(path.join(jobs, row.id, 'state.json'), JSON.stringify({ state: 'done', tempo: 'idle', respawnFlags: launch(), ...fields }));
+  };
+  const blocked = (text, extra) => ({ state: 'blocked', tempo: 'blocked', needs: text, needsAsk: { id: 'ask', text }, ...extra });
+  const worker = async (id, name, fields, job, cwd = `${dataRoot}/${lynx}/tasks/${name}`) => {
+    const row = session(cwd, { id, name, pid: undefined, status: undefined, state: 'done', ...fields });
+    await transcript(row, [said('claude-opus-5-6', now - 10 * minute)]);
+    await jobState(row, job);
+    return row;
+  };
+  const publishRows = async rows => {
+    const value = await addClaudeWorkers({ threads: [], unresolved: [], byAccount: {} }, { shared, home, now, list: async () => JSON.stringify(rows) });
+    const text = JSON.stringify({ version: 1, blocks: { claudeWorkers: { stale: false, updatedAt: iso(now), data: parseClaudeWorkers(value, aliases) } } });
+    await fs.writeFile(file2, text);
+    return text;
+  };
+  const claudeLines = async (rows, slug = lynx) => {
+    await publishRows(rows);
+    return (await nudgeContinuation(slug, now)).split('\n').filter(line => line.includes('Claude worker '));
+  };
+  const add = id => ` | not on the board; add it: board.mjs set ${id} --project ${lynx} --state review --next "<next step>"`;
+  const t491 = await worker('c43df6c4', 'T491', { state: 'blocked' }, blocked(question));
+  assert.doesNotMatch(await publishRows([t491]), /f3208da7df9/, 'the board snapshot does not hold the question');
+  assert.deepEqual(await claudeLines([t491]), [`- T491 — Claude worker T491 (session c43df6c4) waits for your answer: ${question}${add('T491')}`]);
+  assert.deepEqual(await claudeLines([t491]), [], 'one question is reported once');
+  await jobState(t491, { state: 'stopped', needsAsk: { id: 'ask', text: question } });
+  assert.deepEqual(await claudeLines([{ ...t491, state: 'stopped' }]), [], 'the stop of a reported worker is not another finish');
+
+  // On the board: no suggestion. One line, at most 200 characters. A worker whose own background job runs is not waiting yet.
+  setTask(lynx, 'T492', { state: 'running', next: 'go on' }, now);
+  const t492 = await worker('t4920000', 'T492', { state: 'blocked' }, { ...blocked(`first\nsecond ${'x'.repeat(300)}`), tempo: 'active' });
+  assert.deepEqual(await claudeLines([t492]), []);
+  await jobState(t492, blocked(`first\nsecond ${'x'.repeat(300)}`));
+  assert.deepEqual(await claudeLines([t492]), [`- T492 — Claude worker T492 (session t4920000) waits for your answer: first second ${'x'.repeat(187)}`]);
+
+  // Never a session that the user started, nor an orchestrator, whatever its directory and state.
+  const own = { respawnFlags: ['--remote-control', '--permission-mode', 'bypassPermissions'] };
+  const never = [await worker('aaaa0001', 'T493', { state: 'blocked' }, blocked('mine?', own)), await worker('aaaa0002', 'T494', {}, own),
+    await worker('aaaa0003', 'my-session', { pid: 7, status: 'idle' }, own, `${dataRoot}/${lynx}/tasks/T492`),
+    await worker('aaaa0004', 'Lynx Game 主对话', { state: 'blocked' }, blocked('main?'), `${dataRoot}/${lynx}/tasks/T495`),
+    await worker('aaaa0005', 'T496', { state: 'blocked' }, blocked('elsewhere?'), `${home}/code/repo`)];
+  assert.deepEqual(await claudeLines(never), []);
+
+  // A finish without a board task, and a worker outside every task directory, found through its launch record.
+  const thread = uuid(902);
+  await fs.mkdir(path.join(shared, 'worker-context/claude'), { recursive: true });
+  await fs.writeFile(path.join(shared, 'worker-context/claude', `${thread}.json`), JSON.stringify({ account: 'claude', thread, owner: 'lynx-owner', project: lynx, name: 'T497' }));
+  assert.deepEqual(await claudeLines([await worker('bbbb0001', 'T498', {}, {}), await worker('bbbb0002', 'T497', {}, { respawnFlags: launch(thread) }, `${home}/code/repo`)]),
+    [['T498', 'bbbb0001'], ['T497', 'bbbb0002']].map(([id, short]) => `- ${id} — Claude worker ${id} (session ${short}) finished; its result needs handling${add(id)}`));
+
+  // A closed task, in the board or its archive, whose session is still open. A stopped or exited one is already closed.
+  for (const id of ['T501', 'T502', 'T503', 'T504']) setTask(lynx, id, { state: 'done' }, now);
+  await fs.appendFile(path.join(root, lynx, 'board-archive.jsonl'), `${JSON.stringify({ archivedAt: iso(now - minute), project: lynx, task: { id: 'T505', state: 'done' } })}\n`);
+  const idleProcess = { pid: 9, status: 'idle' };
+  const left = [await worker('cccc0001', 'T501', idleProcess, {}), await worker('cccc0002', 'T502', {}, {}),
+    await worker('cccc0003', 'T503', { state: 'blocked' }, { state: 'stopped' }), await worker('cccc0004', 'T504', { pid: 9, status: 'busy', state: 'working' }, { state: 'working', tempo: 'active' }),
+    await worker('cccc0005', 'T505', { state: 'blocked' }, blocked('keep the branch?'))];
+  const closing = (id, short, tail = '') => `- ${id} — closed on the board, but Claude worker ${id} (session ${short}) is still open and idle${tail} | if nothing is left for it, run: claude stop ${short}`;
+  assert.deepEqual((await claudeLines(left)).sort(), [closing('T501', 'cccc0001'), closing('T505', 'cccc0005', '; it waits for an answer: keep the branch?')]);
+  assert.deepEqual(await claudeLines(left), []);
+
   // The owner's real Stop hook prints it once.
   const preload = path.join(scratch, 'relax-deadline.mjs');
   await fs.writeFile(preload, `process.env.HOOK_DEADLINE_MS = '10000';

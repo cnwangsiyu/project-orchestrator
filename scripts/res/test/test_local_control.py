@@ -408,6 +408,47 @@ class LocalCapacityTests(unittest.TestCase):
         self.assertFalse((self.root/"locks/heavy-lane-4.d").exists())
         for index in range(3): self.release("hold-"+str(index))
 
+    def lane(self,by,*extra):
+        self.write("sample.json",{**self.sample,"at":time.time()})
+        return self.cli("wait-lane",*self.args(by,"light"),"--timeout","0",*extra)
+
+    def test_cold_boot_phase_commands_end_the_exclusive_hold(self):
+        granted=self.lane("sim","--sim-boot","cold")
+        self.assertEqual(granted.returncode,0,granted.stderr)
+        lease=json.loads(self.cli("holder","heavy-lane-1").stdout)
+        def blocked():
+            refused=self.lane("other")
+            self.assertEqual(refused.returncode,2)
+            self.assertIn("simulator-boot-exclusive",refused.stderr)
+            return refused.stderr
+        self.assertIn("heavy-lane-1 (by sim) holds a cold simulator boot, not started; the host stays exclusive until"
+                      " it runs res sim-boot-start and it runs res sim-boot-complete, or it returns the lease",blocked())
+        owner=["heavy-lane-1","--by","sim","--generation",lease["generation"]]
+        started=self.cli("sim-boot-start",*owner)
+        self.assertEqual(started.returncode,0,started.stderr)
+        self.assertRegex(blocked(),r"cold simulator boot, started \d+ s ago; .* until it runs res sim-boot-complete, or")
+        receipt=dict(generation=lease["generation"],runId=lease["runId"],settled=True,bootStatusExit=0,load1=2)
+        self.write("receipt.json",receipt)
+        early=self.cli("sim-boot-complete",*owner,"--receipt",str(self.root/"receipt.json"))
+        self.assertEqual(early.returncode,2,"a boot settles after at least 180 s")
+        file=self.root/"locks/heavy-lane-1.d/lease.json"
+        value=json.loads(file.read_text()); value["simBoot"]["startedAt"]-=181; file.write_text(json.dumps(value))
+        done=self.cli("sim-boot-complete",*owner,"--receipt",str(self.root/"receipt.json"))
+        self.assertEqual(done.returncode,0,done.stderr)
+        self.assertEqual(self.lane("other").returncode,0)
+
+    def test_unstarted_boot_blocks_until_return(self):
+        self.assertEqual(self.lane("sim","--sim-boot","warm").returncode,0)
+        file=self.root/"locks/heavy-lane-1.d/lease.json"
+        value=json.loads(file.read_text()); value["start"]-=7200; file.write_text(json.dumps(value))
+        self.assertIn("warm simulator boot, not started",self.lane("other").stderr)
+        value["simBoot"]["startedAt"]=time.time()-301; file.write_text(json.dumps(value))
+        self.assertEqual(self.lane("other").returncode,0)
+        self.release("other")
+        value["simBoot"]["startedAt"]=None; file.write_text(json.dumps(value))
+        self.release("sim")
+        self.assertEqual(self.lane("other").returncode,0)
+
     def test_code_backup_bundles_helpers_for_runnable_rollback(self):
         backup=self.root/"code-backup"; backup.mkdir()
         for name in ("res","host_records.py","host_samples.py","dynamic_capacity.py","devbox_disk.py","sim_boot_cost.py","simulator-costs.json","mini2_control.py","mini2_link.py","mini2_monitor.py","local_control.py"):
@@ -465,6 +506,11 @@ class LocalCapacityTests(unittest.TestCase):
         self.assertEqual(blocked.returncode,2)
         self.assertIn("busy: load (idle_cores=2.2 requested_cores=1 margin_cores=1",blocked.stderr)
         self.assertIn('"by":"qr","cores":1',blocked.stderr)
+        self.assertNotIn("waiting:",blocked.stderr)
+        waited=self.cli("wait-lane",*self.args("qr-third","light"),"--timeout","0.05")
+        lines=[line for line in waited.stderr.splitlines() if line.startswith("res local: waiting: ")]
+        self.assertEqual(len(lines),1,waited.stderr)
+        self.assertIn("waiting: load (idle_cores=2.2 requested_cores=1 margin_cores=1",lines[0])
         self.release("qr")
         self.release("existing")
 

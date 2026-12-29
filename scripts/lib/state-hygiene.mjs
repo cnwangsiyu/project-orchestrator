@@ -179,7 +179,7 @@ export function hygieneMessage(project, { items, waiting }, { day: date, home = 
   const files = [...new Set(items.map(row => path.dirname(row.where)))];
   const lines = items.map((row, i) => `${i + 1}) ${row.code} ${path.basename(row.where)}${files.length > 1 ? ` [${files.indexOf(path.dirname(row.where)) + 1}]` : ''}: ${row.reason}`);
   return `State check ${date}, ${project}: ${items.length} of ${waiting} items, worst first. Fix them in your own state when it suits; no reply. `
-    + `To silence one: scripts/state-hygiene.mjs keep ITEM --project ${project} --until DATE --reason "…"\n`
+    + `To silence one: scripts/state-hygiene.mjs keep FILE-OR-TASK --project ${project} --until DATE --reason "…"\n`
     + `${lines.join('\n')}\nDirectories: ${files.map((dir, i) => `[${i + 1}] ${dir.replace(home, '~')}`).join(' ')}`;
 }
 
@@ -218,6 +218,7 @@ export async function deliverStateHygiene({ sessions = [], now = Date.now(), sha
 export function keepItem({ project, item, until, reason }, { shared = sharedDir(), now = Date.now(), config = readHygieneConfig() } = {}) {
   if (!config.owners[project]) throw Error(`unknown project; use one of ${Object.keys(config.owners).join(', ')}`);
   if (!item || !reason?.trim()) throw Error('keep needs an item and a reason');
+  if (/^\d+\)?$/.test(item)) throw Error('keep needs the file name or task id, not the number in the list');
   if (!/^\d{4}-\d\d-\d\d$/.test(until ?? '') || !(Date.parse(until) > now)) throw Error('--until needs a future YYYY-MM-DD date');
   const file = path.join(hygieneDir(shared), 'keep.json'), row = { project, item, until, reason: oneLine(reason, 300), at: new Date(now).toISOString() };
   return withLock(file, () => {

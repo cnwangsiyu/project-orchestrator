@@ -844,6 +844,34 @@ try {
   assert.deepEqual(calls,['collect','clean','inspect','collect','clean']);
 } finally { fs.rmSync(prepFail,{recursive:true,force:true}); }
 
+// A queued claim shows its reason while it still waits, and its final error stays one line.
+{
+  const {showWaiting}=await import('../mini2-run.mjs'), shown=[], original=console.error;
+  let result;
+  console.error=line=>shown.push([line,result===undefined]);
+  try {
+    result=await execute('python3',['-c','import sys; print("mini2: waiting: load, needs 8 cores",file=sys.stderr); print("mini2: mini2 admission closed: load",file=sys.stderr); sys.exit(2)'],{interceptStderr:showWaiting});
+  } finally { console.error=original; }
+  assert.deepEqual(shown,[['mini2-run: waiting: load, needs 8 cores',true]]);
+  assert.equal(result.stderr,'mini2: mini2 admission closed: load\n');
+}
+
+// A refused simulator boot names the setting that the caller's own entry point accepts.
+{
+  const {printSimBootHint,showWaiting}=await import('../mini2-run.mjs'), shown=[], original=console.error;
+  console.error=line=>shown.push(line);
+  try {
+    printSimBootHint({exit:64},{purpose:'unsigned Darwin build'});
+    printSimBootHint({exit:64,simBootRefused:true},{purpose:'unsigned Darwin build'});
+    printSimBootHint({exit:64,simBootRefused:true},{purpose:'full-package build'});
+    assert.equal(showWaiting('mini2: notice: fixture'),true);
+  } finally { console.error=original; }
+  assert.equal(shown.length,3);
+  assert.match(shown[0],/^mini2-run: .*--sim-boot cold .*--sim-boot warm .*--need xcode-ios-sim-compile/);
+  assert.match(shown[1],/^heavy-build: .*HEAVY_BUILD_SIM_BOOT=cold .*HEAVY_BUILD_SIM_BOOT=warm .*HEAVY_BUILD_NEED=xcode-ios-sim-compile/);
+  assert.equal(shown[2],'mini2-run: notice: fixture');
+}
+
 for(const file of ['test_bytecode.py','test_mini2_link.py','test_mini2_control.py','test_mini2_remote.py','test_local_control.py','test_dynamic_fix.py','test_host_samples.py','test_placement.py']) {
   const result=spawnSync('python3',['-B','scripts/res/test/'+file],{encoding:'utf8'});
   assert.equal(result.status,0,result.stdout+result.stderr);

@@ -3,11 +3,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { migrate, currentRelease, installation, undoPlan, undo } from '../lib/kit-releases.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { land, landingRulesMode } from '../land.mjs';
 import { git as landingGit } from '../lib/landing-git.mjs';
+import { landingMainRed } from '../lib/landing-notices.mjs';
+import { saveSuiteReceipts } from '../lib/suite-receipts.mjs';
+import { continuationIssues } from '../lib/continuation.mjs';
 import { devboxSuitePlan, admittedSuiteSlots } from '../lib/suite-placement.mjs';
 import { recordWorkerItem, readWorkerItems } from '../lib/worker-disposition.mjs';
 import { landingHoldFile } from '../skill-autoupdate.mjs';
@@ -364,6 +368,41 @@ export const landingSuites = () => ${JSON.stringify(nativeNames)};
     assert.equal(failing.remoteHead(), failing.previous, 'a baseline failure never permits landing');
     assert.equal(g(failing.live, 'rev-parse', 'HEAD'), failing.previous);
     assert.equal(log(failing.dir, 'board-log'), '');
+    assert.equal(/^MAIN RED /m.test(bad.lines), classification === 'pre-existing', bad.lines);
+  }
+  {
+    // 2026-12-18: 56b788ac and 96aad0ff left main red, and only the next,
+    // unrelated landing saw it. Its gate printed `pre-existing` and told nobody.
+    const red = fixture('R-main-red', 'pre-existing'), suite = 'pipeline-invariants.mjs';
+    const landed = ['first', 'second'].map(text => {
+      fs.writeFileSync(path.join(red.advance, 'other.txt'), text);
+      g(red.advance, 'add', '.');
+      g(red.advance, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', text);
+      return g(red.advance, 'rev-parse', 'HEAD');
+    });
+    g(red.advance, 'push', 'origin', 'HEAD:refs/heads/main');
+    saveSuiteReceipts(path.join(red.shared, 'kit-landings/receipts'), red.previous,
+      new Map([[suite, { place: 'devbox', fingerprint: 'fixture', documents: 'fixture' }]]), [{ file: suite, pass: true, exit: 0, place: 'devbox' }]);
+    const bad = await red.invoke({ 'no-switch': true });
+    const suspects = `last recorded green commit ${red.previous.slice(0, 8)}; suspects, newest first: ${landed[1].slice(0, 8)} ${landed[0].slice(0, 8)}`;
+    assert.ok(bad.lines.includes(`MAIN RED ${suite} fails on ${landed[1].slice(0, 8)}; ${suspects}`), bad.lines);
+    assert.equal(log(red.dir, 'gate-log').match(/gate/g).length, 2, 'naming the suspects runs no extra suite');
+    const id = `landing-main-red-${suite}`, boardOf = () => JSON.parse(fs.readFileSync(path.join(red.shared, 'projects/orchestrator/board.json')));
+    const row = () => boardOf().tasks.find(task => task.id === id);
+    assert.equal(row()?.state, 'queued');
+    assert.ok(row().note.includes(suspects), row().note);
+    assert.ok(continuationIssues(boardOf()).some(issue => issue.task === id && issue.ready && !issue.diagnosticOnly), 'the notice wakes the kit owner');
+    const again = { file: suite, base: landed[1], baselineReport: 'fixture', passed: null };
+    const set = state => execFileSync(process.execPath, [fileURLToPath(new URL('../board.mjs', import.meta.url)), 'set', id, '--project', 'orchestrator', '--state', state],
+      { env: { ...process.env, RULES_SHARED: red.shared }, stdio: 'ignore' });
+    set('running');
+    assert.ok(landingMainRed(red.shared, again));
+    assert.equal(row().state, 'running', 'a second red gate does not requeue a fix in progress');
+    assert.match(row().note, /no recorded pass/);
+    set('done');
+    assert.ok(landingMainRed(red.shared, { ...again, passed: { revision: landed[1], since: [] } }));
+    assert.equal(row().state, 'queued', 'main red again after a fix opens the row again');
+    assert.match(row().note, /suspect a flake/);
   }
   const flake = fixture('R-explain-flake', 'flake');
   const isolatedPass = await flake.invoke();

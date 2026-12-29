@@ -27,6 +27,26 @@ export function landingFailure(shared, items, { step = 'CHAIN', receipt, publish
   })).every(Boolean);
 }
 
+// A queued row wakes the kit owner. A row someone already works on keeps its state.
+export function landingMainRed(shared, { file, base, baselineReport, passed }) {
+  const id = `landing-main-red-${file.replace(/[^\w.-]/g, '-')}`;
+  let open;
+  try {
+    open = readBoardSnapshot('orchestrator', { shared, root: projectStateRoot(shared) }).board.tasks
+      .some(row => row.id === id && !['done', 'cancelled'].includes(row.state));
+  } catch { /* An unreadable board must not hide the notice. */ }
+  const short = sha => sha.slice(0, 8);
+  const cause = !passed ? 'no recorded pass in the last 50 commits on main'
+    : !passed.since.length ? 'it also has a recorded pass on this commit, so suspect a flake or the machine'
+      : `last recorded green commit ${short(passed.revision)}; suspects, newest first: ${passed.since.map(short).join(' ')}`;
+  console.log(`MAIN RED ${file} fails on ${short(base)}; ${cause}`);
+  return board(shared, 'orchestrator', id, {
+    title: `Main is red: ${file}`,
+    ...(!open && { state: 'queued', next: 'Fix main first; every landing that runs this suite is blocked.' }),
+    note: `Fails alone on clean main ${base}; ${cause}; receipt: ${baselineReport}`,
+  });
+}
+
 export function landingFlake(shared, { file, base, baselineReport, isolationReport }) {
   return board(shared, 'orchestrator', `landing-flake-${file.replace(/[^\w.-]/g, '-')}`, {
     title: `Fix flaky landing suite: ${file}`, state: 'queued',

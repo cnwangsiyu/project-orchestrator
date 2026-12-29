@@ -19,6 +19,9 @@ const parsed = text => {
 };
 export const remoteControlOff = args => parsed(flagValue(args, '--settings'))?.remoteControlAtStartup === false;
 
+// A --bg session does not keep the launcher's --session-id. The launch record's thread is in the hook the launcher adds.
+export const launchedThread = args => /claude-worker-process\.mjs' '([\w-]+)'/.exec(flagValue(args, '--settings') ?? '')?.[1] ?? null;
+
 // The launcher adds its own --settings, and Claude reads only one. Take the
 // override out of the arguments so the launcher can merge it. Other settings
 // return null: they could replace the worker-scoped hooks.

@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { deviceRouteWarning, lintBrief } from '../lib/brief-lint.mjs';
 import { renderBrief } from '../new-brief.mjs';
+import { CLAUDE_WORKER_ENDING, fixedWorkerInstructions } from '../lib/fixed-worker-notes.mjs';
 
 const direct = lintBrief('Run `node scripts/test/route-scenarios.mjs`. No push.');
 assert.equal(direct.length, 3);
@@ -45,8 +46,11 @@ for (const kind of ['kit-change', 'device', 'review', 'research']) {
   const brief = renderBrief(kind, 'R-fixture');
   assert.match(brief, /PID-only stops/);
   assert.match(brief, /no push/);
+  assert.match(brief, /End with a statement, never with a question.*under "For the orchestrator"/);
+  assert.ok(brief.includes(CLAUDE_WORKER_ENDING), 'the brief and the launch text say the same');
   assert.deepEqual(lintBrief(brief), [], kind);
 }
+assert.ok(fixedWorkerInstructions({ vendor: 'claude' }).includes(CLAUDE_WORKER_ENDING));
 assert.throws(() => renderBrief('unknown', 'R-bad'), /Usage/);
 assert.throws(() => renderBrief('device', '../bad'), /task/);
 

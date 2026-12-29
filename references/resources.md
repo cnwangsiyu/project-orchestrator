@@ -117,6 +117,55 @@ through cleanup even after the warm CPU price expires.
 | Already built tests after warm window | Declared cores | Normal lease lifetime and measured headroom | Same retained UDID |
 | Compile only (`--sim-boot none`) | Declared cores | Normal lease lifetime | No simulator boot |
 
+An empty Mini2 admits a boot when a sample at most 300 s old shows one-minute
+load below the same limit of 4 that settles a boot. The idle host's own load is
+then not added to the 8-core charge. At 4 or more, or without that proof, the
+charge is added to the measured load as for any other claim. Requests without a
+boot, `--sim-boot none` included, always use the measured load. The main mini
+uses its short CPU idle window and has no such rule.
+
+Every caller states its boot: `--sim-boot none|warm|cold` on `mini2-run.mjs`,
+`res wait-build`, `res wait-lane`, `res wait-pool mini2`, `res place` and
+`res claim-any`, or `HEAVY_BUILD_SIM_BOOT=none|warm|cold` for `heavy-build.sh`,
+which passes it to whichever mini it gets. Use `cold` when the run creates its
+simulator, `warm` when it boots an existing one. `res place` prices the boot
+as the claim does. With `--need xcode-ios-sim-compile` and no setting, the
+request is still priced as `warm`; it prints one line that this default will
+change to `none`.
+
+A mini2 run that said `none` cannot boot: the runner's PATH `xcrun` and
+`xcodebuild` refuse `simctl boot`, `simctl bootstatus -b` and simulator tests
+with exit 64, the run fails, and the wrapper prints the setting to add. An
+absolute `/usr/bin/xcrun` bypasses that check, and the supervisor does not
+count simulators for such a run. The main mini has no such check.
+
+A script that creates its own simulator on the main mini builds first under an
+ordinary lease, then claims the simulator phase separately:
+
+```sh
+lane=$(res wait-lane --by "$holder" --project "$project" --task "$task" --for "simulator tests" \
+  --pid "$$" --profile medium --sim-boot cold --timeout 60 | sed -n 's/^lane=//p')
+generation=$(res holder "$lane" | jq -r .generation)
+res sim-boot-start "$lane" --by "$holder" --generation "$generation"
+# simctl create, boot, bootstatus -b, tests, shutdown, delete
+res return "$lane" --by "$holder"
+```
+
+A cold boot has no time limit: every other claim on the main mini waits or is
+refused with `simulator-boot-exclusive` until the lease returns, which also
+happens when a dead holder is reaped. A warm boot that never sends
+`sim-boot-start` blocks in the same way. The refusal names the lease and the
+missing step. To release the host before a long test phase, wait until at least
+180 s after the start and one-minute load below 4, then send the receipt
+(`runId` equals `generation` on the main mini; `load1` is the measured value):
+
+```sh
+load1=$(sysctl -n vm.loadavg | awk '{print $2}')
+jq -n --arg id "$generation" --argjson load1 "$load1" \
+  '{generation:$id, runId:$id, settled:true, bootStatusExit:0, load1:$load1}' > "$out/boot-receipt.json"
+res sim-boot-complete "$lane" --by "$holder" --generation "$generation" --receipt "$out/boot-receipt.json"
+```
+
 An unstarted simulator phase retains the host reservation. New boot admission
 requires an empty host. Warm expiry permits ordinary compute against measured
 headroom; a new simulator boot still waits for the host to empty. The owner
@@ -242,6 +291,7 @@ For the mini2 form, set the following:
 | Variable | Required value for the mini2 form |
 | --- | --- |
 | `HEAVY_BUILD_NEED` | One of `cmake-native`, `xcode-ios-sim-compile`, `xcode-ios-device-compile-unsigned` |
+| `HEAVY_BUILD_SIM_BOOT` | `none`, `warm` or `cold`; any other value fails at once. `warm` and `cold` need `xcode-ios-sim-compile`. See [Simulator boot costs](#simulator-boot-costs). |
 | `HEAVY_BUILD_MINI2_REPO`, `HEAVY_BUILD_MINI2_REF` | Local repository path and explicit commit/ref, or `worktree` for tracked changes |
 | `HEAVY_BUILD_MINI2_ALLOWLIST` | Path to a JSON array of exact source paths covering the tracked inputs of the current tree. mini2 receives one parentless commit of that tree, so deleted history files are neither checked nor shipped. Inputs must be regular, non-sensitive files. Submodules and untracked inputs are unsupported. |
 | `HEAVY_BUILD_MINI2_SNAPSHOT`, `HEAVY_BUILD_MINI2_SNAPSHOT_SHA256` | Path to a T358 format-1 manifest beside its `tree/` and the manifest's pinned SHA-256. Use these together in place of the repo, ref and allowlist. |

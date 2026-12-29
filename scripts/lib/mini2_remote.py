@@ -62,6 +62,7 @@ if "sim_alert_suppressed" not in globals():
     _boot_spec.loader.exec_module(_boot_module)
     sim_alert_suppressed = _boot_module.sim_alert_suppressed
     sim_begin = _boot_module.sim_begin
+    sim_quiet = _boot_module.sim_quiet
 
 
 def managed_simulators(project):
@@ -428,6 +429,8 @@ def launch_gate(sample,data):
     load = sample["load5"]
     if data.get("loadBasis") == "load1-idle" and decaying_load1(sample,limits["loadLimit"]):
         load = sample["load1"] + data["cores"]
+    elif data.get("loadBasis") == "load1-quiet-boot" and sim_quiet(sample):
+        load = sample["load1"]
     if load>limits["loadLimit"] or sample["availableGiB"]<limits["memoryFloorGiB"] or sample["pressure"]!=1:
         raise RuntimeError("launch admission closed")
 
@@ -479,7 +482,10 @@ def receive_owned(run,intent,data):
 
 
 
-def isolation(run, offline=False, *, build_settings=None, isolated_simulators=False):
+REFUSED_BOOT = "simulator-boot-refused"
+
+
+def isolation(run, offline=False, *, build_settings=None, isolated_simulators=False, refuse_simulators=False):
     """Keep writable compiler caches and outputs private; leave CPU jobs to the tools."""
     paths = {name:run/name for name in ("home","tmp","cache","DerivedData","ModuleCache","bin")}
     for folder in paths.values(): folder.mkdir(mode=0o700,exist_ok=True)
@@ -487,7 +493,27 @@ def isolation(run, offline=False, *, build_settings=None, isolated_simulators=Fa
         (paths["bin"]/"kit-sim.py").write_text(SIM_DEVICE_SOURCE)
         (paths["bin"]/"simulator-costs.json").write_text(json.dumps(SIM_BOOT_POLICY))
     wrapper = paths["bin"]/"xcodebuild"
-    script = '''#!/bin/bash
+    # A lease without a boot shares the host. Refuse before CoreSimulator starts
+    # a device: afterwards nothing ties that device to one of the shared runs.
+    refuse = f'''
+refuse_boot() {{
+    : > {shlex.quote(str(run/REFUSED_BOOT))}
+    printf 'mini2: refused %s: this run asked for no simulator boot (sim-boot none)\\n' "$1" >&2
+    exit 64
+}}
+refuse_simulator_test() {{
+    local arg testing=0 simulator=0
+    for arg in "$@"; do
+        case "$arg" in
+            test|test-without-building) testing=1 ;;
+            *platform=macOS*) return 0 ;;
+            *platform=*Simulator*|iphonesimulator*|-sdk=iphonesimulator*|id=*|-destination=id=*|name=*|-destination=name=*) simulator=1 ;;
+        esac
+    done
+    if ((testing && simulator)); then refuse_boot "xcodebuild test on a simulator"; fi
+}}
+''' if refuse_simulators else ""
+    script = "#!/bin/bash" + refuse + '''
 passthrough=0
 list=0
 scheme=0
@@ -512,7 +538,7 @@ if ((testing)) && [[ -n "${MINI2_SIM_DEVICE_SET:-}" ]]; then
     printf 'mini2 xcodebuild: isolated simulator runs must use simctl, not Xcode XCTest destinations\\n' >&2
     exit 64
 fi
-if [[ "${MINI2_MAX_BOOTED_SIMULATORS:-0}" == 0 ]]; then testing=0; fi
+''' + ("refuse_simulator_test \"$@\"\n" if refuse_simulators else "") + '''if [[ "${MINI2_MAX_BOOTED_SIMULATORS:-0}" == 0 ]]; then testing=0; fi
 args=()
 while (($#)); do
     case "$1" in
@@ -537,6 +563,22 @@ exec /usr/bin/xcodebuild "${args[@]}"'''
                    " PROVISIONING_PROFILE= PROVISIONING_PROFILE_SPECIFIER=")
     wrapper.write_text(script + "\n")
     wrapper.chmod(0o700)
+    if refuse_simulators:
+        xcrun = paths["bin"]/"xcrun"
+        xcrun.write_text("#!/bin/bash" + refuse + '''
+if [[ "${1:-}" == simctl ]]; then
+    action=2
+    if [[ "${2:-}" == --set ]]; then action=4; elif [[ "${2:-}" == --set=* ]]; then action=3; fi
+    case "${!action:-}" in
+        boot) refuse_boot "simctl boot" ;;
+        bootstatus) for arg in "$@"; do if [[ "$arg" == -b ]]; then refuse_boot "simctl bootstatus -b"; fi; done ;;
+    esac
+elif [[ "${1:-}" == xcodebuild ]]; then
+    refuse_simulator_test "$@"
+fi
+exec /usr/bin/xcrun "$@"
+''')
+        xcrun.chmod(0o700)
     if isolated_simulators:
         xcrun = paths["bin"]/"xcrun"
         xcrun.write_text('''#!/bin/bash
@@ -868,7 +910,8 @@ def execute_owned(data):
     build_settings = data.get("buildSettings")
     cores = data.get("cores", 4)
     isolated = data.get("isolatedSimulators") is True
-    task_env = isolation(run, offline=bool(snapshot), build_settings=build_settings, isolated_simulators=isolated)
+    task_env = isolation(run, offline=bool(snapshot), build_settings=build_settings, isolated_simulators=isolated,
+                         refuse_simulators=data.get("refuseSimBoot") is True)
     if isolated:
         if not data.get("dynamic") or data.get("maxBootedSimulators") != 1 or data.get("simProject") or data.get("simManagedProject"):
             raise RuntimeError("invalid isolated simulator intent")
@@ -1008,6 +1051,9 @@ def execute_owned(data):
             errors.append("terminal simulator inventory unavailable")
     if simulator_over and code == 0:
         code = 1  # A short payload can finish between samples; keep its receipt nonzero.
+    refused_boot = (run/REFUSED_BOOT).exists()
+    if refused_boot and code == 0:
+        code = 1  # The command ignored the refusal; it did not run what it meant to run.
     atomic(run/"tracked.json", list(tracked.values()))
     atomic(run/"ownership.json",ownership)
     receipt = dict(spawn=spawn, runId=data["runId"], boot=boot, treeUsage=usage.summary(),
@@ -1018,6 +1064,8 @@ def execute_owned(data):
                    remaining=describe_survivors(remaining.values()), stopped=stopped,
                    endedAt=time.time(), unrelatedObserved=sum(value is False for value in ownership.values()),
                    peakTreeRssBytes=peak_tree_rss, maxChildRssBytes=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+    if refused_boot:
+        receipt["simBootRefused"] = True
     if build_settings:
         receipt["buildSettings"] = build_settings
     if snapshot:

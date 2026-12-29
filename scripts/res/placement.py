@@ -15,6 +15,7 @@ from pathlib import Path
 from host_records import append, label
 import local_control as local
 import mini2_control as mini
+from sim_boot_cost import sim_admission_cost, sim_boot, sim_boot_kind, sim_default_notice
 
 RES = str(Path(__file__).resolve().with_name("res"))
 WAITABLE = {"open", "load", "load5", "memory", "disk", "pressure", "fifo", "checkout-held",
@@ -50,6 +51,9 @@ def constraint(args, machine, fields):
     for name in ("os", "arch"):
         if getattr(args, name) and getattr(args, name) != fields.get(name): return name
     missing = set(filter(None, args.need.split(","))) - set(fields.get("caps", "").split(","))
+    # Only the main mini may price a boot for work that names no simulator capability.
+    if runner != "main" and getattr(args, "sim_boot", None) in ("warm", "cold") and mini.SIM_CAP not in args.need.split(","):
+        missing.add(mini.SIM_CAP)
     if missing: return "missing-cap:" + ",".join(sorted(missing))
 
 
@@ -88,13 +92,16 @@ def darwin(root, args, machine):
         reason = constraint(args, machine, fields)
         if reason or row[2] != "open": return candidate(machine, reason or "policy")
         details = {}
+        kind = sim_boot_kind(getattr(args, "sim_boot", None), args.need)
         if main:
             if not local.activated(root): return candidate(machine, "unmigrated-local")
             cfg, parsed = local.configuration(root)
             sample = local.sample_with_refresh(root, cfg, parsed)
             _, cost = local.cost_for(args, cfg, sample)
+            if kind != "none": cost = sim_admission_cost(cost, sim_boot(kind, sample["cores"]))
             now = time.time()
             reason = local.gate(root, cfg, sample, cost, details, now=now)
+            if kind != "none" and local.claims(root): reason = "simulator-boot-exclusive"
             if reason == "open" and queue_blocks(root/"local-waiters", cost,
                     lambda old: local.gate(root, cfg, sample, old["cost"], now=now), cfg["LOCAL_MAX_BYPASS"]):
                 reason = "fifo"
@@ -106,16 +113,21 @@ def darwin(root, args, machine):
         else:
             dynamic = mini.dynamic_row(row)
             cost = mini.weights(mini_args(args))
+            cores = mini.numeric_metric(mini.metrics(root, time.time()).get("cores"), True)
+            if kind != "none" and cores is not None: cost = sim_admission_cost(cost, sim_boot(kind, cores))
             reason = mini.admission(root, mini.config(root), time.time(), cost[2],
                                     args.need.split(",") if args.need else [],
-                                    cost=cost if dynamic else None, details=details)
+                                    cost=cost if dynamic else None, details=details, sim_kind=kind)
             if reason == "open" and not dynamic and mini.lease_holds(root): reason = "held"
             if reason == "open" and queue_blocks(root/"mini2-waiters", cost,
                     lambda old: mini.queued_admission(root, mini.config(root), time.time(), old), mini.MAX_BYPASS if dynamic else 0):
                 reason = "fifo"
         charged = details.get("chargedCores")
         spare = details["limits"][0] - charged - cost[0] if charged is not None else None
-        return candidate(machine, reason, spare)
+        row = candidate(machine, reason, spare)
+        # The main controller queues a boot until the host is empty.
+        if kind != "none" and reason == "simulator-boot-exclusive": row["eligible"] = True
+        return row
     except (local.LocalConfigError, local.MetricsUnavailable) as error:
         return dict(candidate(machine, local.failure_gate(error)), detail=str(error))
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
@@ -180,6 +192,7 @@ def calculate(root, args, *, exclude=None, deadline=None):
             if others: cmd += ["--hard-exclude-host", ",".join(others)]
         if machine == "main" and args.lane: cmd += ["--lane", args.lane]
         if args.need: cmd += ["--need", args.need]
+        if machine in ("main", "mini2") and getattr(args, "sim_boot", None): cmd += ["--sim-boot", args.sim_boot]
         row["argv"] = cmd
     if args.build_runners:
         # A portable recipe prefers devbox, then mini2, then main. Do not
@@ -209,6 +222,7 @@ def parser():
         p.add_argument("--" + name, default="")
     p.add_argument("--profile", choices=("heavy", "medium", "light"), default="heavy")
     p.add_argument("--build-runners", choices=("devbox", "mini2", "devbox,mini2"), help="runners configured for a portable build")
+    p.add_argument("--sim-boot", choices=("none", "warm", "cold"), help="simulator this run boots; prices both minis")
     p.add_argument("--darwin-build", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--lane", default="")
     p.add_argument("--pin", choices=("main", "mini2", "devbox"))
@@ -225,10 +239,10 @@ def parser():
     return p
 
 
-def local_hint(root, need, profile, project, cores=None, mem_gib=None, disk_gib=None, *, deadline=None):
+def local_hint(root, need, profile, project, cores=None, mem_gib=None, disk_gib=None, *, deadline=None, sim_boot=None):
     try:
         args = parser().parse_args(["place", "--need", need, "--profile", profile, "--project", project])
-        args.cores, args.mem_gib, args.disk_gib = cores, mem_gib, disk_gib
+        args.cores, args.mem_gib, args.disk_gib, args.sim_boot = cores, mem_gib, disk_gib, sim_boot
         rows = calculate(root, args, exclude="main", deadline=deadline)
         row = next((r for r in rows if r["reason"] == "open"), None)
         if row:
@@ -276,7 +290,8 @@ def claim(root, args):
                "--by", args.by, "--project", args.project, "--task", args.task,
                "--for", args.purpose, "--pid", str(args.pid)]
         if machine == "main" and args.wrapper: cmd.append("--wrapper")
-        env = dict(os.environ, RES_DIR=str(root), RES_PLACEMENT_MACHINE=machine, RES_PLACEMENT_REQUEST=json.dumps(vars(args)))
+        env = dict(os.environ, RES_DIR=str(root), RES_PLACEMENT_MACHINE=machine, RES_PLACEMENT_REQUEST=json.dumps(vars(args)),
+                   RES_SIM_BOOT_NOTICED="1")
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, env=env, start_new_session=True) as proc:
             def cancel(sig, frame):
                 try: os.killpg(proc.pid, sig)
@@ -318,6 +333,7 @@ def main():
         raise ValueError("unknown capability " + ",".join(sorted(unknown)) + "; known: " + ", ".join(sorted(known)))
     for value, minimum in ((args.cores, .25), (args.mem_gib, .25), (args.disk_gib, 0)):
         if value is not None and not (minimum <= value <= 65536): raise ValueError("invalid cost")
+    sim_default_notice("res place" if args.operation == "place" else "res claim-any", args.sim_boot, args.need)
     if args.operation == "claim-any": return claim(mini.root_dir(), args)
     rows = calculate(mini.root_dir(), args)
     for row in rows:

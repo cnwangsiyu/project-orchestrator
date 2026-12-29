@@ -7,7 +7,7 @@ set -u
 set -m
 # Stock CocoaPods otherwise searches public GitHub with the failing (possibly internal) dependency text.
 export COCOA_PODS_ENV=development
-usage='usage: heavy-build.sh [--watch-pid <long-lived worker PID>] [--needs signing|device|private-inputs|simulator-gui] -- <command...>; finite timeout minutes, optional HEAVY_BUILD_LANE=heavy-lane-N and absolute HEAVY_BUILD_LOG=*.log/*.txt/*.out'
+usage='usage: heavy-build.sh [--watch-pid <long-lived worker PID>] [--needs signing|device|private-inputs|simulator-gui] -- <command...>; finite timeout minutes, optional HEAVY_BUILD_LANE=heavy-lane-N, HEAVY_BUILD_SIM_BOOT=none|warm|cold and absolute HEAVY_BUILD_LOG=*.log/*.txt/*.out'
 case "${1:-}" in --help|-h) printf '%s\n' "$usage"; exit 0 ;; esac
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 res="${RES_COMMAND:-$script_dir/res/res}"
@@ -18,6 +18,12 @@ task="${HEAVY_BUILD_TASK:?set HEAVY_BUILD_TASK}"
 timeout="${HEAVY_BUILD_TIMEOUT:-60}"
 preferred_lane="${HEAVY_BUILD_LANE:-}"
 build_log="${HEAVY_BUILD_LOG:-}"
+sim_boot=()
+case "${HEAVY_BUILD_SIM_BOOT-unset}" in
+  unset) ;;
+  none|warm|cold) sim_boot=(--sim-boot "$HEAVY_BUILD_SIM_BOOT") ;;
+  *) echo 'heavy-build: use HEAVY_BUILD_SIM_BOOT=none|warm|cold' >&2; exit 2 ;;
+esac
 watch_pid='' needs=''
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -81,6 +87,9 @@ if [ -n "${HEAVY_BUILD_MINI2_COMMAND:-}${HEAVY_BUILD_MINI2_REPO:-}${HEAVY_BUILD_
 fi
 if [ "$placement" = auto ] && { [ -z "$runners" ] || [ -z "${HEAVY_BUILD_NEED:-}" ]; }; then
   echo 'heavy-build: portable builds require HEAVY_BUILD_NEED=CAP HEAVY_BUILD_DEVBOX_REPO=ROOT HEAVY_BUILD_DEVBOX_COMMAND=COMMAND HEAVY_BUILD_DEVBOX_OUT=DIR heavy-build.sh -- COMMAND (or configure the mini2 recipe); main-only builds use heavy-build.sh --needs REASON -- COMMAND' >&2; exit 2
+fi
+if [ "$placement" = auto ] && [[ ",${HEAVY_BUILD_NEED:-}," != *,xcode-ios-sim-compile,* ]] && [[ "${HEAVY_BUILD_SIM_BOOT:-none}" != none ]]; then
+  echo 'heavy-build: a portable build with HEAVY_BUILD_SIM_BOOT=warm|cold requires HEAVY_BUILD_NEED=xcode-ios-sim-compile' >&2; exit 2
 fi
 if [ "$placement" = local ] && [ -n "$runners" ]; then
   echo 'heavy-build: omit remote recipe variables when using heavy-build.sh --needs REASON -- COMMAND' >&2; exit 2
@@ -245,6 +254,9 @@ legacy_pair() {
     delay=$((delay * 2)); [ "$delay" -le 15 ] || delay=15
   done
 }
+if [ "$placement" = local ] && [[ "$capability" != *dynamic-local* ]] && [[ "${HEAVY_BUILD_SIM_BOOT:-none}" != none ]]; then
+  echo 'heavy-build: this main-mini controller cannot reserve a simulator boot; unset HEAVY_BUILD_SIM_BOOT' >&2; exit 2
+fi
 if [ "$modern" -eq 1 ]; then
   args=(wait-build --timeout "$timeout")
   if [ "$placement" = auto ]; then
@@ -261,6 +273,7 @@ if [ "$modern" -eq 1 ]; then
   if [ "$placement" = auto ] || [[ "$capability" = *dynamic-local* ]]; then
     [ -z "${HEAVY_BUILD_CORES:-}" ] || args+=(--cores "$HEAVY_BUILD_CORES")
     [ -z "${HEAVY_BUILD_MEM_GIB:-}" ] || args+=(--mem-gib "$HEAVY_BUILD_MEM_GIB")
+    args+=(${sim_boot[@]+"${sim_boot[@]}"})
   fi
   [ -z "${HEAVY_BUILD_NEED:-}" ] || args+=(--need "$HEAVY_BUILD_NEED")
   [ -z "$preferred_lane" ] || args+=(--lane "$preferred_lane")
@@ -275,7 +288,7 @@ if [ "$modern" -eq 1 ]; then
     spawning=1
     node "$script_dir/mini2-run.mjs" --parent-lease "$remote_lease" --by "$by" --project "$project" --task "$task" \
       "${mini2_input[@]}" \
-      --out "$HEAVY_BUILD_MINI2_OUT" --artifact "$HEAVY_BUILD_MINI2_ARTIFACT" --need "$HEAVY_BUILD_NEED" \
+      --out "$HEAVY_BUILD_MINI2_OUT" --artifact "$HEAVY_BUILD_MINI2_ARTIFACT" --need "$HEAVY_BUILD_NEED" ${sim_boot[@]+"${sim_boot[@]}"} \
       --disk-gib "${HEAVY_BUILD_DISK_GIB:-16}" --timeout "${HEAVY_BUILD_MINI2_TIMEOUT:-10}" -- "$HEAVY_BUILD_MINI2_COMMAND" &
     child=$!; spawning=0
     wait "$child"; status=$?; child=''

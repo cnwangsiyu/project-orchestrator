@@ -67,11 +67,17 @@ function result(out) {
 function invoke(...args) {
   return spawnSync(res, args, { env, encoding: 'utf8', timeout: 15000 });
 }
+function giveBack(slot, by) {
+  const out = invoke('return', slot, '--by', by);
+  assert.equal(out.status, 0, out.stderr || out.error?.message);
+}
+const holder = slot => /^by\t(.*)$/m.exec(fs.readFileSync(path.join(root, 'locks', slot + '.d', 'info'), 'utf8'))?.[1];
+// Only for a slot nobody is waiting for: a waiter may take it again before
+// this looks, and then the directory belongs to the waiter.
 function release(leases, by) {
   for (const { slot } of leases) {
-    const out = invoke('return', slot, '--by', by);
-    assert.equal(out.status, 0, out.stderr);
-    assert.equal(fs.existsSync(path.join(root, 'locks', slot + '.d')), false);
+    giveBack(slot, by);
+    assert.equal(fs.existsSync(path.join(root, 'locks', slot + '.d')), false, `${slot} is still held after ${by} returned it`);
   }
 }
 try {
@@ -128,10 +134,15 @@ try {
   const concurrent = (by, args = admission(by)) => new Promise((resolve, reject) => {
     const child = spawn(res, args, { env });
     let stdout = '', stderr = '';
+    // Longer than any admission wait in this suite; a stuck res fails here.
+    const watchdog = setTimeout(() => {
+      child.kill('SIGKILL'); child.stdout.destroy(); child.stderr.destroy();
+      reject(Error(`res ${args[0]} --by ${by} did not finish in 30 s; stdout: ${stdout}; stderr: ${stderr}`));
+    }, 30_000);
     child.stdout.on('data', data => { stdout += data; });
     child.stderr.on('data', data => { stderr += data; });
     child.on('error', reject);
-    child.on('close', status => resolve({ status, stdout, stderr, by }));
+    child.on('close', status => { clearTimeout(watchdog); resolve({ status, stdout, stderr, by }); });
   });
   const raced = await Promise.all([concurrent('first'), concurrent('second')]);
   assert.deepEqual(raced.map(out => out.status).sort(), [0, 2], JSON.stringify(raced));
@@ -145,15 +156,20 @@ try {
   const waiting = admission('forecast');
   waiting[waiting.indexOf('--timeout') + 1] = '0.25';
   const pending = concurrent('forecast', [...waiting, '--hard-exclude-host', beta]);
-  const observationDeadline = Date.now() + 3000;
-  let deferred;
-  do {
-    deferred = fs.readFileSync(path.join(root, 'log.tsv'), 'utf8').includes('batch-defer');
-    if (!deferred) await pause(20);
-  } while (!deferred && Date.now() < observationDeadline);
-  release([{ slot: held }], 'older');
+  let ended;
+  pending.then(out => { ended = out; }, error => { ended = error; });
+  const observationDeadline = Date.now() + 10_000;
+  while (!fs.readFileSync(path.join(root, 'log.tsv'), 'utf8').includes('batch-defer')) {
+    assert.ok(!ended, `the forecast ended before it deferred: ${ended?.stderr ?? ended}`);
+    assert.ok(Date.now() < observationDeadline, 'the forecast did not defer in 10 s');
+    await pause(20);
+  }
+  // The forecast is waiting for exactly this slot and may own it before
+  // `return` even exits, so read the new owner instead of an empty lock.
+  giveBack(held, 'older');
   const forecast = result(await pending);
-  assert.equal(deferred, true);
+  assert.deepEqual(forecast.leases.map(({ slot }) => slot), [held]);
+  assert.equal(holder(held), 'forecast', 'the waiter owns the slot that was returned');
   assert.equal(forecast.strategy, 'weighted-single');
   assert.equal(forecast.workers, 2);
   assert.ok(forecast.initialQueueForecast.estimatedQueueSec > 0);
