@@ -2056,6 +2056,33 @@ async function hygieneScenarios() {
   console.log('PASS dirty nested submodules preserve patches, name previous job and clean checkout succeeds');
 }
 
+async function projectOriginScenarios() {
+  const pin=['--exclude-host','192.0.2.2'], file=f=>path.join(f.shared,'devbox-project-origins.json');
+  const other=(f,name,origin)=>{const repo=path.join(f.dir,name);fs.mkdirSync(repo);git(repo,'init','-q');fs.writeFileSync(path.join(repo,'other'),name);git(repo,'add','.');git(repo,'commit','-qm',name);if(origin)git(repo,'remote','add','origin',origin);return repo;};
+  const copy=(f,name,origin,...flags)=>{const repo=path.join(f.dir,name);execFileSync('git',['clone','-q',...flags,'file://'+f.repo,repo],{env:fixtureEnv});if(origin)git(repo,'remote','set-url','origin',origin);return repo;};
+  const f=fixture({canonical:true});git(f.repo,'remote','add','origin','git@code.byted.org:fleet/app.git');
+  const as=(repo,project='fixture')=>run({...f,repo},[...pin,'--project',project]);
+  ok(await as(f.repo));const ws=workspace(f), head=git(ws,'rev-parse','HEAD');
+  const ops=name=>f.events().filter(event=>event.op===name).length;
+  const refused=async(repo,pattern)=>{const taken=ops('take'),checkouts=ops('checkout');const r=await as(repo);assert.notEqual(r.code,0,r.stdout);assert.match(r.stdout+r.stderr,pattern);
+    assert.equal(ops('take'),taken,'refused before a lease');assert.equal(ops('checkout'),checkouts);assert.equal(git(ws,'rev-parse','HEAD'),head);return r;};
+  // With no record yet, the slot receipt names the repository.
+  fs.rmSync(file(f),{force:true});
+  const foreign=other(f,'foreign','https://code.byted.org/fleet/tools.git');
+  await refused(foreign,/--repo .*foreign has origin code\.byted\.org\/fleet\/tools, but project "fixture" uses .* of code\.byted\.org\/fleet\/app; the two share no history\. .*separate --project name.*right --repo/);
+  const reads=ops('store-origins');await refused(foreign,/share no history/);assert.equal(ops('store-origins'),reads,'the record answers the second time');
+  await refused(other(f,'no-origin'),/has no network origin, but project "fixture"/);
+  await refused(copy(f,'shallow','git@code.byted.org:fork/app.git','--depth=1'),/cannot be proved from a shallow clone/);
+  ok(await as(foreign,'tools'));
+  // The same repository in other URL forms, a fork, a moved remote and a clone of a local path keep working.
+  for(const [name,origin,...flags] of [['https','https://code.byted.org/fleet/app.git'],['ssh','ssh://git@code.byted.org/fleet/app'],['same-shallow','https://code.byted.org/fleet/app','--depth=1'],
+    ['fork','git@code.byted.org:someone/app.git'],['moved','git@git.example.invalid:new/app.git'],['local',null]]) ok(await as(copy(f,name,origin,...flags)));
+  const [entry]=Object.values(JSON.parse(fs.readFileSync(file(f)))).filter(row=>row.project==='fixture');
+  assert.deepEqual(Object.keys(entry.origins).sort(),['code.byted.org/fleet/app','code.byted.org/someone/app','git.example.invalid/new/app']);
+  returned(f);
+  console.log('PASS a project refuses an unrelated repository before a lease; URL forms, forks, moved remotes and local clones still run');
+}
+
 async function nestedResidueScenarios() {
   const nest=(ws,name)=>{const repo=path.join(ws,name);fs.mkdirSync(repo,{recursive:true});git(repo,'init','-q');fs.writeFileSync(path.join(repo,'only'),'unique');git(repo,'add','.');git(repo,'commit','-qm','unique');return repo;};
   const marks=f=>Object.values(JSON.parse(fs.readFileSync(path.join(f.shared,'devbox-dirty-slots.json'))));
@@ -3071,6 +3098,7 @@ async function diskGcBudgetScenarios() {
 async function scenarios() {
   const only = process.env.DEVBOX_TEST_CASE;
   if (!only || only === 'nested-residue') { await nestedResidueScenarios(); if (only) return; }
+  if (!only || only === 'project-origin') { await projectOriginScenarios(); if (only) return; }
   if (!only || only === 'disk-gc-budget') { await diskGcBudgetScenarios(); if (only) return; }
   if (!only || only === 'employee-disk-reserve') { await employeeDiskReserveScenarios(); if (only) return; }
   if (!only || only === 'toolchains') { await toolchainScenarios(); if (only) return; }

@@ -177,4 +177,36 @@ try {
     fs.rmSync(f.workspace, { recursive: true }); assert.equal(f.checkout({ repair: true, commit: undefined }).code, 0); assert.ok(!fs.existsSync(f.workspace));
     console.log('PASS the quarantine is bounded without eviction and repair reuses the same cleaning');
   }
+  {
+    // Another repository's commit has other ignore rules, so output that the project ignores becomes untracked.
+    const f = fixture(), source = path.join(path.dirname(f.root), 'source'), meta = f.at('.devbox-run.json');
+    fs.writeFileSync(path.join(source, '.gitignore'), 'build/\n/.data/\napps/ui/.data/\nscenes/\n'); git(source, 'commit', '-qam', 'ignore output');
+    git(f.repository, 'fetch', '-q', source, 'HEAD:refs/heads/project'); const project = f.commit = git(source, 'rev-parse', 'HEAD'); f.ok();
+    const foreign = path.join(path.dirname(f.root), 'foreign'); fs.mkdirSync(foreign); git(foreign, 'init', '-q');
+    fs.writeFileSync(path.join(foreign, 'other'), 'other'); git(foreign, 'add', '.'); git(foreign, 'commit', '-qm', 'foreign');
+    git(f.repository, 'fetch', '-q', foreign, 'HEAD:refs/heads/foreign'); f.commit = git(foreign, 'rev-parse', 'HEAD');
+    // The clone is fully pushed: outside .data it would be removed.
+    const kept = ['apps/ui/.data/only-copy', 'scenes/doc/.data/run/result', '.data/run/top'], clone = f.nest('scenes/doc/.data/clone');
+    for (const name of kept) { fs.mkdirSync(path.dirname(f.at(name)), { recursive: true }); fs.writeFileSync(f.at(name), name); }
+    fs.writeFileSync(f.at('scenes/doc/plain'), 'leftover');
+    const intact = () => { for (const name of kept) assert.equal(fs.readFileSync(f.at(name), 'utf8'), name); assert.ok(fs.existsSync(path.join(clone, 'file'))); };
+    const switched = f.checkout(); assert.equal(switched.code, 0, switched.stderr); assert.deepEqual(switched.nested, {});
+    intact(); assert.ok(!fs.existsSync(f.at('scenes/doc/plain')), 'other leftovers are still cleaned');
+    // Something that cannot be cleaned beside a kept .data is still named.
+    f.commit = project; f.ok(); f.commit = git(foreign, 'rev-parse', 'HEAD');
+    fs.mkdirSync(f.at('apps/ui/stuck')); fs.writeFileSync(f.at('apps/ui/stuck/a'), 'a'); fs.symlinkSync(path.join(foreign, '.git'), f.at('apps/ui/stuck/.git'));
+    const refused = f.checkout(); assert.notEqual(refused.code, 0); assert.match(refused.stderr, /slot still dirty: .*left: "apps\//); intact();
+    assert.equal(git(f.workspace, 'rev-parse', 'HEAD'), f.commit, 'the failed switch left the foreign commit');
+    fs.unlinkSync(f.at('apps/ui/stuck/.git'));
+    const repair = { repair: true, commit: undefined, job: undefined, holder: undefined, runId: undefined };
+    const repaired = () => { assert.equal(f.checkout(repair).code, 0); assert.equal(git(f.workspace, 'rev-parse', 'HEAD'), project); assert.equal(git(f.workspace, 'status', '--porcelain'), ''); intact(); };
+    const receipt = JSON.parse(fs.readFileSync(meta)); assert.equal(receipt.commit, project); repaired();
+    // A receipt written before commits were recorded: the reflog shows where HEAD was at that time.
+    git(f.workspace, 'reset', '-q', '--hard', f.commit);
+    const { commit, ...old } = receipt; fs.writeFileSync(meta, JSON.stringify({ ...old, lastUsed: Date.now() / 1000 - 60 }));
+    const log = path.join(git(f.workspace, 'rev-parse', '--absolute-git-dir'), 'logs/HEAD'), moves = fs.readFileSync(log, 'utf8').trim().split('\n');
+    fs.writeFileSync(log, moves.map((line, i) => i === moves.length - 1 ? line : line.replace(/> \d+ /, `> ${Math.floor(Date.now() / 1000) - 120} `)).join('\n') + '\n');
+    repaired(); assert.equal(JSON.parse(fs.readFileSync(meta)).commit, project);
+    console.log('PASS nested .data is kept and not dirty, and repair returns to the last prepared commit of the project');
+  }
 } finally { fs.rmSync(temp, { recursive: true, force: true }); }

@@ -1165,6 +1165,25 @@ with open(str(record)+'.lock','a') as lock:
     if not re.fullmatch(r'[A-Za-z0-9_.-]+',name) or name in ('.','..'): raise ValueError('invalid store name')
     print(name)
 `,
+  // Which repositories have used this project's store, read from its slot receipts: {origin: [root commits]}.
+  'store-origins': pythonHeader + 'import subprocess\n' + slotScopePython + `
+root=pathlib.Path(d['root']); record=root/'store-index'/d['key']; found={}
+name=record.read_text() if record.is_file() else d['key']
+if not name or '/' in name or name in ('.','..'): raise ValueError('invalid store index')
+for tree in [root,*map(pathlib.Path,(d.get('treeConfig') or {}).get('extraRoots',[]))]:
+    for meta in (tree/'wt'/d['project']/name).glob('*/.devbox-run.json'):
+        if meta.is_symlink(): continue
+        try: old=json.loads(meta.read_text())
+        except ValueError: continue # A preparation is writing it now.
+        origin=old.get('origin')
+        if not origin or found.get(origin): continue
+        found[origin]=[]
+        try: rows=slot_git(meta.parent,'log','--max-parents=0','--format=%H %s',slot_last_commit(meta.parent,old),'--').decode(errors='replace').splitlines()
+        except subprocess.CalledProcessError: continue
+        # The snapshot of a shallow or partial clone has no history.
+        found[origin]=[row.split()[0] for row in rows if ' devbox snapshot of ' not in row]
+print(json.dumps(found))
+`,
   submodule: pythonHeader + 'import subprocess\n' + pinnedObjectsPython + slotHygienePython + `
 ws,repo=slot_paths(d); parent=ws; gd=slot_gitdir(ws,repo)
 for ancestor in d.get('ancestors',[]):
@@ -1248,7 +1267,7 @@ if d.get('reuseAllowed') and result['present'] and all(item['present'] for item 
     if result['sameRefClean']:
         result['sameRefClean']=old.get('repository')==d['repository'] and old.get('slot')==d['slot'] and not old.get('untracked')
         if result['sameRefClean']:
-            meta.write_text(json.dumps({'slot':d['slot'],'repository':d['repository'],'lastUsed':time.time(),'untracked':[],'job':d['job'],'holder':d['holder'],'runId':d['runId'],'affinity':d.get('affinity'),'origin':d.get('archiveOrigin')}))
+            meta.write_text(json.dumps({'slot':d['slot'],'repository':d['repository'],'lastUsed':time.time(),'untracked':[],'job':d['job'],'holder':d['holder'],'runId':d['runId'],'affinity':d.get('affinity'),'origin':d.get('archiveOrigin'),'commit':d['commit']}))
             for name in ['gradle','npm','pnpm','ccache','pip','toolchains']: (root/'shared'/name).mkdir(parents=True,exist_ok=True)
 print(json.dumps(result))
 `,
@@ -1270,10 +1289,11 @@ if d.get('repair') and not (ws.exists() and any(ws.iterdir())): sys.exit(0) # A 
 with open(str(repo)+'.lock','a') as lock:
     fcntl.flock(lock,fcntl.LOCK_EX)
     if d.get('repair'):
-        # Same cleaning as before a run, at the commit that is already checked out.
-        slot_gitdir(ws,repo); d['commit']=slot_git(ws,'rev-parse','HEAD').decode().strip()
+        # Same cleaning as before a run, at the last commit that was prepared here. HEAD can be the commit that failed.
+        slot_gitdir(ws,repo)
         if meta.is_symlink(): raise ValueError('unsafe slot receipt or gitfile: '+str(ws))
         kept=json.loads(meta.read_text()) if meta.is_file() else {}
+        d['commit']=slot_last_commit(ws,kept)
         d.update({name:kept.get(name) for name in ('affinity','job','holder','runId')},archiveOrigin=kept.get('origin'),
                  previousOwner={name:kept.get(name) for name in ('job','runId','holder')})
     require_pinned_objects(repo,d['commit'],'worktree')
@@ -1333,9 +1353,9 @@ with open(str(repo)+'.lock','a') as lock:
                 if target.is_file(): target.unlink()
         slot_git(ws,'reset','--hard',d['commit'])
         # BC-117: drop untracked leftovers of earlier runs (not ignored build caches) so each run sees only its own overlay.
-        slot_clean(ws,'-e','.data/')
+        slot_clean(ws,*SLOT_KEEP)
         # The new commit can change ignore rules or retire a module, which exposes further repositories.
-        if slot_clear_nested([ws],ws,d,planned): slot_clean(ws,'-e','.data/')
+        if slot_clear_nested([ws],ws,d,planned): slot_clean(ws,*SLOT_KEEP)
         def restore_existing(tree,parent_gd):
             for rel,pin in slot_links(tree):
                 child=slot_child(tree,rel)
@@ -1344,13 +1364,13 @@ with open(str(repo)+'.lock','a') as lock:
                 restore_existing(child,child_gd)
         restore_existing(ws,gd)
         nested_warn(ws)
-        slot_refuse_dirty('slot still dirty',ws,slot_status(ws,'--','.',':(exclude).data'))
+        slot_refuse_dirty('slot still dirty',ws,slot_leftovers(ws))
     else:
         if ws.exists() and any(ws.iterdir()): raise ValueError('unowned partial checkout: '+str(ws))
         ws.parent.mkdir(parents=True,exist_ok=True)
         subprocess.run(['git','--git-dir='+str(repo),'worktree','add','--detach',str(ws),d['commit']],check=True,stdout=subprocess.DEVNULL)
     if d.get('lfsFiles'): print('DEVBOX_LFS='+json.dumps(slot_lfs_place(ws,slot_gitdir(ws,repo),d['lfsFiles'])),flush=True)
-    meta.write_text(json.dumps({'slot':d['slot'],'repository':d['repository'],'lastUsed':time.time(),'untracked':d['untracked'],'job':d.get('job','unknown'),'holder':d['holder'],'runId':d['runId'],'affinity':d.get('affinity'),'origin':d.get('archiveOrigin')}))
+    meta.write_text(json.dumps({'slot':d['slot'],'repository':d['repository'],'lastUsed':time.time(),'untracked':d['untracked'],'job':d.get('job','unknown'),'holder':d['holder'],'runId':d['runId'],'affinity':d.get('affinity'),'origin':d.get('archiveOrigin'),'commit':d['commit']}))
     exclude=pathlib.Path(subprocess.check_output(['git','-C',str(ws),'rev-parse','--path-format=absolute','--git-path','info/exclude'],text=True).strip())
     exclude.parent.mkdir(parents=True,exist_ok=True)
     previous=exclude.read_bytes() if exclude.exists() else b''
@@ -2235,6 +2255,48 @@ export async function storeIdentity(repo, project, state, originOverride) {
   if (project) return repositoryId('project:' + project);
   if (originOverride !== undefined) return repositoryId('origin:' + normalizedOrigin(originOverride, repo));
   return (await checkoutIdentity(repo, state)).id;
+}
+
+// A project name selects one source store and one checkout for each slot, so all its runs must use one repository.
+// Under another repository's commit the ignore rules differ and earlier output turns into leftovers.
+const projectOriginFile = () => path.join(sharedDir(), 'devbox-project-origins.json');
+
+// Before the first record, the slot receipts tell which repository a project already uses.
+async function receiptOrigins(opts, state) {
+  const found = {}, deadline = Date.now() + 30000, skip = quarantinedHosts(sharedDir());
+  const rows = [...readRegistry(sharedDir(), 'devbox-cn'), ...readRegistry(sharedDir(), 'devbox-cn-light')].filter(row => row.target && !skip.has(row.host));
+  await Promise.all([...new Map(rows.map(row => [row.host, row])).values()].map(async row => {
+    try {
+      const root = await hostRoot(row, state, { deadline });
+      const origins = JSON.parse(checked(await ssh(row, 'store-origins', { root, project: opts.project, key: opts.snapshot.storeKey }, { state, deadline }), 'project origins'));
+      for (const [origin, roots] of Object.entries(origins)) found[origin] = [...new Set([...found[origin] || [], ...roots])];
+    } catch (error) { console.warn(`cannot read the earlier repositories of project ${opts.project} on ${row.host}: ${error.message}`); }
+  }));
+  return Object.keys(found).length ? found : undefined;
+}
+
+async function checkProjectOrigin(opts, state) {
+  const { storeKey, scanOrigin, sourceCommit, commit } = opts.snapshot;
+  if (storeKey !== repositoryId('project:' + opts.project)) return; // The store is keyed by the origin itself.
+  const origin = scanOrigin && !path.isAbsolute(scanOrigin) ? scanOrigin : null; // A local path does not name a repository.
+  let known;
+  try { known = JSON.parse(fs.readFileSync(projectOriginFile(), 'utf8'))[storeKey]?.origins; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  if (known?.[origin]?.length) return;
+  if (!known && origin) known = await receiptOrigins(opts, state);
+  const git = args => execute('git', ['-C', opts.repo, ...args], { state, env: offlineGitEnv(process.env) });
+  const shallow = checked(await git(['rev-parse', '--is-shallow-repository']), 'source history').trim() === 'true';
+  const roots = shallow ? [] : checked(await git(['rev-list', '--max-parents=0', sourceCommit || commit, '--']), 'source root commits').trim().split('\n');
+  if (known && !Object.hasOwn(known, origin)) {
+    // Forks and renamed or moved remotes have another origin, but the same first commit.
+    const knownRoots = Object.values(known).flat(), proven = roots.length && knownRoots.length;
+    if (!roots.some(root => knownRoots.includes(root)) && (origin || proven)) {
+      await mergeState(projectOriginFile(), storeKey, { project: opts.project, origins: known }, state);
+      throw Error(`--repo ${opts.repo} has ${origin ? `origin ${origin}` : 'no network origin'}, but project ${JSON.stringify(opts.project)} uses the source store and slot checkouts of ${Object.keys(known).join(', ')}; `
+        + (proven ? 'the two share no history. ' : `shared history cannot be proved${shallow ? ' from a shallow clone (git fetch --unshallow)' : ''}. `)
+        + `Nothing was changed. Use a separate --project name for this repository, or pass the right --repo. If the project moved to a new history, add the new origin to its entry in ${projectOriginFile()}`);
+    }
+  }
+  if (origin) opts.projectOrigins = { ...known, [origin]: roots };
 }
 
 async function scanTransfer(snapshot, scope, bases, state, env = process.env) {
@@ -4198,6 +4260,7 @@ async function shard(opts) {
           emit(`[shard ${opts.shard}] disk guard refused ${row.host} after upload: need 53 GiB free\n`);
           throw Object.assign(Error('post-upload workspace disk guard'), { code: 72 });
         }
+        if (opts.projectOrigins) await mergeState(projectOriginFile(), opts.snapshot.storeKey, { project: opts.project, origins: opts.projectOrigins }, state);
         await mergeState(path.join(cacheDir(), 'devbox-affinity.json'), opts.affinity, { host: row.host, slot: row.slot,
           project: opts.project, repository: opts.snapshot.storeKey, refFamily: opts.refFamily, verifiedWorkspace: true, time: new Date().toISOString() },state);
         if (state.cancel) throw Object.assign(Error('cancelled'), { code: state.cancel });
@@ -5328,6 +5391,7 @@ async function main(args) {
       opts.parentClaim = { slot: row.slot, host: row.host, pid: process.ppid };
     }
     opts.snapshot = await snapshot(opts, temp, state);
+    await checkProjectOrigin(opts, state);
     await prepareSeeds(opts,temp,state);
     if (state.cancel) return state.cancel;
     if (opts.autoQueueTimeout) {
