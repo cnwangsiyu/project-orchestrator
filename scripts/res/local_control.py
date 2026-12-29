@@ -428,6 +428,7 @@ def acquire(root,args):
     queue=root/"local-waiters"; queue.mkdir(parents=True,exist_ok=True)
     ticket=None
     hinted=False
+    announced=None
     deadline=time.monotonic()+args.timeout*60
     # A zero-time take still gets one bounded measurement and refresh, but no backoff.
     probe_deadline=deadline if args.timeout else math.inf
@@ -546,6 +547,9 @@ def acquire(root,args):
                     return
                 if time.monotonic()>=deadline:
                     raise ValueError("local admission busy: "+reason+cpu_summary(details))
+            if announced!=reason:
+                announced=reason
+                print("res local: waiting: "+reason+cpu_summary(details),file=sys.stderr,flush=True)
             if not hinted and args.action in ("wait-lane","wait-build"):
                 hinted=True
                 from placement import local_hint

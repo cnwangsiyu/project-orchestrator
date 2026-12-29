@@ -192,6 +192,13 @@ class RemoteTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"launch admission"): m.launch_gate({**sample,**change},data)
         with self.assertRaisesRegex(RuntimeError,"launch admission"): m.launch_gate(sample,{**data,"loadBasis":"load5"})
 
+    def test_quiet_boot_launch_rechecks_the_same_quiet_rule(self):
+        data=dict(dynamic=True,limits=dict(loadLimit=10,memoryFloorGiB=4,diskFloorGiB=20),loadBasis="load1-quiet-boot",cores=8)
+        sample=dict(load5=12,load1=3.9,load1WindowSeconds=60,availableGiB=20,pressure=1)
+        m.launch_gate(sample,data)
+        for change in (dict(load1=4),dict(load1=None),dict(load1WindowSeconds=None),dict(availableGiB=3.9),dict(pressure=2)):
+            with self.assertRaisesRegex(RuntimeError,"launch admission"): m.launch_gate({**sample,**change},data)
+
     def test_concurrent_guards_isolate_runs_and_respect_legacy_lock(self):
         with tempfile.TemporaryDirectory() as temp,patch.object(m,"ROOT",Path(temp)/"runner"):
             runs=[m.location(str(uuid.uuid4())) for _ in range(3)]

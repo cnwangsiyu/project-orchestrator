@@ -627,4 +627,138 @@ class DynamicMini2Tests(unittest.TestCase):
         self.assertEqual(registry.read_bytes(),original+b"# changed\n")
 
 
+class SimulatorBootAdmissionTests(unittest.TestCase):
+    """An empty, quiet host admits a priced boot; every other gate still closes."""
+    # at, load1, load5, memAvailableGiB, highest load5 in 300 s: refused with
+    # gate "load" on 2026-12-29 while no lease was held (scaled to one clock).
+    RECORDED=((1.22,2.05,22.7,2.22),(1.32,2.05,22.7,2.05),(2.45,2.55,22.7,5.5),(3.78,3.1,22.7,5.7),(3.85,2.5,22.7,2.5))
+
+    args=DynamicMini2Tests.args
+    take=DynamicMini2Tests.take
+    cli=DynamicMini2Tests.cli
+    release=DynamicMini2Tests.release
+
+    def setUp(self):
+        DynamicMini2Tests.setUp(self)
+        m.atomic(self.root/"mini2-config.json",{**self.cfg,"load5Limit":"derived","minAvailableGiB":"derived"})
+        registry=self.root/"resources.tsv"
+        registry.write_text(registry.read_text().replace("caps=cmake-native","caps=cmake-native,"+m.SIM_CAP))
+        m.atomic(self.root/"mini2-facts.json",dict(at=self.now,host=m.HOST,caps=["cmake-native",m.SIM_CAP]))
+        self.set()
+
+    def set(self,**changes):
+        m.atomic(self.root/"mini2-metrics.json",{**self.sample,"at":time.time(),"load1":1.3,"load5":2.6,"load1WindowSeconds":60,**changes})
+
+    def boot(self,**updates):
+        return self.take(**{**dict(need=m.SIM_CAP,cores=2,mem_gib=8,disk_gib=16),**updates})
+
+    def test_recorded_idle_refusals_are_admitted(self):
+        host=m.HOST
+        folder=self.root/"host-samples/history"/host
+        for load1,load5,available,peak in self.RECORDED:
+            with self.subTest(load1=load1,peak=peak):
+                now=time.time()
+                rows=[dict(schema=1,ok=True,host=host,arch="arm64",cores=10,totalGiB=32,at=now-age,load1=load1,load5=five,
+                           load15=2,load1WindowSeconds=60,memAvailableGiB=available,freeGiB=824,pressure=1,compressorGiB=6,
+                           compressedLogicalGiB=13,swapGiB=0.7,freeInactiveGiB=14)
+                      for age,five in ((241,peak),(181,peak),(121,load5),(61,load5),(1,load5))]
+                (self.root/"machine.conf").write_text("ADMISSION_WINDOW_SECONDS=300\n")
+                folder.mkdir(parents=True,exist_ok=True)
+                for file in folder.glob("*"): file.unlink()
+                for row in rows:
+                    day=m.datetime.datetime.fromtimestamp(row["at"],m.datetime.timezone.utc).date()
+                    with (folder/(str(day)+".ndjson")).open("a") as stream: stream.write(json.dumps(row)+"\n")
+                m.atomic(self.root/"host-samples/latest.json",dict(schema=1,hosts={host:rows[-1]}))
+                details={}
+                reason=m.admission(self.root,m.config(self.root),now,16,[m.SIM_CAP],cost=(8,8,16),sim_kind="warm",details=details)
+                self.assertEqual(reason,"open")
+                self.assertEqual(details["window"]["peakLoad5"],peak)
+                self.assertEqual(details["chargedCores"],load1)
+
+    def test_quiet_boot_owns_the_host_alone(self):
+        value=self.boot()
+        self.assertEqual(value["lease"]["loadBasis"],"load1-quiet-boot")
+        self.assertEqual(value["lease"]["simBoot"]["reserveCores"],10)
+        for request in (dict(cores=1,mem_gib=1,disk_gib=2),dict(need=m.SIM_CAP)):
+            with self.assertRaisesRegex(ValueError,"exclusive-mini2-run"): self.take(**request)
+        self.release(value)
+
+    def test_boot_needs_an_empty_host(self):
+        value=self.take(cores=1,mem_gib=1,disk_gib=2)
+        with self.assertRaisesRegex(ValueError,"mini2-not-idle"): self.boot()
+        with self.assertRaisesRegex(ValueError,"closed: load$"): self.boot(sim_boot="cold",isolated_simulators=True)
+        self.release(value)
+        m.atomic(self.root/"mini2-pending"/m.SLOT/"pending.json",{})
+        with self.assertRaisesRegex(ValueError,"legacy-or-incomplete-hold|mini2-not-idle"): self.boot()
+
+    def test_unknown_cpu_use_and_unproven_quiet_still_refuse(self):
+        for changes in (dict(load1=4),dict(load1=8.9),dict(load1=None),dict(load1=True),
+                        dict(load1WindowSeconds=None),dict(at=time.time()-m.MONITOR_INTERVAL-1)):
+            self.set(**changes)
+            with self.subTest(changes=changes),patch.object(m,"refresh_metrics",return_value="timeout"),\
+                 self.assertRaisesRegex(ValueError,"closed: load$"): self.boot()
+        self.set(load1=4,load5=12)
+        with self.assertRaisesRegex(ValueError,"closed: load$"): self.boot()
+        self.set(load1=2,load5=12)
+        self.release(self.boot())
+
+    def test_memory_disk_pressure_and_declared_cores_still_refuse(self):
+        for changes,reason in ((dict(availableGiB=11.9),"memory"),(dict(freeGiB=35.9),"disk"),(dict(pressure=2),"pressure")):
+            self.set(**changes)
+            with self.subTest(reason=reason),self.assertRaisesRegex(ValueError,"closed: "+reason+"$"): self.boot()
+        self.set()
+        with self.assertRaisesRegex(ValueError,"closed: load$"): self.boot(cores=11)
+
+    def test_compile_only_and_ordinary_work_keep_the_measured_load(self):
+        for request in (dict(need=m.SIM_CAP,sim_boot="none"),{}):
+            with self.assertRaisesRegex(ValueError,"closed: load$"): self.take(cores=8,mem_gib=2,**request)
+            self.release(self.take(cores=7,mem_gib=2,**request))
+
+    def wait(self,steps,**updates):
+        """Run a waiter whose clock step changes the host sample."""
+        steps=iter(steps); seen=[]
+        def pause(_):
+            seen.append(m.status(self.root))
+            changes=next(steps,None)
+            if changes is None: raise ValueError("fixture stop")
+            self.set(**changes)
+        output=io.StringIO()
+        # Only the waiter's own pause: subprocess waits use the global sleep.
+        clock=argparse.Namespace(time=time.time,time_ns=time.time_ns,monotonic=time.monotonic,sleep=pause)
+        with patch.object(m,"time",clock),contextlib.redirect_stderr(output):
+            try: value=self.boot(timeout=5,**updates)
+            except ValueError as error:
+                if str(error)!="fixture stop": raise
+                value=None
+        return value,output.getvalue().splitlines(),seen
+
+    def test_waiter_prints_reason_and_numbers_when_the_reason_changes(self):
+        self.set(load1=4.6)
+        value,lines,seen=self.wait([dict(load1=5),dict(availableGiB=10),dict()])
+        self.assertEqual(lines,[
+            "mini2: waiting: load, needs 8 cores for a simulator boot, 2.6 in use, limit 10"
+            " (an empty host admits a boot when one-minute load is below 4, now 4.6); compile only? use --sim-boot none",
+            "mini2: waiting: memory, needs 8 GiB, 10 GiB available, floor 4 GiB"])
+        self.assertIsNotNone(value)
+        self.assertEqual([row["reason"] for row in seen],["queued-load","queued-load","queued-memory"])
+        self.assertEqual([row["oneCoreReason"] for row in seen],["open"]*3)
+        self.assertIn("now 5)",seen[1]["waiters"][0]["detail"],"status keeps the latest numbers")
+        self.release(value)
+        _,lines,_=self.wait([],sim_boot="warm",cores=11)
+        self.assertEqual(lines,["mini2: waiting: load, needs 11 cores for a simulator boot, 1.3 in use, limit 10"])
+
+    def test_status_text_and_capacity_separate_the_queue_from_one_core(self):
+        ticket=self.root/"mini2-waiters/0001.json"
+        m.atomic(ticket,dict(pid=os.getpid(),controller=os.getpid(),cost=[8,8,16],need=m.SIM_CAP,bypasses=0,at=self.now,
+                             project="fixture",task="boot",simKind="warm",waitReason="load",waiting="waiting: load, fixture"))
+        text=self.cli("mini2","status").stdout
+        self.assertIn(" reason=queued-load ",text); self.assertNotIn(" reason=open ",text)
+        self.assertIn('mini2 waiter project="fixture" task="boot"',text); self.assertIn("waiting: load, fixture",text)
+        capacity=json.loads(self.cli("pool-capacity","mini2","--json").stdout)[m.HOST]
+        self.assertEqual((capacity["reason"],capacity["gate"]),("open","headroom")); self.assertGreater(capacity["claims"],0)
+        dead=subprocess.Popen(["/usr/bin/true"]); dead.wait()
+        m.atomic(ticket,{**m.read(ticket),"pid":dead.pid})
+        self.assertEqual(m.status(self.root)["reason"],"open")
+
+
 if __name__ == "__main__": unittest.main()

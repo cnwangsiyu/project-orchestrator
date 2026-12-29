@@ -62,6 +62,7 @@ if "sim_alert_suppressed" not in globals():
     _boot_spec.loader.exec_module(_boot_module)
     sim_alert_suppressed = _boot_module.sim_alert_suppressed
     sim_begin = _boot_module.sim_begin
+    sim_quiet = _boot_module.sim_quiet
 
 
 def managed_simulators(project):
@@ -428,6 +429,8 @@ def launch_gate(sample,data):
     load = sample["load5"]
     if data.get("loadBasis") == "load1-idle" and decaying_load1(sample,limits["loadLimit"]):
         load = sample["load1"] + data["cores"]
+    elif data.get("loadBasis") == "load1-quiet-boot" and sim_quiet(sample):
+        load = sample["load1"]
     if load>limits["loadLimit"] or sample["availableGiB"]<limits["memoryFloorGiB"] or sample["pressure"]!=1:
         raise RuntimeError("launch admission closed")
 
