@@ -257,7 +257,7 @@ try {
     if (label === 'CPU') await new Promise((resolve) => setTimeout(resolve, 2500));
     return readings[label];
   } });
-  assert.equal(starts.length, 10); assert.equal(slow.complete, true); assert.ok(!slow.failedProbes.includes('ccache'));
+  assert.equal(starts.length, 12); assert.equal(slow.complete, true); assert.ok(!slow.failedProbes.includes('ccache'));
   assert.equal(slow.ccache.complete, false); assert.equal(slow.heavyGate.load1m, 20); assert.ok(slow.durationMs >= 2500 && slow.durationMs < 4000);
   console.log('PASS independent 4s CPU budget survives a 2.5s probe at synthetic load 20; optional ccache UNKNOWN');
 

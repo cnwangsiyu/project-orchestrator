@@ -153,6 +153,20 @@ try {
     fs.writeFileSync(path.join(dir, 'ledger.md'), 'x'.repeat(16 * 2 ** 20 + 1));
     registry = await readRegistry({ roots: [root], routeFile: route }); assert.match(registry.errors[0], /too large/);
   });
+  await test('sampler records exited-children CPU and Claude sessions, and finds the task when lsof times out', async () => {
+    const at = 'Fri Nov 13 01:00:00 2026', dir = path.join(tmp, 'work'), list = [{ pid: 100, name: 'P 主对话', sessionId: 'aaaaaaaa-1' }, { pid: 101, name: 'PRIVATE title', sessionId: 'bbbbbbbb-1' }];
+    fs.mkdirSync(dir, { recursive: true });
+    const usage = ['1', ...[100, 101].flatMap(pid => [pid, 1, Date.parse(at) / 1000, 0, 12.5e9, 'claude', pid === 101 ? dir : '/'])].join('\0');
+    const options = { shared: tmp, registry: { complete: true, errors: [], tasks: [{ ...owner, workers: [] }], projects: [], mappings: [{ path: fs.realpathSync(dir), project: 'p', task: 'T1' }] },
+      leases: { held: [], registered: [], complete: true, errors: [] }, journal: { events: [], complete: true, errors: [] } };
+    const readings = { ps: [100, 101].map(pid => `${pid} 1 501 01:00 0.0 1024 S 00:00 ${at} claude\n`).join(''), 'process usage': { stdout: usage }, 'claude sessions': { stdout: JSON.stringify(list) } };
+    const data = await collect({ ...options, probe: label => readings[label] ?? '' });
+    assert.deepEqual(data.processes.map(p => [p.reapedCpuSeconds, p.session, p.owner.task]), [[12.5, 'P 主对话', null], [12.5, 'Claude bbbbbbbb', 'T1']]);
+    assert.ok(data.failedProbes.includes('cwd')); assert.ok(data.cpuTicks.all > 0); assert.ok(!JSON.stringify(data).includes('PRIVATE'));
+    const without = await collect({ ...options, probe: label => label === 'ps' ? readings.ps : '' });
+    assert.deepEqual(without.cpuAttribution, { exitedChildren: false, claudeSessions: false });
+    assert.ok(!without.failedProbes.some(label => /usage|sessions/.test(label)), 'missing attribution extras do not fail the sample');
+  });
   await test('CPU shares count exited children and name software and sessions; only the rest is unknown', () => {
     const at = 'Tue Dec 29 01:00:00 2026', t0 = Date.parse(at) + 60000, none = { project: null, task: null };
     const p = (pid, ppid, name, cpuSeconds, extra = {}) => ({ pid, ppid, id: `${pid}`, name, started: at, state: 'S', kind: 'other', owner: none, rssBytes: GIB, cpuSeconds, cpuPct: 0, ...extra });
