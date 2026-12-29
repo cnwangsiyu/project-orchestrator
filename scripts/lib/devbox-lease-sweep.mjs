@@ -64,7 +64,9 @@ export async function sweepDevboxLeases({ sessions = [], clock = Date.now } = {}
       } else if (age > 900) candidates.push({ row, hold, observation });
     }
     // Retry uncertain leases after candidates not yet attempted, even across ticks.
-    candidates.sort((a, b) => a.observation.attemptedAt - b.observation.attemptedAt);
+    // Ordinary dead holders go first: they are the ones most likely to be confirmed.
+    candidates.sort((a, b) => a.observation.attemptedAt - b.observation.attemptedAt
+      || Number(Boolean(a.retained)) - Number(Boolean(b.retained)));
     // A retained lease needs its own run's processes confirmed gone as well, exactly
     // as release-dead does. This only reads: it never signals remote work.
     for (const { row, hold, observation, retained } of candidates.slice(0, MAX_RECOVERIES)) {
