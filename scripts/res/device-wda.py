@@ -1203,6 +1203,7 @@ class SystemAlert(TestTap):
         alert = self.call('/alert/text', no_alert_ok=True)
         tree = None
         if alert is no_alert:
+            verify = req.get('verifyForeground') or req.get('verifyClear')
             if req.get('aliasContacts') and active_application == 'auto':
                 tree = self.read_source_alerts(sheets=True)
                 if tree[1]:
@@ -1211,7 +1212,7 @@ class SystemAlert(TestTap):
                 tree = self.read_source_alerts(sheets=True)
             if not tree or not tree[1]:
                 evidence = self.check_foreground(req, allow_overlay=False, active_application=active_application,
-                                                 alert_clear=True, source_tree=tree) if req.get('verifyForeground') else {}
+                                                 alert_clear=True, source_tree=tree) if verify else {}
                 return dict(status='CLEAR', **evidence)
         if req.get('checkOnly'):
             raise TapRefused('ALERT_PRESENT', alertKind='not-inspected')
@@ -1439,6 +1440,7 @@ def run_alert(target, session, request, width, height):
                 active_application = client.alert_binding(request)
                 client.check_foreground(request, allow_overlay=True, active_application=active_application)
                 return dict(status='FOREGROUND_READY')
+            evidence = {}
             if request.get('systemPromptOnly') and not request.get('clearanceFallback'):
                 client.alert_binding(request)
                 after_click = request.get('postSystemAlert') is True
@@ -1457,7 +1459,6 @@ def run_alert(target, session, request, width, height):
                     return dict(status='ALERT_PRESENT')
                 # The fallback needs identity and unlock, not an unobstructed
                 # app tree or a UI-idle check. Require it even for standalone alert.
-                evidence = {}
                 if fallback or request.get('verifyForeground'):
                     try:
                         evidence = client.check_foreground(request, allow_overlay=False, active_application='auto', alert_clear=True)
@@ -1472,6 +1473,12 @@ def run_alert(target, session, request, width, height):
                 return dict(status='CLEAR', **evidence)
             first = client.sample_alert(request)
             if first.get('status') == 'CLEAR':
+                if request.get('systemPromptOnly'):
+                    # SpringBoard was active yet had no alert element. It can stay
+                    # listed briefly after a prompt, or be hosting a full page.
+                    clear, evidence = client.system_prompt_state(request, wait=2)
+                    evidence['foregroundReadback']['alert']['endpoint'] = 'NO_SUCH_ALERT'
+                    return dict(status='CLEAR' if clear else 'SCREEN_UNVERIFIED', **evidence)
                 return first
             time.sleep(0.3)
             second = client.sample_alert(request)

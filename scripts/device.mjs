@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { androidCommandRejected, androidResolvedComponent, artifactDigest, diagnose, fields, iosAlertDisplayName, platform, requireResult, shellQuote, UNKNOWN } from './res/device-platform.mjs';
 import { iosFocusObserver } from './res/device-ios-focus.mjs';
-import { iosAlertFrameClearance, iosMStaffClearSurface, iosPermissionFrame, iosProfileFrameClearance } from './res/device-ios-permission-frame.mjs';
+import { iosAlertFrameClearance, iosMStaffClearSurface, iosPermissionFrame, iosProfileFrameClearance, iosContactsPage, iosContactsPageFrame } from './res/device-ios-permission-frame.mjs';
 import { installerSpaceGap, iosInstallerRefusal, storageInterrupted, storageThresholds, storageWarnings } from './res/device-storage.mjs';
 import { cleanupTrigger, readCleanupMarker } from './res/device-unattended-cleanup.mjs';
 import { waitForReboot } from './res/device-reboot.mjs';
@@ -2182,7 +2182,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           }
         }
         for (let unreadable = 0; ;) {
-          const probe = await read({ ...base, screenshot: !!paths && handled.length < alertLimit,
+          const probe = await read({ ...base, ...(once && !scoped && !systemPromptOnly && { verifyClear: true }), screenshot: !!paths && handled.length < alertLimit,
             openInTargetVerified: false }, 'alert', systemPromptOnly ? 30_000 : undefined);
           // A transient WDA read error gets one fresh probe before refusal. The
           // system-only check makes no slow reads: a timeout there means WDA is
@@ -2192,7 +2192,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             await delay(1000);
             continue;
           }
-          if (probe.status === 'CLEAR') return iosForegroundEvidence(probe);
+          if (['CLEAR', 'SCREEN_UNVERIFIED'].includes(probe.status)) return iosForegroundEvidence(probe);
           if (probe.status === 'FOREGROUND_MISMATCH') refuseForeground(probe);
           if (opts['check-alerts-only'] && ['READY', 'ALERT_PRESENT'].includes(probe.status)) refuse(probe);
           if (probe.status === 'ALERT_PRESENT' || probe.status === 'READY'
@@ -2309,7 +2309,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           }
           if (checkedClearance) {
             if (after.status === 'CLEAR') {
-              entry.clearance = { state: 'CLEAR', source: after.foregroundReadback?.alert?.source === 'wda-apps-list' ? 'wda-apps-list'
+              entry.clearance = { state: 'CLEAR', source: after.foregroundReadback?.alert?.source === 'wda-apps-list' && !after.foregroundReadback.alert.present ? 'wda-apps-list'
                 : systemClearance ? 'wda-alert-text' : 'wda-source' };
               return iosForegroundEvidence(after);
             }
@@ -2402,6 +2402,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const permitDispatch = !readOnly && (async () => {
         await orientation('tap-pre-dispatch');
         await readPreparedAppPid(app, reads, 'tap-pre-dispatch');
+        if (rawTarget) {
+          // The runner's alert proof covers alerts and sheets, not a full system page.
+          const page = await readIosSystemPage();
+          const tapDetails = { stage: 'tap-pre-dispatch', tapped: false };
+          if (page?.screen === 'SHOWN') refuseSystemPage(page, tapDetails);
+          if (page?.screen === 'UNREADABLE') fail('IOS_TAP_UNAVAILABLE', 'could not rule out the iOS contacts-sharing page', {
+            ...tapDetails, reasonCode: 'SYSTEM_PAGE_UNVERIFIED', systemPage: page,
+          });
+        }
         let point;
         if (rawTarget) {
           point = await readPreparedRawPoint(rawTarget, reads, nativeDisplay);
@@ -3676,6 +3685,24 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
   }
 
+  // A read-only look for a full system page that no alert element represents.
+  async function readIosSystemPage() {
+    if (id !== 'iphone11' || !await device.processRunning(iosContactsPage.executable)) return;
+    let screen = 'UNREADABLE';
+    const frame = await device.screenshot(false, { directDvt: true, retry: false, timeout: 6500, outputLimit: permissionFrameLimit });
+    if (frame.code === 0 && !frame.timedOut && screenCapture(frame.stdout, true).image === 'visible') {
+      const visual = await readIosAlertClearanceRows(frame.stdout);
+      if (visual.code === 0 && !visual.timedOut) screen = iosContactsPageFrame(JSON.parse(visual.stdout));
+    }
+    checkLease();
+    return { kind: iosContactsPage.kind, owner: iosContactsPage.owner, processRunning: true, screen };
+  }
+
+  const screenNextStep = `Something may still be on screen. Take a screenshot before any tap or link: res device screenshot ${id} --bundle BUNDLE --no-input --out FILE`;
+  const refuseSystemPage = (systemPage, details) => fail('SYSTEM_PAGE_PRESENT',
+    'iOS is showing its own contacts-sharing page; nothing on it was tapped', { ...details, reasonCode: 'IOS_CONTACTS_PAGE_VISIBLE', systemPage,
+      ...(!details.handled && { handled: [] }), noInput: true, nextStep: screenNextStep });
+
   async function recognizeIosPermissionFrame(app, bytes) {
     if (bytes.length > permissionFrameLimit) return;
     const request = JSON.stringify({ mode: 'permission-lines', image: bytes.toString('base64') });
@@ -3727,10 +3754,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             observation = 'SCREEN_NOT_VERIFIED_UNLOCKED';
           }
           await verifyPid();
+          // The permission crop cannot recognize a full page; do not call it no prompt.
+          if (allowAdvisory && !alert) {
+            const page = await readIosSystemPage();
+            if (page?.screen === 'SHOWN') refuseSystemPage(page, details);
+          }
         }
       }
     } catch (error) {
-      if (/^(?:LEASE|CANCELLED|PREEMPTED|OWNER_UNVERIFIED|APP_NOT_RUNNING)/.test(error.kind ?? '')) throw error;
+      if (/^(?:LEASE|CANCELLED|PREEMPTED|OWNER_UNVERIFIED|APP_NOT_RUNNING|SYSTEM_PAGE_PRESENT)/.test(error.kind ?? '')) throw error;
       alert = undefined;
       observation = 'DVT_READ_FAILED';
     }
@@ -5533,6 +5565,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         alerts = iosAlerts(opts, app, pids.length === 1 ? pids[0] : null, wda, undefined, { systemPromptOnly });
         seen = await alerts.drain(true);
       } catch (error) {
+        if (error.kind === 'FOREGROUND_MISMATCH' && !error.details?.handled?.length) error.details = { ...error.details, nextStep: screenNextStep };
         const { details } = error;
         const clearance = details?.clearance;
         if ([details, details?.firstReadback, { reasonCode: clearance?.wdaReason }, { reasonCode: clearance?.retryReason }].some(wdaReadTimedOut)) {
@@ -5543,10 +5576,31 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
         throw error;
       }
       if (scoped && !alerts.handled.length) fail('ALERT_NOT_FOUND', 'no matching system permission alert was handled');
-      const noPrompt = seen?.foregroundReadback?.alert?.source === 'wda-apps-list';
-      return { bundle: app.bundle, alerts: alerts.handled, approvedCard: opts['approved-card'],
-        ...(systemPromptOnly && !alerts.handled.length && { alertReadback: noPrompt ? 'NO_SYSTEM_PROMPT' : UNKNOWN,
-          alertObservation: { source: noPrompt ? 'wda-apps-list' : 'wda-alert-text', inAppAlerts: 'NOT_CHECKED' } }) };
+      const result = { bundle: app.bundle, alerts: alerts.handled, approvedCard: opts['approved-card'] };
+      if (!systemPromptOnly) return result;
+      const listed = seen?.foregroundReadback?.alert;
+      let clear = listed?.source === 'wda-apps-list' && listed.present === false, systemPage, reasonCode = 'SPRINGBOARD_ACTIVE_WITHOUT_ALERT';
+      try { systemPage = await readIosSystemPage(); }
+      catch (error) {
+        if (/^(?:LEASE|CANCELLED|PREEMPTED)/.test(error.kind ?? '')) throw error;
+        if (clear) reasonCode = 'SYSTEM_PAGE_READ_FAILED';
+        clear = false;
+      }
+      // The active-app list alone is one signal. While the page's process runs,
+      // also require a frame that positively shows the app's own surface.
+      if (clear && systemPage && systemPage.screen !== 'CLEAR') {
+        clear = false;
+        reasonCode = 'SYSTEM_PAGE_NOT_RULED_OUT';
+      }
+      const proof = { alertReadback: clear ? 'NO_SYSTEM_PROMPT' : UNKNOWN,
+        alertObservation: { source: 'wda-apps-list', ...(listed?.endpoint && { alertEndpoint: listed.endpoint }), inAppAlerts: 'NOT_CHECKED' },
+        ...(!clear && { ...seen, ...(systemPage && { systemPage }) }) };
+      if (clear) return { ...result, ...proof };
+      // An accepted prompt stays accepted, but say what may have followed it.
+      if (alerts.handled.length) return { ...result, ...proof, nextStep: screenNextStep };
+      if (systemPage?.screen === 'SHOWN') refuseSystemPage(systemPage, { handled: [], ...proof });
+      fail('ALERT_READBACK_UNVERIFIED', 'no prompt was handled and the screen is not proven clear', {
+        handled: [], ...proof, reasonCode, noInput: true, nextStep: screenNextStep });
     },
     text: async opts => {
       if (opts.selector) {

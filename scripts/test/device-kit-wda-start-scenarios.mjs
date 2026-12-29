@@ -401,8 +401,12 @@ withPreparedWdaFixture(({ lease, register, update, pass, blocked, calls, read, r
     ['duplicate', 'ocr:Search', { ocrMatches: [box, box] }, 'UI_TARGET_UNRESOLVED', 'DVT_OCR_LABEL_NOT_UNIQUE'],
     ['background', 'point:220,246', { wdaAppState: 3 }, 'FOREGROUND_MISMATCH', 'WDA_APP_NOT_FOREGROUND'],
     ['alert', 'point:220,246', { wdaSystemAlerts: [{ title: 'Fixture', buttons: ['Allow'] }] }, 'ALERT_PRESENT', 'WDA_SPRINGBOARD_PREDICATE_MATCH'],
+    // T492: a full system page is no alert or sheet, and the app still reads as foreground.
+    ['contacts-page', 'point:207,824', { contactsPagePid: 61, alertClearanceLines: [
+      { text: 'Share All 1 Contacts', x: 0.5, y: 0.92, height: 0.025 }] }, 'SYSTEM_PAGE_PRESENT', 'IOS_CONTACTS_PAGE_VISIBLE'],
+    ['contacts-unreadable', 'point:207,824', { contactsPagePid: 61 }, 'IOS_TAP_UNAVAILABLE', 'SYSTEM_PAGE_UNVERIFIED'],
   ]) {
-    update({ ocrMatches: [box], wdaAppState: 4, wdaSystemAlerts: [], ...state });
+    update({ ocrMatches: [box], wdaAppState: 4, wdaSystemAlerts: [], contactsPagePid: 0, alertClearanceLines: [], ...state });
     const run = makePlan(name, target), at = calls().length;
     const { details } = JSON.parse(blocked(status, ...run.command).stdout);
     assert.equal(details.evidence.reasonCode, reason);
@@ -411,7 +415,7 @@ withPreparedWdaFixture(({ lease, register, update, pass, blocked, calls, read, r
     assert.ok(!fs.existsSync(run.image));
   }
 
-  update({ wdaSystemAlerts: [], wdaRawTapReceipt: { outcome: 'ACK_TIMEOUT', setupMs: 2, synthesizeMs: 3 } });
+  update({ wdaSystemAlerts: [], contactsPagePid: 0, wdaRawTapReceipt: { outcome: 'ACK_TIMEOUT', setupMs: 2, synthesizeMs: 3 } });
   const pending = makePlan('uncertain', 'point:220,246'), at = calls().length;
   const { details } = JSON.parse(blocked('TAP_UNVERIFIED', ...pending.command).stdout);
   assert.equal(details.evidence.tapped, 'UNVERIFIED');

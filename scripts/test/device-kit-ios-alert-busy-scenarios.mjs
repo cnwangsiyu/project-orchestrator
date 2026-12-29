@@ -18,7 +18,7 @@ withDeviceFixture(({ lease, register, registryPath, update, pass, blocked, calls
     buttons: ['Precise: On', 'Allow Once', 'Allow While Using App', 'Don’t Allow'], activeApps: [springboard] };
   const base = [id, ...app, '--wda-session', 'FWDA'];
   const idle = { wdaSystemAlerts: [], wdaBusyUntil: 0, wdaRunnerPid: 201, wdaSpringboardSamples: 0, wdaForeground: undefined,
-    wdaForegroundPid: undefined, wdaLocked: false, wdaForegroundHangRoutes: undefined, wdaNamedAlertClicked: false };
+    wdaForegroundPid: undefined, contactsPagePid: 0, alertClearanceLines: [], wdaAfterNamedAlert: undefined, wdaLocked: false, wdaForegroundHangRoutes: undefined, wdaNamedAlertClicked: false };
   // The runner was already up before this command, so the command reuses it.
   const run = (check, args, fields = {}) => {
     update({ ...idle, ...fields });
@@ -50,20 +50,68 @@ withDeviceFixture(({ lease, register, registryPath, update, pass, blocked, calls
   const granted = run(ok, accept, { wdaSystemAlerts: [prompt] });
   assert.equal(granted.output.alerts[0].button, 'Allow While Using App');
   assert.deepEqual(granted.output.alerts[0].clearance, { state: 'CLEAR', source: 'wda-apps-list' });
-  assert.equal(granted.output.alertReadback, undefined);
+  assert.equal(granted.output.alertReadback, 'NO_SYSTEM_PROMPT');
   assert.equal(granted.clicks, 1);
   assert.ok(!readsApp(granted.routes.slice(granted.routes.indexOf('/alert/accept'))), granted.routes.join(' '));
 
-  // SpringBoard alone with no readable alert is not proof of either answer.
-  const lag = run(ok, accept, { wdaSpringboardSamples: 20 });
-  assert.equal(lag.output.alertReadback, 'UNVERIFIED');
-  assert.equal(lag.clicks, 0);
+  // SpringBoard may stay listed just after a prompt closes. If it does not
+  // leave, the screen is unproven: fail, and keep what iOS reported.
+  assert.equal(run(ok, accept, { wdaSpringboardSamples: 2 }).output.alertReadback, 'NO_SYSTEM_PROMPT');
+  const unproven = (result, reasonCode) => {
+    assert.equal(result.output.alertReadback, 'UNVERIFIED');
+    assert.equal(result.output.reasonCode, reasonCode);
+    assert.match(result.output.nextStep, /screenshot/i);
+    assert.deepEqual(result.output.handled, []);
+    assert.equal(result.clicks, 0);
+  };
+  const lag = run(refused('ALERT_READBACK_UNVERIFIED'), accept, { wdaSpringboardSamples: 40 });
+  unproven(lag, 'SPRINGBOARD_ACTIVE_WITHOUT_ALERT');
+  assert.deepEqual(lag.output.foregroundReadback.activeApps.map(row => row.bundle), ['com.apple.springboard']);
+  assert.equal(lag.output.alertObservation.alertEndpoint, 'NO_SUCH_ALERT');
+  assert.equal(lag.output.systemPage, undefined);
+
+  // T492 02:19:30: the full contacts-sharing page. SpringBoard was active and
+  // the alert endpoint had nothing. Name the page, and tap nothing on it.
+  const row = (text, x, y) => ({ text, x, y, height: 0.025 });
+  const page = [row('How do you want to share', 0.5, 0.3), row('contacts?', 0.5, 0.34), row('Select Contacts', 0.5, 0.85), row('Share All 1 Contacts', 0.5, 0.92)];
+  const feed = [row('For You', 0.77, 0.079), row('Home', 0.10, 0.95), row('Inbox', 0.70, 0.95)];
+  const owner = 'com.apple.ContactsUI.LimitedAccessPromptView';
+  const covering = { wdaForeground: springboard.bundleId, wdaForegroundPid: springboard.pid, contactsPagePid: 61, alertClearanceLines: page };
+  const contacts = run(refused('SYSTEM_PAGE_PRESENT'), accept, covering);
+  unproven(contacts, 'IOS_CONTACTS_PAGE_VISIBLE');
+  assert.deepEqual(contacts.output.systemPage, { kind: 'contacts-access', owner, processRunning: true, screen: 'SHOWN' });
+  assert.deepEqual(contacts.output.foregroundReadback.activeApps.map(({ bundle, pid }) => [bundle, pid]), [[springboard.bundleId, 35]]);
+  // The receipt names the page without repeating what is on it.
+  assert.doesNotMatch(JSON.stringify(contacts.output), /Share All|Select Contacts/);
+
+  // If iOS listed only the app while the page was up, one signal would not be
+  // enough. The page's process can also outlive it, so the feed must be visible.
+  const listedApp = { contactsPagePid: 61 };
+  unproven(run(refused('SYSTEM_PAGE_PRESENT'), accept, { ...listedApp, alertClearanceLines: page }), 'IOS_CONTACTS_PAGE_VISIBLE');
+  for (const alertClearanceLines of [[], [row('Fixture page', 0.5, 0.5)]]) {
+    unproven(run(refused('ALERT_READBACK_UNVERIFIED'), accept, { ...listedApp, alertClearanceLines }), 'SYSTEM_PAGE_NOT_RULED_OUT');
+  }
+  assert.equal(run(ok, accept, { ...listedApp, alertClearanceLines: feed }).output.alertReadback, 'NO_SYSTEM_PROMPT');
+
+  // Accepting a prompt can open the page. The tap stays reported as handled,
+  // but the receipt no longer reads as if the screen were clear.
+  const followed = run(ok, accept, { wdaSystemAlerts: [prompt], wdaAfterNamedAlert: covering });
+  assert.equal(followed.output.alerts.length, 1);
+  assert.equal(followed.output.alertReadback, 'UNVERIFIED');
+  assert.equal(followed.output.systemPage.screen, 'SHOWN');
+  assert.match(followed.output.nextStep, /screenshot/i);
+
+  // The passive launch check cannot call the same page "no prompt seen".
+  const launched = run(refused('SYSTEM_PAGE_PRESENT'), ['launch', id, ...app, '--auto-alerts'], { ...listedApp, alertClearanceLines: page });
+  assert.equal(launched.output.systemPage.owner, owner);
+  assert.equal(launched.routes.length, 0);
 
   // Another app, another PID or a locked phone is never "no prompt".
   for (const fields of [{ wdaForeground: 'com.example.other' }, { wdaForegroundPid: 9999 }, { wdaLocked: true }]) {
     const other = run(refused('FOREGROUND_MISMATCH'), accept, fields);
     assert.ok(!readsApp(other.routes));
     assert.equal(other.output.alertReadback, undefined);
+    assert.match(other.output.nextStep, /screenshot/i);
   }
 
   // Slow runner that recovers: one longer status read, then the same answer.

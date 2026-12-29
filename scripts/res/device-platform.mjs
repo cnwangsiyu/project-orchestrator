@@ -1489,6 +1489,11 @@ printf '%s' "$xml" | python3 -B -c "$3" "$2" "$4" "$5" "$6"
       ? JSON.parse(await execute('python3', ['-B', '-c', plistInfo, file, ...(identity ? ['identity'] : [])], 'iOS package metadata'))
       : apkMetadata(await execute('sh', ['-c', inspectApk, 'inspect-apk', file], 'APK metadata', { timeout: apkInspectionMs(fs.statSync(file).size) })),
     hash: file => artifactDigest(file, invoke, ios ? undefined : apkInspectionMs(fs.statSync(file).size)),
+    processRunning: async executable => {
+      const { runningProcesses } = await coreInfo('processes', [], false, true);
+      if (!Array.isArray(runningProcesses) || !runningProcesses.length) throw Error('unknown CoreDevice process inventory shape');
+      return runningProcesses.some(row => typeof row.executable === 'string' && executable.test(row.executable));
+    },
     backboardPid: async () => {
       const { runningProcesses } = await coreInfo('processes', [], false, true);
       const pids = runningProcesses.filter(row => /^(?:file:\/\/)?\/usr\/libexec\/backboardd$/.test(row.executable))

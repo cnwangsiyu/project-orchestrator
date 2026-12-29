@@ -43,7 +43,8 @@ module.exports = ({ port, bundle, s }) => {
       const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
       const busyFor = () => (JSON.parse(fs.readFileSync(fixtureState, 'utf8')).wdaBusyUntil ?? 0) - Date.now();
       while (busyFor() > 0) await pause(Math.min(busyFor(), 50));
-      if (['/source', '/window/size', '/elements'].includes(route) || route === '/alert/text' && !scene && !state.wdaSpringboardSamples) {
+      if (['/source', '/window/size', '/elements'].includes(route) || route === '/alert/text' && !scene
+        && !state.wdaSpringboardSamples && state.wdaForeground !== 'com.apple.springboard') {
         update({ wdaBusyUntil: Date.now() + state.wdaAppReadMs });
         await pause(state.wdaAppReadMs);
       }

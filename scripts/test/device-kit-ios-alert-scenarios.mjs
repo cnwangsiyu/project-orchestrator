@@ -128,6 +128,14 @@ withDeviceFixture(({ lease, update, register, bundle, app, pass, blocked, regist
   blocked('ALERT_PRESENT', 'alert', id, ...base, '--accept');
   update({ coreAllApps: [] });
   assert.equal(pass('alert', id, ...base, '--accept').alerts[0].button, 'Open');
+  // Nothing to handle passes only with the app itself in front, for any choice.
+  update({ wdaSystemAlerts: [] });
+  assert.deepEqual(pass('alert', id, ...base, '--accept').alerts, []);
+  for (const choice of [['--accept'], ['--dismiss'], ['--button', 'Allow']]) {
+    update({ wdaSpringboardSamples: 5 });
+    assert.match(evidence('FOREGROUND_MISMATCH', 'alert', id, ...base, ...choice).nextStep, /screenshot/i);
+  }
+  update({ wdaSpringboardSamples: 0 });
   update({ wdaSystemAlerts: [camera] });
   pass('launch', id, ...app, '--no-auto-alerts');
   assert.equal(pass('verify-developer', id, ...base).alerts[0].button, 'Allow');

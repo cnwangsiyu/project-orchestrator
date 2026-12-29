@@ -337,6 +337,8 @@ else if (tool === 'xcrun') {
       json({ result: { runningProcesses: [
         ...(s.nativeFocusFixture ? [{ processIdentifier: 99, executable: 'file:///usr/libexec/backboardd' }] : []),
         ...(appPid ? [{ processIdentifier: appPid, executable: (s.coreAppURL ?? appURL) + 'Fixture' }] : []),
+        ...(s.contactsPagePid ? [{ processIdentifier: s.contactsPagePid,
+          executable: 'file:///Applications/LimitedAccessPromptView.app/LimitedAccessPromptView' }] : []),
         ...(s.iosExtensionPid ? [{ processIdentifier: s.iosExtensionPid,
           executable: (s.coreAppURL ?? appURL) + 'PlugIns/Fixture.appex/Fixture' }] : []),
         ...(s.iosSiblingPid ? [{ processIdentifier: s.iosSiblingPid,
