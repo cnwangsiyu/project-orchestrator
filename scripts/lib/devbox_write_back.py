@@ -14,6 +14,7 @@ WRITE_BACK_DIRTY = 64*1048576     # Leave smaller amounts on the host to the ker
 WRITE_BACK_SETTLED = 3            # Skip files changed in the last seconds; many are temporary or still growing.
 WRITE_BACK_AGE = 30               # The kernel flushes anything older by itself.
 WRITE_BACK_WAIT = 10              # Longest wait for a turn.
+WRITE_BACK_PAUSE = 10             # Longest pause after a scan. New files must be found before WRITE_BACK_AGE.
 WRITE_BACK_GAP = 0.01             # Time between two chunks in which another run can take the lock.
 
 
@@ -68,7 +69,9 @@ class WriteBack(wb_threading.Thread):
         self.sync, self.dirty = sync, dirty
         self.stopping = wb_threading.Event()
         self.stats = dict(limitBytesPerSec=WRITE_BACK_RATE, flushedBytes=0, chunks=0, waitSec=0.0,
-                          longestWaitSec=0.0, skippedBytes=0, scanSec=0.0)
+                          longestWaitSec=0.0, skippedBytes=0, scanSec=0.0,
+                          # Without these, "nothing to do" and "never looked" have the same receipt.
+                          checks=0, scans=0, longestScanSec=0.0, peakDirtyBytes=0)
         self.directory = pathlib.Path(root)/'write-back'
         self.directory.mkdir(mode=0o700, exist_ok=True)
         self.paths = [pathlib.Path(path) for path in paths]
@@ -78,8 +81,11 @@ class WriteBack(wb_threading.Thread):
         pause = 2
         try:
             while not self.stopping.wait(pause):
-                if self.dirty() < WRITE_BACK_DIRTY: continue
-                pause = max(2, 5*self.scan())
+                dirty = self.dirty()
+                self.stats['checks'] += 1
+                self.stats['peakDirtyBytes'] = max(self.stats['peakDirtyBytes'], dirty)
+                if dirty < WRITE_BACK_DIRTY: continue
+                pause = min(WRITE_BACK_PAUSE, max(2, 5*self.scan()))
         except Exception as error:  # Never fail a run over this.
             self.stats['error'] = type(error).__name__+': '+str(error)
 
@@ -98,7 +104,9 @@ class WriteBack(wb_threading.Thread):
                 for chunk, size in wb_chunks(files):
                     if self.stopping.is_set(): break
                     self.turn(lock, chunk, size)
+        self.stats['scans'] += 1
         self.stats['scanSec'] += spent
+        self.stats['longestScanSec'] = max(self.stats['longestScanSec'], spent)
         return spent
 
     def waited(self, asked):

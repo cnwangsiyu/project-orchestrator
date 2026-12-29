@@ -625,9 +625,14 @@ and are never stopped, so a run takes as long as before.
 
 The shard log ends with one `paced write-back` line when something was written
 early. `runtimeResources.writeBack` has the limit, bytes, chunks, waiting time
-for other runs, skipped bytes and scan time. The limit covers files created or
+for other runs, skipped bytes and scan time. `checks` counts the looks at the
+host's unwritten data, `peakDirtyBytes` is the most they saw, and `scans` counts
+the looks at the files. Zero `scans` therefore means that the host never had
+64 MB of unwritten data at a check, not that the pacing failed. The limit covers files created or
 grown during the command. It does not cover source preparation, a file rewritten
-in place in a directory without recent changes, commands that call `fsync` themselves, or
+in place in a directory without recent changes, a file that keeps growing,
+commands that call `fsync` themselves, data that a `sync` of any process or the
+kernel writes within the first five seconds, or
 what is still unwritten when the command ends. It is not a cgroup limit: the
 devboxes run cgroup v1 and delegate only cpu, memory and pids to the user.
 

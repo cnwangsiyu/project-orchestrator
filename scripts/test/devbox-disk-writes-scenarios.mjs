@@ -229,9 +229,19 @@ print('dead and stuck holders')
 
 # Little dirty memory means no scan at all, and errors stay inside the thread.
 w=WriteBack(base,[base/'missing'],dirty=lambda:0); w.start(); time.sleep(.05); assert w.close()['scanSec']==0
+w=WriteBack(base,[tree],dirty=lambda:WRITE_BACK_DIRTY-1); waits=iter([False]*3+[True]); w.stopping.wait=lambda s: next(waits); w.run()
+assert (w.stats['checks'],w.stats['scans'],w.stats['peakDirtyBytes'])==(3,0,WRITE_BACK_DIRTY-1), w.stats
 def broken(): raise OSError('no meminfo')
 w=WriteBack(base,[tree],dirty=broken); w.stopping.wait=lambda s: False; w.run(); assert 'no meminfo' in w.stats['error']
 print('idle and errors')
+
+# A slow scan of a large tree must not delay the next one past the kernel's own flush of what was written meanwhile.
+for spent,longest in ((.1,2),(1,5),(6,10),(60,10)):
+    w=WriteBack(base,[tree],dirty=lambda:WRITE_BACK_DIRTY); w.scan=lambda: spent; pauses=[]
+    w.stopping.wait=lambda s: pauses.append(s) or len(pauses)>2; w.run()
+    assert pauses==[2,longest,longest], (spent,pauses)
+assert WRITE_BACK_PAUSE<=WRITE_BACK_AGE/2
+print('pause after slow scans')
 `;
   const unit = path.join(temp, 'write-back'); fs.mkdirSync(unit);
   const result = spawnSync('python3', ['-c', python, unit], { encoding: 'utf8', timeout: 30000 });
@@ -240,15 +250,19 @@ print('idle and errors')
 
   if (process.platform === 'linux') {
     const control = path.join(root, 'runs', '00000000-0000-4000-8000-ffffffffffff'); fs.mkdirSync(control);
-    const command = 'dd if=/dev/zero of=burst bs=1M count=200 2>/dev/null; sleep 9';
-    const supervised = spawnSync('python3', ['-c', remoteScripts.run, Buffer.from(JSON.stringify({ root, control, workspace,
+    // The kernel, a sync by any other process and the pacing of an enclosing devbox-run can all write the burst
+    // first. The host then has little unwritten data, so the fixture sets that number and writes the burst itself.
+    const busy = remoteScripts.run.replace('def wb_dirty():\n', () => 'def wb_dirty():\n    return WRITE_BACK_DIRTY\n');
+    assert.notEqual(busy, remoteScripts.run, 'the host always has unwritten data');
+    const command = 'dd if=/dev/zero of=burst bs=1M count=40 2>/dev/null; sync burst; sleep 9';
+    const supervised = spawnSync('python3', ['-c', busy, Buffer.from(JSON.stringify({ root, control, workspace,
       slot, seconds: 30, env: {}, command })).toString('base64')], { encoding: 'utf8', timeout: 40000 });
     if (/DEVBOX_LAUNCH_DISK_GUARD|employee_disk_reserve/.test(supervised.stderr)) console.log('SKIP supervised write-back: disk guard');
     else {
       assert.equal(supervised.status, 0, supervised.stderr);
       const receipt = JSON.parse(fs.readFileSync(path.join(control, 'done.json'))).runtimeResources.writeBack;
-      assert.ok(receipt.flushedBytes >= 200 * 1048576 && !receipt.error, JSON.stringify(receipt));
-      assert.match(supervised.stderr, /paced write-back: host limit 120 MB\/s, wrote 20\d MB early/);
+      assert.ok(receipt.flushedBytes >= 40 * 1048576 && receipt.scans && !receipt.error, JSON.stringify(receipt));
+      assert.match(supervised.stderr, /paced write-back: host limit 120 MB\/s, wrote 4\d MB early/);
       console.log('PASS a supervised command reports its paced write-back in log and receipt');
     }
   }
