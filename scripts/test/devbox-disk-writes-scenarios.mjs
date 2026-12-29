@@ -21,8 +21,11 @@ const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const pointer = bytes => `version https://git-lfs.github.com/spec/v1\noid sha256:${sha(bytes)}\nsize ${bytes.length}\n`;
 const content = (seed, size = 300000) => Buffer.alloc(size, createHash('sha512').update(seed).digest());
 const state = () => ({ children: new Set(), values: [] });
+// What the store keeps depends on free disk space, so checkouts see a fixed size and not this machine's.
+const disk = freeGiB => source => source.replace('ws,repo=slot_paths(d)', () =>
+  `os.statvfs=lambda p: __import__('types').SimpleNamespace(f_bavail=${freeGiB},f_blocks=1024,f_frsize=2**30)\nws,repo=slot_paths(d)`);
 const run = (op, data, input) => {
-  const result = spawnSync('python3', ['-c', remoteScripts[op], Buffer.from(JSON.stringify(data)).toString('base64')], { input, encoding: 'utf8' });
+  const result = spawnSync('python3', ['-c', op === 'checkout' ? disk(500)(remoteScripts[op]) : remoteScripts[op], Buffer.from(JSON.stringify(data)).toString('base64')], { input, encoding: 'utf8' });
   assert.equal(result.status, 0, op + ': ' + result.stderr);
   return result.stdout.trim().split('\n').filter(Boolean);
 };
@@ -120,9 +123,9 @@ try {
   await deliver(current); arrived();
   const lfsStore = path.join(git(workspace, 'rev-parse', '--absolute-git-dir').trim(), 'devbox-lfs');
   assert.deepEqual(kept(), [sha(content('two'))], 'only the replaced version waits for its expiry'); fs.rmSync(path.join(lfsStore, sha(content('two'))));
-  const attempt = (extra, change = source => source) => {
+  const attempt = (extra, change = disk(500)) => {
     const control = path.join(root, 'runs', `00000000-0000-4000-8000-${String(++runs).padStart(12, '0')}`); fs.mkdirSync(control);
-    const source = change(remoteScripts.checkout); assert.ok(extra.plain || source !== remoteScripts.checkout, 'the fault was injected');
+    const source = change(remoteScripts.checkout); assert.notEqual(source, remoteScripts.checkout, 'the fault was injected');
     const data = { root, workspace, repository, slot, control, commit: current.commit, untracked: [], modules: [], job: 'fixture/lfs', holder: 'fixture', runId: path.basename(control), ...extra };
     return spawnSync('python3', ['-c', source, Buffer.from(JSON.stringify(data)).toString('base64')], { encoding: 'utf8' });
   };
@@ -135,7 +138,7 @@ try {
     'before the index update': ['    if placed:\n', '    if placed: os._exit(9)\n    if placed:\n'],
   };
   for (const [name, [from, to]] of Object.entries(faults)) {
-    const cut = attempt({ lfsFiles: current.lfsFiles }, source => source.replace(from, () => to));
+    const cut = attempt({ lfsFiles: current.lfsFiles }, source => { assert.ok(source.includes(from), name); return disk(500)(source.replace(from, () => to)); });
     assert.equal(cut.status, 9, name + ': ' + cut.stderr);
     for (const oid of oids) assert.ok(available().has(oid), `${name}: content is still in the slot`);
     assert.deepEqual(await deliver(current), [], name + ': nothing is sent again');
@@ -155,7 +158,7 @@ try {
   const nestedRows = result => records(result).flatMap(record => record.nested || []);
   fs.writeFileSync(path.join(nest('vendor/dep'), 'large.bin'), files['one.bin']);
   nest('models'); // Beside a tracked LFS file: this directory belongs to the slot's own checkout.
-  const mixed = attempt({ plain: true, lfsFiles: current.lfsFiles }); assert.equal(mixed.status, 0, mixed.stderr);
+  const mixed = attempt({ lfsFiles: current.lfsFiles }); assert.equal(mixed.status, 0, mixed.stderr);
   assert.deepEqual(nestedRows(mixed).map(row => [row.path, row.action]), [['vendor/dep', 'quarantined']]);
   assert.ok(mixed.stdout.split('\n').includes('DEVBOX_LFS=[]'), 'the content line stands beside the JSON records'); arrived();
   assert.ok(fs.readFileSync(path.join(nestedRows(mixed)[0].quarantine, 'payload/large.bin')).equals(files['one.bin']), 'an untracked copy stays with its repository');
@@ -163,16 +166,16 @@ try {
   const model = sha(files['models/m.bin']); fs.rmSync(path.join(repo, 'models'), { recursive: true }); delete files['models/m.bin'];
   commit('fifth'); const dropped = await take();
   run('bundle', { root, workspace, repository, slot, control: path.join(root, 'runs', '00000000-0000-4000-8000-000000000001'), commit: dropped.commit }, fs.readFileSync(await makeBundle(dropped, [], state())));
-  const around = attempt({ plain: true, commit: dropped.commit, lfsFiles: dropped.lfsFiles }); assert.equal(around.status, 0, around.stderr);
+  const around = attempt({ commit: dropped.commit, lfsFiles: dropped.lfsFiles }); assert.equal(around.status, 0, around.stderr);
   const [taken] = nestedRows(around); assert.equal(taken.path, 'models'); assert.equal(taken.action, 'quarantined');
   assert.ok(!fs.existsSync(path.join(taken.quarantine, 'payload/m.bin'))); assert.deepEqual(kept(), [model]); arrived();
   console.log('PASS the nested pass never takes a kept LFS file, and both kinds of output lines stand side by side');
 
   // A refused leftover fails the preparation after the files moved aside. Repair keeps them, even on a full disk.
   const blocked = path.join(workspace, 'blocked'); fs.mkdirSync(blocked); fs.writeFileSync(path.join(blocked, 'a'), 'a'); fs.symlinkSync(path.join(repo, '.git'), path.join(blocked, '.git'));
-  const full = source => source.replace('ws,repo=slot_paths(d)\nmeta=', () => "os.statvfs=lambda p: __import__('types').SimpleNamespace(f_bavail=1,f_blocks=2,f_frsize=1)\nws,repo=slot_paths(d)\nmeta=");
+  const full = disk(1);
   const wanted = { commit: dropped.commit, lfsFiles: dropped.lfsFiles }, repairing = { repair: true, commit: undefined };
-  const dirty = attempt({ plain: true, ...wanted }); assert.equal(dirty.status, 1); assert.deepEqual(records(dirty).find(record => record.dirty).dirty.paths, ['blocked/']);
+  const dirty = attempt({ ...wanted }); assert.equal(dirty.status, 1); assert.deepEqual(records(dirty).find(record => record.dirty).dirty.paths, ['blocked/']);
   const everything = [...new Set(Object.values(files).map(sha)), model].sort();
   assert.deepEqual(kept(), everything); assert.ok(!dirty.stdout.includes('DEVBOX_LFS='));
   assert.equal(attempt(repairing, full).status, 1); assert.deepEqual(kept(), everything, 'a failed repair keeps the content');
