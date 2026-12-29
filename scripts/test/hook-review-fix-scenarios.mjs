@@ -13,7 +13,8 @@ import { HOOK_SCAN_BYTES, HOOK_FULL_READ_BYTES, HOOK_CACHE_BYTES, HOOK_CACHE_WRI
 import { readHookSession, sessionIndexFile, SESSION_INDEX_TTL_MS, hookIdentityFile, HOOK_IDENTITY_TTL_MS } from '../lib/hook-session.mjs';
 import { HOOK_INPUT_BYTES } from '../lib/hook-input.mjs';
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-review-fixes-'));
+// The hook opens transcripts by real path; on macOS the temporary directory is itself behind a symlink.
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hook-review-fixes-')));
 const scripts = fileURLToPath(new URL('../', import.meta.url));
 const owner = '9850afbb-abcd-4aaa-8bbb-000000000001', other = '11111111-abcd-4aaa-8bbb-000000000001';
 const v1 = '2030-01-01.1', v2 = '2030-01-01.2';
@@ -297,24 +298,31 @@ fs.open = async (file, ...args) => {
   console.log('PASS heartbeat before stdin EOF, over-1MiB fail-open without delivery, and root-only ID parsing');
 
   setup('cache-bounds');
+  // These checks are about cache sizes and contents, not speed. The default 80 ms also covers parsing the cache, so on a
+  // loaded machine a near-cap cache leaves the scan partial, and a partial scan rightly does not fold.
+  const scan = async () => {
+    const result = await readHookInbox(owner, { deadlineAt: Date.now() + 30_000 });
+    assert.equal(result.complete, true, 'the scan reaches the end of the log');
+    return result;
+  };
   writeEvents([row(1)]);
-  await readHookInbox(owner);
+  await scan();
   const cache = hookInboxFile(owner), initial = fs.statSync(cache);
-  await readHookInbox(owner);
+  await scan();
   assert.equal(fs.statSync(cache).mtimeMs, initial.mtimeMs, 'unchanged Stops never rewrite the cursor');
   const oldPrefix = fs.readFileSync(cache);
   fs.appendFileSync(eventFile(), JSON.stringify(row(2)) + '\n');
-  await readHookInbox(owner);
+  await scan();
   const appended = fs.readFileSync(cache);
   assert.deepEqual(appended.subarray(0, oldPrefix.length), oldPrefix, 'new progress appends a delta rather than rewriting prior rows');
   assert.ok(appended.length - oldPrefix.length <= HOOK_CACHE_WRITE_BYTES);
   // Size-triggered folding stays bounded, including a near-cap cache.
   fs.appendFileSync(cache, '\n'.repeat(HOOK_CACHE_BYTES - fs.statSync(cache).size - 8));
   fs.appendFileSync(eventFile(), JSON.stringify(row(3)) + '\n');
-  await readHookInbox(owner);
+  await scan();
   assert.ok(fs.statSync(cache).size <= HOOK_CACHE_WRITE_BYTES);
   fs.writeFileSync(cache, 'x'.repeat(HOOK_CACHE_BYTES + 1));
-  const recovered = await readHookInbox(owner);
+  const recovered = await scan();
   assert.equal(recovered.complete, true);
   assert.ok(fs.statSync(cache).size <= HOOK_CACHE_BYTES);
   console.log('PASS cursor read/write caps, append-only progress, unchanged-log no-write and bounded fold');
