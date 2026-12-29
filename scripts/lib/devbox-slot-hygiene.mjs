@@ -67,7 +67,7 @@ def slot_links(tree,pin=None):
 `;
 
 export const slotHygienePython = slotScopePython + fs.readFileSync(new URL('./devbox_slot_edit_store.py', import.meta.url), 'utf8')
-  + fs.readFileSync(new URL('./devbox_nested_usage.py', import.meta.url), 'utf8') + fs.readFileSync(new URL('./devbox_slot_nested.py', import.meta.url), 'utf8') + String.raw`
+  + fs.readFileSync(new URL('./devbox_nested_usage.py', import.meta.url), 'utf8') + '\n' + fs.readFileSync(new URL('./devbox_slot_nested.py', import.meta.url), 'utf8') + String.raw`
 
 slot_lfs_pointer=re.compile(rb'version https://git-lfs.github.com/spec/v1\noid sha256:([a-f0-9]{64})\nsize (0|[1-9][0-9]{0,19})\n')
 
