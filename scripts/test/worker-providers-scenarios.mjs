@@ -157,7 +157,9 @@ assert.deepEqual(readWorkerProviders({ KIT_WORKER_PROVIDERS: 'null', HOME: os.us
 console.log('PASS setting: malformed values fail closed and the fixture override cannot reach live state');
 
 const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'worker-providers-')));
-const usage = 'Current week (all models): 3% used · day 7 of 7 · resets Dec 29 at 9am (America/Los_Angeles)\nCurrent week (Fable): 0% used · resets Dec 29 at 9am (America/Los_Angeles)\n';
+// The reset must stay ahead of the clock: a passed reset makes the reading stale.
+const resetDay = new Date(Date.now() + 3 * 86400000).toLocaleDateString('en-US', { timeZone: 'America/Los_Angeles', month: 'short', day: 'numeric' });
+const usage = `Current week (all models): 3% used · day 7 of 7 · resets ${resetDay} at 9am (America/Los_Angeles)\nCurrent week (Fable): 0% used · resets ${resetDay} at 9am (America/Los_Angeles)\n`;
 const claudeShim = `#!${process.execPath}
 import fs from 'node:fs';
 import path from 'node:path';
