@@ -30,6 +30,7 @@ if '__file__' in globals():
         broad_grants = _alert_policy['broad_grants']
         precise_off = _alert_policy['precise_off']
         permission_denials = _alert_policy['permission_denials']
+        tracking_denials = _alert_policy['tracking_denials']
     if 'owned_tree' not in globals():
         _tree_policy = run_path(str(Path(__file__).resolve().with_name('device-interaction.py')))
         owned_tree = _tree_policy['owned_tree']
@@ -1275,6 +1276,11 @@ class SystemAlert(TestTap):
         if kind and req.get('button') in permission_denials:
             # An explicit refusal of our own app's recognized permission.
             return kind, req['button'] if labels.count(req['button']) == 1 else None
+        if req.get('dismiss'):
+            # Refuse only a recognized permission of our own app, by its one denial button.
+            kind = kind or exact_permission_kind(title, req['name'], ('tracking', 'motion', 'speech-recognition'))
+            denials = [label for label in labels if label in permission_denials + (tracking_denials if kind == 'tracking' else ())]
+            return kind or 'test-prompt', denials[0] if kind and len(denials) == 1 else None
         if kind in broad_grants and not promo_prompt(title, body):
             choices = broad_grants[kind]
             if kind == 'location' and req.get('button') is None:
@@ -1445,14 +1451,17 @@ def run_alert(target, session, request, width, height):
                 client.check_foreground(request, allow_overlay=True, active_application=active_application)
                 return dict(status='FOREGROUND_READY')
             evidence = {}
-            if request.get('systemPromptOnly') and not request.get('clearanceFallback'):
+            after_click = request.get('postSystemAlert') is True
+            if request.get('appListClearance') if after_click else request.get('systemPromptOnly'):
                 client.alert_binding(request)
-                after_click = request.get('postSystemAlert') is True
                 clear, evidence = client.system_prompt_state(request, wait=2 if after_click else 0)
                 if clear:
                     return dict(status='CLEAR', **evidence)
                 # Only SpringBoard's own prompt may continue to the alert proof.
-                if not after_click and not any(row['kind'] == 'springboard' for row in evidence['foregroundReadback']['activeApps']):
+                # After a click, SpringBoard must be alone, or the alert read
+                # below could fall through to the app's tree.
+                kinds = [row['kind'] for row in evidence['foregroundReadback']['activeApps']]
+                if 'springboard' not in kinds or after_click and kinds != ['springboard']:
                     raise TapRefused('FOREGROUND_MISMATCH', **evidence)
             if request.get('alertTextOnly') or request.get('postSystemAlert'):
                 # Observe the alert without taking a snapshot of the animating app.

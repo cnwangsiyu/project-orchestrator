@@ -356,12 +356,12 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
 
   // Round 14: named action succeeded for PID 9788 but the never-idle app's
   // WDA read hung. The DVT frame showed the For You and bottom-tab chrome.
-  // `--accept` no longer makes that read; an explicit button still does.
+  // The kit asks for alert text after a click only while SpringBoard stays listed.
   const pid = 9788;
   const row = (text, x, y) => ({ text, x, y, height: 0.025 });
   const clear = [row('For You', 0.77, 0.079), row('Home', 0.10, 0.95), row('Inbox', 0.70, 0.95)];
   const prepare = fields => update({ iosPID: pid, coreLaunchReadback: pid, nativeFocusFixture: true, nativeFocusMode: 'alert-transition',
-    wdaSystemAlerts: [scene], wdaNamedAlertClicked: false, wdaPostNamedAlert: 'timeout', alertClearanceLines: clear,
+    wdaSystemAlerts: [scene], wdaNamedAlertClicked: false, wdaPostNamedAlert: 'timeout', wdaSpringboardLag: true, alertClearanceLines: clear,
     permissionLines: [], permissionOcrUnavailable: false, ...fields });
   const assertCleared = result => {
     assert.deepEqual(result.alerts[0].clearance, { state: 'CLEAR', source: 'dvt-frame-and-backboard-focus', pid,
@@ -501,7 +501,7 @@ withDeviceFixture(({ dir, task, bundle, project, registryPath, lease, register, 
   const row = (text, y) => ({ text, x: 0.5, y, height: 0.025 });
   const termsFrame = [row(terms.title, 0.42), row('Terms of Service and Privacy Policy', 0.49), row('OK', 0.58)];
   const prepare = fields => update({ wdaSystemAlerts: [{ ...scene, sourceOnly: false }], wdaNamedAlertClicked: false,
-    wdaPostNamedAlert: 'timeout-once', alertClearanceLines: termsFrame, ...fields });
+    wdaPostNamedAlert: 'timeout-once', wdaSpringboardLag: true, alertClearanceLines: termsFrame, ...fields });
   const continueArgs = ['alert', ...base, '--button', 'Continue'];
   prepare({ wdaSystemAlerts: [{ ...scene, sourceOnly: false }, { ...terms, sourceOnly: true }] });
   const start = calls().length;
@@ -513,7 +513,7 @@ withDeviceFixture(({ dir, task, bundle, project, registryPath, lease, register, 
   const clickAt = trace.findIndex(({ tool, args }) => tool === 'wda' && args[1] === '/alert/accept');
   const shotAt = trace.findIndex(({ tool, args }) => tool === 'pymobiledevice3' && args.includes('screenshot'));
   assert.ok(clickAt >= 0 && shotAt > clickAt);
-  assert.equal(trace.slice(clickAt + 1, shotAt).filter(({ tool, args }) => tool === 'wda' && args[1] === '/alert/text').length, 2);
+  assert.equal(trace.slice(clickAt + 1, shotAt).filter(({ tool, args }) => tool === 'wda' && args[1] === '/alert/text').length, 1);
 
   const tap = ['tap', ...base, '--target', 'text:OK'];
   const termsStart = calls().length;
@@ -578,16 +578,19 @@ withDeviceFixture(({ dir, task, bundle, project, registryPath, lease, register, 
   const r12Click = r12Trace.findIndex(({ tool, args }) => tool === 'wda' && args[1] === '/alert/accept');
   assert.ok(r12Click >= 0);
   const readback = r12Trace.slice(r12Click + 1);
-  assert.deepEqual(readback.filter(({ tool, args }) => tool === 'wda' && args[1] !== '/status').map(({ args }) => args),
-    [['GET', '/alert/text'], ['GET', '/alert/text'], ['GET', '/wda/apps/list'], ['GET', '/wda/locked']]);
+  const retried = readback.filter(({ tool }) => tool === 'wda').map(({ args }) => args[1]);
+  assert.equal(retried.filter(route => route === '/alert/text').length, 1);
+  assert.deepEqual(retried.slice(retried.indexOf('/alert/text') + 1),
+    ['/status', '/appium/settings', '/wda/apps/list', '/wda/locked', '/wda/apps/list', '/wda/locked'], 'two samples, never the app tree');
   assert.ok(readback.findIndex(({ tool, args }) => tool === 'pymobiledevice3' && args.includes('screenshot'))
     > readback.findIndex(({ tool, args }) => tool === 'wda' && args[1] === '/wda/locked'));
 
   for (const changed of [{ wdaForeground: 'com.example.other' }, { wdaForegroundPid: 13312 }, { wdaLocked: true }]) {
-    prepareR12({ wdaAfterNamedAlert: changed });
+    prepareR12({ wdaAfterNamedAlert: changed, wdaSpringboardLag: false });
     const count = input().length, start = calls().length;
     const { details } = JSON.parse(blocked('FOREGROUND_MISMATCH', ...allowArgs).stdout);
     assert.equal(details.handled[0].kind, 'notifications');
+    assert.deepEqual([details.click.sent, details.click.button, details.doNotRepeat], [true, 'Allow', true]);
     assert.equal(input().length, count + 1);
     assert.ok(!calls().slice(start).some(({ tool, args }) => tool === 'pymobiledevice3' && args.includes('screenshot')));
   }
@@ -596,7 +599,7 @@ withDeviceFixture(({ dir, task, bundle, project, registryPath, lease, register, 
   // reports M-Staff. System prompts still need the actual installed title.
   const reverseScene = { ...scene, title: scene.title.replace('TikTok', 'TikTok M-Staff') };
   update({ coreName: 'TikTok M-Staff', wdaActiveAppInfo: springboard, wdaForeground: undefined,
-    wdaForegroundPid: undefined, wdaLocked: false, wdaAfterNamedAlert: undefined, wdaPostNamedAlert: undefined,
+    wdaForegroundPid: undefined, wdaLocked: false, wdaAfterNamedAlert: undefined, wdaPostNamedAlert: undefined, wdaSpringboardLag: false,
     wdaNamedAlertClicked: false, wdaSystemAlerts: [scene] });
   pass('launch', ...base, '--no-auto-alerts');
   const reverseDump = blocked('FOREGROUND_MISMATCH', 'ui-dump', ...base, '--task-dir', taskDir,

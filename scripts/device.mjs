@@ -2113,7 +2113,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const paths = out && Array.from({ length: alertLimit }, (_, index) => out + '.alert-' + (index + 1) + '.png');
     if (paths) paths.forEach(taskOutputAvailable);
     const scoped = !!(app.alertTransfer || app.borrowedAlertProof || app.ownDvtPermissionClaim);
-    const testClaim = !app.alertTransfer && !dismiss && ownPermissionClaim(app);
+    // iPhone 11 can refuse its own app's prompt on the SpringBoard-only route too.
+    const testClaim = !app.alertTransfer && (!dismiss || id === 'iphone11') && ownPermissionClaim(app);
     const lastLaunch = testClaim && recentIosLaunch(app);
     const testPrompt = !!lastLaunch && (pid === undefined || lastLaunch.pid === pid);
     const aliasContacts = testPrompt && opts.button === 'Continue' && ownedNameAliases(app.bundle, testClaim).includes(app.name);
@@ -2240,6 +2241,9 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           let status = UNKNOWN, observer, backboardPid, dispatchedAt, after;
           const systemClearance = testPrompt && id === 'iphone11' && probe.springboardEndpoint === true;
           const checkedClearance = systemClearance || id === 'iphone11' && aliasContacts;
+          // SpringBoard's own prompt is gone once only the app is active. Asking
+          // for alert text then would search M-Staff's tree and can stall it.
+          const afterClick = systemClearance && { postSystemAlert: true, ...(app.bundle === mStaffBundle && { appListClearance: true }) };
           try {
             if (systemClearance && app.bundle === mStaffBundle && probe.kind === 'local-network') {
               // The live native observer must be armed before the focus change;
@@ -2273,7 +2277,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
             handledProofs.add(probe.proof);
             handled.push(entry);
             if (checkedClearance) {
-              after = await readFastIosAlert(wda, systemClearance ? { ...base, postSystemAlert: true } : base);
+              after = await readFastIosAlert(wda, { ...base, ...afterClick });
               if (!['CLEAR', 'ALERT_PRESENT', 'READY'].includes(after.status)) {
                 if (after.status === 'FOREGROUND_MISMATCH') refuseForeground(after);
                 const nativeClearance = backboardPid && await readIosNativeAlertClearance(app, base.pid, observer, backboardPid, dispatchedAt);
@@ -2285,7 +2289,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
                 const nativeReason = nativeClearance?.reasonCode ?? 'NATIVE_OBSERVER_UNAVAILABLE';
                 // A read-only retry on the same bound session must explicitly say
                 // no alert; neither a timeout nor an OCR result alone is clearance.
-                const retry = await readFastIosAlert(wda, { ...base, postSystemAlert: true, clearanceFallback: true,
+                const retry = await readFastIosAlert(wda, { ...base, ...afterClick, postSystemAlert: true, clearanceFallback: true,
                   allowSpringboardLag: testPrompt && springboardLagLaunch(app, testClaim)?.pid === base.pid });
                 if (retry.status === 'FOREGROUND_MISMATCH') refuseForeground(retry);
                 if (retry.status === 'ALERT_PRESENT') fail('ALERT_PRESENT', 'an iOS alert is still visible after the click', { handled });
@@ -2295,7 +2299,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
                     ...(visual.nextSurface && { nextSurface: visual.nextSurface }) };
                   return iosForegroundEvidence(retry);
                 }
-                fail('ALERT_UNVERIFIED', 'could not verify the alert cleared after the click; do not retry blindly', {
+                fail('ALERT_UNVERIFIED', 'the click was sent, but the prompt could not be verified as gone; do not repeat it blindly', {
                   handled, clearance: { state: UNKNOWN, wdaReason, nativeReason,
                     ...(visual && { screenshotReason: visual.status }),
                     ...(retry.status !== 'CLEAR' && { retryReason: retry.lastReadback?.reasonCode ?? retry.reasonCode ?? retry.status }),
@@ -2303,6 +2307,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
                 });
               }
             }
+          } catch (error) {
+            // Whatever stopped the readback, keep the click's own outcome in view.
+            if (dispatchedAt !== undefined) {
+              const sent = status === 'HANDLED' ? true : status === 'REFUSED' ? false : UNKNOWN;
+              error.details = { ...error.details, click: { sent, kind: entry.kind, button: entry.button, at: entry.at },
+                ...(sent !== false && { doNotRepeat: true, nextStep: (sent === true ? 'The click was sent once and must not be repeated blindly. '
+                  : 'The click may have been sent, so do not repeat it blindly. ') + screenNextStep }) };
+            }
+            throw error;
           } finally {
             try { logAccountAction('alert', app.bundle, cardId, detail + ' result=' + status, false); }
             finally { await observer?.close(); }
@@ -5553,8 +5566,8 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       }
       const scoped = transfer || !!(app.borrowedAlertProof || app.ownDvtPermissionClaim);
       // M-Staff's feed never settles. Reading its tree to look for an alert can
-      // stall WDA and the app, so --accept answers from system state alone.
-      const systemPromptOnly = id === 'iphone11' && app.bundle === mStaffBundle && opts.accept === true && !scoped;
+      // stall WDA and the app, so --accept and --dismiss use system state alone.
+      const systemPromptOnly = id === 'iphone11' && app.bundle === mStaffBundle && (opts.accept === true || opts.dismiss === true) && !scoped;
       let alerts, seen;
       try {
         const wda = await iosWda(opts, app.bundle, runners, scoped, { deferCalibration: id === 'iphone11' });

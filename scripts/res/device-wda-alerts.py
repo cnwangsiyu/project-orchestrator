@@ -72,6 +72,7 @@ allow = precise_off + ('Turn On All', '全部打开', 'Change to Always Allow', 
          'Allow Paste', '允许粘贴', 'Allow', '允许', 'Open', '打开', 'OK', '好', '确定', 'Got It', '知道了', 'Allow Once', '允许一次', 'Allow Add Events Only', 'Select Photos', 'Select Photos…', '选择照片')
 deny = ("Don't Allow", 'Don’t Allow', "Don't Allow Paste", 'Don’t Allow Paste', 'Ask App Not to Track', 'Cancel', '不允许', '拒绝', '取消')
 permission_denials = ("Don't Allow", 'Don’t Allow', '不允许')
+tracking_denials = ('Ask App Not to Track', '要求App不跟踪')
 extra = {
     'location': r'location|位置', 'notifications': r'(?:critical|time.sensitive) alerts?|notifications|通知|警报',
     'homekit': r'home data|homekit|家庭数据', 'health': r'health|健康', 'face-id': r'face id|面容',

@@ -18,7 +18,7 @@ withDeviceFixture(({ lease, register, registryPath, update, pass, blocked, calls
     buttons: ['Precise: On', 'Allow Once', 'Allow While Using App', 'Don’t Allow'], activeApps: [springboard] };
   const base = [id, ...app, '--wda-session', 'FWDA'];
   const idle = { wdaSystemAlerts: [], wdaBusyUntil: 0, wdaRunnerPid: 201, wdaSpringboardSamples: 0, wdaForeground: undefined,
-    wdaForegroundPid: undefined, contactsPagePid: 0, alertClearanceLines: [], wdaAfterNamedAlert: undefined, wdaLocked: false, wdaForegroundHangRoutes: undefined, wdaNamedAlertClicked: false };
+    wdaForegroundPid: undefined, contactsPagePid: 0, alertClearanceLines: [], wdaAfterNamedAlert: undefined, wdaPostNamedAlert: undefined, wdaSpringboardLag: false, wdaLocked: false, wdaForegroundHangRoutes: undefined, wdaNamedAlertClicked: false };
   // The runner was already up before this command, so the command reuses it.
   const run = (check, args, fields = {}) => {
     update({ ...idle, ...fields });
@@ -53,6 +53,30 @@ withDeviceFixture(({ lease, register, registryPath, update, pass, blocked, calls
   assert.equal(granted.output.alertReadback, 'NO_SYSTEM_PROMPT');
   assert.equal(granted.clicks, 1);
   assert.ok(!readsApp(granted.routes.slice(granted.routes.indexOf('/alert/accept'))), granted.routes.join(' '));
+
+  // T492 02:39: refusing the exact photo prompt was tapped, then the clearance
+  // read searched the feed behind it for 30 seconds and failed.
+  const photos = { title: '“TikTok M-Staff” Would Like to Access Your Photo Library', activeApps: [springboard],
+    message: 'To upload photos or videos from your device, apply effects to your photos, and download posts, allow access to your photos.\n3,248 Photos, 548 Videos\nPhotos may contain data associated with location, depth information, captions, and audio.',
+    buttons: ['Limit Access…', 'Allow Full Access', 'Don’t Allow'] };
+  const deny = ['alert', ...base, '--button', 'Don’t Allow'];
+  for (const args of [deny, ['alert', ...base, '--dismiss']]) {
+    const denied = run(ok, args, { wdaSystemAlerts: [photos] });
+    const [entry] = denied.output.alerts;
+    assert.deepEqual([entry.kind, entry.button, entry.clearance], ['photos', 'Don’t Allow', { state: 'CLEAR', source: 'wda-apps-list' }]);
+    assert.equal(denied.clicks, 1);
+    assert.ok(!readsApp(denied.routes.slice(denied.routes.indexOf('/alert/accept'))), denied.routes.join(' '));
+    assert.ok(denied.seconds < 15, `took ${denied.seconds}s`);
+  }
+  assert.equal(run(ok, ['alert', ...base, '--dismiss']).output.alertReadback, 'NO_SYSTEM_PROMPT');
+
+  // If the prompt still cannot be proven gone, fail, and say the click was sent.
+  const sent = run(refused('ALERT_UNVERIFIED'), deny, { wdaSystemAlerts: [photos], wdaPostNamedAlert: 'timeout', wdaSpringboardLag: true });
+  assert.equal(sent.clicks, 1);
+  assert.deepEqual({ ...sent.output.click, at: undefined }, { sent: true, kind: 'photos', button: 'Don’t Allow', at: undefined });
+  assert.equal(sent.output.doNotRepeat, true);
+  assert.match(sent.output.nextStep, /sent once and must not be repeated/);
+  assert.equal(sent.output.handled.length, 1);
 
   // SpringBoard may stay listed just after a prompt closes. If it does not
   // leave, the screen is unproven: fail, and keep what iOS reported.
