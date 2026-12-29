@@ -4812,7 +4812,7 @@ try:
                     directory = os.path.join(locks, id+'.d')
                     hold = dict(by=by, project=project, task=task, **{'for': purpose}, pid=str(pid),
                                 host=host, start=str(int(current)), since=datetime.datetime.now().strftime('%Y-%m-%d %H:%M'),
-                                until=until, pool_controller=controller, admitted='1', claim_kind=kind,
+                                until=until, pool_controller=controller_key, admitted='1', claim_kind=kind,
                                 claim_cores=str(cost[0]), claim_mem=str(cost[1]), claim_disk=str(cost[2]))
                     if len(cost) == 4: hold['claim_inputs_disk'] = str(cost[3])
                     if expected_seconds: hold['expected_sec'] = expected_seconds
@@ -5199,26 +5199,29 @@ cmd_wait_pool() {
     local code="$1"
     [ "$POOL_PENDING_SIGNAL" -eq 0 ] || code="$POOL_PENDING_SIGNAL"
     trap '' INT TERM HUP
-    [ -z "$POOL_CHILD_PID" ] || kill -s "$2" "$POOL_CHILD_PID" 2>/dev/null || true
+    # Always TERM: a background child starts with SIGINT ignored, so an early INT
+    # would be dropped and leave this uninterruptible wait running to the timeout.
+    # cancel then returns a hold the child won, even if its status was lost.
+    [ -z "$POOL_CHILD_PID" ] || kill -s TERM "$POOL_CHILD_PID" 2>/dev/null || true
     [ -z "$POOL_CHILD_PID" ] || wait "$POOL_CHILD_PID" 2>/dev/null || true
     pool_controller cancel "$pool" 0 0 >/dev/null
     trap - EXIT
     exit "$code"
   }
   trap 'pool_controller cleanup "$pool" 0 0 >/dev/null' EXIT
-  trap 'pool_cancel 130 INT' INT
-  trap 'pool_cancel 143 TERM' TERM
-  trap 'pool_cancel 129 HUP' HUP
+  trap 'pool_cancel 130' INT
+  trap 'pool_cancel 143' TERM
+  trap 'pool_cancel 129' HUP
   POOL_PENDING_SIGNAL=0
   trap '[ "$POOL_PENDING_SIGNAL" -ne 0 ] || POOL_PENDING_SIGNAL=130' INT
   trap '[ "$POOL_PENDING_SIGNAL" -ne 0 ] || POOL_PENDING_SIGNAL=143' TERM
   trap '[ "$POOL_PENDING_SIGNAL" -ne 0 ] || POOL_PENDING_SIGNAL=129' HUP
   # The child polls until it is admitted, refused, timed out or cancelled.
   POOL_EXEC_CHILD=1 pool_controller wait "$pool" "$timeout" 1 & POOL_CHILD_PID=$!
-  trap 'pool_cancel 130 INT' INT
-  trap 'pool_cancel 143 TERM' TERM
-  trap 'pool_cancel 129 HUP' HUP
-  case "$POOL_PENDING_SIGNAL" in 130) pool_cancel 130 INT ;; 143) pool_cancel 143 TERM ;; 129) pool_cancel 129 HUP ;; esac
+  trap 'pool_cancel 130' INT
+  trap 'pool_cancel 143' TERM
+  trap 'pool_cancel 129' HUP
+  case "$POOL_PENDING_SIGNAL" in 130|143|129) pool_cancel "$POOL_PENDING_SIGNAL" ;; esac
   if wait "$POOL_CHILD_PID"; then rc=0; else rc=$?; fi
   POOL_CHILD_PID=
   trap - EXIT INT TERM HUP

@@ -450,6 +450,25 @@ try {
   await stop(worker); eq((await watched.done).code, 143, watched.text); eq(held(), []);
   let descendantAlive = true; try { process.kill(descendant, 0); } catch { descendantAlive = false; }
   eq(descendantAlive, false); ok(watched.text.includes('watched worker'));
+  // Bash can reap the exiting watcher in wait and lose its status to the TERM it
+  // sent. Another wait for it then blocks until every other child exits: cleanup
+  // must end the build first, not let it run on. Reproduce that blocking wait.
+  const lostWatcher = path.join(root, 'lost-watcher.sh');
+  fs.writeFileSync(lostWatcher, `wait() {
+  # Bash 3.2 sets $0 only after BASH_ENV has been read, so check it per call.
+  case "$0 \${FUNCNAME[*]} " in *'/heavy-build.sh '*' cleanup '*)
+    if [ "$1" = "$watcher" ]; then while [ -n "$child" ] && kill -0 -- "-$child" 2>/dev/null; do /bin/sleep 0.05; done; return 127; fi ;;
+  esac
+  builtin wait "$@"
+}
+`);
+  const lostWorker = start('/bin/sleep', ['30']);
+  const lostStarted = path.join(root, 'lost-watcher-started'), lostFinished = path.join(root, 'lost-watcher-finished');
+  const lost = wrapped(['--watch-pid', String(lostWorker.pid), '/bin/sh', '-c', 'touch "$STARTED"; sleep 8; touch "$FINISHED"'],
+    { BASH_ENV: lostWatcher, STARTED: lostStarted, FINISHED: lostFinished });
+  await until(() => fs.existsSync(lostStarted), 'lost-watcher command did not start', lost);
+  await stop(lostWorker); eq((await lost.done).code, 143, lost.text); eq(held(), []);
+  eq(fs.existsSync(lostFinished), false, 'a lost watcher status must not let the cancelled build run to its end');
   // Worker dies during acquisition/backoff, before the build command starts.
   occupy('heavy-lane-2');
   const waitingWorker = start('/bin/sleep', ['30']);

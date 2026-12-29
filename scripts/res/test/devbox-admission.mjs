@@ -204,6 +204,26 @@ async function browserCold() {
   eq(wait('disk', ...profile, ...pinA).status, 2);
   metrics(0, 100, 0, 1000, quiet);
 
+  // A signal can land just after bash reaps the child that won the lease, losing
+  // its status. The cancelled caller must not keep that lease. The batch form is
+  // in devbox-workers-scenarios.mjs.
+  const lostStatus = path.join(root, 'lost-status.sh');
+  fs.writeFileSync(lostStatus, `wait() {
+  [ "$1" = "\${POOL_CHILD_PID:-}" ] || { builtin wait "$@"; return; }
+  [ -z "\${LOST_ONCE:-}" ] || return 127
+  LOST_ONCE=1; builtin wait "$1" && : > "$LOST_WON"
+  kill -s "$LOST_SIGNAL" "$$"
+  return 127
+}
+`);
+  for (const [signal, code] of [['TERM', 143], ['INT', 130]]) {
+    const won = path.join(root, `lost-${signal}`);
+    eq(await start(['wait-pool', heavy, ...args('lost-status'), '--timeout', '0', ...pinA],
+      { BASH_ENV: lostStatus, LOST_WON: won, LOST_SIGNAL: signal }), code);
+    eq(fs.existsSync(won), true, 'the child won a lease before the signal');
+    eq(fs.readdirSync(path.join(root, 'locks')).filter(name => name.endsWith('.d')).join(), '', `${signal}: no lease left`);
+  }
+
   const barrier = path.join(root, 'cold-claim-barrier');
   fs.mkdirSync(barrier);
   const racing = start(['wait-pool', heavy, ...args('racing'), '--timeout', '0', ...profile, ...pinA],
