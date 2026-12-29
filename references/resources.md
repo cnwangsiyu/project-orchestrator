@@ -170,6 +170,7 @@ res claim-any --need cmake-native --profile light --by "$holder" --project "$pro
 The first two commands read the registry, cached link/tool facts and measured
 headroom. A candidate can admit now (wait 0), queue at its gate (unknown wait),
 or be ineligible. The text and JSON include each gate and its acquire command.
+A capability that no registry row declares and no kit runner uses is an error that lists the known names.
 State a constraint with `--pin main|mini2|devbox`, or give `--must-local-reason TEXT`
 for main. Report signing, attached phones and the user keychain as capabilities.
 Devbox OS and architecture come from registry tags or the next hourly runner

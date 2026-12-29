@@ -37,6 +37,14 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         return json.loads(p.stdout)
 
+    def test_unknown_capability_names_the_known_ones(self):
+        self.configure()
+        for operation in ("place", "claim-any"):
+            result = self.cli(operation, "--need", "node,android")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("unknown capability android; known: cmake-native, cxx, ios-sign, node, ", result.stderr)
+        self.assertEqual(self.place("--need", "cxx")["chosen"], None)
+
     def test_replay_and_constraints(self):
         cap = self.configure()
         before = {p:p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
@@ -299,8 +307,9 @@ for _ in $(seq 100); do sleep 0.1; done
         self.assertEqual(main_candidate("node"), (None, False, "missing-cap:node"))
         registry.write_bytes(migrate(registry.read_bytes()))
         self.assertEqual(main_candidate("node"), ("main", True, "open"))
-        self.assertEqual(main_candidate("unknown-fixture-cap"),
-                         (None, False, "missing-cap:unknown-fixture-cap"))
+        unknown = self.cli("place", "--need", "unknown-fixture-cap")
+        self.assertEqual(unknown.returncode, 1)
+        self.assertIn("unknown capability unknown-fixture-cap; known: ", unknown.stderr)
 
     def test_independent_controller_failure(self):
         cap = self.configure()

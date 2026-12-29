@@ -2028,6 +2028,55 @@ async function hygieneScenarios() {
   console.log('PASS dirty nested submodules preserve patches, name previous job and clean checkout succeeds');
 }
 
+async function nestedResidueScenarios() {
+  const nest=(ws,name)=>{const repo=path.join(ws,name);fs.mkdirSync(repo,{recursive:true});git(repo,'init','-q');fs.writeFileSync(path.join(repo,'only'),'unique');git(repo,'add','.');git(repo,'commit','-qm','unique');return repo;};
+  const marks=f=>Object.values(JSON.parse(fs.readFileSync(path.join(f.shared,'devbox-dirty-slots.json'))));
+  const repair=(f,slot)=>new Promise(resolve=>{const child=spawn(process.execPath,[script,'repair-slot','--slot',slot],{env:f.env,stdio:['ignore','pipe','pipe']});
+    let text='';for(const stream of [child.stdout,child.stderr])stream.on('data',data=>{text+=data;});child.on('close',code=>resolve({code,text}));});
+  const legacy=async()=>{
+    const f=fixture({canonical:true}), pin=['--exclude-host','192.0.2.2'];
+    ok(await run(f,pin));const ws=workspace(f);
+    nest(ws,'deps/a');
+    const moved=await run(f,pin,'test ! -e deps');ok(moved);returned(f);
+    const [row]=moved.summary.shards[0].attempts[0].nestedRepositories;
+    assert.equal(row.action,'quarantined');assert.equal(fs.readFileSync(path.join(row.quarantine,'payload/only'),'utf8'),'unique');
+    assert.match(moved.stdout,/nested repository "deps\/a" quarantined: commits that are not on a network remote ref; kept in .*nested-quarantine/);
+    // A leftover that cannot be moved safely: the slot is marked once and then skipped.
+    const target=nest(f.dir,'elsewhere'), left=path.join(ws,'deps/b');fs.mkdirSync(left,{recursive:true});fs.writeFileSync(path.join(left,'a'),'a');fs.symlinkSync(path.join(target,'.git'),path.join(left,'.git'));
+    const command=`'${process.execPath}' '${script}' repair-slot --slot devbox-cn-1`;
+    const refused=await run(f,pin,'echo must-not-launch');assert.notEqual(refused.code,0);returned(f);
+    const attempt=refused.summary.shards[0].attempts[0];
+    assert.match(attempt.error,/slot still dirty; left: "deps\/"; placement now skips/);assert.ok(attempt.error.includes('repair: '+command),attempt.error);
+    assert.deepEqual(marks(f).map(({slot,host,project,workspace,paths})=>({slot,host,project,workspace,paths})),[{slot:'devbox-cn-1',host:'192.0.2.1',project:'fixture',workspace:ws,paths:['deps/']}]);
+    const takes=()=>f.events().filter(event=>event.op==='take'&&event.slot==='devbox-cn-1').length, taken=takes();
+    const none=await run(f,pin);assert.notEqual(none.code,0);
+    assert.ok(none.summary.shards[0].attempts[0].error.includes(command));assert.equal(takes(),taken,'a dirty slot is not taken again');
+    const elsewhere=await run(f);ok(elsewhere);returned(f);assert.equal(elsewhere.summary.shards[0].host,'192.0.2.2');assert.match(elsewhere.stdout,/skipping dirty slot devbox-cn-1; repair: /);
+    // Repair needs the lease, reports what is left, and clears the mark only after a clean result.
+    const lock=path.join(f.shared,'locks/devbox-cn-1.d');fs.mkdirSync(lock);fs.writeFileSync(path.join(lock,'info'),'by\tforeign\npid\t1\n');
+    const checkouts=()=>f.events().filter(event=>event.op==='checkout').length, before=checkouts();
+    const busy=await repair(f,'devbox-cn-1');assert.equal(busy.code,1);assert.match(busy.text,/slot busy .*nothing was changed/);assert.equal(checkouts(),before);fs.rmSync(lock,{recursive:true});
+    const still=await repair(f,'devbox-cn-1');assert.equal(still.code,1,still.text);assert.match(still.text,/still dirty: .*left: "deps\/"/);assert.equal(marks(f).length,1);returned(f);
+    fs.unlinkSync(path.join(left,'.git'));
+    const fixed=await repair(f,'devbox-cn-1');assert.equal(fixed.code,0,fixed.text);assert.match(fixed.text,/repaired .*placement can use it again/);returned(f);
+    assert.deepEqual(marks(f),[]);assert.ok(!fs.existsSync(path.join(ws,'deps')));assert.ok(fs.existsSync(path.join(target,'only')));
+    const again=await run(f,pin);ok(again);assert.equal(again.summary.shards[0].slot,'devbox-cn-1');
+    const idle=await repair(f,'devbox-cn-1');assert.equal(idle.code,0);assert.match(idle.text,/nothing to repair/);
+  };
+  const dynamic=async()=>{
+    // The real controller: a hard exclusion moves the host row to its next lease name.
+    const f=fixture({dynamic:true,canonical:true});
+    const first=await run(f);ok(first);const slot=first.summary.shards[0].slot, ws=workspace(f,'192.0.2.1',slot);
+    const target=nest(f.dir,'elsewhere'), left=path.join(ws,'left');fs.mkdirSync(left);fs.writeFileSync(path.join(left,'a'),'a');fs.symlinkSync(path.join(target,'.git'),path.join(left,'.git'));
+    assert.notEqual((await run(f)).code,0);assert.equal(marks(f)[0].slot,slot);
+    const next=await run(f);ok(next);assert.notEqual(next.summary.shards[0].slot,slot);
+    fs.unlinkSync(path.join(left,'.git'));
+    const fixed=await repair(f,slot);assert.equal(fixed.code,0,fixed.text);assert.deepEqual(marks(f),[]);
+  };
+  await Promise.all([legacy(),dynamic()]);
+  console.log('PASS nested residue is quarantined; a slot that stays dirty is marked, skipped, named with its repair command and repaired under its lease');
+}
+
 async function preparationInfraCleanup() {
   const f = fixture({muxMessage:'mm_send_fd: send fds failed\nPermission denied (gssapi-with-mic)\n',muxFailures:4});
   const result = await run(f);
@@ -2952,6 +3001,7 @@ async function diskGcBudgetScenarios() {
 
 async function scenarios() {
   const only = process.env.DEVBOX_TEST_CASE;
+  if (!only || only === 'nested-residue') { await nestedResidueScenarios(); if (only) return; }
   if (!only || only === 'disk-gc-budget') { await diskGcBudgetScenarios(); if (only) return; }
   if (!only || only === 'employee-disk-reserve') { await employeeDiskReserveScenarios(); if (only) return; }
   if (!only || only === 'toolchains') { await toolchainScenarios(); if (only) return; }

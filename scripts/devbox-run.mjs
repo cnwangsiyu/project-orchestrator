@@ -302,6 +302,45 @@ const runRows = opts => {
     .filter(row => !row.resolverOnly);
 };
 
+// Workspaces that preparation could not clean. Placement skips such a slot for the same
+// project and source store only: other projects use another checkout on that slot.
+const dirtySlotFile = () => path.join(sharedDir(), 'devbox-dirty-slots.json');
+const repairCommand = slot => `${quote(process.execPath)} ${quote(script)} repair-slot --slot ${slot}`;
+function dirtyMarks() {
+  try { return JSON.parse(fs.readFileSync(dirtySlotFile(), 'utf8')) || {}; }
+  catch { return {}; } // Advisory. A lost mark only lets the next checkout report the slot again.
+}
+// A dynamic host row stands for every lease name on that host, so only the marked name is excluded there.
+function dirtySlots(opts, rows) {
+  return Object.values(dirtyMarks()).filter(mark => sameProject(mark.project, opts.project) && mark.storeKey === opts.snapshot.storeKey
+    && rows.some(row => row.host === mark.host && (row.dynamic || row.slot === mark.slot)));
+}
+const isDirtySlot = (dirty, row) => !row.dynamic && dirty.some(mark => mark.slot === row.slot);
+const dirtyNotice = mark => `skipping dirty slot ${mark.slot}; repair: ${repairCommand(mark.slot)}`;
+async function setDirtyMark(workspace, host, mark, state) {
+  await withStateLock(dirtySlotFile(), () => {
+    const marks = dirtyMarks(), key = `${host}:${workspace}`;
+    if (mark) marks[key] = { ...mark, host, workspace, at: new Date().toISOString() }; else delete marks[key];
+    writeJSON(dirtySlotFile(), marks);
+  }, undefined, state);
+}
+
+// Slot preparation prints one JSON record per line: saved edits, nested repositories, leftovers.
+function slotReport(stdout) {
+  const report = { hygiene: null, nested: [], dirty: null };
+  for (const line of stdout.split('\n')) {
+    let record; try { record = JSON.parse(line); } catch { continue; }
+    if (Array.isArray(record?.nested)) report.nested.push(...record.nested);
+    else if (record?.dirty) report.dirty = record.dirty;
+    else if (record?.patches) report.hygiene = record;
+  }
+  return report;
+}
+// Built from the record: output masking can replace the remote error line that has the same names.
+const leftText = ({ paths, total }) => `left: ${paths.map(name => JSON.stringify(name)).join(', ')}${total > paths.length ? ` and ${total - paths.length} more` : ''}`;
+const nestedLine = item => `nested repository ${JSON.stringify(item.path)} ${item.action}: ${item.reason}`
+  + (item.quarantine ? `; kept in ${item.quarantine} (${(item.bytes / GiB).toFixed(3)} GiB, never expires)` : '');
+
 function quarantinedHosts(dir) {
   let health;
   try { health = JSON.parse(fs.readFileSync(path.join(dir, 'box-health.json'), 'utf8')); }
@@ -1205,8 +1244,16 @@ finally: bundle.unlink(missing_ok=True)
   checkout: pythonHeader + 'import subprocess, fcntl, shutil\n' + pinnedObjectsPython + slotHygienePython + `
 ws,repo=slot_paths(d)
 meta=ws/'.devbox-run.json'
+if d.get('repair') and not (ws.exists() and any(ws.iterdir())): sys.exit(0) # A removed checkout has no leftovers.
 with open(str(repo)+'.lock','a') as lock:
     fcntl.flock(lock,fcntl.LOCK_EX)
+    if d.get('repair'):
+        # Same cleaning as before a run, at the commit that is already checked out.
+        slot_gitdir(ws,repo); d['commit']=slot_git(ws,'rev-parse','HEAD').decode().strip()
+        if meta.is_symlink(): raise ValueError('unsafe slot receipt or gitfile: '+str(ws))
+        kept=json.loads(meta.read_text()) if meta.is_file() else {}
+        d.update({name:kept.get(name) for name in ('affinity','job','holder','runId')},archiveOrigin=kept.get('origin'),
+                 previousOwner={name:kept.get(name) for name in ('job','runId','holder')})
     require_pinned_objects(repo,d['commit'],'worktree')
     if subprocess.check_output(['git','--git-dir='+str(repo),'ls-tree',d['commit'],'--','.devbox-run.json']):
         raise ValueError('reserved slot receipt tracked in snapshot: '+str(meta))
@@ -1240,9 +1287,12 @@ with open(str(repo)+'.lock','a') as lock:
         inspect_children(ws,d['commit'])
         origin=old.get('origin') if old.get('origin')==d.get('archiveOrigin') else None
         for tree in trees: slot_archive(tree,ws,d,saved,untracked,origin)
+        planned={ws/item['parent']/item['relative'] for item in d.get('modules',[])}
         if saved or untracked:
             owner=d.get('previousOwner') or {}
             print(json.dumps({'previousJob':owner.get('job') or 'unknown (legacy slot receipt)','previousOwner':owner,'patches':saved,'untracked':untracked}),flush=True)
+        # Before the reset, which can otherwise write into or delete from a nested checkout.
+        slot_clear_nested(trees,ws,d,planned)
         # Only detach obsolete runner gitfiles. Their gitdirs, refs and stashes
         # remain in the slot's own administration directory for future pins.
         for marker in retire: marker.unlink()
@@ -1258,8 +1308,9 @@ with open(str(repo)+'.lock','a') as lock:
                 if target.is_file(): target.unlink()
         slot_git(ws,'reset','--hard',d['commit'])
         # BC-117: drop untracked leftovers of earlier runs (not ignored build caches) so each run sees only its own overlay.
-        slot_git(ws,'clean','-fd','-q','-e','.data/')
-        planned={ws/item['parent']/item['relative'] for item in d.get('modules',[])}
+        slot_clean(ws,'-e','.data/')
+        # The new commit can change ignore rules or retire a module, which exposes further repositories.
+        if slot_clear_nested([ws],ws,d,planned): slot_clean(ws,'-e','.data/')
         def restore_existing(tree,parent_gd):
             for rel,pin in slot_links(tree):
                 child=slot_child(tree,rel)
@@ -1267,8 +1318,7 @@ with open(str(repo)+'.lock','a') as lock:
                 child_gd=slot_gitdir(child,repo,parent_gd); slot_clean_module(child,pin)
                 restore_existing(child,child_gd)
         restore_existing(ws,gd)
-        if slot_git(ws,'status','--porcelain','--ignore-submodules=all','--','.',':(exclude).data'):
-            raise RuntimeError('slot still dirty: '+str(ws))
+        slot_refuse_dirty('slot still dirty',ws,slot_status(ws,'--','.',':(exclude).data'))
     else:
         if ws.exists() and any(ws.iterdir()): raise ValueError('unowned partial checkout: '+str(ws))
         ws.parent.mkdir(parents=True,exist_ok=True)
@@ -3244,8 +3294,9 @@ async function planPrewarm(opts, state) {
   }
   if (!rows.length) throw Error('no open slot provides all required capabilities');
   if (rows.some(row => !row.target)) throw Error('open pool registry row lacks an unambiguous user@ip description');
-  const dir = sharedDir(), blocked = quarantinedHosts(dir), hasInputs = opts.inputs.length > 0;
+  const dir = sharedDir(), blocked = quarantinedHosts(dir), dirty = dirtySlots(opts, rows), hasInputs = opts.inputs.length > 0;
   const cacheOnly = hasInputs && opts.command.trim() === 'true';
+  for (const mark of dirty) console.log(dirtyNotice(mark));
   const byHost = [...new Map(rows.map(row => [row.host, row]))];
   const cached = new Set(), checks = new Map(), plans = [];
   const settings = opts.inputSettings || inputSettings(dir);
@@ -3273,7 +3324,7 @@ async function planPrewarm(opts, state) {
     if (state.cancel || !idle(host)) continue;
     const root = await hostRoot(row, state);
     const recent = JSON.parse(checked(await ssh(row, 'recent', { root, project: opts.project }, { state }), 'prewarm slot history'));
-    const candidates = rows.filter(member => member.host === host && freeSlot(dir, member))
+    const candidates = rows.filter(member => member.host === host && freeSlot(dir, member) && !dirty.some(mark => mark.slot === member.slot))
       .sort((a, b) => Number(b.slot.includes('light')) - Number(a.slot.includes('light')) || (recent[b.slot] || 0) - (recent[a.slot] || 0) || a.slot.localeCompare(b.slot));
     if (candidates.length && idle(host)) plans.push({ host, slots:candidates.map(member => member.slot) });
   }
@@ -3443,6 +3494,53 @@ async function collectGarbage({ rows, days = 7, host, state, emit = text => proc
   emit(`reclaimedGiB=${(reclaimed / GiB).toFixed(3)}\n`);
   if (failures) emit(`failedJobs=${failures}\n`);
   return { failures, timedOut: expired() };
+}
+
+// Clean every marked checkout of one slot under that slot's own lease.
+async function repairSlot(slot, state) {
+  const marks = Object.values(dirtyMarks()).filter(mark => mark.slot === slot);
+  if (!marks.length) { console.log(`${slot}: no checkout is marked dirty; nothing to repair`); return 0; }
+  const row = devboxLeaseRows().find(item => item.slot === slot);
+  if (!row) throw Error('repair-slot requires a registered devbox slot with user@ip');
+  const by = `devbox-repair-${process.pid}-${randomUUID()}`;
+  const returnSlot = async () => checked(await executeRes(['return', slot, '--by', by], { state, cancellable: false, timeout: 30000 }), 'repair slot return');
+  const take = await executeRes(['take', slot, '--by', by, '--project', 'devbox-run', '--task', 'repair-slot', '--for', 'dirty slot repair',
+    '--maintenance', '--pid', String(process.pid)], { state });
+  if (take.code) {
+    if (ownedHold(row, by)) await returnSlot();
+    if (take.code !== 2 && take.code !== 3) checked(take, 'repair slot acquisition');
+    console.error(`${slot}: slot busy or admission closed; nothing was changed`); return 1;
+  }
+  let clean = true, failures = 0;
+  try {
+    for (const mark of marks) {
+      if (state.cancel) break;
+      if (mark.host !== row.host) {
+        console.error(`${slot}: ${mark.workspace} is on ${mark.host}, but the slot is now on ${row.host}; not repaired`); failures++; continue;
+      }
+      const config = (state.treeSettings ||= treeSettings(sharedDir()))[row.host], control = `${mark.root}/runs/${randomUUID()}`;
+      const data = { repair: true, root: mark.root, workspace: mark.workspace, repository: mark.repository, slot, control, modules: [], untracked: [],
+        ...(mark.treeRoot ? { treeRoot: mark.treeRoot } : {}), ...(config ? { treeConfig: config } : {}) };
+      checked(await ssh(row, 'inspect', { root: mark.root, control, reuseAllowed: false, repository: mark.repository, commit: '0'.repeat(40) }, { state }), 'repair preparation');
+      // The same transport and release proof as an ordinary run's checkout.
+      clean = false;
+      const result = await ssh(row, 'checkout', data, { state, timeout: 1800000 });
+      const cleanup = await ssh(row, 'cleanup', { ...data, started: false }, { state, cancellable: false, timeout: 35000 });
+      clean = cleanup.code === 0 && cleanup.stdout.includes('group-gone');
+      const { nested, dirty } = slotReport(result.stdout);
+      for (const item of nested) console.log(`${slot}: ${nestedLine(item)}`);
+      if (!clean) throw Error(`BLOCKED: repair cleanup unconfirmed; retaining ${slot}`);
+      if (result.code) {
+        failures++;
+        if (dirty) await setDirtyMark(mark.workspace, mark.host, { ...mark, ...dirty }, state);
+        console.error(`${slot}: still dirty: ${mark.workspace}${dirty ? `; ${leftText(dirty)}` : `: ${result.stderr.trim().split('\n').at(-1)}`}`);
+      } else {
+        await setDirtyMark(mark.workspace, mark.host, null, state);
+        console.log(`${slot}: repaired ${mark.workspace}; placement can use it again`);
+      }
+    }
+  } finally { if (clean) await returnSlot(); }
+  return state.cancel || (failures ? 1 : 0);
 }
 
 function ownedHold(row, by, pid = process.pid) {
@@ -3654,7 +3752,10 @@ async function shard(opts) {
         if (!rows.length) throw Error('no open slot provides all required capabilities');
         const legacyWorkers = opts.unitWorkers ? runRows(opts).filter(item => !item.dynamic).map(item => item.slot) : [];
         const retryHosts = new Set([...diskHosts, ...uploadBudgetRefusals.keys(), ...[...transferRefusals].filter(([,count])=>count>=2).map(([host])=>host)]);
-        const mayRetry = item => !failedSlots.has(item.slot) && !retryHosts.has(item.host);
+        // An assigned lease is not a placement choice; its checkout reports the leftovers again or clears the mark.
+        const dirty = assigned ? [] : dirtySlots(opts, rows);
+        const mayRetry = item => !failedSlots.has(item.slot) && !retryHosts.has(item.host) && !isDirtySlot(dirty, item);
+        for (const mark of dirty) emit(`[shard ${opts.shard}] ${dirtyNotice(mark)}\n`);
         if (avoid && rows.some(item => item.host !== avoid.host && callerAllows(item) && mayRetry(item))) retryHosts.add(avoid.host);
         const internalChoices = rows.filter(mayRetry);
         const choices = internalChoices.filter(callerAllows);
@@ -3665,7 +3766,8 @@ async function shard(opts) {
         if (possible.some(item => !item.target)) throw Error('open pool registry row lacks an unambiguous user@ip description');
         if (!possible.length) {
           if (uploadBudgetRefusals.size) throw uploadBudgetError('upload estimate exceeds budget on all eligible hosts', uploadBudgetRefusals);
-          throw Object.assign(Error(transferRefusals.size ? 'input transfer retry limit reached on all eligible hosts' : 'no open slot meets the requested placement constraints'),{code:transferRefusals.size ? 75 : 1});
+          throw Object.assign(Error(transferRefusals.size ? 'input transfer retry limit reached on all eligible hosts' : 'no open slot meets the requested placement constraints'
+            + (dirty.length ? `; dirty slots need repair: ${dirty.map(mark => repairCommand(mark.slot)).join(' ; ')}` : '')),{code:transferRefusals.size ? 75 : 1});
         }
         const diskCosts = {};
         if (assigned) {
@@ -3745,7 +3847,7 @@ async function shard(opts) {
             treeInventory[host] = JSON.parse(checked(await ssh(candidate, 'tree-list', { root,
               slots: possible.filter(item => item.host === host).map(item => item.slot) }, { state, timeout: remaining() }), 'tree affinity inventory'));
           }
-          const treeHint = !opts.preferSlot && treePreference(choices.filter(item => state.treeSettings[item.host]
+          const treeHint = !opts.preferSlot && treePreference(choices.filter(item => state.treeSettings[item.host] && !dirty.some(mark => mark.slot === item.slot)
             && freeSlot(sharedDir(), item) && !quarantinedHosts(sharedDir()).has(item.host)), treeInventory, opts.project, opts.snapshot.storeKey, preferred);
           if (treeHint) {
             attempt.treeAffinity = { ...treeHint, applied: opts.preferSlotSupported };
@@ -3783,20 +3885,22 @@ async function shard(opts) {
           const callerSlots = softExclusionsDropped ? [] : opts.excludeSlot;
           const callerHosts = softExclusionsDropped ? [] : opts.excludeHost;
           if (opts.splitExclusions) {
-            if (failedSlots.size || legacyWorkers.length) args.push('--hard-exclude-slot', [...failedSlots, ...legacyWorkers].join(','));
+            const refused = [...new Set([...failedSlots, ...dirty.map(mark => mark.slot), ...legacyWorkers])];
+            if (refused.length) args.push('--hard-exclude-slot', refused.join(','));
             if (retryHosts.size) args.push('--hard-exclude-host', [...retryHosts].join(','));
             if ((callerSlots.length || callerHosts.length) && opts.excludeReason) args.push('--exclude-reason', opts.excludeReason);
           }
-          const skipSlots = opts.splitExclusions ? callerSlots : [...new Set([...callerSlots, ...failedSlots])];
+          const skipSlots = opts.splitExclusions ? callerSlots : [...new Set([...callerSlots, ...failedSlots, ...dirty.map(mark => mark.slot)])];
           const skipHosts = opts.splitExclusions ? callerHosts : [...new Set([...callerHosts, ...retryHosts])];
           if (opts.excludeSlotSupported && skipSlots.length) args.push('--exclude-slot', skipSlots.join(','));
           if (opts.excludeHostSupported && skipHosts.length) args.push('--exclude-host', skipHosts.join(','));
           if (preferred && opts.preferSupported) args.push('--prefer-host', preferred);
           if (opts.needSupported && opts.need.length) args.push('--need', opts.need.join(','));
-          const warm = choices.find(item => item.slot === affinitySlot && (opts.preferSlot || item.host === preferred));
+          const usable = item => !dirty.some(mark => mark.slot === item.slot);
+          const warm = choices.find(item => usable(item) && item.slot === affinitySlot && (opts.preferSlot || item.host === preferred));
           if (opts.preferSlotSupported && (opts.preferSlot || treeHint || warm)) args.push('--prefer-slot', opts.preferSlot || treeHint?.slot || warm.slot);
           let acquire;
-          const preferredSlots = opts.preferSlotSupported ? [] : warm ? [warm] : !opts.preferSupported ? choices.filter(item => item.host === preferred) : [];
+          const preferredSlots = opts.preferSlotSupported ? [] : warm ? [warm] : !opts.preferSupported ? choices.filter(item => usable(item) && item.host === preferred) : [];
           if (opts.prewarm) {
             const candidates = opts.prewarmSlots.map(slot => choices.find(item => item.slot === slot)).filter(Boolean);
             let skipReason = 'no slot was admitted by res';
@@ -3942,10 +4046,19 @@ async function shard(opts) {
             };
             await feed(opts.snapshot, data, inspection, 'bundleBytes');
             if (inspection.sameRefClean) break;
-            const checkout=await phases.measure('checkout', () => ssh(row, 'checkout', data, { state, timeout: remaining() }));
-            checked(checkout,`worktree checkout ${workspace} (${provenance})`);
-            const hygiene=checkout.stdout.trim();
-            if (hygiene) { attempt.slotHygiene=JSON.parse(hygiene); emit(`[shard ${opts.shard}] slot hygiene=${hygiene}\n`); }
+            // Report what was moved or removed even when a later step of the preparation fails.
+            const checkPreparation = async (result, label) => {
+              const { hygiene, nested, dirty } = slotReport(result.stdout);
+              if (hygiene) { attempt.slotHygiene = hygiene; emit(`[shard ${opts.shard}] slot hygiene=${JSON.stringify(hygiene)}\n`); }
+              if (nested.length) (attempt.nestedRepositories ||= []).push(...nested);
+              for (const item of nested) emit(`[shard ${opts.shard}] ${nestedLine(item)}\n`);
+              if (!result.code || !dirty) return checked(result, label);
+              await setDirtyMark(workspace, row.host, { slot: row.slot, project: opts.project, storeKey: opts.snapshot.storeKey,
+                root, repository, ...(tree ? { treeRoot: tree.treeRoot } : {}), ...dirty, runId: opts.runId }, state);
+              attempt.dirtySlot = { slot: row.slot, workspace, ...dirty, repair: repairCommand(row.slot) };
+              throw Object.assign(Error(`${label} failed (${result.code}): slot still dirty; ${leftText(dirty)}; placement now skips this slot for ${opts.project}; repair: ${repairCommand(row.slot)}`), { code: result.code });
+            };
+            await checkPreparation(await phases.measure('checkout', () => ssh(row, 'checkout', data, { state, timeout: remaining() })), `worktree checkout ${workspace} (${provenance})`);
             if (opts.snapshot.patchFile && fs.statSync(opts.snapshot.patchFile).size) checked(await phases.measure('patch', () => ssh(row, 'patch', data, { inputFile: opts.snapshot.patchFile, state, timeout: remaining() })), 'worktree patch');
             if (opts.snapshot.extra) checked(await phases.measure('overlay', () => ssh(row, 'upload', data, { inputFile: opts.snapshot.extra, state, timeout: remaining() })), 'untracked upload');
             for (const mod of opts.snapshot.modules) {
@@ -3953,7 +4066,7 @@ async function shard(opts) {
                 relative: mod.relative, parent: mod.parent, name: mod.name, ancestors: mod.ancestors };
               const info = inspection.modules[opts.snapshot.modules.indexOf(mod)];
               await feed(mod, target, info, 'submoduleBundleBytes', true);
-              checked(await phases.measure('submoduleCheckout', () => ssh(row, 'submodule', target, { state, timeout: remaining() })), `offline submodule update ${path.posix.join(workspace,mod.parent,mod.relative)} (${provenance})`);
+              await checkPreparation(await phases.measure('submoduleCheckout', () => ssh(row, 'submodule', target, { state, timeout: remaining() })), `offline submodule update ${path.posix.join(workspace,mod.parent,mod.relative)} (${provenance})`);
             }
             break;
           } catch (error) {
@@ -3962,6 +4075,7 @@ async function shard(opts) {
             await closeControlConnections(state);
           }
         }
+        if (dirtyMarks()[`${row.host}:${workspace}`]) await setDirtyMark(workspace, row.host, null, state);
         // Transfers can consume substantial space; check again before launching work.
         const ready = inspection.sameRefClean ? inspection : JSON.parse(checked(await phases.measure('postUploadInspect', () => ssh(row, 'inspect', { ...data, reuseAllowed: false }, { state, timeout: Math.min(60000, remaining()) })), 'post-upload disk check'));
         if (ready.free < 53 * GiB) {
@@ -4365,7 +4479,7 @@ async function shard(opts) {
         attempt.inputTransferRefusals=transferRefusals.get(row.host);
         const remainingHosts=runRows(opts).filter(item=>(!(opts.unitWorkers || opts.profile) || item.dynamic) && hasCapabilities(opts,item)
           && (!opts.prewarmSlots || opts.prewarmSlots.includes(item.slot)) && (softExclusionsDropped || !opts.excludeReason || eligibleSlot(opts,item))
-          && !diskHosts.has(item.host) && !failedSlots.has(item.slot) && !quarantinedHosts(sharedDir()).has(item.host));
+          && !diskHosts.has(item.host) && !failedSlots.has(item.slot) && !isDirtySlot(dirtySlots(opts, [item]), item) && !quarantinedHosts(sharedDir()).has(item.host));
         if (remainingHosts.every(item=>uploadBudgetRefusals.has(item.host) || (transferRefusals.get(item.host) || 0)>=2)) {
           if (uploadBudgetRefusals.size) {
             const reason = remainingHosts.every(item=>uploadBudgetRefusals.has(item.host))
@@ -4879,6 +4993,8 @@ async function acquireWorkerBatch(opts, state, by) {
   await refresh();
   const remaining = deadline - Date.now();
   if (state.cancel || remaining <= 0) throw Error('batch setup exceeded its queue budget or was cancelled');
+  const dirty = dirtySlots(opts, runRows(opts));
+  for (const mark of dirty) console.log(dirtyNotice(mark));
   const args = ['wait-pool', opts.pool, '--batch-file', file,
     '--by', by, '--project', opts.project, '--task', opts.task, '--for', opts.for ?? opts.task, '--pid', String(process.pid),
     '--cores', opts.cores, '--mem-gib', opts.memGib, '--disk-gib', opts.diskGib,
@@ -4888,6 +5004,7 @@ async function acquireWorkerBatch(opts, state, by) {
   for (const [flag, value] of [
     ['--need', opts.need.join(',')], ['--exclude-slot', opts.excludeSlot.join(',')],
     ['--exclude-host', opts.excludeHost.join(',')], ['--exclude-reason', opts.excludeReason],
+    ['--hard-exclude-slot', dirty.map(mark => mark.slot).join(',')],
     ['--prefer-host', opts.preferHost], ['--prefer-slot', opts.preferSlot],
     ['--placement-file', inputs && placementFile],
   ]) if (value) args.push(flag, value);
@@ -5026,6 +5143,12 @@ async function main(args) {
     if (args.length !== 3 || args[1] !== '--slot') throw Error('usage: devbox-run.mjs release-dead --slot ID');
     await releaseDeadSlot(args[2]); return 0;
   }
+  if (args[0] === 'repair-slot') {
+    if (args.length !== 3 || args[1] !== '--slot') throw Error('usage: devbox-run.mjs repair-slot --slot ID');
+    const state = cancellationState();
+    for (const [signal, code] of Object.entries({ SIGINT: 130, SIGTERM: 143, SIGHUP: 129 })) process.on(signal, () => state.stop(code));
+    try { return await repairSlot(args[2], state); } finally { await closeControlConnections(state); }
+  }
   if (args[0] === 'stop') {
     const [, outFlag, out, idFlag, runId] = args;
     if (args.length !== 5 || outFlag !== '--out' || idFlag !== '--run-id' || !/^[0-9a-f-]{36}$/.test(runId))
@@ -5042,7 +5165,7 @@ async function main(args) {
   const opts = parseArgs(args);
   if (opts.help) {
     console.log('Artifacts: --artifact-fetch all|manifest (default all); --artifact-timeout MIN (size-scaled connection cap, default 120); --artifact-streams 1..4 (default 1); --retain-hours HOURS (default 24, max 72); --retain-on-fail; fetch-artifact --manifest FILE --name NAME --out FILE [--timeout MIN]; list-retained [--host IP]; retire-artifacts --receipt UUID [--host IP]');
-    console.log('Usage: devbox-run.mjs [--project P] --task T --repo PATH [--ref COMMIT|HEAD|worktree] [--pool devbox-cn|devbox-cn-light] [--priority high --for REASON] [--shards N|auto] [--units-file PATH | --commands-file JSON] [--workers N] [--serial] [--serial-units-file PATH] [--target-seconds N] [--worker-trees] [--artifact GLOB]... [--fetch-timeout MIN] [--artifact-timeout MIN] [--out DIR] [--timeout MIN] [--queue-timeout MIN|auto] [--env K=V]... [--rerun-on-fail] [--allow-flaky] [--affinity KEY] [--cores N] [--mem-gib GiB | --memory GiB] [--disk-gib GiB] [--prefer-host IP] [--prefer-slot ID] [--need CAP]... [--exclude-slot IDS] [--exclude-host IPS] [--exclude-reason TEXT] [--submodules] [--watch-pid PID] [--input MANIFEST]... [--inputs JSON] [--warm-cost DURATION] [-- COMMAND]\n       devbox-run.mjs prewarm --project P --repo PATH [--ref main] [--command COMMAND] [--wait-idle MIN] [--need CAP]... [--input MANIFEST]...\n       devbox-run.mjs probe-toolchains\n       devbox-run.mjs gc [--host IP] [--days N]\n       devbox-run.mjs stop --out DIR --run-id UUID\nCOMMAND supports {shard}, {shards} and {units}. --timeout bounds the remote command (default 120 min). --queue-timeout bounds cumulative queue/upload/input preparation (default max(timeout, 30) min); cleanup and artifact readback follow. See references/devbox-run.md.');
+    console.log('Usage: devbox-run.mjs [--project P] --task T --repo PATH [--ref COMMIT|HEAD|worktree] [--pool devbox-cn|devbox-cn-light] [--priority high --for REASON] [--shards N|auto] [--units-file PATH | --commands-file JSON] [--workers N] [--serial] [--serial-units-file PATH] [--target-seconds N] [--worker-trees] [--artifact GLOB]... [--fetch-timeout MIN] [--artifact-timeout MIN] [--out DIR] [--timeout MIN] [--queue-timeout MIN|auto] [--env K=V]... [--rerun-on-fail] [--allow-flaky] [--affinity KEY] [--cores N] [--mem-gib GiB | --memory GiB] [--disk-gib GiB] [--prefer-host IP] [--prefer-slot ID] [--need CAP]... [--exclude-slot IDS] [--exclude-host IPS] [--exclude-reason TEXT] [--submodules] [--watch-pid PID] [--input MANIFEST]... [--inputs JSON] [--warm-cost DURATION] [-- COMMAND]\n       devbox-run.mjs prewarm --project P --repo PATH [--ref main] [--command COMMAND] [--wait-idle MIN] [--need CAP]... [--input MANIFEST]...\n       devbox-run.mjs probe-toolchains\n       devbox-run.mjs gc [--host IP] [--days N]\n       devbox-run.mjs repair-slot --slot ID\n       devbox-run.mjs stop --out DIR --run-id UUID\nCOMMAND supports {shard}, {shards} and {units}. --timeout bounds the remote command (default 120 min). --queue-timeout bounds cumulative queue/upload/input preparation (default max(timeout, 30) min); cleanup and artifact readback follow. See references/devbox-run.md.');
     return 0;
   }
   if (opts.gc) {
@@ -5142,7 +5265,8 @@ async function main(args) {
       const sizing = opts.workers && opts.shards === 'auto'
         ? { ...opts, ...workerLane(opts, workerBatch(opts, opts.units, history.units || {}, 0).critical.length) }
         : opts;
-      const free = rows.filter(row => freeSlot(sharedDir(), row) && !blocked.has(row.host));
+      const dirty = dirtySlots(opts, rows);
+      const free = rows.filter(row => freeSlot(sharedDir(), row) && !blocked.has(row.host) && !isDirtySlot(dirty, row));
       plan = planShards(opts.shards, dynamicShardCapacity(free, sizing), opts.units, history, commandKey);
     }
     const requestedShards = opts.shards;

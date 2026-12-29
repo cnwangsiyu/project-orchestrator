@@ -436,6 +436,22 @@ experiment through the snapshot. Cleanup is an acquisition gate, not a release h
 
 `slotHygiene` records the patch/manifest paths and the previous **workspace** job, run ID and holder. The workspace receipt wins over slot-wide history; legacy fields without a matching record are unknown. Unowned Git directories and unresolved edits stop preparation before the command starts. Never manually reset a source, cache, or a checkout leased by another task.
 
+`git clean -fd` skips nested Git repositories, so preparation handles the untracked ones that an earlier job left. After the archive step it checks each repository:
+
+- **Removed:** every commit (all refs, stashes, reflogs and a detached HEAD) is reachable from a remote-tracking ref of a network remote, and there are no edits or untracked files. Deleted tracked files and ignored files do not count as edits. A commit that was only fetched by hash has no remote-tracking ref, so it does not qualify.
+- **Quarantined:** everything else, including linked checkouts, repositories that contain other repositories, and a group in which one borrows objects. The whole directory is renamed to `ROOT/nested-quarantine/<UTC time>-<id>/payload` on the same disk. `source.json` beside it records the original path, reason, size and previous job.
+- **Left in place:** a symlinked path or `.git`, files of another user, another filesystem, or a full quarantine. The slot then counts as dirty.
+
+The log has one line for each repository, and `nestedRepositories` in the attempt has the same data. Registered submodules, planned modules, ignored build caches and `.data` are not touched.
+
+The quarantine holds at most 12 entries and 40 GiB per runner root. Entries never expire, because each can be the only copy. The hourly cold archive does not cover them: it accepts only browser evidence files. The owner reviews an entry and removes it by hand.
+
+If a checkout is still dirty, the error names at most 10 leftover paths and prints the repair command. `devbox-dirty-slots.json` in the shared state marks that slot for this project and source store. Placement then skips it for them, and other projects can still use it. The repair takes the slot's own lease, runs the same cleaning at the current commit, and clears the mark only if the checkout is clean:
+
+```sh
+node scripts/devbox-run.mjs repair-slot --slot devbox-cn-1
+```
+
 For `video-agent` snapshots containing the VAK devbox verifier, the runner
 checks the warm VAK install stamp against the installed vendored render-host
 entry and its `compatibility.json` before launching the command. A slot may

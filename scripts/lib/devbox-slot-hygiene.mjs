@@ -66,8 +66,8 @@ def slot_links(tree,pin=None):
 
 `;
 
-export const slotHygienePython = slotScopePython + fs.readFileSync(new URL('./devbox_slot_edit_store.py', import.meta.url), 'utf8') + String.raw`
-import uuid
+export const slotHygienePython = slotScopePython + fs.readFileSync(new URL('./devbox_slot_edit_store.py', import.meta.url), 'utf8')
+  + fs.readFileSync(new URL('./devbox_slot_nested.py', import.meta.url), 'utf8') + String.raw`
 
 slot_lfs_pointer=re.compile(rb'version https://git-lfs.github.com/spec/v1\noid sha256:([a-f0-9]{64})\nsize (0|[1-9][0-9]{0,19})\n')
 
@@ -200,7 +200,9 @@ def slot_clean_module(tree,pin):
     # the parent from a flat directory to a gitlink can just have deleted it.
     if slot_git(tree,'rev-parse','HEAD').decode().strip()!=pin or slot_git(tree,'status','--porcelain','-uno','--ignore-submodules=all'):
         slot_git(tree,'checkout','--detach','--force',pin)
-    slot_git(tree,'clean','-qfd','--')
-    if slot_git(tree,'status','--porcelain','--untracked-files=all','--ignore-submodules=all') or slot_git(tree,'clean','-nd','--'):
-        raise RuntimeError('submodule still dirty: '+str(tree))
+    slot_clean(tree,'--')
+    if slot_clear_nested([tree],pathlib.Path(d['workspace']).resolve(),d): slot_clean(tree,'--')
+    # Git also reports skipped repositories here. The nested pass has already handled every one that is not ignored.
+    pending=[os.fsdecode(row[len(b'Would remove '):]) for row in nested_git(tree,'clean','-nd','--').splitlines() if row.startswith(b'Would remove ')]
+    slot_refuse_dirty('submodule still dirty',tree,slot_status(tree,'--untracked-files=all')+pending)
 `;

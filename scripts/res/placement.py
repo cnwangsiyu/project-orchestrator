@@ -53,6 +53,15 @@ def constraint(args, machine, fields):
     if missing: return "missing-cap:" + ",".join(sorted(missing))
 
 
+def known_caps(root):
+    """Every capability a registry row declares, plus the names that the kit's own runners request."""
+    names = {"cxx", "node", "cmake-native", mini.SIM_CAP, "xcode-ios-device-compile-unsigned"}
+    for line in (root/"resources.tsv").read_text().splitlines():
+        fields = line.split("\t", 4)
+        if len(fields) == 5: names.update(filter(None, tags(fields[4]).get("caps", "").split(",")))
+    return names
+
+
 def queue_blocks(directory, cost, preceding_gate, max_bypass):
     for file in sorted(directory.glob("*.json")):
         older = mini.read(file)
@@ -303,6 +312,10 @@ def main():
     if args.lane and (args.pin != "main" or not re.fullmatch(r"heavy-lane-[1-9][0-9]*",args.lane)):
         raise ValueError("--lane requires --pin main and a heavy-lane ID")
     if args.need and not re.fullmatch(r"[\w.:-]+(?:,[\w.:-]+)*", args.need): raise ValueError("invalid --need")
+    known = known_caps(mini.root_dir())
+    unknown = set(filter(None, args.need.split(","))) - known
+    if unknown:
+        raise ValueError("unknown capability " + ",".join(sorted(unknown)) + "; known: " + ", ".join(sorted(known)))
     for value, minimum in ((args.cores, .25), (args.mem_gib, .25), (args.disk_gib, 0)):
         if value is not None and not (minimum <= value <= 65536): raise ValueError("invalid cost")
     if args.operation == "claim-any": return claim(mini.root_dir(), args)
