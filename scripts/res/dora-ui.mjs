@@ -124,7 +124,7 @@ export async function androidAlerts(ops, bundle, name, retry, options) {
 }
 
 async function handleAndroidAlerts(ops, bundle, name, sent, retry = { available: true },
-  { acceptPrompts = false, recognize = readDoraOcr, pause = delay } = {}) {
+  { acceptPrompts = false, recognize = readDoraOcr, pause = delay, seen } = {}) {
   const handled = [], defaultMode = acceptPrompts ? 'test-alert' : 'alert';
   const deadline = performance.now() + (acceptPrompts ? 180_000 : 120_000);
   const budget = ms => Math.max(1, Math.min(ms, Math.floor(deadline - performance.now())));
@@ -132,14 +132,17 @@ async function handleAndroidAlerts(ops, bundle, name, sent, retry = { available:
     Object.defineProperty(handled, 'alertReadback', { value: reason }); return handled;
   };
   let mode = defaultMode;
-  const read = () => observeHierarchy(async () => {
-    await ops.checkpoint();
-    return ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], budget(18_000));
-  }, xml => parseAndroidUi(mode, bundle, name, xml), retry);
+  // No lease check per read: a lost generation or transport never comes back, so
+  // the check before a prompt tap, or the caller's last one, covers these reads.
+  const read = () => observeHierarchy(() => ops.device(['shell', '-tt', 'uiautomator dump /dev/tty'], budget(18_000), { stage: 'hierarchy' }), xml => {
+    const view = parseAndroidUi(mode, bundle, name, xml);
+    if (seen) Object.assign(seen, { hierarchy: xml, at: performance.now() });
+    return view;
+  }, retry);
   const tap = async point => {
-    await ops.checkpoint();
+    // `operation` checks the lease directly before and after this input.
     const result = await ops.device(['shell', ['input', 'tap', ...point].map(shellQuote).join(' ')], budget(8000),
-      { operation: true, packageReply: true, onDispatch: () => { sent.count++; } });
+      { operation: true, packageReply: true, stage: 'prompt-input', onDispatch: () => { sent.count++; } });
     need(!androidCommandRejected({ code: result.code, stdout: result.output, stderr: result.stderr }), 'Dora alert input failed');
   };
   let first = await read();

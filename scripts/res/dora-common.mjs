@@ -5,6 +5,14 @@ export const epoch = value => Number.isSafeInteger(value) && value > 0 ? value *
 
 export class DoraError extends Error {}
 export const need = (condition, message) => { if (!condition) throw new DoraError(message); };
+// Start independent reads together. All settle before an error leaves, so none
+// outlives its action. The first listed failure wins: put a lease check first.
+export async function together(...reads) {
+  const settled = await Promise.allSettled(reads);
+  const failed = settled.find(row => row.status === 'rejected');
+  if (failed) throw failed.reason;
+  return settled.map(row => row.value);
+}
 export const safeMessage = error => error instanceof DoraError ? error.message : 'Dora operation could not be verified';
 
 export function command(exe, args, label, { env, timeout = 15_000, captureStderr = false, input, timeoutEvidence, onOutput, signal, onExit, discardStdout = false, continuousStdout = false, drainOnAbort = false } = {}) {

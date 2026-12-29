@@ -198,7 +198,7 @@ try {
   const guard = doraAndroidAppGuard(root, row.serial, context.project);
 
   const calls = [], capture = path.join(root, 'screenshot.png'), logFile = path.join(root, 'app.log');
-  let installed, mode = 'button', occluded = false, removed = false, badHierarchy = false, timedOut = false, atDispatch, emptyDumps = 0, failSplit = false, wmTransportTimeout = true;
+  let installed, mode = 'button', occluded = false, removed = false, badHierarchy = false, timedOut = false, atDispatch, emptyDumps = 0, failSplit = false, splitExpired = false, wmTransportTimeout = true;
   const xml = () => `<?xml version='1.0' encoding='UTF-8'?><hierarchy rotation="0"><node package="${bundle}" class="android.widget.FrameLayout" bounds="[0,0][300,600]" enabled="true" clickable="false"><node package="${bundle}" resource-id="${bundle}:id/${mode}" class="android.widget.${mode === 'editor' ? 'EditText' : 'Button'}" text="${mode === 'editor' ? 'Private editable content' : 'Tap'}" bounds="[30,30][100,100]" enabled="true" clickable="true" password="false" focused="${mode === 'editor'}"/></node></hierarchy>`;
   let stopLeavesProcess = true, appStarted = false;
   let startupMode, launchPrompt, streamWrite, streamFinishes = 0, launchClocks = 0;
@@ -231,6 +231,18 @@ try {
       if (expected !== undefined) assert.equal(expected, 'abc');
       return 'abc';
     },
+    async inputWindow(app, expected) {
+      const window = await this.foreground(app, true, expected);
+      calls.push('input window');
+      const reply = output => ({ code: 0, stdout: Buffer.from(output), stderr: Buffer.alloc(0) });
+      return { window, displays: reply(wmDisplays), displaysAfter: reply(wmDisplays),
+        windows: reply(wmWindows + (splitExpired ? "\n*** SERVICE 'window' DUMP TIMEOUT (5000ms) EXPIRED ***" : '')) };
+    },
+    async captureScreen(app, expected, names) {
+      const before = await this.foreground(app, true, expected, names);
+      const png = await this.device(['exec-out', 'screencap', '-p'], 45_000, { operation: true });
+      return { before, png, after: await this.foreground(app, true, before.window ?? before, names) };
+    },
     async shell(...args) {
       if (args[0] === 'date') {
         const nanos = startupMode && ++launchClocks % 2 === 0 ? '002000000' : '000000000';
@@ -243,7 +255,8 @@ try {
       }
       assert.fail('unexpected shell probe');
     },
-    async device(args, timeout, { operation, packageReply, beforeDispatch, onDispatch, stream } = {}) {
+    async device(args, timeout, { operation, packageReply, alongside, beforeDispatch, onDispatch, stream } = {}) {
+      await alongside?.();
       if (beforeDispatch) {
         atDispatch?.();
         await beforeDispatch();
@@ -597,8 +610,13 @@ try {
   await run('tap', tapOpts);
   const realUi = projectActions({ profile, context, board: root, dir: root, ops });
   const geometryStart = calls.length;
+  const windowDumps = from => calls.slice(from).filter(call => call.includes("'dumpsys' '-t' '5' 'window'"));
   await realUi('tap', tapOpts);
-  assert.deepEqual(calls.slice(geometryStart).filter(call => call.includes("'dumpsys' '-t' '5' 'window'"))
+  assert.deepEqual(windowDumps(geometryStart), [], 'the single input-window reply is a complete geometry check');
+  // An expired split dump is missing data: read again the long way, `-a` first.
+  splitExpired = true;
+  await realUi('tap', tapOpts);
+  assert.deepEqual(windowDumps(geometryStart)
     .map(call => call.split(' ').at(-1)), ["'-a'", "'displays'", "'windows'", "'displays'"]);
   const beforeSplitRefusal = calls.filter(call => call.includes("'input' 'tap'")).length;
   failSplit = 'timeout';

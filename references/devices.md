@@ -499,9 +499,11 @@ Every Dora Android `tap`, `swipe` and `text` reply has `inputStatus`, on failure
 | `SENT` | The command returned success; the effect is not proven | Take a screenshot; do not repeat blindly |
 | `UNKNOWN` | It started, but its result was lost or refused | Take a screenshot; do not repeat blindly |
 
-The controller never sends an input again after `SENT` or `UNKNOWN`. A tap may open another page of the same app: the reply gives the focused `window` and `windowChanged`, and a selector tap captures that window. `failureDetails.outcome` is `OTHER_APP_WINDOW` or `SYSTEM_DIALOG` when something else has focus (use `alert` for a permission dialog).
+The controller never sends an input again after `SENT` or `UNKNOWN`. A tap may open another page of the same app: the reply gives the focused `window` and `windowChanged`, and a selector tap captures that window last, after any prompt was handled. `failureDetails.outcome` is `OTHER_APP_WINDOW` or `SYSTEM_DIALOG` when something else has focus (use `alert` for a permission dialog).
 
 When a `tap`, `swipe`, `text`, `ui-dump`, `screenshot`, `alert` or `logs-stream` command fails, the controller checks the lease generation, the private connection and the installed APK hash again. If they still hold, the reply is `FAILED` with `leaseState: "KEPT"` and the app stays installed, so continue on the same generation. Otherwise the lease is cleaned up and the reply says `ENDED`. An unparsable screen dump is read once more, before input and again after it; `failureDetails` then gives its category and byte counts, never its text. `run-test` still ends at its first failure.
+
+These replies also carry `timings` (in `failureDetails` after a failure): `totalMs` in the controller, `roundTrips` to the provider and to the phone, and one row per stage with `startMs` and `ms`. Stages can overlap. `onPhoneMs` splits a combined read by the phone's own clock: if its sum is far below the stage's `ms`, the link is slow; otherwise the phone is. A `window-geometry` stage means the combined `input-window` read was incomplete and the slower separate reads were used.
 
 Dora also supports [account vs resource region checks](#check-account-and-resource-region). Use `--region-check` on `run-test` or query only a verified install from your active lease. Android's card-pinned marker exception requires the same `--approved-card` for the standalone query. `--cold-starts` records one check per completed iteration and the last check at `region`.
 
