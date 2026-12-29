@@ -74,7 +74,12 @@ export function suiteBroker(signal, directory) {
       if (child.connected) child.disconnect();
       const settled = await bounded(closed, cleanupMs + 5000);
       if (!settled) child.unref();
-      if (!settled || child.exitCode !== 0) throw Error(`suite cleanup UNVERIFIED; see ${path.join(directory, 'cleanup-status.json')}`);
+      if (!settled || child.exitCode !== 0) {
+        const file = path.join(directory, 'cleanup-status.json');
+        let kept = [];
+        try { kept = (readJson(file) ?? []).flatMap(row => row.kept ?? []); } catch { /* The path below still names the evidence. */ }
+        throw Error([`suite cleanup UNVERIFIED; see ${file}`, ...kept].join('\n'));
+      }
     },
   };
 }
@@ -190,17 +195,18 @@ async function supervise(directory) {
           !Array.isArray(shard.attempts) || shard.attempts.some(a => a.cleanupUnconfirmed || a.returnError || (a.slot && !a.returned))))
           : summary?.clean === false;
         if (cancelled || retained || !run || run.signal || run.error) {
-          let clean = false;
+          let clean = false, kept;
           if (place === 'devbox' && uuid.test(runId ?? '')) {
             const result = await command(exe, [args[0], 'stop', '--out', out, '--run-id', runId], options, 120_000);
             const receipt = readJson(path.join(out, 'stop-result.json'));
+            kept = result.stderr?.split('\n').filter(line => line.startsWith('KEPT LEASE: '));
             clean = result.status === 0 && receipt?.runId === runId && receipt.exit === 0 &&
               Array.isArray(receipt.results) && receipt.results.every(row => row.clean === true) && Boolean(await bounded(child.done, 5000));
           } else if (place === 'mini2' && child.exited && child.pid && summary?.clean !== true) {
             const result = await command(exe, [args[0], 'reconcile', '--out', out, '--by', by, '--dead-pid', String(child.pid)], options, 90_000);
             clean = result.status === 0;
           } else clean = child.exited && (place === 'mini2' ? summary?.clean === true || !child.pid : !fs.existsSync(out));
-          report({ place, out, runId, reason: cancelled || run?.signal || 'retained' }, clean);
+          report({ place, out, runId, reason: cancelled || run?.signal || 'retained', ...(kept?.length ? { kept } : {}) }, clean);
           // If a runner is still doing its own cleanup, keep its pipes alive.
           // The caller's wait is bounded, but lost evidence isn't permission
           // to release its slot or tear down an active cleanup command.

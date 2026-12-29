@@ -1829,6 +1829,50 @@ function recordRuntimeResources(attempt, stderr) {
   try { if (usage) attempt.observedUsage = JSON.parse(usage); } catch { /* Optional readback was incomplete. */ }
 }
 
+// A stop that leaves a lease held because remote cleanup is unconfirmed. Distinct
+// from the run's own codes (143, 124, ...) and from other stop failures (70).
+export const cleanupUnconfirmedExit = 76;
+const cleanupDelays = [0, 2000, 5000, 10000];
+const stopCommand = (out, runId) => `${quote(process.execPath)} ${quote(script)} stop --out ${quote(path.resolve(out))} --run-id ${runId}`;
+
+// The lease stays held throughout; only a confirmed cleanup lets a caller return it.
+async function retryCleanup(confirm, budgetMs) {
+  const deadline = Date.now() + budgetMs;
+  for (let tries = 1; ; tries++) {
+    try { return await confirm(Math.min(35000, deadline - Date.now())); }
+    catch (error) {
+      if (tries === cleanupDelays.length || Date.now() + cleanupDelays[tries] + 8000 > deadline)
+        throw Object.assign(error, { cleanupTries: tries });
+      await pause(cleanupDelays[tries]);
+    }
+  }
+}
+
+function holdsLease(slot, run) {
+  const hold = readHold({ slot })?.fields;
+  return Boolean(hold && run?.by && hold.by === run.by && hold.pid === String(run.pid));
+}
+
+function reportKeptLeases(kept, command) {
+  for (const { lease, host, slot } of kept)
+    console.error(`KEPT LEASE: lease=${lease} host=${host} slot=${slot} remote cleanup unconfirmed; finish with: ${command}`);
+}
+
+// A shard that died without a report leaves only its active receipt.
+function keptLeases(out, runId, shards) {
+  return shards.flatMap(({ shard, attempts, expiredBudget }) => {
+    let receipt = attempts?.at(-1);
+    if (attempts) { if (!receipt?.cleanupUnconfirmed) return []; }
+    else {
+      try { receipt = JSON.parse(fs.readFileSync(path.join(out, `active-${shard}.json`), 'utf8')); } catch { return []; }
+      if (receipt.runId !== runId) return [];
+    }
+    const { slot, retainedRun: run } = receipt;
+    return holdsLease(slot, run) ? [{ shard, lease: run.by, host: run.target.split('@').at(-1), slot,
+      ...(expiredBudget ? { expiredBudget } : {}) }] : [];
+  });
+}
+
 async function reconnectRun(row, data, state, attempt, requireAccess = false) {
   for (const delay of [0, 1000, 2000]) {
     if (delay) await pause(delay);
@@ -4016,7 +4060,10 @@ async function shard(opts) {
         });
         attempt.commandDurationSec = (Date.now() - commandStart) / 1000;
         const loginFailure = result.code === 255 && !result.sshStarted && /permission denied|gssapi|authentication failed/i.test(result.stderr);
-        if (result.code === 255 && !loginFailure) { attempt.sshDropped = true; attempt.sshExit = result.code; }
+        // OpenSSH also exits 255 when our own stop signals it. That is not a drop:
+        // the remote group is still running and must be cancelled, not just observed.
+        const stopped = state.cancel && !budgets.expiredBudget;
+        if (result.code === 255 && !loginFailure && !stopped) { attempt.sshDropped = true; attempt.sshExit = result.code; }
         attempt.exit = state.cancel || result.code;
         attempt.commandExit = result.code;
         if (result.signal) attempt.commandSignal = result.signal;
@@ -4063,6 +4110,7 @@ async function shard(opts) {
         emit(`[shard ${opts.shard}] ${attempt.message}\n`);
         phases.phase('cleanup');
         if (data && prepared) {
+          clean = false; // Only the evidence below may release a prepared slot.
           if (attempt.sshDropped) {
             const recovery = await reconnectRun(row, data, state, attempt);
             clean = recovery === 'group-gone';
@@ -4071,18 +4119,26 @@ async function shard(opts) {
             else {
               attempt.remoteJobStillRunning = recovery === 'group-running';
               attempt.retainedRun = { control: data.control, root: data.root, target: row.target, by, pid: holdPid };
-              attempt.stopCommand = `${quote(process.execPath)} ${quote(script)} stop --out ${quote(opts.out)} --run-id ${opts.runId}`;
+              attempt.stopCommand = stopCommand(opts.out, opts.runId);
             }
-          } else if (attempt.authenticationBlocked) {
-            clean = false;
-          } else {
-            const cleanup = await ssh(row, 'cleanup', { ...data, started: launched || attempt.seedStarted }, { cancellable: false, state, timeout: 35000 });
-            clean = cleanup.code === 0 && cleanup.stdout.includes('group-gone');
-            if (clean) recordRuntimeResources(attempt, cleanup.stderr);
+          }
+          // An unexpected drop leaves a live job alone; a stopped run must be cancelled.
+          if (!clean && !attempt.authenticationBlocked && (!attempt.sshDropped || state.cancel)) {
+            try {
+              // Callers wait 90 seconds for a signalled runner to finish this.
+              await retryCleanup(async timeout => {
+                const cleanup = await ssh(row, 'cleanup', { ...data, started: launched || attempt.seedStarted },
+                  { cancellable: false, state, timeout, noRetry: true });
+                if (cleanup.code !== 0 || !cleanup.stdout.includes('group-gone')) throw Error('remote cleanup unconfirmed');
+                recordRuntimeResources(attempt, cleanup.stderr);
+              }, attempt.sshDropped ? 30000 : 60000);
+              clean = true;
+              for (const key of ['remoteJobStillRunning', 'retainedRun', 'stopCommand']) delete attempt[key];
+            } catch (error) { attempt.cleanupTries = error.cleanupTries; }
           }
           if (!clean) {
             attempt.retainedRun ||= { control: data.control, root: data.root, target: row.target, by, pid: holdPid };
-            attempt.stopCommand ||= `${quote(process.execPath)} ${quote(script)} stop --out ${quote(opts.out)} --run-id ${opts.runId}`;
+            attempt.stopCommand ||= stopCommand(opts.out, opts.runId);
             attempt.cleanupUnconfirmed = true;
             attempt.exit ||= 70;
             try {
@@ -4423,19 +4479,22 @@ async function stopRetainedRuns(out, runId, stopId) {
           // A returned or replaced hold can still have our pending remote group.
           // Its UUID receipt permits cleanup, but never returning the new owner's hold.
           const owned = hold && hold.fields.by === by && hold.fields.pid === String(pid);
-          const cleanup = await ssh(row, 'cleanup', { control, root }, { state, timeout: 35000, noRetry: true });
-          const diagnostic = /DEVBOX_CLEANUP=(\{[^\n]*\})/.exec(cleanup.stderr);
-          if (diagnostic) {
-            const evidence = JSON.parse(diagnostic[1]);
-            if (evidence.run === path.posix.basename(control)) Object.assign(result, { pgid: evidence.pgid, count: evidence.count, ownerAlive: evidence.ownerAlive });
-          }
-          if (cleanup.code !== 0 || cleanup.stdout.trim() !== 'group-gone')
-            throw Error(`remote cleanup unconfirmed (SSH exit=${cleanup.code})`);
-          const evidence = JSON.parse(checked(await ssh(row, 'cleanup-pending', { root, control },
-            { state, timeout: 8000, noRetry: true }), 'stop process confirmation'));
-          Object.assign(result, { pgid: evidence.pgid ?? result.pgid, count: evidence.count, units: evidence.units });
-          if (evidence.run !== path.posix.basename(control) || evidence.clean !== true || evidence.count !== 0 || evidence.units !== 0)
-            throw Error('remote processes/units still present');
+          // Bounded below the two minutes that suite brokers allow for a stop.
+          await retryCleanup(async timeout => {
+            const cleanup = await ssh(row, 'cleanup', { control, root }, { state, timeout, noRetry: true });
+            const diagnostic = /DEVBOX_CLEANUP=(\{[^\n]*\})/.exec(cleanup.stderr);
+            if (diagnostic) {
+              const evidence = JSON.parse(diagnostic[1]);
+              if (evidence.run === path.posix.basename(control)) Object.assign(result, { pgid: evidence.pgid, count: evidence.count, ownerAlive: evidence.ownerAlive });
+            }
+            if (cleanup.code !== 0 || cleanup.stdout.trim() !== 'group-gone')
+              throw Error(`remote cleanup unconfirmed (SSH exit=${cleanup.code})`);
+            const evidence = JSON.parse(checked(await ssh(row, 'cleanup-pending', { root, control },
+              { state, timeout: 8000, noRetry: true }), 'stop process confirmation'));
+            Object.assign(result, { pgid: evidence.pgid ?? result.pgid, count: evidence.count, units: evidence.units });
+            if (evidence.run !== path.posix.basename(control) || evidence.clean !== true || evidence.count !== 0 || evidence.units !== 0)
+              throw Error('remote processes/units still present');
+          }, 75000);
           result.clean = true;
           const markerFile = path.join(sharedDir(), 'devbox-cleanup-pending', row.slot + '.json');
           fs.mkdirSync(path.dirname(markerFile), { recursive: true });
@@ -4456,6 +4515,7 @@ async function stopRetainedRuns(out, runId, stopId) {
         });
       } catch (error) {
         result.error = error.message; exit ||= 70;
+        if (error.cleanupTries) result.cleanupTries = error.cleanupTries;
         if (validated && !result.clean) {
           try { await recordCleanupPending(row, { control, root: control.slice(0, control.lastIndexOf('/runs/')) }, runId); }
           catch (pendingError) { result.pendingMarkerError = pendingError.message; }
@@ -4463,10 +4523,16 @@ async function stopRetainedRuns(out, runId, stopId) {
         console.error(`BLOCKED: host=${result.host} pgid=${result.pgid ?? 'unknown'} processes=${result.count ?? 'unknown'} slot=${attempt.slot}: ${error.message}; ${result.clean ? 'lease return pending' : 'cleanup pending retained'}`);
       }
     }));
-    const receipt = { runId, stopId, exit, results };
+    const kept = retained.flatMap(({ slot, retainedRun }) => {
+      const result = results.find(item => item.slot === slot && item.control === retainedRun.control);
+      return !result.clean && holdsLease(slot, retainedRun) ? [{ lease: retainedRun.by, host: result.host, slot }] : [];
+    });
+    if (kept.length) exit = cleanupUnconfirmedExit;
+    const receipt = { runId, stopId, exit, results, kept };
     writeJSON(path.join(out, `stop-${stopId}.json`), receipt);
     writeJSON(path.join(out, 'stop-result.json'), receipt);
     console.log(JSON.stringify(receipt));
+    reportKeptLeases(kept, stopCommand(out, runId));
     return exit;
   } finally { await closeControlConnections(state); }
 }
@@ -5142,11 +5208,20 @@ async function main(args) {
     if (summary.outcome === 'infra') Object.assign(summary, { reason: decisive.reason, toolchain: decisive.toolchain });
     const expiredBudget = shards.find(item => item.exit === exit)?.expiredBudget;
     if (expiredBudget) summary.expiredBudget = expiredBudget;
+    const kept = keptLeases(opts.out, runId, shards);
+    if (kept.length) {
+      summary.keptLeases = kept;
+      // Only a stopped run changes its exit; other failures keep their own code.
+      if (state.cancel || kept.some(item => item.expiredBudget)) {
+        summary.stopExit = exit; summary.exit = exit = cleanupUnconfirmedExit;
+      }
+    }
     writeJSON(path.join(opts.out, 'summary.json'), summary);
     for (const item of shards.filter(item => item.flaky)) {
       fs.appendFileSync(path.join(cacheDir(), 'flaky-log.jsonl'), `${JSON.stringify({ project: opts.project, task: opts.task, commandHash: summary.commandHash, shard: item.shard, hosts: item.attempts.filter(a => !a.diskGuard).map(a => a.host), time: summary.time })}\n`, { mode: 0o600 });
     }
     console.log(`summary=${path.join(opts.out, 'summary.json')} exit=${exit}`);
+    reportKeptLeases(kept, stopCommand(opts.out, runId));
     return exit;
   } finally {
     clearInterval(watch);

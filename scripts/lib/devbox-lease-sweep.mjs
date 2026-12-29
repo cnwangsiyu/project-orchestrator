@@ -49,6 +49,7 @@ export async function sweepDevboxLeases({ sessions = [], clock = Date.now } = {}
       const age = now / 1000 - Number(fields.start);
       if (fields.remote_cleanup_required) {
         if (before?.lease === lease) observation.notifiedDay = before.notifiedDay;
+        if (age > 900) candidates.push({ row, hold, observation, retained: true });
         if (age <= DAY_SECONDS || observation.notifiedDay === day) continue;
         const alertId = `devbox-retained-lease:${lease}:${day}`;
         try {
@@ -64,12 +65,14 @@ export async function sweepDevboxLeases({ sessions = [], clock = Date.now } = {}
     }
     // Retry uncertain leases after candidates not yet attempted, even across ticks.
     candidates.sort((a, b) => a.observation.attemptedAt - b.observation.attemptedAt);
-    for (const { row, hold, observation } of candidates.slice(0, MAX_RECOVERIES)) {
+    // A retained lease needs its own run's processes confirmed gone as well, exactly
+    // as release-dead does. This only reads: it never signals remote work.
+    for (const { row, hold, observation, retained } of candidates.slice(0, MAX_RECOVERIES)) {
       observation.attemptedAt = now;
       try {
-        const confirmed = await confirmDeadSlot(row, state, hold);
+        const confirmed = await confirmDeadSlot(row, state, retained ? undefined : hold);
         if (!confirmed) continue;
-        await returnConfirmedDead(row.slot, confirmed, true);
+        await returnConfirmedDead(row.slot, confirmed, !retained);
         delete holders[row.slot];
       } catch {
         console.error(`devbox lease sweep: could not confirm or return ${row.slot}`);

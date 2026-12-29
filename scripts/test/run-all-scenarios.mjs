@@ -729,7 +729,8 @@ if (args[0] === 'stop') {
       if (dir === 'holds') results.push({ ...record, clean: true, returned: true, count: 0 });
     }
   }
-  process.exitCode = process.env.INTERRUPT_UNCONFIRMED ? 70 : 0;
+  process.exitCode = process.env.INTERRUPT_UNCONFIRMED ? 76 : 0;
+  if (process.exitCode) console.error('KEPT LEASE: lease=fixture-s6 host=fixture slot=shard-6');
   fs.writeFileSync(path.join(out, 'stop-result.json'), JSON.stringify({ runId, results, exit: process.exitCode }));
 } else {
   const shards = Number(flag('--shards')), runId = randomUUID();
@@ -784,6 +785,7 @@ for (const [signal, code, uncertain] of [['SIGTERM', 143, false], ['SIGINT', 130
     await waitFor(() => fs.existsSync(cleanup), 'detached cleanup receipt');
     const [receipt] = JSON.parse(fs.readFileSync(cleanup, 'utf8'));
     assert.equal(receipt.clean, !uncertain);
+    assert.equal(output.includes('\nKEPT LEASE: lease=fixture-s6 host=fixture slot=shard-6\n'), uncertain);
     assert.equal(receipt.runId, runId);
     const stop = JSON.parse(fs.readFileSync(path.join(out, 'stop-result.json'), 'utf8'));
     assert.equal(stop.results.length, uncertain ? 5 : 6);

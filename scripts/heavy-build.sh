@@ -86,12 +86,14 @@ if [ "$placement" = local ] && [ -n "$runners" ]; then
   echo 'heavy-build: omit remote recipe variables when using heavy-build.sh --needs REASON -- COMMAND' >&2; exit 2
 fi
 child='' watcher='' spawning=0 acquiring=0 acquiring_id='' output='' modern=1 build_held=0 lane_held=0 lane='' cancel_status=0 returning=0
-dynamic_bind='' dispatch_fifo='' remote_running=0 local_candidate=0
+dynamic_bind='' dispatch_fifo='' remote_running=0 local_candidate=0 lease_kept=0
 stop_group() {
   [ -n "$1" ] || return 0
   kill -TERM -- "-$1" 2>/dev/null || true
   if [ "$remote_running" = 1 ] && [ "$1" = "$child" ]; then
-    wait "$1" 2>/dev/null || true
+    wait "$1" 2>/dev/null
+    # devbox-run exits 76 when its stop left a lease held; keep that visible.
+    [ "$?" -ne 76 ] || lease_kept=1
     return 0
   fi
   # Give an interrupted controller time to publish/return its owned directories.
@@ -110,6 +112,7 @@ cleanup() {
   if [ "$spawning" -eq 1 ] && [ -z "$child" ]; then child="${!:-}"; fi
   stop_group "$watcher"
   stop_group "$child"
+  [ "$lease_kept" -eq 0 ] || status=76
   [ -z "$dispatch_fifo" ] || rm -f "$dispatch_fifo"
   # The capture child masks before every write, including interrupted runs.
   # Never re-open a caller-named file here: it may predate this invocation.

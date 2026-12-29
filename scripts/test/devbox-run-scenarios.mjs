@@ -330,7 +330,10 @@ if(op==='run') {
  event('group',{pid:child.pid,host});
  let cancelled=false,timedOut=false;
  const stop=()=>{cancelled=true;try{process.kill(-child.pid,'SIGTERM')}catch{}};
- process.on('SIGTERM',stop);process.on('SIGHUP',stop);
+ // OpenSSH exits 255 on a signal and leaves the remote group running.
+ if(c.cancelledSshDrops)process.on('SIGTERM',()=>process.exit(255));
+ else process.on('SIGTERM',stop);
+ process.on('SIGHUP',stop);
  const timer=setTimeout(()=>{timedOut=true;stop();},d.seconds*1000);
  let code=await new Promise(r=>child.on('exit',(code,signal)=>r(code??143)));
  clearTimeout(timer);try{process.kill(-child.pid,'SIGKILL')}catch{}
@@ -340,6 +343,13 @@ if(op==='run') {
  process.exit(timedOut?124:cancelled?143:code);
 }
 if(op==='cleanup'){
+ if(c.cleanupFailures){
+  const file=path.join(c.dir,'cleanup-count'),count=fs.existsSync(file)?Number(fs.readFileSync(file)):0;
+  if(count<c.cleanupFailures){fs.writeFileSync(file,String(count+1));console.error('Connection reset by peer');process.exit(255);}
+ }
+ if(c.cancelledSshDrops&&!c.badCleanup){
+  try{process.kill(-JSON.parse(fs.readFileSync(path.join(d.control,'group.json'))).pid,'SIGKILL')}catch(e){if(!['ESRCH','ENOENT'].includes(e.code))throw e;}
+ }
  if(c.badCleanup||c.stopFailureHost===host){console.error('DEVBOX_CLEANUP='+JSON.stringify({run:path.basename(d.control),pgid:12345,count:3,ownerAlive:false}));process.exit(70);}
  fs.mkdirSync(d.control,{recursive:true});fs.writeFileSync(path.join(d.control,'cancel'),'');
  fs.writeFileSync(path.join(d.control,'fixture-cleaned'),'');
@@ -1403,6 +1413,40 @@ async function budgetScenarios() {
   console.log('PASS BC-167 exact timing shape, independent command budget, cumulative preparation limit, queue/upload expiry and recovered-124 artifact outcome');
 }
 
+function keptLines(stderr) {
+  return [...stderr.matchAll(/^KEPT LEASE: lease=(\S+) host=(\S+) slot=(\S+) remote cleanup unconfirmed; finish with: (.+)$/gm)]
+    .map(([,lease,host,slot,command])=>({lease,host,slot,command}));
+}
+
+async function stopCleanupScenarios() {
+  const started=events=>events.some(e=>e.op==='group');
+  const cleanups=f=>f.events().filter(e=>e.op==='cleanup').length;
+  // A signalled ssh client exits 255. The remote job must still be cancelled.
+  for (const cleanupFailures of [0,2]) {
+    const f=fixture({cancelledSshDrops:true,cleanupFailures});
+    const stopped=await run(f,[],'sleep 60',started);
+    assert.equal(stopped.code,143,stopped.stdout+stopped.stderr); returned(f);
+    assert.equal(cleanups(f),cleanupFailures+1);
+    assert.ok(!f.events().some(e=>e.op==='reconnect'),'our own signal is not an SSH drop');
+    assert.equal(stopped.summary.keptLeases,undefined); assert.deepEqual(keptLines(stopped.stderr),[]);
+    for (const e of f.events().filter(e=>e.op==='group')) assert.throws(()=>process.kill(-e.pid,0),/ESRCH/);
+  }
+  // Signal and command timeout: bounded retries, exit 76, held lease, usable command.
+  for (const [timeout,stopExit] of [[undefined,143],['0.035',124]]) {
+    const f=fixture({badCleanup:true});
+    const held=await run(f,timeout?['--timeout',timeout]:[],'sleep 60',timeout?undefined:started);
+    assert.equal(held.code,76,held.stdout+held.stderr); assert.equal(held.summary.exit,76); assert.equal(held.summary.stopExit,stopExit);
+    assert.equal(cleanups(f),4); assert.ok(!f.events().some(e=>e.op==='return'));
+    const [line,...more]=keptLines(held.stderr), take=f.events().find(e=>e.op==='take');
+    assert.deepEqual(more,[]);
+    assert.deepEqual([line.lease,line.slot],[take.by,take.slot]); assert.equal(line.host,held.summary.shards[0].host);
+    fs.writeFileSync(path.join(f.dir,'config.json'),JSON.stringify({...f.config,badCleanup:false}));
+    const finish=spawnSync('/bin/sh',['-c',line.command],{env:f.env,encoding:'utf8',timeout:60000});
+    assert.equal(finish.status,0,finish.stdout+finish.stderr); returned(f);
+  }
+  console.log('PASS signal and timeout stops cancel the remote group, retry cleanup, and exit 76 naming each kept lease');
+}
+
 async function stopShardScenarios() {
   const rotated=fixture();
   rotated.env.RES_COMMAND=fileURLToPath(new URL('../res/res',import.meta.url));
@@ -1437,9 +1481,9 @@ async function stopShardScenarios() {
     if (blocked) fs.writeFileSync(path.join(f.dir,'config.json'),JSON.stringify({...f.config,stopFailureHost:attempts[0].host}));
     const before=f.events().length;
     const stop=spawnSync(process.execPath,[script,'stop','--out',held.out,'--run-id',held.summary.runId],{env:f.env,encoding:'utf8',timeout:60000});
-    assert.equal(stop.status,blocked?70:0,stop.stdout+stop.stderr);
+    assert.equal(stop.status,blocked?76:0,stop.stdout+stop.stderr);
     const events=f.events().slice(before);
-    assert.equal(events.filter(e=>e.op==='cleanup').length,2,'every shard reached, including dead local holder');
+    assert.equal(events.filter(e=>e.op==='cleanup').length,blocked?5:2,'every shard reached, including dead local holder; only the blocked one is retried');
     const receipt=JSON.parse(fs.readFileSync(path.join(held.out,'stop-result.json')));
     assert.match(stop.stdout,new RegExp('stopId='+receipt.stopId));
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(held.out,`stop-${receipt.stopId}.json`))),receipt);
@@ -1447,6 +1491,9 @@ async function stopShardScenarios() {
     assert.equal(receipt.results.filter(r=>r.returned).length,blocked?1:2);
     if (blocked) {
       assert.match(stop.stderr,new RegExp('host='+attempts[0].host+' pgid=12345 processes=3'));
+      assert.deepEqual(keptLines(stop.stderr).map(({command,...item})=>item),receipt.kept);
+      assert.deepEqual(receipt.kept,[{lease:attempts[0].retainedRun.by,host:attempts[0].host,slot:attempts[0].slot}]);
+      assert.ok(fs.existsSync(path.join(f.shared,'locks',attempts[0].slot+'.d')),'unconfirmed lease stays held');
       assert.ok(fs.existsSync(path.join(f.shared,'devbox-cleanup-pending',attempts[0].slot+'.json')));
       assert.ok(!fs.existsSync(path.join(f.shared,'devbox-cleanup-pending',dead.slot+'.json')));
       fs.writeFileSync(path.join(f.dir,'config.json'),JSON.stringify(f.config));
@@ -2933,8 +2980,9 @@ async function scenarios() {
   if (only === 'budget') { await budgetScenarios(); return; }
   if (!only || only === 'upload-budget') { await uploadBudgetScenarios(); if (only) return; }
   if (only === 'stop-shards') { await stopShardScenarios(); return; }
+  if (only === 'stop-cleanup') { await stopCleanupScenarios(); return; }
   if (only === 'cleanup-pending') { await cleanupPendingScenarios(); return; }
-  if (!only) { await budgetScenarios(); await stopShardScenarios(); await cleanupPendingScenarios(); }
+  if (!only) { await budgetScenarios(); await stopShardScenarios(); await stopCleanupScenarios(); await cleanupPendingScenarios(); }
   if (!only) await overheadScenarios();
   const perf = { 'project-commands':projectCommandScenarios, 'seed-allows':seedAllowanceScenarios, 'archive-cache':archiveCacheScenarios, 'run-data': dataCleanupScenarios, mux: muxScenarios, 'readback-admission': readbackAdmissionScenarios, affinity:affinityScopeScenarios, 'dead-slot':deadSlotScenarios, inputs:inputScenarios,hygiene:hygieneScenarios,credentials: credentialScenarios, 'packed-module': packedModuleRecovery, receipt: receiptScenarios, 'res-progress': resProgressScenarios, cpu: cpuScenarios, auto: autoScenarios, units: unitScenarios, prewarm: prewarmScenarios, metrics: metricScenarios, placement: placementScenarios, 'ssh-drop': sshDropScenarios };
   const baseline = ['baseline-core', 'baseline-config', 'baseline-warm', 'baseline-placement', 'baseline-artifacts', 'baseline-cleanup', 'baseline-gc', 'baseline-ssh'];
