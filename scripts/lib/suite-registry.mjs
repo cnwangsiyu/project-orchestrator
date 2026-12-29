@@ -15,7 +15,7 @@ export const suitePlacements = Object.freeze({
   'mini2-isolated-sim-scenarios.mjs': { place: 'mini2', mini2Mode: 'simulator', targeted: true,
     reason: 'owns a fresh CoreSimulator set and boots a blank iPhone simulator' },
   ...Object.fromEntries(['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenarios.mjs',
-    'device-kit-ios-location-alert-scenarios.mjs', 'device-kit-ios-tap-scenarios.mjs', 'device-kit-one-shot-scenarios.mjs',
+    'device-kit-ios-location-alert-scenarios.mjs', 'device-kit-ios-alert-busy-scenarios.mjs', 'device-kit-ios-tap-scenarios.mjs', 'device-kit-one-shot-scenarios.mjs',
     'device-kit-permission-scenarios.mjs', 'device-kit-ios-interaction-scenarios.mjs',
     'device-kit-read-concurrency-scenarios.mjs', 'device-kit-ios-springboard-lag-scenarios.mjs'].map(name => [name,
     { place: 'mini2', reason: 'Darwin iOS device tools and native process inspection' }])),

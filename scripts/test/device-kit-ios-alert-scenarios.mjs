@@ -334,7 +334,7 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
   const receipt = pass('alert', ...base, '--accept', '--out', path.join(dir, 'granted'));
   assert.equal(receipt.alerts[0].kind, 'local-network');
   assert.equal(receipt.alerts[0].title, scene.title);
-  assert.deepEqual(receipt.alerts[0].clearance, { state: 'CLEAR', source: 'wda-alert-text' });
+  assert.deepEqual(receipt.alerts[0].clearance, { state: 'CLEAR', source: 'wda-apps-list' });
   assert.deepEqual(post().map(row => row.body), [{ name: 'Allow' }]);
   assert.ok(calls().slice(before).every(row => row.tool !== 'wda' || !['/source', '/elements', '/window/size'].includes(row.args[1])));
   update({ wdaSystemAlerts: [{ ...scene, title: 'Confirm privacy choices', buttons: ['Agree', 'Continue'] }] });
@@ -348,6 +348,7 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
 
   // Round 14: named action succeeded for PID 9788 but the never-idle app's
   // WDA read hung. The DVT frame showed the For You and bottom-tab chrome.
+  // `--accept` no longer makes that read; an explicit button still does.
   const pid = 9788;
   const row = (text, x, y) => ({ text, x, y, height: 0.025 });
   const clear = [row('For You', 0.77, 0.079), row('Home', 0.10, 0.95), row('Inbox', 0.70, 0.95)];
@@ -362,7 +363,7 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
   prepare();
   pass('launch', ...base, '--no-auto-alerts');
   const start = calls().length;
-  assertCleared(pass('alert', ...base, '--accept', '--out', path.join(dir, 'granted-r14')));
+  assertCleared(pass('alert', ...base, '--button', 'Allow', '--out', path.join(dir, 'granted-r14')));
   const trace = calls().slice(start);
   const opened = trace.findIndex(call => call.tool === 'native-focus' && call.args[0] === 'StartActivity');
   const accepted = trace.findIndex(call => call.tool === 'wda' && call.args[1] === '/alert/accept');
@@ -372,7 +373,7 @@ withDeviceFixture(({ dir, lease, register, registryPath, update, pass, blocked, 
   const refused = (fields, reason) => {
     prepare(fields);
     const clicks = post().length;
-    const failure = blocked('ALERT_UNVERIFIED', 'alert', ...base, '--accept');
+    const failure = blocked('ALERT_UNVERIFIED', 'alert', ...base, '--button', 'Allow');
     assert.equal(JSON.parse(failure.stdout).details.clearance.nativeReason, reason);
     assert.equal(post().length, clicks + 1);
   };
