@@ -13,7 +13,7 @@ import { foldQueue, queueOpen } from './user-queue.mjs';
 import { invalidBoardBlocker, ownerBoardBlocker } from './board-blocker.mjs';
 import { isNightMode, nightEndsAt } from './night-mode.mjs';
 import { morningBatch, nightQueueFile } from './night-queue.mjs';
-import { CLAUDE_STALE_MS, publishedClaudeFinishes, publishedClaudeState, readClaudeJob } from './claude-workers.mjs';
+import { CLAUDE_STALE_MS, claudeApprovalSince, publishedClaudeFinishes, publishedClaudeState, readClaudeJob } from './claude-workers.mjs';
 import { AGED_RESULT_MS, readWorkerItems, workerItemLine } from './worker-disposition.mjs';
 
 const HOUR = 3_600_000;
@@ -240,11 +240,11 @@ export async function nudgeContinuation(project, now = Date.now(), { owner, sign
 const claudeNoticeLine = (row, project) => {
   const worker = `Claude worker ${oneLine(row.name, 200)}${row.session ? ` (session ${row.session})` : ''}`, task = oneLine(row.task, 200);
   if (row.kind === 'open') return `- ${task} — closed on the board, but ${worker} is still open and idle${
-    row.question ? `; it waits for an answer: ${row.question}` : ''} | if nothing is left for it, run: claude stop ${row.session}`;
+    row.question ? `; it waits for ${row.approvalSince ? 'a permission approval' : 'an answer'}: ${row.question}` : ''} | if nothing is left for it, run: claude stop ${row.session}`;
   const idleMinutes = Math.floor(row.idleMs / 60_000);
   const what = row.kind === 'idle' ? `has been idle for ${Math.floor(idleMinutes / 60)} h ${idleMinutes % 60} min in an unfinished task${
     row.said ? `; it last said: ${row.said}` : ''} | resume it, or set the task to blocked or parked with the reason`
-    : row.kind === 'waiting' ? `waits for your answer: ${row.question}`
+    : row.kind === 'waiting' ? `waits for ${row.approvalSince ? 'a permission approval, not for an answer' : 'your answer'}: ${row.question}`
     : row.kind === 'exited' ? 'exited before finishing its turn; check its state and resume or replace it' : 'finished; its result needs handling';
   return `- ${task} — ${worker} ${what}${row.listed ? '' : ` | not on the board; add it: board.mjs set ${task} --project ${project} --state ${row.kind === 'idle' ? 'running' : 'review'} --next "<next step>"`}`;
 };
@@ -266,6 +266,8 @@ async function claimClaudeFinishes(project, finishes, now, signal) {
       : { ...row, idleMs: now - row.at, said: typeof job?.detail === 'string' ? oneLine(job.detail, 200) : '' };
     // The worker has moved on since the census, or its own background job still runs.
     if (job?.tempo && job.tempo !== 'blocked') return null;
+    // A permission check that began or ended since the census. The next census decides; nothing is recorded as sent.
+    if (job && claudeApprovalSince(job) !== row.approvalSince) return null;
     return { ...row, question: oneLine([job?.needs, job?.needsAsk?.text].find(text => typeof text === 'string' && text.trim()) ?? row.attention ?? 'reply needed', 200) };
   }))).filter(Boolean);
   if (!unseen.length || signal?.aborted) return '';
@@ -275,7 +277,8 @@ async function claimClaudeFinishes(project, finishes, now, signal) {
     const prior = readJson(file, {}), fresh = unseen.filter(row => !Object.hasOwn(prior, row.key)).sort((a, b) => a.at - b.at).slice(0, 12);
     if (!fresh.length) return '';
     // Keep a receipt for longer than a finish can be reported.
-    atomicJson(file, Object.fromEntries([...Object.entries(prior).filter(([, at]) => now - at < 2 * CLAUDE_STALE_MS), ...fresh.map(row => [row.key, now])]));
+    atomicJson(file, Object.fromEntries([...Object.entries(prior).filter(([, at]) => now - at < 2 * CLAUDE_STALE_MS),
+      ...fresh.flatMap(row => [row.key, ...(row.kind === 'waiting' ? [row.turn] : [])].map(key => [key, now]))]));
     return ['Claude workers finished, wait for you, went idle, or were left open. Handle each one, then update its board task.',
       ...fresh.map(row => claudeNoticeLine(row, project))].join('\n');
   } finally { release(); }

@@ -22,7 +22,7 @@ const { isNightMode } = await import('../lib/night-mode.mjs');
 const { linkTask, setTask, readBoard } = await import('../lib/task-board.mjs');
 const { statusMismatches } = await import('../lib/task-status.mjs');
 const { parseClaudeWorkers, parseWorkers } = await import('../board/sources.mjs');
-const { collect } = await import('../board/collect.mjs');
+const { collect, taskStatus } = await import('../board/collect.mjs');
 
 const now = Date.now(), minute = 60_000, iso = at => new Date(at).toISOString();
 const uuid = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -368,15 +368,15 @@ try {
     await jobState(row, job);
     return row;
   };
-  const publishRows = async rows => {
-    const value = await addClaudeWorkers({ threads: [], unresolved: [], byAccount: {} }, { shared, home, now, list: async () => JSON.stringify(rows) });
-    const text = JSON.stringify({ version: 1, blocks: { claudeWorkers: { stale: false, updatedAt: iso(now), data: parseClaudeWorkers(value, aliases) } } });
+  const publishRows = async (rows, at = now) => {
+    const value = await addClaudeWorkers({ threads: [], unresolved: [], byAccount: {} }, { shared, home, now: at, list: async () => JSON.stringify(rows) });
+    const text = JSON.stringify({ version: 1, blocks: { claudeWorkers: { stale: false, updatedAt: iso(at), data: parseClaudeWorkers(value, aliases) } } });
     await fs.writeFile(file2, text);
     return text;
   };
-  const claudeLines = async (rows, slug = lynx) => {
-    await publishRows(rows);
-    return (await nudgeContinuation(slug, now)).split('\n').filter(line => line.includes('Claude worker '));
+  const claudeLines = async (rows, slug = lynx, at = now) => {
+    await publishRows(rows, at);
+    return (await nudgeContinuation(slug, at)).split('\n').filter(line => line.includes('Claude worker '));
   };
   const add = id => ` | not on the board; add it: board.mjs set ${id} --project ${lynx} --state review --next "<next step>"`;
   const t491 = await worker('c43df6c4', 'T491', { state: 'blocked' }, blocked(question));
@@ -392,6 +392,49 @@ try {
   assert.deepEqual(await claudeLines([t492]), []);
   await jobState(t492, blocked(`first\nsecond ${'x'.repeat(300)}`));
   assert.deepEqual(await claudeLines([t492]), [`- T492 — Claude worker T492 (session t4920000) waits for your answer: first second ${'x'.repeat(187)}`]);
+
+  // Lynx T509 and T510 (2026-12-29): the job state asks for an approval while a permission check runs. Most checks end by
+  // themselves within two minutes. The supervisor writes the state once, at the start, without needsAsk.
+  const second = 1000, checking = { pid: 9, status: 'busy', state: 'blocked' };
+  const approval = (since, command = 'npm test') => ({ state: 'blocked', tempo: 'blocked', needs: `approve Bash: ${command}`, updatedAt: iso(since) });
+  const active = { state: 'working', tempo: 'active' };
+  const pageState = async (row, at) => {
+    const [shownRow] = JSON.parse(await publishRows([row], at)).blocks.claudeWorkers.data, { state, stateReason } = taskStatus(shownRow, {}, at);
+    return `${state} ${stateReason}`;
+  };
+  for (const id of ['T531', 'T532', 'T533', 'T534']) setTask(lynx, id, { state: 'running', next: 'go on' }, now);
+  // Short: silent, and the board page shows a running worker.
+  const t531 = await worker('eeee0001', 'T531', checking, approval(now));
+  for (const at of [now, now + 2 * minute, now + 5 * minute - second]) assert.deepEqual(await claudeLines([t531], lynx, at), [], 'a running permission check is no question');
+  assert.match(await pageState(t531, now + 2 * minute), /^running /);
+  assert.equal((await census([t531], { now: now + 2 * minute })).threads[0].attention, undefined, 'the quota CLI and task status read this field');
+  // Still open after five minutes: the held reminder goes out once and names the approval.
+  const approvalLine = (id, short, command = 'npm test') => `- ${id} — Claude worker ${id} (session ${short}) waits for a permission approval, not for an answer: approve Bash: ${command}`;
+  assert.match(await pageState(t531, now + 5 * minute), /^needs-attention 等待权限批准/);
+  assert.doesNotMatch(await publishRows([t531], now + 5 * minute), /npm test/, 'the board snapshot does not hold the command');
+  assert.deepEqual(await claudeLines([t531], lynx, now + 5 * minute), [approvalLine('T531', 'eeee0001')]);
+  assert.deepEqual(await claudeLines([t531], lynx, now + 9 * minute), [], 'one approval is reported once');
+  // It ends and another check starts. A subagent's check does not move the main transcript, so only the job state shows it.
+  await jobState(t531, active);
+  assert.deepEqual(await claudeLines([{ ...t531, state: 'working' }], lynx, now + 10 * minute), []);
+  await jobState(t531, approval(now + 11 * minute, 'npm run lint'));
+  assert.deepEqual(await claudeLines([t531], lynx, now + 15 * minute), [], 'a new check has its own five minutes');
+  assert.deepEqual(await claudeLines([t531], lynx, now + 16 * minute), [approvalLine('T531', 'eeee0001', 'npm run lint')]);
+  await jobState(t531, { state: 'stopped' });
+  assert.deepEqual(await claudeLines([{ ...t531, pid: undefined, status: undefined, state: 'stopped' }], lynx, now + 17 * minute), [], 'nor is its stop a finish');
+  // The check that the census saw has ended, and a new one runs when the reminder is written: held, not recorded.
+  const t532 = await worker('eeee0002', 'T532', checking, approval(now));
+  await publishRows([t532], now + 6 * minute);
+  await jobState(t532, approval(now + 5 * minute + second));
+  assert.doesNotMatch(await nudgeContinuation(lynx, now + 6 * minute), /T532 — Claude worker/);
+  assert.deepEqual(await claudeLines([t532], lynx, now + 11 * minute), [approvalLine('T532', 'eeee0002')]);
+  // Real questions go out at once: one that begins with the same word, a plan, and new MCP servers.
+  const t533 = await worker('eeee0003', 'T533', checking, { ...blocked('approve steps 1-3, or choose the other plan'), updatedAt: iso(now) });
+  assert.deepEqual(await claudeLines([t533]), ['- T533 — Claude worker T533 (session eeee0003) waits for your answer: approve steps 1-3, or choose the other plan']);
+  for (const [index, needs] of ['approve plan', 'approve 2 new project MCP servers (a, b) — attach to respond'].entries()) {
+    const row = await worker(`eeee001${index}`, 'T534', checking, { ...approval(now), needs });
+    assert.deepEqual(await claudeLines([row]), [`- T534 — Claude worker T534 (session eeee001${index}) waits for your answer: ${needs}`]);
+  }
 
   // Never a session that the user started, nor an orchestrator, whatever its directory and state.
   const own = { respawnFlags: ['--remote-control', '--permission-mode', 'bypassPermissions'] };

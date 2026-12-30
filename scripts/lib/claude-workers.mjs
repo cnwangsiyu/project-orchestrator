@@ -19,6 +19,8 @@ export const CLAUDE_CENSUS_TIMEOUT_MS = 5000;
 export const CLAUDE_STALE_MS = 3 * 86_400_000;
 // A worker that ended its turn to wait, in a task whose board row does not explain the wait, may have been forgotten.
 export const CLAUDE_IDLE_NOTICE_MS = 2 * 3_600_000;
+// While a command's permission check runs, the job state asks for an approval, and most checks end by themselves.
+export const CLAUDE_APPROVAL_GRACE_MS = 5 * 60_000;
 const PUBLISHED_MAX_AGE_MS = 5 * 60_000;
 // The supervisor can restart a process that exited in the middle of a turn. Report the exit only if it stays gone.
 const EXIT_GRACE_MS = 5 * 60_000;
@@ -34,13 +36,23 @@ const time = value => typeof value === 'number' ? value : Date.parse(value);
 // `status` (busy, waiting, idle) describes a live process; `state` is the last turn's outcome. `blocked` always needs
 // the user, even while a background command keeps the process busy. So `busy` covers a worker whose own background job
 // runs, and `idle` with state `working` is a worker that ended its turn to wait: nothing runs. The board page, the link
-// check and the finish reminder all use this one result.
-export function classifyClaudeSession({ pid, status, state }) {
-  if (status === 'waiting' || state === 'blocked') return 'needs-attention';
+// check and the finish reminder all use this one result. With its job state, a worker whose permission check started
+// less than five minutes ago is still running.
+export function classifyClaudeSession({ pid, status, state }, job, now = Date.now()) {
+  if (status === 'waiting' || state === 'blocked')
+    return now - claudeApprovalSince(job) < CLAUDE_APPROVAL_GRACE_MS ? 'running' : 'needs-attention';
   if (status === 'busy') return 'running';
   if (state === 'working') return !pid ? 'interrupted' : status === 'idle' ? 'idle' : 'running';
   if (status === 'idle' || ['done', 'failed', 'stopped'].includes(state)) return 'finished';
   return 'unknown';
+}
+
+// Start of an open permission check, or null. The supervisor writes `approve <tool>[: <command>]` into `needs` once when
+// the check starts, so `updatedAt` does not move until it ends. A question that ended a turn can also begin with
+// "approve", but it has `needsAsk`. A plan and new MCP servers always need an answer.
+export function claudeApprovalSince(job) {
+  if (job?.tempo !== 'blocked' || job.needsAsk || typeof job.needs !== 'string') return null;
+  return /^approve (?!plan$|\d+ new project MCP )/.test(job.needs) ? time(job.updatedAt) || null : null;
 }
 
 // Publish a fixed reason, never the question itself.
@@ -174,12 +186,13 @@ export async function claudeWorkers({ shared = projectShared(), home = os.homedi
   const launched = new Map();
   const rows = (await Promise.all(sessions.map(async session => {
     if (session?.kind !== 'background' || typeof session.cwd !== 'string') return null;
-    const state = classifyClaudeSession(session);
+    let state = classifyClaudeSession(session), job;
+    if (state === 'needs-attention') state = classifyClaudeSession(session, job = await readClaudeJob(session.id, jobs), now);
     if (session.sessionId) known.set(session.sessionId, state);
     if (orchestratorTitle(session.name, roster)) return null;
-    let place = placeOf(session), job;
+    let place = placeOf(session);
     if (!place) {
-      place = await launchPlace(job = await readClaudeJob(session.id, jobs));
+      place = await launchPlace(job ??= await readClaudeJob(session.id, jobs));
       if (!place) return null;
       launched.set(session, place);
     }
@@ -194,10 +207,11 @@ export async function claudeWorkers({ shared = projectShared(), home = os.homedi
     if ((state === 'finished' || !session.pid) && !(now - lastActivityAt <= CLAUDE_STALE_MS)) return null;
     // Every worker launch turns Remote Control off for its session. The user's own sessions do not.
     const assigned = Boolean(attachedTo(session)) || remoteControlOff((job ?? await readClaudeJob(session.id, jobs))?.respawnFlags ?? []);
+    const approvalSince = state === 'needs-attention' ? claudeApprovalSince(job) : null;
     return { account: 'claude', thread, turn: null, owner: null, model: activity?.model ?? null, effort: activity?.effort ?? null,
       project: canonicalProject(place.project, shared), task: place.task, name: session.name ?? place.task, runId: null, followerCommand: 'claude',
       pid: session.pid ?? null, startedAt, lastActivityAt, taskDir: place.taskDir ?? null, sessionShortId: session.id ?? null, outFile: null, basis: CLAUDE_SOURCE, state, assigned,
-      ...(state === 'needs-attention' && { attention: claudeAttention(session) }) };
+      ...(state === 'needs-attention' && { attention: approvalSince ? 'permission prompt' : claudeAttention(session), approvalSince }) };
   }))).filter(Boolean).sort((a, b) => a.startedAt - b.startedAt);
   const live = row => liveState(row.state);
   // Every listed session with a process, main conversations and idle ones included, to attribute CPU use on the board.
@@ -261,11 +275,13 @@ export function publishedClaudeState(snapshot, now = Date.now()) {
 
 // What the project's orchestrator must hear about its Claude workers. `kind` is
 // - finished or exited: the turn ended, and the task is open or not on the board (`listed` false);
-// - waiting: the worker asks for an answer, which must come from its orchestrator;
+// - waiting: the worker asks for an answer, which must come from its orchestrator, or its permission check has been open
+//   for five minutes (`approvalSince`);
 // - open: the task is closed, but the session still has a process or an open question;
 // - idle: the worker has waited for two hours in an open task that is not blocked or parked, and no other session works on it.
 // The key changes only when the session takes another turn, so the later exit of an idle process, or the stop of a
-// waiting one, is the same notice. Sessions that no orchestrator launched or linked are left out.
+// waiting one, is the same notice. One turn can hold several permission checks, so each has its own key, and `turn` is
+// recorded with it. Sessions that no orchestrator launched or linked are left out.
 export function publishedClaudeFinishes(snapshot, { tasks, project }, aliases, now = Date.now(), archive = []) {
   let archived;
   const census = publishedRows(snapshot, now)?.data ?? [];
@@ -277,10 +293,11 @@ export function publishedClaudeFinishes(snapshot, { tasks, project }, aliases, n
     const ended = row.state === 'needs-attention' ? 'waiting' : row.state === 'finished' ? 'finished'
       : row.state === 'interrupted' && age > EXIT_GRACE_MS ? 'exited' : row.state === 'idle' && age >= CLAUDE_IDLE_NOTICE_MS ? 'idle' : null;
     if (!ended || !(age <= CLAUDE_STALE_MS)) return [];
-    const ids = claudeTaskIds(row, aliases), key = `${row.id}:${at}`;
+    const ids = claudeTaskIds(row, aliases), turn = `${row.id}:${at}`;
+    const approvalSince = Date.parse(row.approvalSince) || null, key = approvalSince ? `approve:${row.id}:${approvalSince}` : turn;
     const found = tasks.filter(task => ids.includes(task.id)).map(task => tasks.find(({ id }) => id === task.aliasOf) ?? task);
     if (ended === 'idle' && occupied(row, ids)) return [];
-    const notice = { key: ended === 'idle' ? `idle:${key}` : key, at, kind: ended, listed: true, name: row.name, session: row.sessionShortId, attention: row.attention };
+    const notice = { key: ended === 'idle' ? `idle:${key}` : key, turn, approvalSince, at, kind: ended, listed: true, name: row.name, session: row.sessionShortId, attention: row.attention };
     const task = found.find(task => !closedTask(task));
     if (task) return ended === 'idle' && ['blocked', 'parked'].includes(task.state) ? [] : [{ ...notice, task: task.id }];
     archived ??= new Map(archive.map(({ task }) => [task?.id, task]));
