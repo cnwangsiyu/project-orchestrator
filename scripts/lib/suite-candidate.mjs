@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { withStdinFile } from './stdin-file.mjs';
 import { suiteRegistry, suitePlacements, landingSuites } from './suite-registry.mjs';
 
 // A landing checkout can advance in place. A fresh process also reloads the
@@ -8,7 +9,7 @@ import { suiteRegistry, suitePlacements, landingSuites } from './suite-registry.
 export function candidateSuites(root, resTimeouts = {}, files) {
   let loaded;
   if (fs.existsSync(path.join(root, 'scripts/lib/suite-registry.mjs'))) {
-    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    const child = withStdinFile(JSON.stringify({ root, resTimeouts, files }), stdin => spawnSync(process.execPath, ['--input-type=module', '-e', `
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -18,8 +19,8 @@ const { suiteRegistry, suitePlacements, landingSuites } = await import(
 const registry = suiteRegistry(root, resTimeouts);
 console.log(JSON.stringify({ registry, placements: suitePlacements,
   selected: files === undefined ? undefined : landingSuites(registry, files, root) }));
-`], { cwd: root, input: JSON.stringify({ root, resTimeouts, files }), encoding: 'utf8',
-      timeout: 30_000, maxBuffer: 16 * 2 ** 20 });
+`], { cwd: root, stdio: [stdin, 'pipe', 'pipe'], encoding: 'utf8',
+      timeout: 30_000, maxBuffer: 16 * 2 ** 20 }));
     if (child.error || child.signal || child.status !== 0)
       throw Error(`candidate suite registry unavailable (${child.error?.code || child.signal || child.status})`);
     try { loaded = JSON.parse(child.stdout); }

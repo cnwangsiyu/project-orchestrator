@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { git, gitRun } from './landing-git.mjs';
 import { readRegularFile, replaceRegularFile } from './shared-file.mjs';
+import { withStdinFile } from './stdin-file.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const receiptName = /^[a-f0-9]{64}\.json$/;
@@ -84,8 +85,8 @@ export function suiteInputSnapshots(root, revision, suites) {
     (scriptText.test(name) || metadata.startsWith('100755') && !path.posix.extname(name)));
   const oids = [...new Set(scripts.map(([, metadata]) => metadata.split(' ')[2]))];
   if (oids.length) {
-    const blobs = spawnSync('git', ['cat-file', '--batch'], { cwd: root, input: oids.join('\n') + '\n',
-      maxBuffer: 64 * 2 ** 20, timeout: 30_000 });
+    const blobs = withStdinFile(oids.join('\n') + '\n', stdin => spawnSync('git', ['cat-file', '--batch'], { cwd: root,
+      stdio: [stdin, 'pipe', 'pipe'], maxBuffer: 64 * 2 ** 20, timeout: 30_000 }));
     if (blobs.status !== 0 || blobs.error) throw Error(`could not read suite inputs: ${blobs.error?.code || blobs.status}`);
     const byOid = new Map();
     let offset = 0;
