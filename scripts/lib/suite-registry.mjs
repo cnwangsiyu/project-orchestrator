@@ -23,6 +23,9 @@ export const suitePlacements = Object.freeze({
 // parts side by side and reports one result; fixtures/suite-part.mjs selects them.
 const suiteParts = Object.freeze({
   'devbox-run-scenarios.mjs': 6,
+  'device-kit-ios-alert-scenarios.mjs': 5,
+  'device-kit-ios-borrower-replacement-scenarios.mjs': 3,
+  'device-kit-ios-tap-scenarios.mjs': 2,
 });
 
 export function suiteRegistry(root, resTimeouts = {}) {

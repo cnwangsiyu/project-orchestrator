@@ -5,10 +5,12 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { nextBlock } from './suite-part.mjs';
 
 // Each suite gets private state, native-tool stubs, registries, leases and evidence.
 // Keep measured delays real; the foreground clock remains opt-in per command.
 export function withDeviceFixture(run, { removals = [], bundle = 'com.example.device.fixture', label = 'Device Fixture', project = 'fixture', task = 'test-kit', foregroundClock = false, toolTimeoutMs = 2500, nativeFocus = false, commandTimeoutMs } = {}) {
+  if (!nextBlock()) return;
   const res = fileURLToPath(new URL('../../res/res', import.meta.url));
   const rulesOwner = '9850afbb-edd7-492b-b885-913ccbf40020';
   const androidDumps = JSON.parse(fs.readFileSync(new URL('./android-launch-dumps.json', import.meta.url)));
