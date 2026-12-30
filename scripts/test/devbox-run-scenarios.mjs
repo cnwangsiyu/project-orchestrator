@@ -9,6 +9,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { suitePart } from './fixtures/suite-part.mjs';
 
 
 const script = fileURLToPath(new URL('../devbox-run.mjs', import.meta.url));
@@ -3097,67 +3098,79 @@ async function diskGcBudgetScenarios() {
   console.log('PASS devbox disk GC skips fitting requests, orders and remembers dirty trees, and reports its own timeout after cleanup');
 }
 
+async function tmpdirScenario() {
+  const f = fixture();
+  const command = 'node -e '+JSON.stringify("const fs=require('fs'); const p=process.env.TMPDIR; if(!/^\\/tmp\\/dr-[a-z0-9_]{8}$/.test(p))process.exit(5); if((fs.statSync(p).mode&511)!==448)process.exit(6); fs.mkdirSync(p+'/nested'); fs.writeFileSync(p+'/nested/output','temp'); fs.symlinkSync(process.cwd(),p+'/workspace-link');");
+  ok(await run(f, ['--env','TMPDIR=/a/very/long/ambient/tmpdir'], command)); returned(f);
+  const controls=f.events().filter(event=>event.op==='run').map(event=>event.control);
+  for (const control of controls) {
+    const record=JSON.parse(fs.readFileSync(path.join(control,'tmpdir.json')));
+    assert.equal(record.run,path.basename(control));
+    assert.ok(!fs.existsSync(record.path),'owned TMPDIR removed after command');
+  }
+  assert.ok(fs.existsSync(workspace(f)),'workspace symlink target preserved');
+  console.log('PASS short 0700 TMPDIR overrides ambient/explicit values and guarded cleanup preserves symlink targets');
+}
+
+const cases = {
+  'nested-residue': nestedResidueScenarios, 'project-origin': projectOriginScenarios, 'disk-gc-budget': diskGcBudgetScenarios,
+  'employee-disk-reserve': employeeDiskReserveScenarios, toolchains: toolchainScenarios, 'parent-slot': parentSlotScenario,
+  'lfs-slot': lfsSlotScenario, 'cli-entry': cliEntryScenarios, workers: workerScenarios, 'dynamic-review': reviewRegressions,
+  'input-root-alias': inputRootAliasScenario, 'dynamic-probe': dynamicProbeScenarios, 'registry-scope': registryScopeScenarios,
+  dynamic: dynamicScenarios, tmpdir: tmpdirScenario, 'repo-identity-mismatch': repositoryIdentityMismatchScenario,
+  'shallow-snapshot': async () => { await shallowSnapshotScenarios(); await shallowSnapshotSubmoduleScenarios(); },
+  'submodule-pin': submodulePinScenarios, 'upload-budget': uploadBudgetScenarios, budget: budgetScenarios,
+  'stop-shards': stopShardScenarios, 'stop-cleanup': stopCleanupScenarios, 'cleanup-pending': cleanupPendingScenarios,
+  overhead: overheadScenarios, 'project-commands': projectCommandScenarios, 'seed-allows': seedAllowanceScenarios,
+  'archive-cache': archiveCacheScenarios, 'run-data': dataCleanupScenarios, mux: muxScenarios,
+  'readback-admission': readbackAdmissionScenarios, affinity: affinityScopeScenarios, 'dead-slot': deadSlotScenarios,
+  inputs: inputScenarios, hygiene: hygieneScenarios, credentials: credentialScenarios,
+  'packed-module': packedModuleRecovery, receipt: receiptScenarios, 'res-progress': resProgressScenarios,
+  cpu: cpuScenarios, auto: autoScenarios, units: unitScenarios, prewarm: prewarmScenarios, metrics: metricScenarios,
+  placement: placementScenarios, 'ssh-drop': sshDropScenarios,
+  bundle: bundleRecovery, ownership: stopOwnership,
+  ...Object.fromEntries(['core', 'config', 'warm', 'placement', 'artifacts', 'cleanup', 'gc', 'ssh']
+    .map(name => [`baseline-${name}`, () => baselineScenarios(`baseline-${name}`)])),
+};
+// Independent cases in parts of similar length, one gate entry each.
+const parts = [
+  ['baseline-artifacts', 'upload-budget'],
+  ['ssh-drop', 'stop-shards', 'prewarm', 'submodule-pin', 'overhead'],
+  ['baseline-ssh', 'archive-cache', 'workers', 'inputs', 'disk-gc-budget'],
+  ['baseline-cleanup', 'budget', 'cleanup-pending', 'stop-cleanup', 'baseline-placement', 'project-origin'],
+  ['nested-residue', 'employee-disk-reserve', 'toolchains', 'parent-slot', 'lfs-slot', 'cli-entry', 'dynamic-review',
+    'input-root-alias', 'dynamic-probe', 'registry-scope', 'dynamic', 'tmpdir', 'repo-identity-mismatch',
+    'shallow-snapshot', 'project-commands', 'seed-allows', 'run-data', 'mux'],
+  ['readback-admission', 'affinity', 'dead-slot', 'hygiene', 'credentials', 'packed-module', 'receipt',
+    'res-progress', 'cpu', 'auto', 'units', 'metrics', 'placement', 'bundle', 'ownership', 'baseline-core',
+    'baseline-config', 'baseline-warm', 'baseline-gc'],
+];
+assert.deepEqual(parts.flat().sort(), Object.keys(cases).sort(), 'each case is in exactly one part');
+// Selections for one tool. `trees` belongs to devbox-tree-scenarios.mjs.
+const selections = {
+  trees: [treePlacementScenarios], readback: [artifactDirectScenarios, artifactResumeScenarios], 'artifact-direct': [artifactDirectScenarios],
+  concurrency: [resProgressScenarios, projectCommandScenarios],
+  baseline: ['bundle', 'ownership', ...Object.keys(cases).filter(name => name.startsWith('baseline-'))].map(name => cases[name]),
+};
+
 async function scenarios() {
   const only = process.env.DEVBOX_TEST_CASE;
-  if (!only || only === 'nested-residue') { await nestedResidueScenarios(); if (only) return; }
-  if (!only || only === 'project-origin') { await projectOriginScenarios(); if (only) return; }
-  if (!only || only === 'disk-gc-budget') { await diskGcBudgetScenarios(); if (only) return; }
-  if (!only || only === 'employee-disk-reserve') { await employeeDiskReserveScenarios(); if (only) return; }
-  if (!only || only === 'toolchains') { await toolchainScenarios(); if (only) return; }
-  if (!only || only === 'parent-slot') { await parentSlotScenario(); if (only) return; }
-  if (!only || only === 'lfs-slot') { await lfsSlotScenario(); if (only) return; }
-  if (!only || only === 'cli-entry') { await cliEntryScenarios(); if (only) return; }
-  if (!only || only === 'workers') { await workerScenarios(); if (only) return; }
-  if (!only || only === 'dynamic-review') { await reviewRegressions(); if (only) return; }
-  if (!only || only === 'input-root-alias') { await inputRootAliasScenario(); if (only) return; }
-  if (!only || only === 'dynamic-probe') { await dynamicProbeScenarios(); if (only) return; }
-  if (!only || only === 'registry-scope') { await registryScopeScenarios(); if (only) return; }
-  if (!only || only === 'dynamic') { await dynamicScenarios(); if (only) return; }
-  if (!only || only === 'tmpdir') {
-    const f = fixture();
-    const command = 'node -e '+JSON.stringify("const fs=require('fs'); const p=process.env.TMPDIR; if(!/^\\/tmp\\/dr-[a-z0-9_]{8}$/.test(p))process.exit(5); if((fs.statSync(p).mode&511)!==448)process.exit(6); fs.mkdirSync(p+'/nested'); fs.writeFileSync(p+'/nested/output','temp'); fs.symlinkSync(process.cwd(),p+'/workspace-link');");
-    ok(await run(f, ['--env','TMPDIR=/a/very/long/ambient/tmpdir'], command)); returned(f);
-    const controls=f.events().filter(event=>event.op==='run').map(event=>event.control);
-    for (const control of controls) {
-      const record=JSON.parse(fs.readFileSync(path.join(control,'tmpdir.json')));
-      assert.equal(record.run,path.basename(control));
-      assert.ok(!fs.existsSync(record.path),'owned TMPDIR removed after command');
-    }
-    assert.ok(fs.existsSync(workspace(f)),'workspace symlink target preserved');
-    console.log('PASS short 0700 TMPDIR overrides ambient/explicit values and guarded cleanup preserves symlink targets');
-    if (only === 'tmpdir') return;
+  if (only) {
+    const selected = selections[only] ?? (Object.hasOwn(cases, only) && [cases[only]]);
+    if (!selected) throw Error('unknown devbox fixture case');
+    for (const scenario of selected) await scenario();
+    return;
   }
-  if (!only || only === 'repo-identity-mismatch') {
-    await repositoryIdentityMismatchScenario();
-    if (only) return;
+  const selected = suitePart(parts.length);
+  for (const name of parts.filter((_, index) => selected(index)).flat()) {
+    const started = performance.now();
+    await cases[name]();
+    console.log(`CASE ${name} ${((performance.now() - started) / 1000).toFixed(1)}s`);
   }
-  if (!only || only === 'shallow-snapshot') {
-    await shallowSnapshotScenarios();
-    await shallowSnapshotSubmoduleScenarios();
-    if (only) return;
-  }
-  if (only === 'submodule-pin') { await submodulePinScenarios(); return; }
-  if (!only) await submodulePinScenarios();
-  if (only === 'trees') { await treePlacementScenarios(); return; }
-  if (only === 'readback') { await artifactDirectScenarios(); await artifactResumeScenarios(); return; }
-  if (only === 'artifact-direct') { await artifactDirectScenarios(); return; }
-  if (only === 'overhead') { await overheadScenarios(); return; }
-  if (only === 'concurrency') { await resProgressScenarios(); await projectCommandScenarios(); return; }
-  if (only === 'budget') { await budgetScenarios(); return; }
-  if (!only || only === 'upload-budget') { await uploadBudgetScenarios(); if (only) return; }
-  if (only === 'stop-shards') { await stopShardScenarios(); return; }
-  if (only === 'stop-cleanup') { await stopCleanupScenarios(); return; }
-  if (only === 'cleanup-pending') { await cleanupPendingScenarios(); return; }
-  if (!only) { await budgetScenarios(); await stopShardScenarios(); await stopCleanupScenarios(); await cleanupPendingScenarios(); }
-  if (!only) await overheadScenarios();
-  const perf = { 'project-commands':projectCommandScenarios, 'seed-allows':seedAllowanceScenarios, 'archive-cache':archiveCacheScenarios, 'run-data': dataCleanupScenarios, mux: muxScenarios, 'readback-admission': readbackAdmissionScenarios, affinity:affinityScopeScenarios, 'dead-slot':deadSlotScenarios, inputs:inputScenarios,hygiene:hygieneScenarios,credentials: credentialScenarios, 'packed-module': packedModuleRecovery, receipt: receiptScenarios, 'res-progress': resProgressScenarios, cpu: cpuScenarios, auto: autoScenarios, units: unitScenarios, prewarm: prewarmScenarios, metrics: metricScenarios, placement: placementScenarios, 'ssh-drop': sshDropScenarios };
-  const baseline = ['baseline-core', 'baseline-config', 'baseline-warm', 'baseline-placement', 'baseline-artifacts', 'baseline-cleanup', 'baseline-gc', 'baseline-ssh'];
-  if (only && !['baseline', 'bundle', 'ownership', ...baseline, ...Object.keys(perf)].includes(only)) throw Error('unknown devbox fixture case');
-  for (const [name, scenario] of Object.entries(perf)) if (!only || only === name) await scenario();
-  if (!only || only === 'baseline' || only === 'bundle') await bundleRecovery();
-  if (!only || only === 'baseline' || only === 'ownership') await stopOwnership();
-  if (only && only !== 'baseline' && !baseline.includes(only)) return;
-  const group = name => !only || only === 'baseline' || only === name;
+}
+
+async function baselineScenarios(selected) {
+  const group = name => name === selected;
   if (group('baseline-core')) {
   const roots = path.join(temp, 'root-probe'), data = path.join(roots, 'data00'), home = path.join(roots, 'home');
   fs.mkdirSync(data, { recursive: true }); fs.mkdirSync(home); fs.writeFileSync(path.join(roots, 'meminfo'), 'MemTotal: 33554432 kB\n');

@@ -43,6 +43,14 @@ The devbox and Mini2 parts start together. In fail-fast mode a failure in either
 part stops every wave that has not started; a command that is already running
 finishes and returns its lease. The simulator batch stays serial in its own lease.
 
+## Suites in parts
+
+`suiteParts` in `suite-registry.mjs` lists long suites of independent parts. On more
+than one devbox worker the runner starts the parts instead of the suite and reports one
+result for the suite, whose printed time is the sum of its parts. `SUITE_PART=k/n` selects a
+part (`fixtures/suite-part.mjs`); a direct run of the suite runs them all. Each part
+has its own entry in `suite-durations.json`.
+
 ## Width and widening
 
 A run plans its width from live `res` admission, for devbox slots and for Mini2:

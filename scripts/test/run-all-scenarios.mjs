@@ -522,6 +522,14 @@ assert.equal(suiteTarget('device-kit-ios-interaction-scenarios.mjs'), 'mini2', '
 for (const name of ['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenarios.mjs', 'device-kit-permission-scenarios.mjs'])
   assert.equal(suiteTarget(name), 'devbox', `${name} uses fixture phones and tools only`);
 const nativeRegistry = suiteRegistry(root);
+const partsOf = name => nativeRegistry.filter(suite => suite.partOf === name).map(suite => suite.name);
+const started = names => names.flatMap(name => partsOf(name).length ? partsOf(name) : [name]);
+for (const part of nativeRegistry.filter(suite => suite.partOf)) {
+  const whole = nativeRegistry.find(suite => suite.name === part.partOf);
+  assert.ok(part.targeted && !whole.targeted, `${part.name} runs only as a part of ${whole.name}`);
+  assert.equal(part.timeout, whole.timeout, `${part.name} keeps the limit of its suite`);
+  assert.ok(durations[part.name], `${part.name} needs a measured duration`);
+}
 assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-scenarios.mjs').timeout, 600_000);
 assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-android-replacement-scenarios.mjs').timeout, 600_000);
 assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-alert-scenarios.mjs').timeout, 960_000,
@@ -534,7 +542,7 @@ for (const name of [queueSuite, ...['contracts', ...queueSplits].map(part => `${
 }
 const placementsReport = path.join(tmp, 'placements.json');
 result = run(['--on', 'devbox', '--files', [...formerLocal, 'mini2-scenarios.mjs'].join(','), '--report', placementsReport], {
-  SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_PASSES: formerLocal.join(','),
+  SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_PASSES: started(formerLocal).join(','),
 });
 assert.equal(result.status, 0, result.stderr);
 assert.match(result.stdout, /PASS \[mini2\] mini2-scenarios.mjs/);
@@ -550,7 +558,7 @@ assert.match(nativeCalls[0].args.at(-1), /SUITE_REMOTE_CHILD=1 SUITE_LOCATION=mi
 assert.ok(nativeCalls[0].allowed > 0);
 const placementCommand = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().split('\n').at(-1)).at(-1);
 assert.deepEqual(placementCommand.match(/--files' '([^']+)'/)[1].split(','),
-  formerLocal.toSorted((a, b) => (durations[b] || 0) - (durations[a] || 0)), 'remote suites start in measured slow-first order');
+  started(formerLocal).toSorted((a, b) => (durations[b] || 0) - (durations[a] || 0)), 'remote suites start in measured slow-first order');
 
 const simSuite = 'mini2-isolated-sim-scenarios.mjs';
 const mini2History = path.join(tmp, 'mini2-measured-state');
@@ -674,25 +682,27 @@ assert.match(run(['--on', 'local']).stderr, /must be offloaded/);
 const remoteFailure = formerLocal.join(',');
 fs.writeFileSync(calls, '');
 result = run(['--on', 'devbox', '--files', remoteFailure, '--list-failing'], {
-  SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_FAILURES: remoteFailure,
+  SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_SHARD_FAILURES: started(formerLocal).join(','),
 });
 assert.equal(result.status, 1, result.stderr);
 assert.equal((result.stdout.match(/^FAIL \[devbox\]/gm) ?? []).length, formerLocal.length);
 assert.deepEqual(mainClaims(), [], 'broad remote failures never retry on the main mini');
 console.log('PASS changed-suite selection and strict remote bulk execution');
 
-for (const failing of ['', 'contracts-notices', 'contracts-recovery', 'part-3']) {
-  const report = path.join(tmp, `queue-parts-${failing || 'pass'}.json`);
-  result = run(['--on', 'devbox', '--files', queueSuite, '--shards', '4', '--parallel', '1', '--no-local-retry', '--report', report], {
+const splitSuites = { [queueSuite]: queueSplits.map(part => `${queueSuite}:${part}`), 'devbox-run-scenarios.mjs': partsOf('devbox-run-scenarios.mjs') };
+for (const [suite, failing] of [[queueSuite, ''], [queueSuite, 'contracts-notices'], [queueSuite, 'contracts-recovery'], [queueSuite, 'part-3'],
+  ['devbox-run-scenarios.mjs', ''], ['devbox-run-scenarios.mjs', 'part-6']]) {
+  const report = path.join(tmp, `parts-${suite}-${failing || 'pass'}.json`), parts = splitSuites[suite];
+  result = run(['--on', 'devbox', '--files', suite, '--shards', '4', '--parallel', '1', '--no-local-retry', '--report', report], {
     SUITE_DEVBOX_RUN_BIN: fakeDevbox, FAKE_QUEUE_PARTS: '1', FAKE_QUEUE_FAIL: failing,
   });
   assert.equal(result.status, failing ? 1 : 0, result.stderr);
   const [row] = JSON.parse(fs.readFileSync(report)).results;
-  assert.equal(row.file, queueSuite);
+  assert.equal(row.file, suite);
   assert.equal(row.pass, !failing, 'a failing part fails the original suite');
-  assert.equal(row.durationSec, queueSplits.length);
-  assert.deepEqual(row.parts.map(part => part.file), queueSplits.map(part => `${queueSuite}:${part}`));
-  assert.deepEqual(row.parts.filter(part => !part.pass).map(part => part.file), failing ? [`${queueSuite}:${failing}`] : []);
+  assert.equal(row.durationSec, parts.length);
+  assert.deepEqual(row.parts.map(part => part.file), parts);
+  assert.deepEqual(row.parts.filter(part => !part.pass).map(part => part.file), failing ? [`${suite}:${failing}`] : []);
 }
 {
   const report = path.join(tmp, 'queue-parts-lost.json');

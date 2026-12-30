@@ -19,6 +19,12 @@ export const suitePlacements = Object.freeze({
     reason: 'owns a fresh CoreSimulator set and boots a blank iPhone simulator' },
 });
 
+// Long suites whose parts are independent. A gate on several workers runs the
+// parts side by side and reports one result; fixtures/suite-part.mjs selects them.
+const suiteParts = Object.freeze({
+  'devbox-run-scenarios.mjs': 6,
+});
+
 export function suiteRegistry(root, resTimeouts = {}) {
   const node = (name, source, extra) => ({ name, exe: process.execPath, args: suiteNodeArgs(source), source, ...extra });
   const python = (name, source, dir, pattern) => ({ name, exe: 'python3', source,
@@ -75,6 +81,11 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // case and assertion; give this CPU-heavy fixture the tier matrix budget.
       ...(f === 'pipeline-invariants.mjs' ? { timeout: 600_000 } : {}),
     }));
+  for (const [name, count] of Object.entries(suiteParts)) {
+    const suite = suites.find(suite => suite.name === name);
+    if (suite) for (let part = 1; part <= count; part++) suites.push({ ...suite, name: `${name}:part-${part}`, partOf: name,
+      targeted: true, overrides: { SUITE_PART: `${part}/${count}` } });
+  }
   const devbox = suites.find(suite => suite.name === 'devbox-run-scenarios.mjs');
   if (devbox) for (const group of ['concurrency', 'employee-disk-reserve']) {
     suites.push({ ...devbox, name: `${devbox.name}:${group}`, targeted: true, overrides: { DEVBOX_TEST_CASE: group } });

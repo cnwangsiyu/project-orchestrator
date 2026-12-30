@@ -85,6 +85,8 @@ const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1', SUITE_RUN_ALL_CHILD:
 if (fixtureClock) env.SUITE_FIXTURE_CLOCK = fixtureClock;
 else delete env.SUITE_FIXTURE_CLOCK;
 delete env.SUITE_WIDEN;
+// Only the registry selects a part of a suite.
+delete env.SUITE_PART;
 // Clear caller overrides rather than inventing a new default route-log name:
 // suites must be able to exercise their own RULES_SHARED defaults.
 for (const key of Object.keys(env)) if (key.startsWith('CODEX_WORKER_') || ['CODEX_THREAD_ID', 'TRAECLI_THREAD_ID', 'CODEX_HOME', 'CODEX_HUB', 'RULES_DIGEST',
@@ -119,6 +121,8 @@ const durations = JSON.parse(fs.readFileSync(path.join(base, 'suite-durations.js
 durations['res-scenarios.mjs:build'] = durations[resName] * 0.4;
 durations['res-scenarios.mjs:rest'] = durations[resName] * 0.6;
 for (const name of queueParts) durations[name] = durations[queueName] / 4;
+const partNames = name => registry.filter(suite => suite.partOf === name).map(suite => suite.name);
+for (const { name, partOf } of registry) if (partOf) durations[name] ??= durations[partOf] / partNames(partOf).length;
 const ordered = names => names.toSorted((a, b) => (durations[b] || 0) - (durations[a] || 0));
 function git(...args) {
   const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
@@ -303,6 +307,10 @@ async function runRemote(place, remoteSuites, mini2Mode = 'shared') {
   // Each part has private state and a bounded workload. Every contract and
   // episode still runs; follower batches do not repeat the contract checks.
   if (names.includes(queueName)) split.set(queueName, queueParts);
+  if (place === 'devbox') for (const name of names) {
+    const pieces = partNames(name);
+    if (pieces.length && suiteWidthLimit(names.length - 1 + pieces.length, limits) > 1) split.set(name, pieces);
+  }
   const queue = ordered(names.flatMap(name => split.get(name) ?? [name]));
   const results = new Map();
   const missing = new Set();
@@ -337,8 +345,8 @@ async function runRemote(place, remoteSuites, mini2Mode = 'shared') {
       }
     }
   }
-  for (const [name, partNames] of split) if (partNames.every(name => results.has(name))) {
-    const parts = partNames.map(name => results.get(name));
+  for (const [name, pieces] of split) if (pieces.every(name => results.has(name))) {
+    const parts = pieces.map(name => results.get(name));
     const verdict = parts.find(isFailure) ?? parts.find(part => !part.pass) ?? parts[0];
     results.set(name, { ...verdict, file: name,
       peakRssBytes: Math.max(...parts.map(part => part.peakRssBytes ?? 0)),
@@ -601,8 +609,9 @@ async function runAll() {
       && !heavyCommandAllowed('kit test runner')) return 75;
   const runSuite = async (suite, cwd = root) => {
     signal.throwIfAborted();
-    const timeout = suite.timeout ?? (suite.name === resName || suite.overrides ? RES_TEST_BUDGET_MS
-      : suite.name === 'devbox-run-scenarios.mjs' ? 3600000 : 300000);
+    const whole = suite.partOf ?? suite.name; // a part keeps the limit of its suite
+    const timeout = suite.timeout ?? (whole === resName || (suite.overrides && !suite.partOf) ? RES_TEST_BUDGET_MS
+      : whole === 'devbox-run-scenarios.mjs' ? 3600000 : 300000);
     const started = performance.now();
     const directory = concurrent ? fs.mkdtempSync(path.join(tmp, 's-')) : tmp;
     const measureArgs = ['-B', path.join(root, 'scripts/lib/suite-measure.py'), suite.exe, ...suite.args];
