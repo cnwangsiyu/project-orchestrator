@@ -43,6 +43,8 @@ await withPlayFixture(async ({ moving, broken, next, args, play, events, failure
   assert.deepEqual([safariStopped.cleanup.safari, safariStopped.cleanup.serverStopped], [{ tabsClosed: true, stopped: true, runningBefore: false }, true]);
   play({ unreachable: true });
   const unreachable = failure(blocked('PAGE_NOT_OPENED', 'play-file', 'iphone11', ...args('safari', [moving, broken])));
+  assert.match(unreachable.files[0].message, /no request from the phone reached this Mac.*Wi-Fi/);
+  assert.equal(unreachable.files[0].details.connections, 0);
   assert.equal(unreachable.files.length, 1, 'no further dead tab is opened');
   assert.equal(unreachable.cleanup.safari.tabsClosed, false);
   update({ rebootLocked: true });

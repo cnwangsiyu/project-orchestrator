@@ -260,7 +260,8 @@ export async function playFiles({ id, device, opts, out, lease, fail, checkLease
     await openUrl(url);
     if (!await until(() => page.opened, 5000) && !device.ios) await acceptPrompts();
     if (!await until(() => page.state, 15_000)) {
-      fail('PAGE_NOT_OPENED', device.ios ? 'Safari did not load the page; the phone must be awake and reach this Mac over Wi-Fi' : `${plan.label} did not load the page`,
+      fail('PAGE_NOT_OPENED', !device.ios ? `${plan.label} did not load the page` : server.connections() ? 'Safari reached this Mac but did not load the page'
+        : 'no request from the phone reached this Mac; check that its Wi-Fi is on and joined, and that the phone is awake',
         { address: server.address, connections: server.connections() });
     }
     row.opened = true;
