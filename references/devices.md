@@ -172,8 +172,9 @@ res device play-file s21 --by "$holder" --project "$project" --task "$task" --pl
 - `status` is `PLAYED`, `PLAYER_ERROR`, `PICTURE_FROZEN`, `PICTURE_BLACK` or the reason why the file did not open. The command exits 0 when the procedure and its clean-up worked, also if a file did not play: read each file's `status`. Gallery shows a grey placeholder and a full clock for a file it cannot decode, so that case is `PICTURE_FROZEN`. Safari can play a damaged file without an error: the picture is black and `droppedFrames` equals `totalFrames`. A still video also counts as `frozen`; look at the PNG.
 - **S21:** media volume goes to 0 first and stays there. Gallery needs a copy: one new folder `/sdcard/Movies/res-play-file-UUID`, removed with its media index rows at the end, also after a failure or Ctrl-C. No screenshot is taken unless Gallery shows the viewer of that single file. Browser pages come from this Mac through `adb reverse` on the kit's port 47683, in a Custom Tab that closes again. The next run removes a folder or tunnel that a killed run left.
 - **iPhone 11:** the page comes from this Mac over Wi-Fi, on a random path that serves only these files. The page closes its own tab. Safari is stopped only if it was not running before. The phone must be unlocked, with Wi-Fi on and joined to a network that reaches this Mac; otherwise the run stops at the first file with `PAGE_NOT_OPENED` and `connections: 0`, and one dead tab stays in Safari.
+- Comparing colours: iPhone screenshots are in Display P3, S21 screenshots in sRGB. Convert the iPhone ones first.
 - The browser history keeps the local page address. A first-start prompt is accepted with the broadest grant and listed under `prompts`; payment, deletion and credentials are refused (`PROMPT_REFUSED`).
-- Allow about 45 seconds of lease per file plus 90 seconds. `PLAY_CLEANUP_UNVERIFIED` names what could not be proven removed.
+- Allow about 45 seconds of lease per file plus 90 seconds (8 short films took about 4 minutes per player). `PLAY_CLEANUP_UNVERIFIED` names what could not be proven removed.
 
 ## Open a URL in an owned test app
 
