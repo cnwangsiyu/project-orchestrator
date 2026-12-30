@@ -148,7 +148,8 @@ The exact hook fields relied on are:
 The Stop table says: `"block" prevents Claude from stopping`. Stop does not run on user interrupts or API errors;
 `stop_hook_active` guards continuation loops. SessionStart covers startup/resume/compact/fork/clear.
 The documented environment bridge is `CLAUDE_ENV_FILE`; the inbox hook appends only a public
-`ORCHESTRATOR_OWNER` export, never reads that file. Current Stop inputs may expose `background_tasks`;
+`ORCHESTRATOR_OWNER` export, never reads that file. For orchestrators and workers it also sets `RIPGREP_CONFIG_PATH`
+to `scripts/hooks/ripgreprc` (4 threads) unless the variable exists; `-j` on a command still wins. Current Stop inputs may expose `background_tasks`;
 when present, watcher enforcement checks that registry as well as a live heartbeat/PID. A registry entry for
 each running worker's start/turn plus a live follower PID can cover completion wakes without a watcher. Missing
 registry data cannot prove tracking and keeps the block; a live PID alone is insufficient.

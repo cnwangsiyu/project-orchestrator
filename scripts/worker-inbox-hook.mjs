@@ -18,6 +18,8 @@ import { isLegacyCompanyOutageWake } from './lib/company-login.mjs';
 import { deliverCompanyLoginOutages } from './lib/company-login-delivery.mjs';
 import { pushWorkerRules } from './lib/worker-rules-push.mjs';
 import { hookDeadlineMs } from './lib/hook-deadline.mjs';
+import { publicKitPath } from './lib/is-main.mjs';
+import { rgThreadLimitLine, workerSession } from './lib/hook-search-limit.mjs';
 
 process.on('uncaughtException', () => process.exit(0));
 process.on('unhandledRejection', () => process.exit(0));
@@ -52,6 +54,11 @@ try {
     // Export before any other work can spend the budget or fail. Whatever proves delivery to this session also proves
     // its own ID. Append only the public owner ID; never read or copy the environment file.
     await fs.appendFile(process.env.CLAUDE_ENV_FILE, `\nexport ORCHESTRATOR_OWNER='${input.session_id}'\n`).catch(() => {});
+  }
+  if (start && process.env.CLAUDE_ENV_FILE && (identity.deliver || workerSession(input))) {
+    // The public kit path survives a release switch while the session keeps running.
+    const config = publicKitPath(fileURLToPath(new URL('./hooks/ripgreprc', import.meta.url)));
+    await fs.appendFile(process.env.CLAUDE_ENV_FILE, rgThreadLimitLine(config)).catch(() => {});
   }
   const identityStamp = identity.reason ? Promise.resolve(inputStamp).then(() =>
     writeHookHeartbeat(input.session_id, 'identityUnknown', startedAt, { identityReason: identity.reason })) : inputStamp;

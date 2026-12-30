@@ -348,7 +348,7 @@ fs.open = (file, ...args) => String(file).endsWith('worker-events.jsonl') ? new 
   const bridgeFile = path.join(tmp, 'session-env');
   record('a6f5dce8-4000-5b6d-bee3-14d80d401e3c', 'finished', 'resume-result');
   assert.match(hookRun(input('a6f5dce8-4000-5b6d-bee3-14d80d401e3c', { hook_event_name: 'SessionStart', source: 'resume' }), { CLAUDE_ENV_FILE: bridgeFile }).output.hookSpecificOutput.additionalContext, /resume-result/);
-  assert.equal(fs.readFileSync(bridgeFile, 'utf8'), "\nexport ORCHESTRATOR_OWNER='a6f5dce8-4000-5b6d-bee3-14d80d401e3c'\n");
+  assert.ok(fs.readFileSync(bridgeFile, 'utf8').startsWith("\nexport ORCHESTRATOR_OWNER='a6f5dce8-4000-5b6d-bee3-14d80d401e3c'\n"));
   record('d3d36a45-a238-5c7d-a389-bb44cce77108', 'finished', 'compact-result');
   assert.equal(hookRun(input('d3d36a45-a238-5c7d-a389-bb44cce77108', { hook_event_name: 'SessionStart', source: 'compact' })).output.hookSpecificOutput.hookEventName, 'SessionStart');
   fs.appendFileSync(eventFile(), '{bad\n{"torn":');

@@ -370,7 +370,7 @@ globalThis.setTimeout = (fn, ms, ...args) => {
   for (const source of ['fork', 'clear']) {
     const owner = randomUUID(), bridge = path.join(tmp, `${source}-env`);
     hookRun(owner, { hook_event_name: 'SessionStart', source }, { env: { CLAUDE_ENV_FILE: bridge } });
-    assert.equal(fs.readFileSync(bridge, 'utf8'), `\nexport ORCHESTRATOR_OWNER='${owner}'\n`);
+    assert.ok(fs.readFileSync(bridge, 'utf8').startsWith(`\nexport ORCHESTRATOR_OWNER='${owner}'\n`));
     const r = spawnSync(process.execPath, [worker, 'start', '--name', `${source}-worker`], { env: { ...env, ORCHESTRATOR_OWNER: owner }, encoding: 'utf8' });
     assert.equal(r.status, 2); assert.equal(hookRun(owner).decision, 'block', `${source} workers are delivered to the new session owner`);
   }
