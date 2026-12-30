@@ -204,7 +204,8 @@ const analyse = async (file, jobDir, rulesOwner = false) => {
     let e; try { e = JSON.parse(line); } catch { continue; }
     const t = e.timestamp ? Date.parse(e.timestamp) : 0;
     if (!Number.isFinite(t) || t < since) continue;
-    if (e.isCompactSummary || e.subtype === 'compact_boundary') compactions++;
+    // Each compaction also writes an isCompactSummary message; count only its boundary.
+    if (e.subtype === 'compact_boundary') compactions++;
     const content = e.message?.content;
     if (!Array.isArray(content)) continue;
     if (e.type === 'assistant') for (const b of content) {

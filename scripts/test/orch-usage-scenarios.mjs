@@ -267,7 +267,8 @@ try {
     { type: 'system', subtype: 'compact_boundary', timestamp: read.timestamp }, { type: 'assistant', isCompactSummary: true, timestamp: read.timestamp }];
   transcript(legacy);
   const unchanged = analyse();
-  assert.deepEqual([unchanged.ownKB, unchanged.browserCalls, unchanged.imageReads, unchanged.sleepPolls, unchanged.subagents, unchanged.compactions], [501, 21, 11, 11, 1, 2]);
+  assert.deepEqual([unchanged.ownKB, unchanged.browserCalls, unchanged.imageReads, unchanged.sleepPolls, unchanged.subagents, unchanged.compactions], [501, 21, 11, 11, 1, 1],
+    'a boundary and its summary are one compaction');
   assert.deepEqual(unchanged.kinds, { Read: { calls: 1, kb: 501 }, 'shell: routing/quota': { calls: 1, kb: 50 } });
   assert.equal(unchanged.flags.length, 4); assert.deepEqual([unchanged.edits, unchanged.testsBuilds], [0, 0]);
   console.log('ok   existing KB accounting and flags');
