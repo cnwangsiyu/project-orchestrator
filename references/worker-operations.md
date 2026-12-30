@@ -163,7 +163,12 @@ promised blobs missing. If completeness cannot be established, use a fresh full
 clone from the official remote and explain why borrowing was declined.
 A verified local project-owned merge uses `git merge --ff-only` in the target branch's checkout, after
 the worker rebases and verifies the actual target tip. Safe merged-branch deletion uses `git branch -d`;
-worktree removal needs retention authority and never `--force`. Reusable worktrees are kept.
+worktree removal never uses `--force`.
+
+User rule 2026-12-30: a session that edits together with the user stays in its current worktree. A worker task may
+get its own; reuse a finished task's worktree when it fits. When the task ends, its orchestrator removes the worktree
+if every commit is pushed, no uncommitted or untracked file is needed, and no process uses it; otherwise it stays, with
+the reason on the board. Keep one only for a named next task.
 
 Research uses separate small worker topics with short question lists and known official URLs.
 The historical WebSearch budget was 200 calls/session shared with subagents, refilling ~100/hour;
