@@ -20,7 +20,7 @@ import uuid
 from host_records import decision, evidence, completion, label
 from host_samples import shared, basis
 from dynamic_capacity import headroom, reservation_totals, smaller_bypass, json_safe, numeric_metric, iso_timestamp
-from sim_boot_cost import sim_boot, sim_boot_active, sim_admission_cost, sim_begin, sim_complete, sim_effective_cost, sim_boot_kind, sim_default_notice, SIM_BOOT_POLICY
+from sim_boot_cost import sim_boot, sim_boot_active, sim_admission_cost, sim_begin, sim_complete, sim_effective_cost, sim_boot_kind, SIM_BOOT_POLICY
 from mini2_control import atomic, guard, read, root_dir, process_start
 
 ID = re.compile(r"(?:heavy-build(?:-[2-9][0-9]*|-[1-9][0-9]+)?|heavy-lane-[1-9][0-9]*)\Z")
@@ -441,7 +441,6 @@ def acquire(root,args):
     if not args.profile and args.resource!="local-light" and all(v is None for v in (args.cores,args.mem_gib,args.disk_gib)):
         print(f"res local: undeclared claim cost: {args.action} by={args.by} project={args.project} task={args.task or '-'}; using heavy",
               file=sys.stderr)
-    sim_default_notice("res local",getattr(args,"sim_boot",None),args.need)
     build=args.action in ("take-build","wait-build") or args.resource.startswith("heavy-build")
     checkout=checkout_identity(args)
     queue=root/"local-waiters"; queue.mkdir(parents=True,exist_ok=True)
@@ -481,7 +480,7 @@ def acquire(root,args):
                 continue
             profile,cost=cost_for(args,cfg,sample)
             declared=cost
-            kind=sim_boot_kind(getattr(args,"sim_boot",None),args.need)
+            kind=sim_boot_kind(getattr(args,"sim_boot",None))
             boot=None if kind=="none" else sim_boot(kind,sample["cores"])
             if boot is not None: cost=sim_admission_cost(declared,boot)
             with guard(root,"local-capacity.guard"):

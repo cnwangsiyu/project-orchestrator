@@ -222,7 +222,7 @@ class PlacementTests(unittest.TestCase):
             return self.cli(*action, *need, *options, *owner)
         # Eight boot cores do not fit beside a load of five; two compile cores do.
         # The two fixture lanes keep the main mini from being empty.
-        for options, mini2, main in (((), "load", "simulator-boot-exclusive"), (("--sim-boot", "warm"), "load", "simulator-boot-exclusive"),
+        for options, mini2, main in (((), "open", "open"), (("--sim-boot", "warm"), "load", "simulator-boot-exclusive"),
                                      (("--sim-boot", "cold"), "load", "simulator-boot-exclusive"), (("--sim-boot", "none"), "open", "open")):
             with self.subTest(options=options):
                 found = rows(*need, *options)
@@ -231,18 +231,8 @@ class PlacementTests(unittest.TestCase):
                 for host, reason in (("mini2", mini2), ("main", main)):
                     self.assertEqual("--sim-boot" in found[host]["command"], bool(options))
                     if reason != "open": self.assertIn(reason, claimed(host, *options).stderr)
-        result = self.cli("claim-any", *need, "--sim-boot", "none", *owner)
+        result = self.cli("claim-any", *need, *owner)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("notice", result.stderr)
-
-    def test_default_notice_is_one_line_per_request(self):
-        need = self.configure_simulators()
-        owner = ("--by", "boot", "--project", "p", "--task", "t", "--for", "fixture", "--pid", str(os.getpid()), "--timeout", "0")
-        for command in (("place",), ("claim-any", *owner), ("wait-build", *owner), ("wait-pool", "mini2", *owner)):
-            with self.subTest(command=command[0]):
-                text = self.cli(*command, *need).stderr
-                self.assertEqual(text.count("the default will change to none"), 1, text)
-                self.assertNotIn("the default will change", self.cli(*command, *need, "--sim-boot", "cold").stderr)
 
     def test_boot_without_the_capability_stays_on_the_main_mini(self):
         self.configure_simulators()
@@ -279,8 +269,7 @@ class PlacementTests(unittest.TestCase):
                     result, lease = build(**({} if setting is None else dict(HEAVY_BUILD_SIM_BOOT=setting)))
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn("machine="+host+" ", result.stdout)
-                    self.assertEqual((lease.get("simBoot") or {}).get("kind", "none"), setting or "warm")
-                    self.assertEqual(result.stderr.count("the default will change to none"), int(setting is None))
+                    self.assertEqual((lease.get("simBoot") or {}).get("kind", "none"), setting or "none")
                     if host == "mini2":
                         args = (self.root/"runner-args").read_text().splitlines()
                         self.assertEqual(args[args.index("--sim-boot")+1] if "--sim-boot" in args else None, setting)

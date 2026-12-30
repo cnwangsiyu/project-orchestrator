@@ -6,32 +6,16 @@ remain exclusive until explicitly completed with a settled receipt.
 """
 import json
 import math
-import os
 from pathlib import Path
-import sys
 import time
 
 if "SIM_BOOT_POLICY" not in globals():
     SIM_BOOT_POLICY = json.loads(Path(__file__).with_name("simulator-costs.json").read_text())
 
 
-SIM_BOOT_CAP = "xcode-ios-sim-compile"
-
-
-def sim_boot_kind(setting, need):
-    """What a request boots: its own setting, or the default for its capability."""
-    if setting is not None:
-        return setting
-    return "warm" if SIM_BOOT_CAP in need.split(",") else "none"
-
-
-def sim_default_notice(prefix, setting, need):
-    """Tell a caller once that it relies on a default that will change."""
-    if setting is not None or SIM_BOOT_CAP not in need.split(",") or os.environ.get("RES_SIM_BOOT_NOTICED"):
-        return
-    print(prefix+": notice: no --sim-boot given, so this request is priced as a warm simulator boot; "
-          "the default will change to none. Set --sim-boot none (compile only), warm or cold "
-          "(heavy-build.sh: HEAVY_BUILD_SIM_BOOT)", file=sys.stderr, flush=True)
+def sim_boot_kind(setting):
+    """What a request boots. Without a setting it boots nothing."""
+    return "none" if setting is None else setting
 
 
 def sim_number(value):

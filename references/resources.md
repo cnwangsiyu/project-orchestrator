@@ -129,15 +129,16 @@ Every caller states its boot: `--sim-boot none|warm|cold` on `mini2-run.mjs`,
 `res claim-any`, or `HEAVY_BUILD_SIM_BOOT=none|warm|cold` for `heavy-build.sh`,
 which passes it to whichever mini it gets. Use `cold` when the run creates its
 simulator, `warm` when it boots an existing one. `res place` prices the boot
-as the claim does. With `--need xcode-ios-sim-compile` and no setting, the
-request is still priced as `warm`; it prints one line that this default will
-change to `none`.
+as the claim does. Without a setting the request means `none`, also with
+`--need xcode-ios-sim-compile`.
 
-A mini2 run that said `none` cannot boot: the runner's PATH `xcrun` and
+A mini2 run that said `none`, or asked for that capability and said nothing,
+cannot boot: the runner's PATH `xcrun` and
 `xcodebuild` refuse `simctl boot`, `simctl bootstatus -b` and simulator tests
 with exit 64, the run fails, and the wrapper prints the setting to add. An
 absolute `/usr/bin/xcrun` bypasses that check, and the supervisor does not
-count simulators for such a run. The main mini has no such check.
+count simulators for such a run. The main mini has no such check: an undeclared
+boot there runs beside other work and is neither stopped nor reported.
 
 A script that creates its own simulator on the main mini builds first under an
 ordinary lease, then claims the simulator phase separately:
@@ -334,7 +335,8 @@ it does not pause, throttle or terminate the build. Caps are cooperative, not
 an OS quota: different tools and multiple simultaneous tool pools can exceed them.
 See [the mini2 runner's tool table](../docs/mini2-runner.md#process-budget).
 
-Declare simulator work with `--need xcode-ios-sim-compile`. This makes the
+Declare simulator work with `--need xcode-ios-sim-compile` and
+`--sim-boot warm|cold`. This makes the
 lease exclusive and allows at most one newly booted simulator on a ≤4-core
 lease (two on a larger lease). Do not boot simulators outside the runner on
 this host. The supervisor accounts for newly booted launchd_sim families when
