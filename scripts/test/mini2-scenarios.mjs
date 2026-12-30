@@ -10,11 +10,9 @@ import path from 'node:path';
 import { execute, snapshot, makeBundle } from '../devbox-run.mjs';
 import { sshArgs, args, remote, remoteSource, reconcileRun, squashSnapshot, terminalAfterExecute, requireWaiverOwner } from '../mini2-run.mjs';
 import { withStdinFile } from '../lib/stdin-file.mjs';
+import { resTest, step } from './fixtures/res-python.mjs';
 import { claimOutputDirectory } from '../lib/masking-scope.mjs';
 import { safeSourcePath, checkAllowlist, checkWorktree, checkSourceContent, checkSnapshotBinaryText, checkUploads, checkCommittedSymlinks, sourceTreeRows } from '../lib/mini2-source.mjs';
-// Each line names the part that starts now. A stopped suite keeps its output, so
-// the last line shows where it stopped.
-const step = name => console.log(`STEP ${process.uptime().toFixed(1)}s ${name}`);
 // Run Python with the remote helper's source on stdin. The limit is far above the
 // slowest check; it only keeps a lost child from using up the suite's own limit.
 const remotePython = (script, ...argv) => withStdinFile(remoteSource(), stdin => {
@@ -896,14 +894,8 @@ try {
   assert.match(shown[1],/^heavy-build: .*HEAVY_BUILD_SIM_BOOT=cold .*HEAVY_BUILD_SIM_BOOT=warm .*HEAVY_BUILD_NEED=xcode-ios-sim-compile/);
 }
 
-for(const file of ['test_bytecode.py','test_mini2_link.py','test_mini2_control.py','test_mini2_remote.py','test_local_control.py','test_dynamic_fix.py','test_host_samples.py','test_placement.py']) {
-  step(file);
-  const result=spawnSync('python3',['-B','scripts/test/fixtures/stall-dump.py','150','scripts/res/test/'+file,'-v'],{stdio:['ignore','pipe','pipe'],encoding:'utf8',timeout:170000,killSignal:'SIGKILL'});
-  assert.equal(result.status,0,file+': '+(result.error?.message??'')+'\n'+result.stdout+result.stderr);
-}
-step('output-shapes.mjs');
-const shapes=spawnSync('node',['scripts/res/test/output-shapes.mjs'],{stdio:['ignore','pipe','pipe'],encoding:'utf8',timeout:170000,killSignal:'SIGKILL'});
-assert.equal(shapes.status,0,(shapes.error?.message??'')+shapes.stdout+shapes.stderr);
+// The three long files run in mini2-res-scenarios.mjs.
+for (const file of ['test_bytecode.py', 'test_mini2_link.py', 'test_mini2_control.py', 'test_mini2_remote.py', 'test_host_samples.py', 'output-shapes.mjs']) await resTest(file);
 step('snapshot');
 console.log('PASS mini2 transport, admission, alarm, identity and cleanup contracts');
 // Round-2 review SHOULD 1: ordinary source using _password/_authToken identifiers crosses; npm-style data files do not.

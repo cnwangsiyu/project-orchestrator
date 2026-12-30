@@ -11,6 +11,7 @@ export const suitePlacements = Object.freeze({
   'worker-process-scenarios.mjs': { place: 'mini2', reason: 'Darwin original parent generation and native cwd inspection' },
   'cpu-use-scenarios.mjs': { place: 'mini2', reason: 'libproc CPU totals of exited children' },
   'mini2-scenarios.mjs': { place: 'mini2', reason: 'sandbox-exec and nested Darwin sandboxes' },
+  'mini2-res-scenarios.mjs': { place: 'mini2', reason: 'Darwin ps, flock and signal behavior of the resource controllers' },
   'device-kit-ios-borrower-replacement-scenarios.mjs': { place: 'mini2', reason: 'fresh-launch WDA retry verifies the native Darwin lsof listener ownership' },
   'mini2-isolated-sim-scenarios.mjs': { place: 'mini2', mini2Mode: 'simulator', targeted: true,
     reason: 'owns a fresh CoreSimulator set and boots a blank iPhone simulator' },
@@ -41,9 +42,6 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // The split queue contracts hit the generic 300s watchdog under gate
       // load. Inherit the queue budget in each split; case deadlines stay intact.
       ...(f === 'queue-decision-scenarios.mjs' ? { timeout: 600_000 } : {}),
-      // The native suite passes alone in 186-188s, but shared Mini2 load hit
-      // the 300s outer watchdog before the snapshot and isolation checks finished.
-      ...(f === 'mini2-scenarios.mjs' ? { timeout: 600_000 } : {}),
       // This serial device-tool fixture takes 393s alone on Mini2 and passed 420s
       // beside four other native suites. Its individual checks stay bounded.
       ...(f === 'device-kit-ios-scenarios.mjs' ? { timeout: 600_000 } : {}),
@@ -143,7 +141,7 @@ export function landingSuites(registry, files, root) {
     if (file.startsWith('scripts/resource-cleanup/')) { named.add('cleanup-python'); continue; }
     if (file.startsWith('scripts/res/')) {
       const stem = path.basename(file).replace(/\.[^.]+$/, '');
-      add(s => s.name.startsWith(`${stem}-`) || (/^scripts\/res\/(?:res|mini2_control\.py|dynamic_capacity\.py)$/.test(file) && s.name === 'mini2-scenarios.mjs'));
+      add(s => s.name.startsWith(`${stem}-`) || (/^scripts\/res\/(?:res|mini2_control\.py|dynamic_capacity\.py)$/.test(file) && ['mini2-scenarios.mjs', 'mini2-res-scenarios.mjs'].includes(s.name)));
       continue;
     }
     if (file.startsWith('scripts/')) {
