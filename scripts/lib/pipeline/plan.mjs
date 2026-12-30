@@ -1,4 +1,4 @@
-import { VERSION, fingerprint, freeze, clone, unique, stable } from './common.mjs';
+import { VERSION, fingerprint, fingerprintText, freeze, clone, unique, stable } from './common.mjs';
 import { presentRoute } from './presentation.mjs';
 import { taskEstimateText, laneStartText } from '../eta.mjs';
 
@@ -6,7 +6,7 @@ export function planFingerprint(plan) {
   const copy = clone(plan); delete copy.planHash;
   if (copy.primary) delete copy.primary.argv;
   for (const seat of copy.reviewers ?? []) delete seat.argv;
-  return fingerprint(copy);
+  return fingerprintText(JSON.stringify(copy));
 }
 export function makePlan(kind, task, snapshot, fields = {}) {
   const routeId = `route:${fingerprint([task.requestId, task, snapshot.contentHash, task.previousAttempts])}`;

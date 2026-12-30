@@ -9,11 +9,10 @@ import { orderCandidates, orderDispatch } from './choose.mjs';
 import { makePlan } from './plan.mjs';
 import { validatePlan } from './validate.mjs';
 import { reviewDecision, reviewAfterWrite } from './review-policy.mjs';
-import { isAstra, EFFORTS, array, company, companyDevice, known, reason, fingerprint, compare, clone, freeze, adversarial } from './common.mjs';
+import { isAstra, EFFORTS, array, company, companyDevice, known, reason, compare, clone, dedupe, freeze, adversarial } from './common.mjs';
 import { mandatoryClaudeReview } from './policy.mjs';
 
 
-const dedupe = (xs) => [...new Map(xs.map((x) => [fingerprint(x), x])).values()].sort((a, b) => compare(fingerprint(a), fingerprint(b)));
 const proposal = (task, row) => ({ role: task.role, task, candidate: row.candidate, estimate: row.estimate,
   personalFallback: row.predicates.find(p => p.ruleId === 'pScopedApproval')?.personalFallback ?? null, dependsOnRoles: [] });
 const gatesOf = (rows) => dedupe(rows.flatMap((r) => r.predicates.flatMap((p) => p.gates ?? (p.gate ? [p.gate] : []))));

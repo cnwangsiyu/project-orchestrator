@@ -1,5 +1,5 @@
 import { personalAccountIds } from '../personal-accounts.mjs';
-import { VERSION, EFFORTS, array, object, idOK, modelSelector, isAstra, stable, modelId, familyOf, compare, unique, nonnegative, finite, clone, freeze, fingerprint, reason } from './common.mjs';
+import { VERSION, EFFORTS, array, object, idOK, modelSelector, isAstra, stable, modelId, familyOf, compare, unique, nonnegative, finite, clone, freeze, fingerprint, sortByFingerprint, reason } from './common.mjs';
 import { normalizeTraeDaily } from '../trae-quota-aliases.mjs';
 import { quotaHeadroomPolicy } from './quota-headroom.mjs';
 import { personalFallbackPolicy, fallbackUnavailable } from './personal-fallback.mjs';
@@ -172,7 +172,7 @@ export function createSnapshot(raw, options = {}) {
   }), 'lanes');
   // Restrictions persist beyond ordinary telemetry TTL. A clear requires matching
   // generation evidence, never a successful old attempt or an elapsed deadline.
-  const health = rows(raw.health, 'health').map((h) => {
+  const health = sortByFingerprint(rows(raw.health, 'health').map((h) => {
     const evidence = obs(h.evidence, `health.${h.accountId}.evidence`, bool);
     const cleared = h.recovery === 'cleared' && evidence.value === true && h.probe?.generation === h.generation
       && h.probe?.claimed === true && h.probe?.due === true && h.probe?.success === true
@@ -184,7 +184,7 @@ export function createSnapshot(raw, options = {}) {
       ...(nonnegative(h.planQuota?.since) ? { planQuota: { since: h.planQuota.since,
         lastProbeAt: nonnegative(h.planQuota.lastProbeAt) ? h.planQuota.lastProbeAt : null } } : {}),
       ...(h.modelAccess === true ? { modelAccess: true, probeInFlight: h.probeInFlight === true } : {}), evidence };
-  }).sort((a, b) => compare(fingerprint(a), fingerprint(b)));
+  }));
   const approvals = rows(raw.approvals ?? [], 'approvals').map(cloneApproval).filter(Boolean).sort((a, b) => compare(a.id, b.id));
   const personalAccounts = Array.isArray(raw.personalAccounts)
     ? personalAccountIds(Object.fromEntries(raw.personalAccounts.filter(idOK).map(id => [id, { kind: 'chatgpt' }])))
@@ -239,7 +239,7 @@ function cloneApproval(a) {
     consumed: a.consumed === true, project: typeof a.project === 'string' ? a.project : null,
     category: idOK(a.category) ? a.category : null,
     routeFlags: object(a.routeFlags) ? clone(a.routeFlags) : null,
-    scopes: scopes.sort((a, b) => compare(fingerprint(a), fingerprint(b))) };
+    scopes: sortByFingerprint(scopes) };
 }
 
 // metadata supplies ALL registered accounts (analyze has only one TTADK/TRAE),
