@@ -95,6 +95,7 @@ let suites = registry.filter(suite => !suite.targeted || selected?.includes(suit
 if (!suites.some(suite => suite.name === 'pipeline-invariants.mjs')) throw Error('pipeline invariant suite is missing');
 const resName = 'res-scenarios.mjs';
 const queueName = 'queue-decision-scenarios.mjs';
+// Coordinators and candidate trees from before the registry had `partOf` use these two parts.
 const resParts = {
   'res-scenarios.mjs:build': { RES_TEST_SUITE: 'build.mjs' },
   'res-scenarios.mjs:rest': { RES_TEST_EXCLUDE_SUITES: 'build.mjs' },

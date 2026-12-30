@@ -266,7 +266,7 @@ console.log('PASS a failed or lost shard in an added wave keeps verified receipt
 result = run([[1], [40]], { ...landing, names: [...files.slice(0, 6), ...special] });
 assert.equal(result.status, 0, result.stderr + result.stdout);
 assert.equal(new Set(result.started).size, result.started.length, 'each split part starts once');
-assert.ok(['build', 'rest'].every(part => result.started.includes(`res-scenarios.mjs:${part}`)), 'a narrow start still splits for a later wide wave');
+assert.ok(registry.filter(suite => suite.partOf === special[0]).every(part => result.started.includes(part.name)), 'a narrow start still splits for a later wide wave');
 assert.deepEqual(result.rows.map(row => row.file).sort(), [...files.slice(0, 6), ...special].sort());
 assert.ok(result.rows.every(row => row.pass));
 console.log('PASS split suites keep one verdict across waves');

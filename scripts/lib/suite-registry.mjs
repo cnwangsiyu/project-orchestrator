@@ -26,6 +26,7 @@ const suiteParts = Object.freeze({
   'device-kit-ios-alert-scenarios.mjs': 5,
   'device-kit-ios-borrower-replacement-scenarios.mjs': 3,
   'device-kit-ios-tap-scenarios.mjs': 2,
+  'res-scenarios.mjs': 5,
 });
 
 export function suiteRegistry(root, resTimeouts = {}) {
