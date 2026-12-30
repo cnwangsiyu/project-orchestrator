@@ -1,3 +1,4 @@
+import { processAlive } from './process-identity.mjs';
 import { boardReadiness, readyCapacity, staleWorkerOnlyTask } from './task-readiness.mjs';
 import { projectRenameInProgress } from './project-aliases.mjs';
 import { boardTaskId, readBoardAliases } from './board-projects.mjs';
@@ -260,7 +261,10 @@ async function claimClaudeFinishes(project, finishes, now, signal) {
     if (!['waiting', 'open', 'idle'].includes(row.kind)) return row;
     const job = await readClaudeJob(row.session);
     if (job?.state === 'stopped') return null;
-    if (row.kind === 'open' && !row.waiting) return row;
+    // `claude stop` can leave a finished job as `done`, and the census can be a minute old: only the process tells.
+    // Without a readable job state or a process id, remind. A dropped row is not recorded, so a restart is reported.
+    if (row.kind === 'open' && !row.waiting)
+      return job && job.tempo !== 'blocked' && row.pid > 1 && !processAlive(row.pid) ? null : row;
     // Skip a worker that has started, asked or finished since the census. Its next state has its own notice.
     if (row.kind === 'idle') return job && (job.state !== 'working' || job.tempo !== 'idle') ? null
       : { ...row, idleMs: now - row.at, said: typeof job?.detail === 'string' ? oneLine(job.detail, 200) : '' };

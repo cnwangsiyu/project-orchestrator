@@ -454,13 +454,28 @@ try {
   // A closed task, in the board or its archive, whose session is still open. A stopped or exited one is already closed.
   for (const id of ['T501', 'T502', 'T503', 'T504']) setTask(lynx, id, { state: 'done' }, now);
   await fs.appendFile(path.join(root, lynx, 'board-archive.jsonl'), `${JSON.stringify({ archivedAt: iso(now - minute), project: lynx, task: { id: 'T505', state: 'done' } })}\n`);
-  const idleProcess = { pid: 9, status: 'idle' };
+  const idleProcess = { pid: process.pid, status: 'idle' };
   const left = [await worker('cccc0001', 'T501', idleProcess, {}), await worker('cccc0002', 'T502', {}, {}),
     await worker('cccc0003', 'T503', { state: 'blocked' }, { state: 'stopped' }), await worker('cccc0004', 'T504', { pid: 9, status: 'busy', state: 'working' }, { state: 'working', tempo: 'active' }),
     await worker('cccc0005', 'T505', { state: 'blocked' }, blocked('keep the branch?'))];
   const closing = (id, short, tail = '') => `- ${id} — closed on the board, but Claude worker ${id} (session ${short}) is still open and idle${tail} | if nothing is left for it, run: claude stop ${short}`;
   assert.deepEqual((await claudeLines(left)).sort(), [closing('T501', 'cccc0001'), closing('T505', 'cccc0005', '; it waits for an answer: keep the branch?')]);
   assert.deepEqual(await claudeLines(left), []);
+
+  // Stopped after the list was made (2026-12-30): the job of a stopped finished session still reads `done`.
+  for (const id of ['T506', 'T507']) setTask(lynx, id, { state: 'done' }, now);
+  const exitedPid = spawnSync(process.execPath, ['-e', '']).pid;
+  const stopped = await worker('cccc0006', 'T506', { pid: exitedPid, status: 'idle' }, {});
+  assert.deepEqual(await claudeLines([stopped]), [], 'a stopped session is not still open');
+  // Nothing was recorded: the same turn with a process again is still reported, once.
+  const resumed = { ...stopped, pid: process.pid };
+  assert.deepEqual(await claudeLines([resumed]), [closing('T506', 'cccc0006')]);
+  assert.deepEqual(await claudeLines([resumed]), []);
+  // An unreadable job state decides nothing.
+  const unreadable = await worker('cccc0007', 'T507', { pid: exitedPid, status: 'idle' }, {});
+  await publishRows([unreadable]);
+  await fs.writeFile(path.join(jobs, unreadable.id, 'state.json'), '{');
+  assert.match(await nudgeContinuation(lynx, now), /T507 — closed on the board, but Claude worker T507 \(session cccc0007\) is still open/);
 
   // Two hours idle in an unfinished task: one reminder with what the worker said last.
   const noon = Date.parse('2026-12-29T20:00:00Z'), night = Date.parse('2026-12-30T08:00:00Z');

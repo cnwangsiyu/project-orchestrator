@@ -304,6 +304,6 @@ export function publishedClaudeFinishes(snapshot, { tasks, project }, aliases, n
     const closed = found[0] ?? ids.map(id => archived.get(id)).find(Boolean);
     if (!closed) return [{ ...notice, task: row.task, listed: false }];
     return row.sessionShortId && (ended === 'waiting' || ended === 'finished' && row.open)
-      ? [{ ...notice, key: `open:${key}`, kind: 'open', waiting: ended === 'waiting', task: closed.id }] : [];
+      ? [{ ...notice, key: `open:${key}`, kind: 'open', waiting: ended === 'waiting', pid: row.pid, task: closed.id }] : [];
   });
 }
