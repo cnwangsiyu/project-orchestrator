@@ -9,8 +9,21 @@ import os from 'node:os';
 import path from 'node:path';
 import { execute, snapshot, makeBundle } from '../devbox-run.mjs';
 import { sshArgs, args, remote, remoteSource, reconcileRun, squashSnapshot, terminalAfterExecute, requireWaiverOwner } from '../mini2-run.mjs';
+import { withStdinFile } from '../lib/stdin-file.mjs';
 import { claimOutputDirectory } from '../lib/masking-scope.mjs';
 import { safeSourcePath, checkAllowlist, checkWorktree, checkSourceContent, checkSnapshotBinaryText, checkUploads, checkCommittedSymlinks, sourceTreeRows } from '../lib/mini2-source.mjs';
+// Each line names the part that starts now. A stopped suite keeps its output, so
+// the last line shows where it stopped.
+const step = name => console.log(`STEP ${process.uptime().toFixed(1)}s ${name}`);
+// Run Python with the remote helper's source on stdin. The limit is far above the
+// slowest check; it only keeps a lost child from using up the suite's own limit.
+const remotePython = (script, ...argv) => withStdinFile(remoteSource(), stdin => {
+  const result = spawnSync('python3', ['-B', '-c', script, ...argv],
+    { stdio: [stdin, 'pipe', 'pipe'], encoding: 'utf8', timeout: 120_000, killSignal: 'SIGKILL' });
+  if (result.error) throw result.error;
+  return result;
+});
+step('transport and source rules');
 assert.throws(() => sshArgs('fe80::1%en0','true','en7'));
 const command=sshArgs('fe80::2%en12','true','en12');
 assert.ok(command.includes('-oHostname=fe80::2%%en12'));
@@ -37,13 +50,22 @@ for (const stderr of ['Host key verification failed.', 'REMOTE HOST IDENTIFICATI
   assert.equal(calls, 2);
 }
 assert.throws(() => args(['--repo','/tmp']));
-const embedded = spawnSync('python3', ['-B', '-c', `import sys
+const embedded = remotePython(`import sys
 namespace={'__name__':'fixture'}
 exec(sys.stdin.read(),namespace)
 assert callable(namespace['remove_owned_tree'])
 assert callable(namespace['clean'])
-`], {input:remoteSource(),encoding:'utf8'});
+`);
 assert.equal(embedded.status,0,embedded.stdout+embedded.stderr);
+{
+  const text = 'fixture '.repeat(20_000);
+  const seen = JSON.parse(withStdinFile(text, stdin => spawnSync('python3', ['-B', '-c',
+    'import json,os,stat,sys; info=os.fstat(0); print(json.dumps([stat.S_ISREG(info.st_mode),info.st_mode&0o777,info.st_nlink,len(sys.stdin.read())]))'],
+  { stdio: [stdin, 'pipe', 'inherit'], encoding: 'utf8', timeout: 30_000 })).stdout);
+  assert.deepEqual(seen, [true, 0o600, 0, text.length], 'the input is a private file without a name');
+  assert.throws(() => withStdinFile('', stdin => { fs.fstatSync(stdin); throw Error('fixture'); }), /fixture/);
+  assert.ok(!fs.readdirSync(os.tmpdir()).some(name => name.startsWith('kit-stdin-')) || !process.env.SUITE_RUN_ALL_CHILD, 'nothing stays in the temporary directory');
+}
 const cleanNames = ['session.ts', 'employee-auth.test.ts', 'fixture-token.mjs',
   'snapshot-key.mjs', 'private-key.ts', '.npmrc',
   'infra/deploy/sg/employee-auth/README.md', 'Fixtures/server-session-events.json',
@@ -311,6 +333,7 @@ try {
   fs.mkdirSync(path.join(scratch,'directory.cc'));
   assert.throws(()=>checkWorktree(scratch,['directory.cc']));
 } finally { fs.rmSync(scratch,{recursive:true,force:true}); }
+step('upload checks');
 const transfer = fs.mkdtempSync(path.join(os.tmpdir(), 'mini2-transfer-'));
 try {
   const repo = fs.realpathSync(fs.mkdirSync(path.join(transfer, 'fixture'), { recursive: true }));
@@ -386,6 +409,7 @@ try {
   }
 } finally { fs.rmSync(transfer, { recursive: true, force: true }); }
 
+step('symlinks');
 // Exercise the runner's full source pipeline and the remote checkout on fixture data.
 const linkTransfer = fs.mkdtempSync(path.join(os.tmpdir(), 'mini2-links-'));
 const previousCache = process.env.DEVBOX_CACHE_DIR;
@@ -445,7 +469,7 @@ try {
   const run = temp('checkout-');
   fs.copyFileSync(patched.bundle, path.join(run, 'source.bundle'));
   fs.copyFileSync(patched.patchFile, path.join(run, 'worktree.patch'));
-  const checkout = spawnSync('python3', ['-B', '-c', `import sys
+  const checkout = remotePython(`import sys
 namespace = {'__name__': 'fixture'}
 exec(sys.stdin.read(), namespace)
 from pathlib import Path
@@ -457,7 +481,7 @@ assert (workspace/'file.swift').is_symlink() and (workspace/'file.swift').is_fil
 assert (workspace/'src'/'sibling.swift').is_symlink()
 assert (workspace/'src'/'sibling.swift').readlink() == Path('../file.swift')
 assert (workspace/'staged.data').is_symlink() and (workspace/'staged.data').is_file()
-`, run, patched.commit], { input: remoteSource(), encoding: 'utf8' });
+`, run, patched.commit);
   assert.equal(checkout.status, 0, checkout.stderr);
   git('reset', '--hard', 'HEAD');
 
@@ -486,7 +510,7 @@ assert (workspace/'staged.data').is_symlink() and (workspace/'staged.data').is_f
     const rejected = temp('checkout-refused-');
     fs.copyFileSync(source.bundle, path.join(rejected, 'source.bundle'));
     fs.copyFileSync(source.patchFile, path.join(rejected, 'worktree.patch'));
-    const result = spawnSync('python3', ['-B', '-c', `import sys
+    const result = remotePython(`import sys
 namespace = {'__name__': 'fixture'}
 exec(sys.stdin.read(), namespace)
 from pathlib import Path
@@ -498,7 +522,7 @@ except RuntimeError as error:
     assert str(error) == sys.argv[3], str(error)
 else:
     raise AssertionError('unsafe symlink accepted')
-`, rejected, source.commit, refusal(name, rule).message], { input: remoteSource(), encoding: 'utf8' });
+`, rejected, source.commit, refusal(name, rule).message);
     assert.equal(result.status, 0, result.stderr);
     git('restore', '--', name);
   }
@@ -565,6 +589,7 @@ else:
 
 // Deleted history files (W1081: a removed .cxx/hash_key.txt) are neither checked against nor shipped to mini2:
 // the upload is one parentless commit of the current tree.
+step('squashed upload');
 const squash = fs.mkdtempSync(path.join(os.tmpdir(), 'mini2-squash-'));
 try {
   const repo = fs.realpathSync(fs.mkdirSync(path.join(squash, 'fixture'), { recursive: true }));
@@ -600,6 +625,7 @@ try {
   }
 } finally { fs.rmSync(squash, { recursive: true, force: true }); }
 
+step('recovery');
 const recovery=fs.mkdtempSync(path.join(os.tmpdir(),'mini2-recovery-'));
 try {
   const { directory:out, runId }=claimOutputDirectory(path.join(recovery,'output'));
@@ -871,11 +897,14 @@ try {
 }
 
 for(const file of ['test_bytecode.py','test_mini2_link.py','test_mini2_control.py','test_mini2_remote.py','test_local_control.py','test_dynamic_fix.py','test_host_samples.py','test_placement.py']) {
-  const result=spawnSync('python3',['-B','scripts/res/test/'+file],{encoding:'utf8'});
-  assert.equal(result.status,0,result.stdout+result.stderr);
+  step(file);
+  const result=spawnSync('python3',['-B','scripts/test/fixtures/stall-dump.py','150','scripts/res/test/'+file,'-v'],{stdio:['ignore','pipe','pipe'],encoding:'utf8',timeout:170000,killSignal:'SIGKILL'});
+  assert.equal(result.status,0,file+': '+(result.error?.message??'')+'\n'+result.stdout+result.stderr);
 }
-const shapes=spawnSync('node',['scripts/res/test/output-shapes.mjs'],{encoding:'utf8'});
-assert.equal(shapes.status,0,shapes.stdout+shapes.stderr);
+step('output-shapes.mjs');
+const shapes=spawnSync('node',['scripts/res/test/output-shapes.mjs'],{stdio:['ignore','pipe','pipe'],encoding:'utf8',timeout:170000,killSignal:'SIGKILL'});
+assert.equal(shapes.status,0,(shapes.error?.message??'')+shapes.stdout+shapes.stderr);
+step('snapshot');
 console.log('PASS mini2 transport, admission, alarm, identity and cleanup contracts');
 // Round-2 review SHOULD 1: ordinary source using _password/_authToken identifiers crosses; npm-style data files do not.
 {
@@ -1029,7 +1058,7 @@ try {
   assert.equal(staged.evidence.tarSha256, sha(fs.readFileSync(staged.uploads['snapshot.tar'])));
   const run = fs.mkdtempSync(path.join(offline, 'relocated-'));
   for (const [name, file] of Object.entries(staged.uploads)) fs.copyFileSync(file, path.join(run, name));
-  const remoteCheck = (body, input = staged.evidence, root = run) => spawnSync('python3', ['-B', '-c', `
+  const remoteCheck = (body, input = staged.evidence, root = run) => remotePython(`
 import sys, json
 from pathlib import Path
 scope = {'__name__': 'fixture'}
@@ -1037,7 +1066,7 @@ exec(sys.stdin.read(), scope)
 run = Path(sys.argv[1])
 evidence = json.loads(sys.argv[2])
 ${body}
-`, root, JSON.stringify(input)], { input: remoteSource(), encoding: 'utf8' });
+`, root, JSON.stringify(input));
   const relocated = remoteCheck(`
 work = scope['unpack_snapshot'](run, evidence)
 assert (work/'compile').readlink() == Path('Pods/compile.sh')
@@ -1048,6 +1077,7 @@ assert (work/'Pods'/'compile.sh').read_bytes().startswith(b'#!/bin/sh')
   assert.equal(relocated.status, 0, relocated.stderr);
   assert.match(fs.readFileSync(path.join(run, 'work', 'compile'), 'utf8'), /fixture/);
   if (process.platform === 'darwin') {
+    step('sandboxed launch');
     const checkedLaunch = remoteCheck(`
 import errno, os, shlex, shutil, socket, subprocess
 from unittest.mock import patch
@@ -1108,6 +1138,7 @@ if snapshot:
 `);
     assert.equal(checkedLaunch.status, 0, checkedLaunch.stderr);
   }
+  step('snapshot refusals');
   const corrupt = fs.mkdtempSync(path.join(offline, 'corrupt-'));
   fs.copyFileSync(staged.uploads['snapshot.json'], path.join(corrupt, 'snapshot.json'));
   const tar = fs.readFileSync(staged.uploads['snapshot.tar']);

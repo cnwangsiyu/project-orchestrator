@@ -4,6 +4,7 @@ import { checkedMaskPath, worktreeFor } from './masking-scope.mjs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
+import { withStdinFile } from './stdin-file.mjs';
 import { fileURLToPath } from 'node:url';
 import { checkTransfer } from './devbox-transfer-check.mjs';
 import { transferFindings } from './devbox-transfer-check.mjs';
@@ -16,7 +17,8 @@ const gitEnv = () => {
   return env;
 };
 function git(repo, args, input, env = gitEnv()) {
-  try { return execFileSync('git', ['-C', repo, ...args], { input, env, maxBuffer: 256 * 1024 * 1024, stdio: ['pipe', 'pipe', 'ignore'] }); }
+  const run = stdin => execFileSync('git', ['-C', repo, ...args], { env, maxBuffer: 256 * 1024 * 1024, stdio: [stdin, 'pipe', 'ignore'] });
+  try { return input === undefined ? run('ignore') : withStdinFile(input, run); }
   catch { throw Error('local Git operation failed; contents suppressed'); }
 }
 export function loadProfile(name) {
@@ -103,7 +105,7 @@ async function hydrate(repo, pointer, target) {
 function scanBytes(bytes, name, profile) {
   if (bytes.subarray(0, 6).toString() === 'bplist') {
     let decoded;
-    try { decoded = execFileSync('python3', ['-c', 'import plistlib,sys;sys.stdout.buffer.write(plistlib.dumps(plistlib.loads(sys.stdin.buffer.read()),fmt=plistlib.FMT_XML))'], { input: bytes, stdio: ['pipe', 'pipe', 'ignore'] }).toString('utf8'); }
+    try { decoded = withStdinFile(bytes, stdin => execFileSync('python3', ['-c', 'import plistlib,sys;sys.stdout.buffer.write(plistlib.dumps(plistlib.loads(sys.stdin.buffer.read()),fmt=plistlib.FMT_XML))'], { stdio: [stdin, 'pipe', 'ignore'] })).toString('utf8'); }
     catch { const hit = { path: name, field: '[plist]', detector: 'unreadable-plist', line: 1 };
       return { findings: runnerScansPath(name) ? [hit] : [], observations: runnerScansPath(name) ? [] : [{ ...hit, state: 'report-only' }], receipts: [], observed: [], bytes }; }
     const result = sanitizeText(decoded, name, profile);
