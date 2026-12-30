@@ -34,7 +34,7 @@ export function selectChangedSuites(root, names, changed) {
   }
   return names.filter(name => {
     if (name === 'res-scenarios.mjs' && changed.some(file => file.startsWith('scripts/res/'))) return true;
-    if (name === 'mini2-scenarios.mjs' && changed.some(file => /^scripts\/res\/(?:[^/]+\.py|test\/test_.*\.py|test\/output-shapes\.mjs)$/.test(file))) return true;
+    if (['mini2-scenarios.mjs', 'mini2-res-scenarios.mjs'].includes(name) && changed.some(file => /^scripts\/res\/(?:[^/]+\.py|test\/test_.*\.py|test\/output-shapes\.mjs)$/.test(file))) return true;
     if (name.startsWith('res:')) return files.has(`scripts/res/test/${name.slice(4)}`) ||
       (name.startsWith('res:test_') && changed.some(file => /^scripts\/res\/[^/]+\.py$/.test(file)));
     if (name === 'cleanup-python') return changed.some(file => file.startsWith('scripts/resource-cleanup/'));

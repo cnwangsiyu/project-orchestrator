@@ -16,6 +16,7 @@ test-specific shims still take precedence; the caller environment is unchanged.
 | `worker-inbox-fix-scenarios.mjs` | devbox | Scratch homes, fake accounts and fixture transport; no local account dependency. |
 | `worker-inbox-scenarios.mjs` | devbox | Scratch homes and fixture worker/hook transport; no macOS dependency. |
 | `mini2-scenarios.mjs` | mini2 | Includes actual Darwin sandbox, TCP/DNS isolation and nested-sandbox checks. |
+| `mini2-res-scenarios.mjs` | mini2 | The three long Darwin runs of the resource tests, side by side in scratch registries. |
 
 Both transports own their remote admission and cleanup. Neither takes a main
 mini lane. The ordinary Mini2 batch runs up to five suites at once in one lease.
