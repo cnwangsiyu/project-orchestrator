@@ -403,7 +403,7 @@ assert.equal(measuredLaunch[measuredLaunch.indexOf('--mem-gib') + 1], '0.2500000
 
 const schedulerPreload = path.join(tmp, 'scheduler-preload.mjs');
 const durations = JSON.parse(fs.readFileSync(path.join(root, 'scripts/test/suite-durations.json'), 'utf8'));
-const scheduledSuites = ['pipeline-invariants.mjs', 'reroute-scenarios.mjs', 'run-all-scenarios.mjs',
+const scheduledSuites = ['pipeline-invariants.mjs', 'worker-guards-scenarios.mjs', 'run-all-scenarios.mjs',
   'board-scenarios.mjs', 'resource-scenarios.mjs'].sort((a, b) => durations[b] - durations[a]);
 fs.writeFileSync(schedulerPreload, String.raw`
 import fs from 'node:fs';
