@@ -84,8 +84,8 @@ case "$1" in
     fi ;;
   place) printf '%s\\n' '{"candidates":[{"machine":"devbox:fixture","eligible":true,"reason":"open","spareCores":48}]}' ;;
   pool-capacity)
-    if [ "$2" = devbox-cn ]; then claims=48; else claims=0; fi
-    printf '{"fixture":{"claims":%s,"gate":"%s"}}\\n' "$claims" "\${FAKE_RES_GATE:-headroom}" ;;
+    if [ "$2" = devbox-cn ]; then claims=48; held=0; else claims=0; held=1; fi
+    printf '{"fixture":{"claims":%s,"held":%s,"gate":"%s"}}\\n' "$claims" "$held" "\${FAKE_RES_GATE:-headroom}" ;;
   wait-lane)
     if [ "\${FAKE_RES_BUSY:-0}" = 1 ]; then
       printf 'res local: local admission busy: load (idle_cores=1 requested_cores=1 margin_cores=1 holders=[])\\n' >&2; exit 2
@@ -277,7 +277,7 @@ fs.writeFileSync(mini2Calls, '');
 
 let result = run(['--on', 'local', '--files', repeated]);
 assert.equal(result.status, 0, result.stderr);
-assert.match(result.stdout, /waiting for a suite slot: 0 ahead/);
+assert.match(result.stdout, /waiting for a suite slot: 1 ahead/, 'the claim held now is ahead, not the number still admissible');
 assert.match(result.stdout, /suite slot: fixture-lane/);
 assert.match(fs.readFileSync(calls, 'utf8'), /wait-lane .*--profile medium .*--cores 1 .*--mem-gib 0\.000000001 .*--wrapper/);
 assert.match(fs.readFileSync(calls, 'utf8'), /return fixture-lane/);

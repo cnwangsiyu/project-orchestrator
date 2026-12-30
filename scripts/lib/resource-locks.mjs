@@ -96,7 +96,10 @@ export function parseHeavyCheck(text, exitCode = 0) {
     let reserved = null;
     try { const parsed = JSON.parse(reservedText); if (Array.isArray(parsed) && parsed.length === 3 && parsed.every(n => finite(n) && n >= 0)) reserved = parsed; } catch {}
     const metric = (v) => v !== 'None' && finite(Number(v)) && Number(v) >= 0 ? Number(v) : null;
-    const dynamic = { state: verdict, reason, claims: Number(claims) };
+    // dynamic_claims is how many more claims fit (0 when closed). The holders list has one entry per claim held now.
+    let held = null;
+    try { const holders = JSON.parse(summary.match(/ holders=(\[.*\])\)$/)?.[1] ?? 'null'); if (Array.isArray(holders)) held = holders.length; } catch {}
+    const dynamic = { state: verdict, reason, claims: Number(claims), held };
     const level = metric(pressure);
     const kernelPressureLevel = [1, 2, 4].includes(level) ? level : null;
     if ((verdict === 'OPEN' ? 0 : 5) !== exitCode) return unknown('heavy-check exit/state mismatch');

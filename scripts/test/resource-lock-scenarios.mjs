@@ -34,7 +34,7 @@ const withEvents = (i, events, extra = {}) => sample(i, { heavyLocks: { ...freeL
 try {
 
   await test('weighted admission preserves reservations and short-idle CPU evidence', () => {
-    const text = 'dynamic_gate=CLOSED dynamic_reason=load dynamic_claims=1 dynamic_reserved=[4,8,16] dynamic_memory_floor_gib=8 dynamic_load5=3.95 dynamic_available_gib=53.76 (idle_cores=3.5 requested_cores=4 margin_cores=1 available_cores=2.500 reserved_cores=4 starting_cores=0 admitted_builds=1 holders=[])';
+    const text = 'dynamic_gate=CLOSED dynamic_reason=load dynamic_claims=0 dynamic_reserved=[4,8,16] dynamic_memory_floor_gib=8 dynamic_load5=3.95 dynamic_available_gib=53.76 (idle_cores=3.5 requested_cores=4 margin_cores=1 available_cores=2.500 reserved_cores=4 starting_cores=0 admitted_builds=1 holders=[{"id":"heavy-build","by":"wrapper [p]","cores":4}])';
     const captured = parseHeavyCheck(text, 5);
     assert.equal(captured.controllerPolicy, 'dynamic-local');
     assert.deepEqual(captured.reserved, [4, 8, 16]);
@@ -45,6 +45,13 @@ try {
     assert.match(closed.evidence, /reserved=\[4,8,16\]/);
     assert.match(closed.evidence, /short-idle headroom/);
     assert.match(closed.evidence, /requested_cores/);
+    // A closed gate admits nothing more, which must not read as nothing in use.
+    assert.match(closed.evidence, /held_now=1, still_admissible=0,/);
+    // Samples stored before the count was read, and output without a holders list, do not know it.
+    for (const older of [{ ...captured, dynamic: { state: 'CLOSED', reason: 'load', claims: 0 } }, parseHeavyCheck(text.replace(/ \(idle_cores.*$/, ''), 5)]) {
+      const past = runReview([sample(0, { heavyGate: older }), sample(1, { heavyGate: older })]);
+      assert.match(past.badCases.find(c => c.type === 'admission_gate_closed').evidence, /held_now=UNKNOWN, still_admissible=0,/);
+    }
   });
 
   await test('captured res status parses holder/project/task/STALE without purpose', () => {

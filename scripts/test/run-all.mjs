@@ -578,7 +578,7 @@ async function runAll() {
       } else if (!['headroom', 'load'].includes(before.row.gate)) {
         throw Error(`res admission closed (${before.row.gate}${before.row.reason ? ': ' + before.row.reason : ''}); refusing full suite without a memory guard`);
       } else {
-        const ahead = Number(before.row?.claims ?? before.row?.held ?? 0);
+        const ahead = Number(before.row.held ?? 0);
         console.log(`waiting for a suite slot: ${Number.isFinite(ahead) ? ahead : 0} ahead`);
         const holder = `suite-${process.pid}-${Date.now()}`;
         const acquired = await broker.run(res, ['wait-lane', '--by', holder, '--project', 'project-orchestrator', '--task', 'full-suite', '--for', 'full project-orchestrator fixture suite', '--timeout', claimTimeout, ...suiteCost(claimProfile), '--wrapper', '--pid', String(process.pid)],
