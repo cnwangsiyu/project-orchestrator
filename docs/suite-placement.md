@@ -17,17 +17,17 @@ test-specific shims still take precedence; the caller environment is unchanged.
 | `worker-inbox-scenarios.mjs` | devbox | Scratch homes and fixture worker/hook transport; no macOS dependency. |
 | `mini2-scenarios.mjs` | mini2 | Includes actual Darwin sandbox, TCP/DNS isolation and nested-sandbox checks. |
 | `mini2-res-scenarios.mjs` | mini2 | The three long Darwin runs of the resource tests, side by side in scratch registries. |
+| `device-kit-ios-interaction-scenarios.mjs` | mini2 | The real Darwin `lsof` listener contract, and the device commands on a Mac. |
+| The other `device-kit-*` suites | devbox | Fixture phones and Apple tools. The one native tool, `lsof`, is answered from `/proc` by `fixtures/linux-wda`; `device-wda-listener.py` checks the same contract against both. |
 
 Both transports own their remote admission and cleanup. Neither takes a main
 mini lane. The ordinary Mini2 batch runs up to five suites at once in one lease.
 It reserves whole cores from the summed CPU of the suites that can overlap (one
 core when unknown), memory estimated from their RSS, and 2 GiB disk. These
-are admission weights, not caps. Suites run about 10% slower side by side, so the
-long iOS fixtures have scoped watchdogs in `suite-registry.mjs` with headroom over
-the measured parallel times; individual checks are unchanged. Concurrent landings use measured admission and
+are admission weights, not caps. Concurrent landings use measured admission and
 FIFO; a merely held slot is not a reason to skip an atomic claim.
 
-The Darwin device-kit suites use fixture phone identifiers and tool shims;
+The Darwin device-kit suite uses fixture phone identifiers and tool shims;
 `mini2-scenarios.mjs` uses real Darwin sandbox/process tools, not simulators.
 Neither uses a fixed host listener, WDA, shared DerivedData or host defaults.
 Landing suites always use queued capacity admission, including priority
@@ -42,6 +42,14 @@ listens only on ports the system assigns, so the ordinary suites can overlap.
 The devbox and Mini2 parts start together. In fail-fast mode a failure in either
 part stops every wave that has not started; a command that is already running
 finishes and returns its lease. The simulator batch stays serial in its own lease.
+
+## Suites in parts
+
+`suiteParts` in `suite-registry.mjs` lists long suites of independent parts. On more
+than one devbox worker the runner starts the parts instead of the suite and reports one
+result for the suite, whose printed time is the sum of its parts. `SUITE_PART=k/n` selects a
+part (`fixtures/suite-part.mjs`); a direct run of the suite runs them all. Each part
+has its own entry in `suite-durations.json`.
 
 ## Width and widening
 

@@ -141,7 +141,8 @@ console.log('PASS probe retry, timeout, no capacity and expired facts are report
 
 const durations = JSON.parse(fs.readFileSync(path.join(root, 'scripts/test/suite-durations.json'), 'utf8'));
 const special = ['res-scenarios.mjs', 'queue-decision-scenarios.mjs'];
-const measured = suiteRegistry(root).filter(suite => !suite.targeted && suiteTarget(suite.name) === 'devbox' &&
+const registry = suiteRegistry(root);
+const measured = registry.filter(suite => !suite.targeted && !registry.some(part => part.partOf === suite.name) && suiteTarget(suite.name) === 'devbox' &&
   !special.includes(suite.name) && durations[suite.name]).map(suite => suite.name).sort((a, b) => durations[b] - durations[a]);
 // Four long suites and twenty of about 30 seconds: too much for one worker,
 // while eight workers finish the rest before the longest suite ends.
@@ -265,7 +266,7 @@ console.log('PASS a failed or lost shard in an added wave keeps verified receipt
 result = run([[1], [40]], { ...landing, names: [...files.slice(0, 6), ...special] });
 assert.equal(result.status, 0, result.stderr + result.stdout);
 assert.equal(new Set(result.started).size, result.started.length, 'each split part starts once');
-assert.ok(['build', 'rest'].every(part => result.started.includes(`res-scenarios.mjs:${part}`)), 'a narrow start still splits for a later wide wave');
+assert.ok(registry.filter(suite => suite.partOf === special[0]).every(part => result.started.includes(part.name)), 'a narrow start still splits for a later wide wave');
 assert.deepEqual(result.rows.map(row => row.file).sort(), [...files.slice(0, 6), ...special].sort());
 assert.ok(result.rows.every(row => row.pass));
 console.log('PASS split suites keep one verdict across waves');

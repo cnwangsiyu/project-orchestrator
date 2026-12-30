@@ -5,15 +5,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
 
 await withDeviceFixture(async ({ res, env, context, dir, app, bundle, task, lease, register, registryPath, update, pass, blocked, calls, read, setupAndroid }) => {
-  if (process.platform === 'linux') {
-    // Exercise the production WDA helper; only its Darwin listener probe is supplied by the fixture.
-    env.PYTHONPATH = fileURLToPath(new URL('./fixtures/linux-wda/', import.meta.url));
-    env.PYTHONDONTWRITEBYTECODE = '1';
-  }
   const taskDir = path.join(dir, '.claude', 'orchestrator', 'tasks', task);
   fs.mkdirSync(taskDir, { recursive: true });
   const runner = 'org.example.shared.wda';

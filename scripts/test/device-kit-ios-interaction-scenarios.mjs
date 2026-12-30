@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { withDeviceFixture } from './fixtures/device-kit.mjs';
+import { checkWdaListener } from './fixtures/wda-listener.mjs';
 
 // The real USB-forward ownership check calls Darwin lsof; suiteTarget places this suite on mini2.
+// The other device suites run on devboxes, where fixtures/linux-wda answers that check.
+checkWdaListener();
 withDeviceFixture(({ app, bundle, dir, env, update, register, lease, registryPath, pass, blocked, calls, packageDir, project, task }) => {
   // Use the scratch-registry controller path on either Mac. No physical host or transport is selected.
   const hostStub = path.join(dir, 'fixture-controller.cjs');

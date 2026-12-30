@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { suitePart } from '../../test/fixtures/suite-part.mjs';
 
 export const RES_SUITE_TIMEOUTS = {
   'query-sandbox.mjs': 60000,
@@ -35,6 +36,18 @@ export const RES_SUITE_TIMEOUTS = {
   'stale-holds.mjs': 600000,
   'build.mjs': 1200000,
 };
+// Inner suites in parts of similar length, one gate entry each. They share no state:
+// each has its own directory below RES_TEST_ROOT.
+const RES_SUITE_PARTS = [
+  ['build.mjs'],
+  ['mini-build.mjs', 'devbox-admission.mjs', 'lane3.mjs'],
+  ['t88/test-res.sh', 'pools.mjs', 'pool-wait-loop.mjs', 'followups.mjs', 'pool-exclusions.mjs'],
+  ['t88/legacy/test-res.sh', 'config-reload.mjs', 'fairness.mjs', 'dynamic-leases.mjs', 'scheduler-ranking.mjs', 'pool-identity.mjs',
+    'pool-surplus.mjs', 'pool-exec.mjs', 'dynamic-fifo.mjs', 'pool-priority.mjs'],
+  ['lanes.mjs', 't88/memory/test-res.sh', 'mem-guard.mjs', 'status.mjs', 'warm-placement.mjs', 'stale-holds.mjs', 'query-sandbox.mjs'],
+];
+if (JSON.stringify(RES_SUITE_PARTS.flat().sort()) !== JSON.stringify(Object.keys(RES_SUITE_TIMEOUTS).sort()))
+  throw Error('each res suite must be in exactly one part');
 // The outer runner must allow every bounded child plus fixture setup/logging overhead.
 export const RES_TEST_BUDGET_MS = Object.values(RES_SUITE_TIMEOUTS).reduce((sum, timeout) => sum + timeout, 0) + 300000;
 
@@ -67,7 +80,9 @@ export function runResSuites() {
     RES_TEST_AWK: process.env.RES_TEST_AWK || (os.platform() === 'linux' && fs.existsSync('/usr/bin/mawk') ? '/usr/bin/mawk' : '/usr/bin/awk') };
   let assertions = 0;
   console.log(`Res PID table: ${process.env.RES_TEST_NATIVE_PS === '1' ? 'native ps' : 'scratch fixture (host ps not required)'}`);
+  const part = suitePart(RES_SUITE_PARTS.length);
   for (const [suite, timeout] of Object.entries(RES_SUITE_TIMEOUTS)) {
+    if (!part(RES_SUITE_PARTS.findIndex(names => names.includes(suite)))) continue;
     if (selected && selected !== suite) continue;
     if ((process.env.RES_TEST_EXCLUDE_SUITES || '').split(',').includes(suite)) continue;
     const node = suite.endsWith('.mjs');
