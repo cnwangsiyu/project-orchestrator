@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
+import { expectedVideoFrames } from './device-play-frames.mjs';
 import { playMime, startPlayServer } from './device-play-page.mjs';
 
 const UNKNOWN = 'UNVERIFIED';
@@ -73,7 +74,8 @@ export function openPlayFiles(requested, fail) {
       if ((total += size) > playLimits.totalBytes) refuse(`files together exceed ${playLimits.totalBytes / 1024 / 1024} MiB`);
       const hash = createHash('sha256'), bytes = Buffer.alloc(1024 * 1024);
       for (let at = 0, n; (n = fs.readSync(fd, bytes, 0, bytes.length, at)); at += n) hash.update(bytes.subarray(0, n));
-      Object.assign(files[index], { file, size, ino, dev, sha256: hash.digest('hex'), name: cleanName(file, index), mime: playMime(file) });
+      Object.assign(files[index], { file, size, ino, dev, sha256: hash.digest('hex'), name: cleanName(file, index), mime: playMime(file),
+        expected: expectedVideoFrames(fd, size) });
     }
     return { files, close };
   } catch (error) { close(); throw error; }
@@ -144,6 +146,16 @@ export function pictureVerdict(grids) {
   if (usable.length < 2) return { picture: UNKNOWN, changedCells: [] };
   const changes = usable.slice(1).map((grid, index) => changedCells(usable[index], grid));
   return { picture: changes.some(count => count >= 2) ? 'changing' : 'frozen', changedCells: changes };
+}
+
+// A browser's own counters do not have to cover the file: frames that never
+// reached the screen can be missing without being called dropped.
+export function frameReport(state, expected, playedToEnd) {
+  const { totalFrames = null, droppedFrames = null, totalAtEnded = null } = state.playback ?? state.quality ?? {};
+  const { presentedFrames = null, repeatedFrames = 0, frameCallbacks = null, startGapMs = null, largestFrameGapMs = null, largestFrameGapAt = null, displayHz = null, stalls } = state;
+  return { expectedFrames: expected?.frames ?? null, fileFrameRate: expected?.frameRate ?? null, presentedFrames,
+    framesNotSeen: playedToEnd && expected && presentedFrames !== null ? Math.max(0, expected.frames - (presentedFrames - repeatedFrames)) : null,
+    repeatedFrames, startGapMs, largestFrameGapMs, largestFrameGapAt, frameCallbacks, displayHz, totalFrames, totalAtEnded, droppedFrames, stalls };
 }
 
 export function lanAddress(interfaces = os.networkInterfaces()) {
@@ -281,8 +293,8 @@ export async function playFiles({ id, device, opts, out, lease, fail, checkLease
         row.screenshots.push({ path: taken.path, during: 'playback', videoTime: taken.clock, litPercent: grids.at(-1)?.litPercent ?? null });
       }
       row.playedToEnd = await until(() => page.state.endedCount > 0, Math.min(Math.max(0, end - Date.now()), plan.seconds < page.state.duration ? 0 : Infinity));
-      const { totalFrames = null, droppedFrames = null } = page.state.playback ?? page.state.quality ?? {};
-      Object.assign(row, { totalFrames, droppedFrames, stalls: page.state.stalls });
+      if (row.playedToEnd) await until(() => page.state.playback, 3000);
+      Object.assign(row, frameReport(page.state, file.expected, row.playedToEnd));
       // A clip shorter than a few captures ends before two pictures exist.
       const extra = grids.length < 2 && page.state.duration ? [0.2, 0.8].map(share => Math.round(page.state.duration * share * 100) / 100) : [];
       for (const [index, at] of failed() ? [] : [...extra, ...plan.at].entries()) {

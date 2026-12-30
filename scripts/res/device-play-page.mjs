@@ -14,16 +14,47 @@ const read = promisify(fs.read);
 
 const pageScript = `
 const v = document.querySelector('video');
-const s = { ack: 0, started: false, endedCount: 0, stalls: 0, playError: null, loadError: null, playback: null };
+const s = { ack: 0, started: false, endedCount: 0, stalls: 0, playError: null, loadError: null, playback: null, displayHz: null };
+// Frames of the first normal playback only: never a seek.
+const seen = { presentedFrames: 0, repeatedFrames: 0, frameCallbacks: 0, startGapMs: null, largestFrameGapMs: null, largestFrameGapAt: null };
+let lastFrame, lastTime, firstTime, counting = true;
+const onFrame = (now, frame) => {
+  if (!counting) return;
+  seen.presentedFrames = frame.presentedFrames;
+  seen.frameCallbacks++;
+  // Safari shows the first frame once when it loads and again when it plays.
+  if (frame.mediaTime === lastTime) seen.repeatedFrames++;
+  const gap = Math.round(now - lastFrame);
+  firstTime ??= frame.mediaTime;
+  // The pause before the second frame is the start of playback, not a hitch.
+  if (lastTime === firstTime && gap >= 0) seen.startGapMs = Math.max(seen.startGapMs ?? 0, gap);
+  else if (gap > (seen.largestFrameGapMs ?? 0)) { seen.largestFrameGapMs = gap; seen.largestFrameGapAt = lastTime; }
+  lastFrame = now;
+  lastTime = frame.mediaTime;
+  v.requestVideoFrameCallback(onFrame);
+};
+if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(onFrame); else Object.assign(seen, { presentedFrames: null, frameCallbacks: null });
+// iOS low-power mode halves this rate.
+const displayRate = () => new Promise(done => {
+  let first, count = 0;
+  const step = now => { first ??= now; if (now - first < 500) { count++; requestAnimationFrame(step); } else done(Math.round(1000 * count / (now - first))); };
+  requestAnimationFrame(step);
+  setTimeout(() => done(null), 2000);
+});
 const quality = () => { const q = v.getVideoPlaybackQuality?.(); return q ? { totalFrames: q.totalVideoFrames, droppedFrames: q.droppedVideoFrames } : null; };
-const snap = () => ({ ...s, currentTime: v.currentTime, duration: Number.isFinite(v.duration) ? v.duration : null,
+const snap = () => ({ ...s, ...seen, currentTime: v.currentTime, duration: Number.isFinite(v.duration) ? v.duration : null,
   videoWidth: v.videoWidth, videoHeight: v.videoHeight, readyState: v.readyState, paused: v.paused, ended: v.ended,
   error: v.error && { code: v.error.code, message: String(v.error.message || '').slice(0, 300) },
   quality: quality(), visible: document.visibilityState === 'visible' });
 const play = () => v.play().catch(e => { s.playError = String(e).slice(0, 300); });
 v.addEventListener('playing', () => { s.started = true; });
 v.addEventListener('waiting', () => { if (s.started && !v.seeking) s.stalls++; });
-v.addEventListener('ended', () => { s.endedCount++; s.playback ??= { currentTime: v.currentTime, ...quality() }; });
+v.addEventListener('ended', () => { s.endedCount++;
+  if (s.playback) return;
+  // The last frame can reach the screen after the event.
+  const atEnd = quality();
+  setTimeout(() => { counting = false; s.playback = { ...quality(), totalAtEnded: atEnd?.totalFrames ?? null }; }, 600);
+});
 const shown = () => new Promise(done => {
   const settle = () => requestAnimationFrame(() => requestAnimationFrame(done));
   if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(settle);
@@ -35,6 +66,7 @@ async function obey(c) {
   busy = true;
   try {
     if (c.kind === 'seek') {
+      counting = false;
       v.pause();
       const frame = shown();
       const seeked = new Promise(done => { v.addEventListener('seeked', done, { once: true }); setTimeout(done, 5000); });
@@ -56,6 +88,9 @@ addEventListener('pagehide', () => navigator.sendBeacon('closed'));
       if (!r.ok) throw Error('HTTP ' + r.status);
       v.src = URL.createObjectURL(await r.blob());
     } else v.src = 'file';
+    s.displayHz = await displayRate();
+    // The first frame already shows while the page waits; start gaps with playback.
+    lastFrame = undefined;
     await play();
   } catch (e) { s.loadError = String(e).slice(0, 300); }
 })();
@@ -64,7 +99,7 @@ addEventListener('pagehide', () => navigator.sendBeacon('closed'));
 const pageHtml = (nonce, blob) => `<!doctype html><html><head><meta charset="utf-8"><title>res play-file</title>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><link rel="icon" href="data:,">
 <style nonce="${nonce}">html,body{margin:0;height:100%;background:#000;overflow:hidden}video{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:#000}</style>
-</head><body><video muted playsinline autoplay preload="auto" ${blob ? 'data-blob="1"' : ''}></video><script nonce="${nonce}">${pageScript}</script></body></html>`;
+</head><body><video muted playsinline preload="auto" ${blob ? 'data-blob="1"' : ''}></video><script nonce="${nonce}">${pageScript}</script></body></html>`;
 
 async function* readChunks(fd, start, end) {
   for (let at = start; at <= end;) {

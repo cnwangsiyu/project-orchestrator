@@ -17,17 +17,20 @@ if (require.main === module) {
   const post = (name, body) => fetch(url + name, { method: 'POST', body: JSON.stringify(body) });
   (async () => {
     const html = await (await fetch(url)).text();
-    if (!/<video muted playsinline autoplay/.test(html)) throw Error('page is not a muted inline player');
+    if (!/<video muted playsinline /.test(html)) throw Error('page is not a muted inline player');
     const part = await fetch(url + 'file', { headers: { Range: 'bytes=0-3' } });
     note(`file ${part.status} ${Buffer.from(await part.arrayBuffer()).toString()}`);
     const bad = mode === 'broken', started = Date.now(), duration = 1.2;
     let ack = 0, seek = null;
     for (;;) {
       const played = Math.min(duration, (Date.now() - started) / 1000), ended = !bad && played >= duration;
-      const quality = { totalFrames: Math.floor(played * 30), droppedFrames: 2 };
+      // Like Safari: at the end the counter is still six frames behind for a moment.
+      const settled = ended && Date.now() - started > duration * 1000 + 400, frames = Math.floor(played * 30);
+      const quality = { totalFrames: settled ? frames : Math.min(30, frames), droppedFrames: 2 };
       const response = await post('state', { ack, started: !bad, endedCount: Number(ended), stalls: 0, currentTime: seek ?? played, duration,
         videoWidth: 1280, videoHeight: 720, error: bad ? { code: 3, message: 'fixture decode error' } : null, quality,
-        playback: ended ? { ...quality } : null, visible: true });
+        playback: settled ? { ...quality, totalAtEnded: 30 } : null, visible: true,
+        presentedFrames: bad ? 0 : frames - 3, repeatedFrames: Number(!bad), frameCallbacks: frames, startGapMs: 300, largestFrameGapMs: 90, largestFrameGapAt: 0.5, displayHz: 60 });
       const command = await response.json();
       if (command.seq > ack) {
         if (command.kind === 'seek') { seek = command.at; note('seek ' + seek); }
