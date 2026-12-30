@@ -31,10 +31,6 @@ export function suiteRegistry(root, resTimeouts = {}) {
     .map(f => node(f, `scripts/test/${f}`, { ...suitePlacements[f],
       // The relay fixture needs the mini's Git LFS and zstd, not native Mini2 tools.
       ...(f === 'devbox-offroot-lfs-scenarios.mjs' ? { targeted: true } : {}),
-      // Hundreds of serial CLI/approval probes finish in 272-273 seconds
-      // alone but hit the 360-second deadline in a loaded landing shard.
-      // Keep every probe and use the same workload budget as the tier matrix.
-      ...(f === 'route-scenarios.mjs' ? { timeout: 600_000 } : {}),
       // The serial reroute followers and settlement cases took 517-550s
       // in isolation and reached the 600s watchdog in a loaded landing shard.
       // Budget the full matrix separately; the fixture still bounds each child.

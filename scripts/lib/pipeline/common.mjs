@@ -18,16 +18,21 @@ export const modelId = (id) => {
 };
 // Each current Sol/Astra rung resolves to a concrete catalog release. Older
 // Sol models (notably 5.6) retain their own qualification and quota policies.
-const versions = new Intl.Collator('en', { numeric: true });
+// Compare the dotted numbers here: building an Intl.Collator costs each launch several milliseconds.
+const compareVersions = (a, b) => {
+  const x = a.split('.').map(Number), y = b.split('.').map(Number);
+  for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] - y[i];
+  return x.length - y.length;
+};
 export function policyModel(id) {
   const model = modelId(id);
   const release = /^gpt-(\d+(?:\.\d+)*)-(astra|sol)$/.exec(model);
-  if (!release || release[2] === 'sol' && versions.compare(release[1], '6.1') < 0) return model;
+  if (!release || release[2] === 'sol' && compareVersions(release[1], '6.1') < 0) return model;
   return release[2];
 }
 export const isAstra = id => policyModel(id) === 'astra';
 export const newestRelease = (catalog, family) => catalog.filter(id => policyModel(id) === family)
-  .sort((a, b) => versions.compare(modelId(b).split('-')[1], modelId(a).split('-')[1]))[0];
+  .sort((a, b) => compareVersions(modelId(b).split('-')[1], modelId(a).split('-')[1]))[0];
 // Unversioned selectors cover the rung. Exclusions of concrete lanes stay exact.
 export const modelSelector = id => /^(astra|sol)$/i.test(id) ? id.toLowerCase() : modelId(id);
 export const matchesModel = (selector, id) => ['astra','sol'].includes(selector) ? policyModel(id) === selector : modelId(selector) === id;
@@ -50,11 +55,17 @@ export function freeze(x) {
   return x;
 }
 export const stable = (x) => JSON.stringify(clone(x));
-export const fingerprint = (x) => {
-  const s = stable(x); let a = 2166136261, b = 3339675911;
+export const fingerprint = (x) => fingerprintText(stable(x));
+// For the text of a value that `clone` returned, which is already stable.
+export const fingerprintText = (s) => {
+  let a = 2166136261, b = 3339675911;
   for (let i = 0; i < s.length; i++) { a = Math.imul(a ^ s.charCodeAt(i), 16777619); b = Math.imul(b ^ s.charCodeAt(i), 2246822519); }
   return `${(a >>> 0).toString(16).padStart(8, '0')}${(b >>> 0).toString(16).padStart(8, '0')}`;
 };
+// Fingerprint each value once, not in each comparison.
+const byKey = (entries) => entries.sort(([a], [b]) => compare(a, b)).map(([, x]) => x);
+export const sortByFingerprint = (xs) => byKey(xs.map((x) => [fingerprint(x), x]));
+export const dedupe = (xs) => byKey([...new Map(xs.map((x) => [fingerprint(x), x]))]);
 export const reason = (ruleId, code, text, subjects = []) => ({ ruleId, code, text, subjects });
 export const result = (ruleId, code = null, text = '', subjects = [], extra = {}) => ({
   ruleId, ok: code === null, pass: code === null, reason: code === null ? null : reason(ruleId, code, text, subjects),

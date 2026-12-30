@@ -9,10 +9,11 @@ import { LOGIN_ALERT_OWNER, companyLoginKind, loginAccountId, loginFact, loginIs
   probeCompanyLogin, readCompanyLogins } from './company-login.mjs';
 
 const HOUR = 3600000;
-const ownerClock = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles',
+let ownerClock;
+const newOwnerClock = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles',
   year: 'numeric', month: '2-digit', day: '2-digit' });
 const ownerDay = now => {
-  const { year, month, day } = Object.fromEntries(ownerClock.formatToParts(now).map(p => [p.type, p.value]));
+  const { year, month, day } = Object.fromEntries((ownerClock ??= newOwnerClock()).formatToParts(now).map(p => [p.type, p.value]));
   return `${year}-${month}-${day}`;
 };
 const warningHours = env => {
@@ -22,6 +23,7 @@ const warningHours = env => {
 };
 
 export function reportCompanyLoginToolProblems(problems, { now = Date.now(), emit = appendWorkerAlert } = {}) {
+  if (!problems.length) return; // Formatting the day costs each launch several milliseconds.
   const day = ownerDay(now);
   for (const { account, kind, problem } of problems) {
     if (!companyLoginKind(kind) || !loginAccountId(account) || !loginToolProblem(problem)) continue;
