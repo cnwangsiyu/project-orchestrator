@@ -62,9 +62,9 @@ host. Multiple fresh boots do not fit on the current 10-core Mini2. The
 prior boot spikes do not justify a cheaper cold CPU price; see
 [`references/resources.md`](../references/resources.md#simulator-boot-costs).
 
-`xcode-ios-sim-compile --sim-boot none` is for compile-only work. For
-compatibility, the capability alone still selects the legacy shared-set
-lease. A run whose tests use Xcode's XCTest destinations cannot use the
+`xcode-ios-sim-compile` alone is compile-only work: it means
+`--sim-boot none`, and the runner refuses a simulator boot. `--sim-boot warm`
+or `cold` selects the legacy shared-set lease. A run whose tests use Xcode's XCTest destinations cannot use the
 private set; it takes the legacy lease with `--sim-boot cold` if it creates its
 simulator. Legacy/default-set and retained project simulator runs remain host
 exclusive through cleanup because they use shared identifiers and an

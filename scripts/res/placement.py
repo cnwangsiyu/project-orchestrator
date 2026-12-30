@@ -15,7 +15,7 @@ from pathlib import Path
 from host_records import append, label
 import local_control as local
 import mini2_control as mini
-from sim_boot_cost import sim_admission_cost, sim_boot, sim_boot_kind, sim_default_notice
+from sim_boot_cost import sim_admission_cost, sim_boot, sim_boot_kind
 
 RES = str(Path(__file__).resolve().with_name("res"))
 WAITABLE = {"open", "load", "load5", "memory", "disk", "pressure", "fifo", "checkout-held",
@@ -92,7 +92,7 @@ def darwin(root, args, machine):
         reason = constraint(args, machine, fields)
         if reason or row[2] != "open": return candidate(machine, reason or "policy")
         details = {}
-        kind = sim_boot_kind(getattr(args, "sim_boot", None), args.need)
+        kind = sim_boot_kind(getattr(args, "sim_boot", None))
         if main:
             if not local.activated(root): return candidate(machine, "unmigrated-local")
             cfg, parsed = local.configuration(root)
@@ -290,8 +290,7 @@ def claim(root, args):
                "--by", args.by, "--project", args.project, "--task", args.task,
                "--for", args.purpose, "--pid", str(args.pid)]
         if machine == "main" and args.wrapper: cmd.append("--wrapper")
-        env = dict(os.environ, RES_DIR=str(root), RES_PLACEMENT_MACHINE=machine, RES_PLACEMENT_REQUEST=json.dumps(vars(args)),
-                   RES_SIM_BOOT_NOTICED="1")
+        env = dict(os.environ, RES_DIR=str(root), RES_PLACEMENT_MACHINE=machine, RES_PLACEMENT_REQUEST=json.dumps(vars(args)))
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, env=env, start_new_session=True) as proc:
             def cancel(sig, frame):
                 try: os.killpg(proc.pid, sig)
@@ -333,7 +332,6 @@ def main():
         raise ValueError("unknown capability " + ",".join(sorted(unknown)) + "; known: " + ", ".join(sorted(known)))
     for value, minimum in ((args.cores, .25), (args.mem_gib, .25), (args.disk_gib, 0)):
         if value is not None and not (minimum <= value <= 65536): raise ValueError("invalid cost")
-    sim_default_notice("res place" if args.operation == "place" else "res claim-any", args.sim_boot, args.need)
     if args.operation == "claim-any": return claim(mini.root_dir(), args)
     rows = calculate(mini.root_dir(), args)
     for row in rows:
