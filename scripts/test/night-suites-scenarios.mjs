@@ -88,6 +88,31 @@ try {
   assert.equal(tasks().length, 2);
   result = await night(() => ({ rows: [], exit: 2 }));
   assert.equal(result.state, 'failed'); assert.equal(tasks().length, 3);
+  // Five skipped nights in a row: one task with the reasons. A complete run starts the count again.
+  for (const open of tasks().filter(row => row.state !== 'done')) setTask('orchestrator', open.id, { state: 'done' });
+  const closed = tasks().length, skip = (count, reason) => Array.from({ length: count }).reduce(previous =>
+    previous.then(() => night(group => rows(group), { busy: () => reason })), Promise.resolve());
+  await night(group => rows(group));
+  await skip(4, 'others use it');
+  assert.equal(tasks().length, closed, 'four nights are only notes');
+  await night(group => rows(group));
+  await skip(4, 'others use it');
+  assert.equal(tasks().length, closed, 'a complete run resets the count');
+  // A partly skipped night is not a complete run.
+  await night(group => group.length === 3 ? rows(group) : { rows: group.map(file => ({ file, pass: false, status: 'INFRA RETRYABLE', reason: 'host-unreachable' })) });
+  assert.equal(tasks().length, closed + 1);
+  const missed = tasks().at(-1);
+  assert.equal(missed.state, 'queued'); assert.match(missed.title, /5 nights in a row/);
+  assert.equal(missed.note.match(/others use it/g).length, 4); assert.match(missed.note, /host-unreachable/);
+  await skip(6, 'others wait for it');
+  assert.deepEqual(tasks().at(-1), missed, 'no second task and no new note while it is open');
+  await night(group => rows(group, ['a-scenarios.mjs']));
+  assert.equal(tasks().length, closed + 1); assert.match(tasks().at(-1).note, /a-scenarios\.mjs failed/, 'a failed suite joins the same task');
+  setTask('orchestrator', missed.id, { state: 'done' });
+  await skip(4, 'others use it');
+  assert.equal(tasks().length, closed + 1);
+  await skip(1, 'others use it');
+  assert.equal(tasks().length, closed + 2, 'a new row after the task is done');
   console.log('PASS silent, one task, repeated, busy, giving way, lost link and broken runner');
 
   // Status of mini2, from a fixture res.

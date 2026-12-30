@@ -57,6 +57,8 @@ To give another suite the same net, add the marker.
   suites. The last 14 runs are kept.
 - **One board task** (`mini2-night-suites-…`) for the rules owner when a suite fails, with the log path.
   While it is open, the same failure adds nothing, and another failing suite adds one note.
+- **Five nights in a row without a complete run** go to the same task, with the reason for each night. A complete
+  run starts the count again.
 
 By hand: `node scripts/night-suites.mjs run --until HH:MM` (a later local time today).
 

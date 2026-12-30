@@ -6,7 +6,7 @@ import { suiteRegistry } from './suite-registry.mjs';
 import { readBoard, setTask } from './task-board.mjs';
 import { atomicJson, readJson } from './task-storage.mjs';
 
-const GROUP = 3, KEEP_RUNS = 14, INFRA_TRIES = 3;
+const GROUP = 3, KEEP_RUNS = 14, INFRA_TRIES = 3, SKIPPED_NIGHTS = 5, RUN = /^\d{4}-\d\d-\d\d-\d{6}$/;
 export const nightStore = shared => path.join(shared, 'night-suites');
 const stamp = time => { const d = new Date(time), two = n => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}`; };
@@ -51,20 +51,35 @@ export async function runGroup({ kit, names, dir, attempt, busy, pollMs = 20_000
   return { rows, log, exit, gaveWay: gaveWay && rows.length < names.length };
 }
 
-// One open task for the rules owner. A later night adds only suites that it does not name yet.
-export function recordFailure({ store, failed, log, project = 'orchestrator', now = Date.now() }) {
+// One open task for the rules owner. A later night adds only what it does not name yet.
+export function recordFailure({ store, failed, log, skipped, project = 'orchestrator', now = Date.now() }) {
   const file = path.join(store, 'open.json'), known = readJson(file, null);
   const open = known && readBoard(project).tasks.find(task => task.id === known.task && !['done', 'cancelled'].includes(task.state));
   const fresh = open ? failed.filter(name => !known.suites.includes(name)) : failed;
   if (!fresh.length) return null;
   const suites = open ? [...known.suites, ...fresh] : failed;
-  const note = `${stamp(now).slice(0, 10)}: ${fresh.join(', ')} failed on mini2; log: ${log}`;
+  const note = `${stamp(now).slice(0, 10)}: ${skipped ?? `${fresh.join(', ')} failed on mini2`}; log: ${log}`;
   const task = setTask(project, open?.id ?? `mini2-night-suites-${stamp(now)}`, open
     ? { note: [open.note, note].filter(Boolean).join(' | ') }
-    : { title: `Night run on mini2: ${suites.length} suite(s) that pass on devboxes failed on a Mac`, state: 'queued',
+    : { title: skipped ? `Night run on mini2: not complete for ${SKIPPED_NIGHTS} nights in a row`
+      : `Night run on mini2: ${suites.length} suite(s) that pass on devboxes failed on a Mac`, state: 'queued',
       next: `Read ${log}`, note });
   atomicJson(file, { task: task.id, suites });
   return task.id;
+}
+
+// The latest nights in a row without a complete run, oldest first. A date with one
+// complete run ends the row; so does the last night of a row already reported.
+export function skippedNights(store) {
+  const { through = '' } = readJson(path.join(store, 'skipped.json'), {}), nights = new Map();
+  for (const name of fs.readdirSync(store).filter(name => RUN.test(name) && name > through).sort()) {
+    const summary = readJson(path.join(store, name, 'summary.json'), null);
+    if (!summary) continue; // It broke, which has its own report.
+    const date = name.slice(0, 10), complete = !summary.skipped.length || nights.get(date)?.complete;
+    nights.set(date, { date, name, complete, note: summary.note });
+  }
+  const all = [...nights.values()];
+  return all.slice(all.findLastIndex(night => night.complete) + 1);
 }
 
 export async function runNight({ store, until, names, busy, run, now = Date.now, pause = sleep, pauseMs = 60_000, record = recordFailure }) {
@@ -104,7 +119,13 @@ export async function runNight({ store, until, names, busy, run, now = Date.now,
     const task = record({ store, failed: [...failed.keys()], log, now: now() });
     if (task) atomicJson(path.join(dir, 'summary.json'), { ...summary, task });
   }
-  const runs = fs.readdirSync(store).filter(name => /^\d{4}-\d\d-\d\d-\d{6}$/.test(name)).sort();
+  const missed = skippedNights(store);
+  if (missed.length >= SKIPPED_NIGHTS) {
+    record({ store, failed: ['skipped nights'], log: path.join(dir, 'summary.json'), now: now(),
+      skipped: `no complete run for ${missed.length} nights: ${missed.map(night => `${night.date} ${night.note}`).join(' / ')}` });
+    atomicJson(path.join(store, 'skipped.json'), { through: missed.at(-1).name });
+  }
+  const runs = fs.readdirSync(store).filter(name => RUN.test(name)).sort();
   for (const old of runs.slice(0, -KEEP_RUNS)) fs.rmSync(path.join(store, old), { recursive: true, force: true });
   return summary;
 }
