@@ -7,6 +7,17 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { withDeviceFixture } from './device-kit.mjs';
 
 export const uuid = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+const box = (type, ...parts) => {
+  const body = Buffer.concat(parts), head = Buffer.alloc(8);
+  head.writeUInt32BE(body.length + 8); head.write(type, 4, 'latin1');
+  return Buffer.concat([head, body]);
+};
+const words = (...values) => { const bytes = Buffer.alloc(values.length * 4); values.forEach((value, index) => bytes.writeUInt32BE(value, index * 4)); return bytes; };
+const track = (kind, runs) => box('trak', box('mdia', box('mdhd', words(0, 0, 0, 30000, 0, 0)), box('hdlr', words(0, 0), Buffer.from(kind)),
+  box('minf', box('stbl', box('stts', words(0, runs.length, ...runs.flat()))))));
+// An MP4 header without media: one sound track and the given video tracks.
+export const mp4Header = (...videos) => Buffer.concat([box('ftyp', Buffer.from('isom')), box('free'),
+  box('moov', track('soun', [[99, 1024]]), ...videos.map(runs => track('vide', runs)))]);
 export const withPlayFixture = action => withDeviceFixture(async kit => {
   const { dir, env, context, res, update, read, calls } = kit;
   const media = path.join(dir, 'media'), card = path.join(dir, 'sdcard/Movies');

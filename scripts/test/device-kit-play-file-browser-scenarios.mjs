@@ -1,9 +1,9 @@
 import '../lib/suite-direct-hint.mjs';
 import '../lib/suite-entry.mjs';
 import assert from 'node:assert/strict';
-import { withPlayFixture } from './fixtures/device-kit-play-setup.mjs';
+import { mp4Header, withPlayFixture } from './fixtures/device-kit-play-setup.mjs';
 
-await withPlayFixture(async ({ moving, broken, next, args, play, events, failure, interrupt, update, read, blocked, pass, lease }) => {
+await withPlayFixture(async ({ clip, moving, broken, next, args, play, events, failure, interrupt, update, read, blocked, pass, lease }) => {
   for (const id of ['s21', 'iphone11']) lease(id);
 
   // Browsers: only the server's own page, through a tunnel that goes again.
@@ -15,7 +15,8 @@ await withPlayFixture(async ({ moving, broken, next, args, play, events, failure
     update({ netroute: { reverse: ['UsbFfs tcp:9000 tcp:9000', 'UsbFfs tcp:47683 tcp:1'] } });
     const web = pass('play-file', 's21', ...args(player, [moving, broken], next(), '--at', '0.3,0.9'));
     assert.deepEqual(web.files.map(row => row.status), ['PLAYED', 'PLAYER_ERROR']);
-    assert.deepEqual([web.files[0].playedToEnd, web.files[0].totalFrames, web.files[0].droppedFrames, web.files[0].videoWidth], [true, 36, 2, 1280]);
+    assert.deepEqual([web.files[0].playedToEnd, web.files[0].totalFrames, web.files[0].totalAtEnded, web.files[0].droppedFrames, web.files[0].videoWidth], [true, 36, 30, 2, 1280]);
+    assert.deepEqual([web.files[0].expectedFrames, web.files[0].framesNotSeen], [null, null], 'an unreadable header gives no expected number');
     assert.deepEqual(web.files[0].screenshots.filter(row => row.during === 'seek').map(row => [row.requestedSecond, row.videoTime]), [[0.3, 0.3], [0.9, 0.9]]);
     assert.deepEqual(web.files[1].playerError, { code: 3, message: 'fixture decode error' });
     assert.deepEqual(read().netroute.reverse, ['UsbFfs tcp:9000 tcp:9000'], 'another tunnel stays, both kit tunnels go');
@@ -36,7 +37,9 @@ await withPlayFixture(async ({ moving, broken, next, args, play, events, failure
   assert.deepEqual(safari.cleanup.safari, { tabsClosed: true, stopped: true, runningBefore: false });
   assert.equal(events().filter(row => row === 'close').length, 2);
   play({ safariPid: 321 });
-  assert.deepEqual(pass('play-file', 'iphone11', ...args('safari')).cleanup.safari, { tabsClosed: true, stopped: false, runningBefore: true });
+  const counted = pass('play-file', 'iphone11', ...args('safari', [clip('counted.mp4', mp4Header([[36, 1000]]))]));
+  assert.deepEqual([counted.files[0].expectedFrames, counted.files[0].presentedFrames, counted.files[0].framesNotSeen, counted.files[0].droppedFrames], [36, 33, 4, 2]);
+  assert.deepEqual(counted.cleanup.safari, { tabsClosed: true, stopped: false, runningBefore: true });
   assert.equal(read().play.safariPid, 321);
   play({ interruptAtShot: 1 });
   const safariStopped = await interrupt('iphone11', ...args('safari'));
