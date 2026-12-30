@@ -156,7 +156,7 @@ export async function playFiles({ id, device, opts, out, lease, fail, checkLease
   const { files, close: closeFiles } = openPlayFiles(opts.file, fail);
   const report = { schema: 'res-play-file-v1', device: id, player: plan.player, bundle: plan.bundle, startedAt: new Date().toISOString(),
     prompts: [], files: [], cleanup: {} };
-  let issue, folder, server, reversed = false, safari, left = true, cleaning = false, outIdentity;
+  let issue, folder, server, reversed = false, safari, left = true, cleaning = false, outReady = false;
   const interrupted = signal => { issue ??= Object.assign(Error(`play-file interrupted by ${signal}`), { kind: 'CANCELLED' }); };
   const onInt = () => interrupted('SIGINT'), onTerm = () => interrupted('SIGTERM');
   process.on('SIGINT', onInt); process.on('SIGTERM', onTerm);
@@ -260,7 +260,6 @@ export async function playFiles({ id, device, opts, out, lease, fail, checkLease
     await openUrl(url);
     if (!await until(() => page.opened, 5000) && !device.ios) await acceptPrompts();
     if (!await until(() => page.state, 15_000)) {
-      if (process.env.PLAY_DEBUG) save(`debug-${index}.png`, (await device.screenshot(false, device.ios ? { directDvt: true, retry: false } : {})).stdout); // TEMPORARY
       fail('PAGE_NOT_OPENED', device.ios ? 'Safari did not load the page; the phone must be awake and reach this Mac over Wi-Fi' : `${plan.label} did not load the page`,
         { address: server.address, connections: server.connections() });
     }
@@ -456,7 +455,7 @@ export async function playFiles({ id, device, opts, out, lease, fail, checkLease
   try {
     fits(files.length * 45_000);
     fs.mkdirSync(out, { mode: 0o700 });
-    outIdentity = fs.statSync(out);
+    outReady = true;
     guard();
     await (device.ios ? prepareSafari() : prepareAndroid());
     for (const [index, file] of files.entries()) {
@@ -522,7 +521,7 @@ export async function playFiles({ id, device, opts, out, lease, fail, checkLease
   report.cleanup.status = Object.entries(report.cleanup).every(([key, value]) => key !== 'errors' && cleaned(value)) ? 'PASS' : UNKNOWN;
   report.endedAt = new Date().toISOString();
   report.status = issue ? issue.kind ?? 'FAILED' : report.cleanup.status !== 'PASS' ? 'PLAY_CLEANUP_UNVERIFIED' : 'DONE';
-  if (outIdentity) {
+  if (outReady) {
     report.report = path.join(out, 'report.json');
     save('report.json', JSON.stringify(report, null, 2) + '\n');
   }
