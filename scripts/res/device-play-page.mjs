@@ -40,8 +40,7 @@ async function obey(c) {
       const seeked = new Promise(done => { v.addEventListener('seeked', done, { once: true }); setTimeout(done, 5000); });
       v.currentTime = Math.min(c.at, Math.max(0, (v.duration || 0) - 0.05));
       await seeked; await frame;
-    } else if (c.kind === 'replay') { v.currentTime = 0; await play(); }
-    else if (c.kind === 'close') { s.ack = c.seq; await post(); window.close(); return; }
+    } else if (c.kind === 'close') { s.ack = c.seq; await post(); window.close(); return; }
     s.ack = c.seq;
   } finally { busy = false; }
 }

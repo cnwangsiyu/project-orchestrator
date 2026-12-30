@@ -156,7 +156,7 @@ export async function playFiles({ id, device, opts, out, lease, fail, checkLease
   const { files, close: closeFiles } = openPlayFiles(opts.file, fail);
   const report = { schema: 'res-play-file-v1', device: id, player: plan.player, bundle: plan.bundle, startedAt: new Date().toISOString(),
     prompts: [], files: [], cleanup: {} };
-  let issue, folder, server, reversed = false, safari, left = true, outIdentity;
+  let issue, folder, server, reversed = false, safari, left = true, cleaning = false, outIdentity;
   const interrupted = signal => { issue ??= Object.assign(Error(`play-file interrupted by ${signal}`), { kind: 'CANCELLED' }); };
   const onInt = () => interrupted('SIGINT'), onTerm = () => interrupted('SIGTERM');
   process.on('SIGINT', onInt); process.on('SIGTERM', onTerm);
@@ -166,7 +166,7 @@ export async function playFiles({ id, device, opts, out, lease, fail, checkLease
   };
   const until = async (ready, ms) => {
     for (const end = Date.now() + ms; ;) {
-      if (issue) throw issue;
+      if (issue && !cleaning) throw issue;
       if (ready()) return true;
       if (Date.now() >= end) return false;
       await delay(50);
@@ -283,11 +283,14 @@ export async function playFiles({ id, device, opts, out, lease, fail, checkLease
       row.playedToEnd = await until(() => page.state.endedCount > 0, Math.min(Math.max(0, end - Date.now()), plan.seconds < page.state.duration ? 0 : Infinity));
       const { totalFrames = null, droppedFrames = null } = page.state.playback ?? page.state.quality ?? {};
       Object.assign(row, { totalFrames, droppedFrames, stalls: page.state.stalls });
-      for (const at of failed() ? [] : plan.at) {
-        const seq = server.order(page, 'seek', { at });
+      // A clip shorter than a few captures ends before two pictures exist.
+      const extra = grids.length < 2 && page.state.duration ? [0.2, 0.8].map(share => Math.round(page.state.duration * share * 100) / 100) : [];
+      for (const [index, at] of failed() ? [] : [...extra, ...plan.at].entries()) {
+        const seq = server.order(page, 'seek', { at }), compared = index < extra.length;
         if (!await until(() => page.state.ack >= seq, 10_000)) { row.screenshots.push({ requestedSecond: at, status: 'SEEK_FAILED' }); continue; }
-        const taken = await shoot(`${file.stem}-at-${String(at).replace('.', '_')}s.png`, live);
-        row.screenshots.push({ path: taken.path, during: 'seek', requestedSecond: at, videoTime: page.state.currentTime });
+        const taken = await shoot(`${file.stem}-${compared ? 'compare' : 'at'}-${String(at).replace('.', '_')}s.png`, live);
+        if (compared) grids.push(pictureGrid(taken.png, video()));
+        row.screenshots.push({ path: taken.path, during: compared ? 'compare' : 'seek', requestedSecond: at, videoTime: page.state.currentTime });
       }
     } else {
       const taken = await shoot(`${file.stem}-not-playing.png`, live);
@@ -298,12 +301,13 @@ export async function playFiles({ id, device, opts, out, lease, fail, checkLease
       playerError: state.error ?? (state.playError || state.loadError ? { message: state.playError ?? state.loadError } : null) });
     return grids;
   };
+  // Closed means that the page itself said so or that it stopped reporting.
   const closePage = async index => {
     const page = server.pages[index];
     server.order(page, 'close');
-    const gone = () => page.closed || Date.now() - page.stateAt > 2500;
-    if (device.ios) return until(gone, 6000);
-    return await leaveAndroid() && await until(gone, 6000);
+    const gone = () => page.closed || page.state && Date.now() - page.stateAt > 2500;
+    if (device.ios) return !!page.state && until(gone, 6000);
+    return await leaveAndroid() && (!page.state || await until(gone, 6000));
   };
 
   const acceptPrompts = async () => {
@@ -375,7 +379,7 @@ export async function playFiles({ id, device, opts, out, lease, fail, checkLease
     row.duration = file.media.seconds;
     const seconds = row.watchedSeconds = Math.min(plan.seconds, file.media.seconds ?? 10);
     const asked = plan.at.map(at => ({ at, requested: true }));
-    const moments = [...asked, ...playShares.map(share => ({ at: seconds * share })).filter(({ at }) => asked.every(other => Math.abs(other.at - at) > 2))]
+    const moments = [...asked, ...playShares.map(share => ({ at: seconds * share })).filter(({ at }) => asked.every(other => Math.abs(other.at - at) > Math.min(2, seconds / 5)))]
       .sort((first, second) => first.at - second.at);
     const grids = [];
     for (const { at, requested } of moments) {
@@ -440,7 +444,7 @@ export async function playFiles({ id, device, opts, out, lease, fail, checkLease
   const prepareSafari = async () => {
     const screen = await device.screen();
     if (screen.locked !== false) fail('SCREEN_LOCKED', 'unlock the phone before play-file', { screen });
-    const address = lanAddress();
+    const address = lease.target.startsWith('FAKE') && process.env.RES_DIR ? '127.0.0.1' : lanAddress();
     if (!address) fail('HOST_UNAVAILABLE', 'this Mac has no local network address that the phone could reach');
     safari = { app: await device.installed(plan.bundle, { includeSystemApp: true, bounded: true }) };
     if (!safari.app) fail('APP_NOT_INSTALLED', 'Safari was not found on the phone');
@@ -462,7 +466,7 @@ export async function playFiles({ id, device, opts, out, lease, fail, checkLease
       let grids = [];
       try {
         guard();
-        fits(45_000);
+        fits((Math.min(plan.seconds, file.media?.seconds ?? plan.seconds) + 30) * 1000);
         if (plan.player === 'gallery') {
           if (!file.media) fail('NOT_INDEXED', 'Android did not index this file as a video');
           grids = await playGallery(file, row);
@@ -473,15 +477,18 @@ export async function playFiles({ id, device, opts, out, lease, fail, checkLease
         row.status = error.kind ?? 'FAILED';
         row.message = error.message;
         if (error.details) row.details = error.details;
+        // Every further attempt would only leave one more dead tab in Safari.
+        if (device.ios && error.kind === 'PAGE_NOT_OPENED') throw error;
       }
       Object.assign(row, pictureVerdict(grids));
       row.status ??= row.playerError ? 'PLAYER_ERROR' : { changing: 'PLAYED', frozen: 'PICTURE_FROZEN', black: 'PICTURE_BLACK' }[row.picture] ?? UNKNOWN;
-      if (!left) { row.closed = await (server ? closePage(index) : leaveAndroid()); left = row.closed && !device.ios; }
+      if (!left) left = row.closed = await (server ? closePage(index) : leaveAndroid());
     }
   } catch (error) { issue ??= error; }
   finally {
     // From here on a waiting holder or a repeated Ctrl-C must not stop the clean-up.
     beginCleanup();
+    cleaning = true;
     const failure = issue;
     const attempt = async (name, action) => {
       for (let round = 0; ; round++) {
@@ -494,7 +501,9 @@ export async function playFiles({ id, device, opts, out, lease, fail, checkLease
     };
     if (!device.ios && !left) await attempt('playerLeft', leaveAndroid);
     if (safari && report.files.length) await attempt('safari', async () => {
-      const closed = report.files.every(row => row.closed !== false);
+      const last = report.files.length - 1;
+      if (!left) left = report.files[last].closed = await closePage(last);
+      const closed = report.files.every(row => row.closed);
       const pids = await device.pids(plan.bundle, safari.app);
       if (safari.before.length || !pids.length) return { tabsClosed: closed, stopped: !pids.length, runningBefore: safari.before.length > 0 };
       // Give Safari time to store its tab list, then stop the process this run started.

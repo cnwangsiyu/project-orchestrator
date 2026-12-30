@@ -22,6 +22,7 @@ export function withDeviceFixture(run, { removals = [], bundle = 'com.example.de
     FIXTURE_LOCKS: path.join(dir, 'locks'),
     FIXTURE_WDA_HELPER: fileURLToPath(new URL('./device-kit-wda.cjs', import.meta.url)),
     FIXTURE_RECORD_HELPER: fileURLToPath(new URL('./device-kit-screenrecord.cjs', import.meta.url)),
+    FIXTURE_PLAY_HELPER: fileURLToPath(new URL('./device-kit-play-file.cjs', import.meta.url)),
     FIXTURE_NETROUTE_HELPER: fileURLToPath(new URL('./device-kit-netroute.cjs', import.meta.url)) };
   const context = ['--by', by, '--project', project, '--task', task];
   const app = ['--bundle', bundle, '--name', label];
@@ -152,6 +153,7 @@ const logOutput = fallback => {
   else finish();
 };
 fs.appendFileSync(process.env.FIXTURE_TRACE, JSON.stringify({ tool, args, at: Date.now() }) + '\n');
+if (s.play && require(process.env.FIXTURE_PLAY_HELPER)({ tool, args, s, save, out, error })) return;
 if (tool === 'adb' && require(process.env.FIXTURE_NETROUTE_HELPER)({ args, s, save, out, error })) process.exit(0);
 const packageDump = () => {
   const version = s.androidCode ?? (s.androidAPK?.startsWith('version-three') ? '3' : s.androidAPK?.startsWith('version-two') ? '2' : '1');

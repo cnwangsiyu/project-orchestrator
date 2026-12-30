@@ -153,6 +153,25 @@ The receipt includes elapsed duration, size, SHA-256, foreground checks and `dev
 
 Compare the ISO `executedAt` values in action results and JSON receipts for timed samples. This is the controller's dispatch time for the action or sample, after its prechecks, not the time you started the CLI. For a multi-command observation without a primary command, it marks the first dispatch. `observedAt` (when present) is the completed readback time.
 
+## Play video files in a phone's own player
+
+`res device play-file` plays up to 12 given `.mp4`/`.mov` files (512 MiB each, 1 GiB together), one after the other, and reports how each one played. It needs the normal device lease of the project and task and no card. It installs nothing, signs in nowhere and reads no app data.
+
+```sh
+res device play-file s21 --by "$holder" --project "$project" --task "$task" --player gallery \
+  --file /abs/a.mp4 --file /abs/b.mp4 --out "$task_dir/play-gallery"
+```
+
+- **Players:** `gallery` (Samsung Gallery), `chrome` and `internet` (Samsung Internet) on `s21`; `safari` on `iphone11`. A player that is not installed returns `APP_NOT_INSTALLED`; the kit never uses another one instead. On 2026-12-30 the S21 had no Chrome. iPhone 8 is refused: its DVT backend cannot open a URL.
+- `--out` is a new directory below the caller's directory or in `tasks/TASK`. It receives the PNGs and `report.json`, the same JSON that the command prints.
+- Each file plays muted from start to end, with up to four screenshots. `--seconds N` (1–180, default 60) limits the time per file. `--at 3,7.5` asks for screenshots at given seconds: browser pages pause and seek to that second after playback; Gallery does not seek, its shots are timed from opening (`secondsSinceOpen` gives the real interval, 1–2 seconds wide).
+- **Per file:** `opened`, `status`, `playedToEnd`, `playerError`, `picture` (`changing`, `frozen`, `black`), `changedCells` between neighbouring shots, `screenshots`, `closed`. Browser pages add `videoWidth`, `videoHeight`, `totalFrames`, `droppedFrames` and `stalls`; Gallery adds its own `playerClock`.
+- `status` is `PLAYED`, `PLAYER_ERROR`, `PICTURE_FROZEN`, `PICTURE_BLACK` or the reason why the file did not open. The command exits 0 when the procedure and its clean-up worked, also if a file did not play: read each file's `status`. Gallery shows a grey placeholder and a full clock for a file it cannot decode, so that case is `PICTURE_FROZEN`. A still video also counts as `frozen`; look at the PNG.
+- **S21:** media volume goes to 0 first and stays there. Gallery needs a copy: one new folder `/sdcard/Movies/res-play-file-UUID`, removed with its media index rows at the end, also after a failure or Ctrl-C. No screenshot is taken unless Gallery shows the viewer of that single file. Browser pages come from this Mac through `adb reverse` on the kit's port 47683, in a Custom Tab that closes again. The next run removes a folder or tunnel that a killed run left.
+- **iPhone 11:** the page comes from this Mac over Wi-Fi, on a random path that serves only these files. The page closes its own tab. Safari is stopped only if it was not running before. The phone must be unlocked and on a network that reaches this Mac.
+- The browser history keeps the local page address. A first-start prompt is accepted with the broadest grant and listed under `prompts`; payment, deletion and credentials are refused (`PROMPT_REFUSED`).
+- Allow about 45 seconds of lease per file plus 90 seconds. `PLAY_CLEANUP_UNVERIFIED` names what could not be proven removed.
+
 ## Open a URL in an owned test app
 
 Use `res device open-url ID --bundle B --url 'demo://control/props?count=3'` for the registered app under a live lease. The installed identity must match the project registration. Never use a device-wide implicit URL or explore a signed-in account’s menus.
