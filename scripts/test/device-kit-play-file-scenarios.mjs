@@ -31,7 +31,8 @@ for (const text of ['Buy storage', 'Delete all items?', 'Enter your password']) 
 
 // Frames that nobody saw are named as such, only after a full playback.
 const report = (state, expected = { frames: 281, frameRate: 30 }, ended = true) => frameReport(state, expected, ended);
-assert.deepEqual([report({ presentedFrames: 234, playback: { totalFrames: 234, droppedFrames: 0 } }).framesNotSeen, report({ presentedFrames: 282, repeatedFrames: 1 }).framesNotSeen], [47, 0]);
+assert.deepEqual([report({ presentedFrames: 234, playback: { totalFrames: 234, droppedFrames: 0 } }).framesNotSeen, report({ presentedFrames: 240, repeatedFrames: 1 }).framesNotSeen,
+  report({ presentedFrames: 282, repeatedFrames: 1 }).framesNotSeen], [47, 42, 0]);
 for (const unknown of [report({ presentedFrames: null }), report({ presentedFrames: 9 }, null), report({ presentedFrames: 9 }, undefined, false)]) assert.equal(unknown.framesNotSeen, null);
 
 // Runs the page's own script with a video whose counter lags at the end.
@@ -55,6 +56,7 @@ async function pageCounts(html) {
   total = 2;
   listeners.ended();
   show(33, 0.133, 6);
+  await delay(300);
   total = 5;
   while (!posts.at(-1)?.playback) await delay(20);
   context.command = { seq: 1, kind: 'seek', at: 0.5 };
