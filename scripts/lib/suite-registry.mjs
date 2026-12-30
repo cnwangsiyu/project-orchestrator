@@ -5,21 +5,18 @@ import { suiteNodeArgs } from './suite-direct-hint.mjs';
 
 const sorted = (dir, include) => fs.readdirSync(dir).filter(include).sort();
 
-// These fixtures exercise Darwin-only device tooling even though the phones
-// themselves are simulated. Keep their native tool contract on macOS.
+// These suites use native Darwin tools. The other device suites run on devboxes:
+// their phones and Apple tools are fixtures, and the one native tool they need,
+// the lsof listener probe of device-wda.py, is answered from /proc there
+// (fixtures/linux-wda). device-wda-listener.py checks both answers.
 export const suitePlacements = Object.freeze({
   'worker-process-scenarios.mjs': { place: 'mini2', reason: 'Darwin original parent generation and native cwd inspection' },
   'cpu-use-scenarios.mjs': { place: 'mini2', reason: 'libproc CPU totals of exited children' },
   'mini2-scenarios.mjs': { place: 'mini2', reason: 'sandbox-exec and nested Darwin sandboxes' },
   'mini2-res-scenarios.mjs': { place: 'mini2', reason: 'Darwin ps, flock and signal behavior of the resource controllers' },
-  'device-kit-ios-borrower-replacement-scenarios.mjs': { place: 'mini2', reason: 'fresh-launch WDA retry verifies the native Darwin lsof listener ownership' },
+  'device-kit-ios-interaction-scenarios.mjs': { place: 'mini2', reason: 'the native Darwin lsof listener contract, and the device commands on a Mac' },
   'mini2-isolated-sim-scenarios.mjs': { place: 'mini2', mini2Mode: 'simulator', targeted: true,
     reason: 'owns a fresh CoreSimulator set and boots a blank iPhone simulator' },
-  ...Object.fromEntries(['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenarios.mjs',
-    'device-kit-ios-location-alert-scenarios.mjs', 'device-kit-ios-alert-busy-scenarios.mjs', 'device-kit-ios-tap-scenarios.mjs', 'device-kit-one-shot-scenarios.mjs',
-    'device-kit-permission-scenarios.mjs', 'device-kit-ios-interaction-scenarios.mjs',
-    'device-kit-read-concurrency-scenarios.mjs', 'device-kit-ios-springboard-lag-scenarios.mjs'].map(name => [name,
-    { place: 'mini2', reason: 'Darwin iOS device tools and native process inspection' }])),
 });
 
 export function suiteRegistry(root, resTimeouts = {}) {
@@ -38,7 +35,7 @@ export function suiteRegistry(root, resTimeouts = {}) {
       // The split queue contracts hit the generic 300s watchdog under gate
       // load. Inherit the queue budget in each split; case deadlines stay intact.
       ...(f === 'queue-decision-scenarios.mjs' ? { timeout: 600_000 } : {}),
-      // This serial device-tool fixture takes 393s alone on Mini2 and passed 420s
+      // This serial device-tool fixture took 393s alone on Mini2 and passed 420s
       // beside four other native suites. Its individual checks stay bounded.
       ...(f === 'device-kit-ios-scenarios.mjs' ? { timeout: 600_000 } : {}),
       // 211s alone and 232s in the parallel native batch.

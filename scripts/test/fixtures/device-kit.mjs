@@ -89,11 +89,20 @@ export function withDeviceFixture(run, { removals = [], bundle = 'com.example.de
   try {
     fs.mkdirSync(bin);
     fs.mkdirSync(runtime);
+    const pythonPath = [];
     if (nativeFocus) {
-      env.PYTHONPATH = path.join(dir, 'pmd');
-      fs.mkdirSync(env.PYTHONPATH);
-      fs.symlinkSync(fileURLToPath(new URL('./device-kit-ios-focus.py', import.meta.url)), path.join(env.PYTHONPATH, 'pymobiledevice3.py'));
+      const pmd = path.join(dir, 'pmd');
+      fs.mkdirSync(pmd);
+      fs.symlinkSync(fileURLToPath(new URL('./device-kit-ios-focus.py', import.meta.url)), path.join(pmd, 'pymobiledevice3.py'));
+      pythonPath.push(pmd);
     }
+    if (process.platform === 'linux') {
+      // Answer the kit's Darwin lsof listener probe from /proc. device-wda-listener.py
+      // checks the same contract against the real lsof on mini2.
+      pythonPath.push(fileURLToPath(new URL('./linux-wda/', import.meta.url)));
+      env.PYTHONDONTWRITEBYTECODE = '1';
+    }
+    if (pythonPath.length) env.PYTHONPATH = pythonPath.join(path.delimiter);
     // Allow individual runtime binaries, not their host directories. The Darwin
     // system Python is an Xcode shim; prefer a direct interpreter if installed.
     fs.symlinkSync(process.execPath, path.join(runtime, 'node'));

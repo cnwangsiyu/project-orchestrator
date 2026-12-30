@@ -518,12 +518,9 @@ fs.writeFileSync(calls, '');
 const formerLocal = ['devbox-run-scenarios.mjs', 'devbox-tree-scenarios.mjs', 'worker-inbox-fix-scenarios.mjs', 'worker-inbox-scenarios.mjs'];
 assert.deepEqual(formerLocal.map(suiteTarget), Array(4).fill('devbox'));
 assert.equal(suiteTarget('mini2-scenarios.mjs'), 'mini2');
-for (const name of ['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenarios.mjs',
-  'device-kit-ios-location-alert-scenarios.mjs', 'device-kit-ios-alert-busy-scenarios.mjs',
-  'device-kit-ios-borrower-replacement-scenarios.mjs',
-  'device-kit-ios-tap-scenarios.mjs', 'device-kit-one-shot-scenarios.mjs', 'device-kit-permission-scenarios.mjs']) {
-  assert.equal(suiteTarget(name), 'mini2', `${name} exercises the native Darwin device tools`);
-}
+assert.equal(suiteTarget('device-kit-ios-interaction-scenarios.mjs'), 'mini2', 'one device suite keeps the native lsof listener contract');
+for (const name of ['device-kit-ios-scenarios.mjs', 'device-kit-ios-alert-scenarios.mjs', 'device-kit-permission-scenarios.mjs'])
+  assert.equal(suiteTarget(name), 'devbox', `${name} uses fixture phones and tools only`);
 const nativeRegistry = suiteRegistry(root);
 assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-ios-scenarios.mjs').timeout, 600_000);
 assert.equal(nativeRegistry.find(suite => suite.name === 'device-kit-android-replacement-scenarios.mjs').timeout, 600_000);
