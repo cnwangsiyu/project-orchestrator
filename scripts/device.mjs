@@ -31,6 +31,7 @@ import { doraIosUsage } from './res/dora-ios-usage.mjs';
 import { doraLeaseCli, leaseUsage, routesDoraIos } from './res/dora-ios-lease.mjs';
 import { parseUiSelector, readCardApproval } from './board/card-approval.mjs';
 import { recordAndroidScreen } from './res/device-screenrecord.mjs';
+import { playFiles } from './res/device-play-file.mjs';
 import { observabilityActions, observabilityOptions } from './lib/device-observe.mjs';
 import { systemCrashWindow } from './lib/device-observe-crashes.mjs';
 import { installedProofIdentity, matchesInstallProof, verifiableInstallIdentity, versionAtLeast } from './res/device-install-proof.mjs';
@@ -98,6 +99,7 @@ const options = {
   logs: ['bundle', 'name', 'seconds', 'out', 'approved-card', 'tag', 'since-receipt', 'grep', 'process', 'task-dir'],
   screenshot: ['bundle', 'name', 'out', 'approved-card', 'no-input', 'wake', 'dvt', 'wda', 'task-dir', ...wdaOptions],
   screenrecord: ['bundle', 'name', 'out', 'approved-card', 'seconds'],
+  'play-file': ['file', 'player', 'seconds', 'at', 'out'],
   ...observabilityOptions,
   'safe-state': ['snapshot', 'restore', 'preset', 'observe', 'receipt', 'wda-session', 'wda-bundle', 'wda-name', 'manual-readback', 'reason'],
   'verify-developer': ['bundle', 'name', 'out', 'manual', ...alertOptions],
@@ -160,7 +162,7 @@ function parse(verb, args, global = false, warn = console.error) {
     if (['reason', 'waiver-reason', 'offline-ok'].includes(name) && (!value.trim() || value.length > 500)) {
       fail('USAGE', `--${name} requires a reason of 1–500 characters`);
     }
-    if (['arg', 'env', 'grep', 'process'].includes(name)) {
+    if (['arg', 'env', 'grep', 'process'].includes(name) || verb === 'play-file' && name === 'file') {
       if (name === 'process' && (!iosLifecycleProcesses.includes(value) || parsed.process?.includes(value))) {
         fail('USAGE', `--process requires a unique allowlisted iOS lifecycle process: ${iosLifecycleProcesses.join(', ')}`);
       }
@@ -607,6 +609,19 @@ function uiOutput(file, dir) {
     outputAvailable(destination);
     return destination;
   } catch { fail('EVIDENCE_PATH', 'use a new output inside the caller task directory'); }
+}
+
+// A new directory below the caller's directory or the lease task's own directory.
+function newTaskDirectory(target, task) {
+  if (!target || !path.isAbsolute(target)) fail('USAGE', '--out requires an absolute path of a new directory');
+  try { taskOutputAvailable(target); return target; }
+  catch (error) {
+    if (error.kind !== 'EVIDENCE_PATH') throw error;
+    for (let dir = fs.realpathSync(path.dirname(target)); dir !== path.dirname(dir); dir = path.dirname(dir)) {
+      if (path.basename(dir) === task && path.basename(path.dirname(dir)) === 'tasks') return uiOutput(target, uiTaskDirectory({ 'task-dir': dir }, task, null));
+    }
+    throw error;
+  }
 }
 
 function planEvidenceDirectory(plan, task) {
@@ -5124,6 +5139,14 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           if (!(await device.pids(opts.bundle, app)).length) fail('APP_NOT_RUNNING', 'launch the exact approved app before recording');
         } });
     },
+    'play-file': async opts => {
+      if (!['s21', 'iphone11'].includes(id)) fail('DEVICE_UNSUPPORTED', 'play-file supports s21 and iphone11');
+      const { player } = opts;
+      return playFiles({ id, device, opts, out: newTaskDirectory(opts.out, context.task), lease, fail, checkLease,
+        beginCleanup: checkLease.beginCleanup, screenReady: androidScreenReady,
+        tap: point => approvedUiInput(['tap', ...point.map(String)], 'player prompt'),
+        note: button => logAccountAction('play-file', player, undefined, ` prompt button=${JSON.stringify(masked(button))}`) });
+    },
     screenshot: async opts => {
       if (opts.dvt && (!device.ios || opts.wda || wdaOptions.some(name => opts[name] !== undefined))) {
         fail('USAGE', '--dvt is iOS-only and conflicts with WDA options');
@@ -6833,11 +6856,13 @@ function checkDeviceHost(lease) {
 
 async function operate(verb, id, opts, profile, context, leased) {
   // Yielding holders may still perform the exact baseline cleanup and return.
-  const cleanup = verb === 'hand-back' || verb === 'wda-cleanup' || verb === 'terminate' && opts['yield-cleanup'] || verb === 'safe-state' && Boolean(opts.restore || opts['manual-readback'])
+  let cleanup = verb === 'hand-back' || verb === 'wda-cleanup' || verb === 'terminate' && opts['yield-cleanup'] || verb === 'safe-state' && Boolean(opts.restore || opts['manual-readback'])
     || verb === 'install' && Boolean(opts['restore-for']) || verb === 'netroute' && Boolean(opts.clear)
     || profile.platform === 'android' && screenOff(verb, opts);
   const readLease = leased ?? leaseReader(id, context, profile);
   const checkLease = options => readLease({ ...options, cleanup });
+  // play-file removes its own files even after a waiting holder asks for the phone.
+  checkLease.beginCleanup = () => { cleanup = true; };
   const lease = checkLease();
   if (!profile.transport) fail('DEVICE_UNQUALIFIED', `${id} has no qualified device backend`);
   checkDeviceHost(lease);
