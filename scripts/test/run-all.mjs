@@ -25,7 +25,7 @@ const base = path.join(root, 'scripts/test');
 const sharedState = process.env.RULES_SHARED || path.join(os.homedir(), '.claude/orchestrator/_shared');
 const memoryHistory = path.join(sharedState, 'suite-memory');
 const args = process.argv.slice(2), listFailing = args.includes('--list-failing'), stopOnFailure = args.includes('--stop-on-failure');
-const usage = 'usage: run-all.mjs [--list-suites] [--list-failing] [--stop-on-failure | --stop-after N] [--no-claim] [--no-local-retry] [--priority] [--on local|devbox] [--files NAME,... | --changed [--base REF]] [--report FILE] [--shards N] [--parallel N] [--receipt-dir DIR] [--fixture-clock night|noon]';
+const usage = 'usage: run-all.mjs [--list-suites] [--list-failing] [--stop-on-failure | --stop-after N] [--no-claim] [--no-local-retry] [--priority] [--on local|devbox|mini2] [--files NAME,... | --changed [--base REF]] [--report FILE] [--shards N] [--parallel N] [--receipt-dir DIR] [--fixture-clock night|noon]';
 if (args.includes('--help') || args.includes('-h')) { console.log(usage); process.exit(0); }
 const noLocalRetry = args.includes('--no-local-retry');
 const priority = args.includes('--priority');
@@ -68,7 +68,13 @@ if (reportAt >= 0 && (!report || report.startsWith('--'))) throw Error('--report
 if (clockAt >= 0 && !Object.hasOwn(FIXTURE_EPOCHS, fixtureClock)) throw Error('--fixture-clock needs night or noon');
 if (fixtureClock && receiptDir) throw Error('--fixture-clock cannot reuse suite receipts');
 if (report && fs.existsSync(report)) throw Error('--report refuses to overwrite an existing file');
-if (onAt >= 0 && !['local', 'devbox'].includes(onArg)) throw Error('--on needs local or devbox');
+if (onAt >= 0 && !['local', 'devbox', 'mini2'].includes(onArg)) throw Error('--on needs local, devbox or mini2');
+// The night run repeats moved suites on a Mac. It decides nothing about their normal place.
+const nativeRun = onArg === 'mini2';
+if (nativeRun && !selected?.every(name => suiteTarget(name) === 'mini2' || registry.find(suite => suite.name === name)?.alsoNightlyOn === 'mini2'))
+  throw Error('--on mini2 needs --files with suites that belong on mini2 or are marked alsoNightlyOn');
+if (nativeRun && receiptDir) throw Error('--on mini2 cannot reuse or record suite receipts');
+const placeOf = name => nativeRun ? 'mini2' : suiteTarget(name);
 if (args.some((arg, index) => !['--list-failing', '--stop-on-failure', '--stop-after', '--no-claim', '--no-local-retry', '--files', '--report', '--on', '--shards', '--parallel', '--changed', '--base', '--receipt-dir', '--priority', '--fixture-clock'].includes(arg) && ![filesAt, reportAt, onAt, shardsAt, parallelAt, baseAt, receiptAt, clockAt, stopAt].some(at => at >= 0 && index === at + 1))) throw Error(usage);
 if (report) fs.mkdirSync(path.dirname(path.resolve(report)), { recursive: true });
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'project-orchestrator-tests-'));
@@ -143,7 +149,7 @@ if (selected) {
   suites = suites.filter(suite => selected.includes(suite.name));
 }
 const fullRun = !selected || selected.length > 8;
-const explicitOn = onArg || process.env.SUITE_ON;
+const explicitOn = nativeRun ? 'devbox' : onArg || process.env.SUITE_ON;
 if (explicitOn && !['local', 'devbox'].includes(explicitOn)) throw Error('SUITE_ON must be local or devbox');
 const location = process.env.SUITE_LOCATION || 'local';
 const originalSuites = suites;
@@ -153,7 +159,7 @@ let remoteHead, mini2Source;
 const remoteChild = Boolean(process.env.SUITE_REMOTE_CHILD);
 const requireOffload = !remoteChild && (!selected || suites.length > 3);
 if (requireOffload && explicitOn === 'local') throw Error('whole-kit and larger selections must be offloaded; choose at most three focused local suites');
-const strictRemote = requireOffload || noLocalRetry;
+const strictRemote = requireOffload || noLocalRetry || nativeRun;
 const chosenOn = remoteChild ? 'local' : (explicitOn || (requireOffload || fullRun ? 'devbox' : 'local'));
 if ((changed || fixtureClock) && suites.length && chosenOn === 'devbox' && git('status', '--porcelain', '--untracked-files=normal')) {
   throw Error(`${changed ? '--changed' : '--fixture-clock'} remote runs use committed HEAD; commit your changes or use --files for up to three focused local suites`);
@@ -504,7 +510,7 @@ function receiptPlan() {
     return path.resolve(receiptDir);
   }
   if (watchLand) return null;
-  const refusal = fixtureClock ? 'fixture clock' : !clean ? 'uncommitted changes'
+  const refusal = nativeRun ? 'not the normal place' : fixtureClock ? 'fixture clock' : !clean ? 'uncommitted changes'
     : process.env.SUITE_DEVBOX_RUN_BIN || process.env.SUITE_MINI2_RUN_BIN ? 'substituted transport' : null;
   if (!refusal) return landingReceiptDirectory(path.resolve(sharedState));
   console.log(`RECEIPTS NOT RECORDED: ${refusal}; the landing gate will run these suites again`);
@@ -547,9 +553,9 @@ async function runAll() {
   }
   if (chosenOn === 'devbox' && suites.length) {
     remoteHead = receiptRevision ?? git('rev-parse', '--verify', 'HEAD');
-    const places = [['devbox', suites.filter(suite => suiteTarget(suite.name) === 'devbox')],
+    const places = [['devbox', suites.filter(suite => placeOf(suite.name) === 'devbox')],
       ...['shared', 'simulator'].map(mode => ['mini2', suites.filter(suite =>
-        suiteTarget(suite.name) === 'mini2' && (suite.mini2Mode ?? 'shared') === mode), mode])];
+        placeOf(suite.name) === 'mini2' && (suite.mini2Mode ?? 'shared') === mode), mode])];
     // The placements use different machines. In fail-fast mode a failure stops
     // every wave that has not started; a running command still finishes.
     const batches = await Promise.allSettled(places.filter(([, batch]) => batch.length)

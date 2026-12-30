@@ -9,6 +9,8 @@ const sorted = (dir, include) => fs.readdirSync(dir).filter(include).sort();
 // their phones and Apple tools are fixtures, and the one native tool they need,
 // the lsof listener probe of device-wda.py, is answered from /proc there
 // (fixtures/linux-wda). device-wda-listener.py checks both answers.
+// `alsoNightlyOn: 'mini2'` marks a suite that moved from a Mac to devboxes. night-suites.mjs
+// runs it there once a night, outside the gate, for a fault that shows only on a Mac.
 export const suitePlacements = Object.freeze({
   'worker-process-scenarios.mjs': { place: 'mini2', reason: 'Darwin original parent generation and native cwd inspection' },
   'cpu-use-scenarios.mjs': { place: 'mini2', reason: 'libproc CPU totals of exited children' },
@@ -17,6 +19,11 @@ export const suitePlacements = Object.freeze({
   'device-kit-ios-interaction-scenarios.mjs': { place: 'mini2', reason: 'the native Darwin lsof listener contract, and the device commands on a Mac' },
   'mini2-isolated-sim-scenarios.mjs': { place: 'mini2', mini2Mode: 'simulator', targeted: true,
     reason: 'owns a fresh CoreSimulator set and boots a blank iPhone simulator' },
+  ...Object.fromEntries([
+    'ios', 'ios-alert', 'ios-location-alert', 'ios-alert-busy', 'ios-tap', 'one-shot', 'permission', 'read-concurrency',
+    'ios-springboard-lag', 'ios-borrower-replacement',
+  ].map(name => [`device-kit-${name}-scenarios.mjs`, { place: 'devbox', alsoNightlyOn: 'mini2',
+    reason: 'fixture phones and tools; it ran on a Mac until 2026-12-30' }])),
 });
 
 // Long suites whose parts are independent. A gate on several workers runs the

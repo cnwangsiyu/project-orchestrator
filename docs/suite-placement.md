@@ -43,6 +43,23 @@ The devbox and Mini2 parts start together. In fail-fast mode a failure in either
 part stops every wave that has not started; a command that is already running
 finishes and returns its lease. The simulator batch stays serial in its own lease.
 
+## The night run on mini2
+
+`alsoNightlyOn: 'mini2'` in `suitePlacements` marks a suite that moved from a Mac to devboxes. The
+03:07 job (`nightly-review.sh`) starts `night-suites.mjs`, which runs these suites once on mini2 through
+`run-all.mjs --on mini2`, outside the gate and without receipts, for a fault that shows only on a Mac.
+To give another suite the same net, add the marker.
+
+- **Low priority.** It takes three suites at a time, and only while nobody holds or waits for mini2.
+  When somebody starts to wait, it stops and repeats the unfinished suites later. It does not use
+  `--idle-only`, because that lease keeps others out. After 06:00 it starts nothing more.
+- **Silent when all pass.** Each run writes `_shared/night-suites/<time>/summary.json`, with a note for skipped
+  suites. The last 14 runs are kept.
+- **One board task** (`mini2-night-suites-…`) for the rules owner when a suite fails, with the log path.
+  While it is open, the same failure adds nothing, and another failing suite adds one note.
+
+By hand: `node scripts/night-suites.mjs run --until HH:MM` (a later local time today).
+
 ## Suites in parts
 
 `suiteParts` in `suite-registry.mjs` lists long suites of independent parts. On more

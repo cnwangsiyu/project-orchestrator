@@ -199,6 +199,7 @@
   "model-catalog-scenarios.mjs": 0.2,
   "monitor-tail-scenarios.mjs": 2.0,
   "night-mode-scenarios.mjs": 5.0,
+  "night-suites-scenarios.mjs": 2,
   "nightly-audit-scenarios.mjs": 4.0,
   "nightly-metrics-scenarios.mjs": 0.2,
   "nightly-review-scenarios.mjs": 22.1,

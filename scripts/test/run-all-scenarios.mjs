@@ -560,6 +560,20 @@ const placementCommand = JSON.parse(fs.readFileSync(devboxCalls, 'utf8').trim().
 assert.deepEqual(placementCommand.match(/--files' '([^']+)'/)[1].split(','),
   started(formerLocal).toSorted((a, b) => (durations[b] || 0) - (durations[a] || 0)), 'remote suites start in measured slow-first order');
 
+{
+  // The night run repeats a moved suite on mini2; nothing else may go there, and it proves nothing for a gate.
+  const report = path.join(tmp, 'native-run.json'), moved = 'device-kit-permission-scenarios.mjs';
+  const devboxBefore = fs.readFileSync(devboxCalls, 'utf8');
+  result = run(['--on', 'mini2', '--files', moved, '--report', report], { SUITE_DEVBOX_RUN_BIN: fakeDevbox,
+    FAKE_MINI2_RESULTS: JSON.stringify([{ file: moved, pass: true, exit: 0, error: null, durationSec: 0.1 }]) });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(report, 'utf8')).results.map(row => [row.file, row.place]), [[moved, 'mini2']]);
+  assert.equal(fs.readFileSync(devboxCalls, 'utf8'), devboxBefore);
+  assert.match(result.stdout, /RECEIPTS NOT RECORDED: not the normal place/);
+  assert.match(run(['--on', 'mini2', '--files', 'devbox-tree-scenarios.mjs']).stderr, /marked alsoNightlyOn/);
+  assert.match(run(['--on', 'mini2']).stderr, /marked alsoNightlyOn/);
+}
+
 const simSuite = 'mini2-isolated-sim-scenarios.mjs';
 const mini2History = path.join(tmp, 'mini2-measured-state');
 saveSuiteUsage(path.join(mini2History, 'suite-memory'), 'mini2', [

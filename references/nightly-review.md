@@ -5,7 +5,7 @@ The existing 03:07 local schedule runs `scripts/nightly-review.sh`. The launcher
 code, compares them with explicit thresholds, and publishes the report before requesting model analysis.
 A model runs only for model-requiring findings or the Monday weekly review (user approved 2026-11-16). The lane/devbox imbalance check and its inbox advice are script-only. A quiet night
 ends with the script table and no messages. The same entry point first starts the [reading of memory, boards and
-ledgers](state-hygiene.md#the-nightly-reading) and does not wait for it. No scheduler, launchd or settings change is part of this workflow.
+ledgers](state-hygiene.md#the-nightly-reading) and the [night run of the moved suites on mini2](../docs/suite-placement.md#the-night-run-on-mini2), and waits for neither. No scheduler, launchd or settings change is part of this workflow.
 
 ## Stages and ownership
 
