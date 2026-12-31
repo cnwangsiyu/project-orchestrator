@@ -562,6 +562,10 @@ const seconds = (value = '8', max = 60) => {
   if (!/^[1-9][0-9]{0,3}$/.test(value) || Number(value) > max) fail('USAGE', `--seconds must be 1–${max}`);
   return Number(value) * 1000;
 };
+// Linux limits one argument to 128 KiB, and the joined WDA helper exceeds it.
+// Pass each file as its own argument; the helper sees its usual sys.argv.
+const pythonSource = (...parts) => ['-B', '-c',
+  `import sys\nexec(compile('\\n'.join(sys.argv.pop(1) for _ in range(${parts.length})), 'device-wda', 'exec'))`, ...parts];
 function outputAvailable(file) {
   if (!file) fail('USAGE', 'an exact new --out path is required');
   if (fs.lstatSync(file, { throwIfNoEntry: false }) || !fs.statSync(path.dirname(path.resolve(file))).isDirectory()) {
@@ -1724,7 +1728,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           })();
         },
       };
-      const result = await invoke('python3', ['-B', '-c', extra + '\n' + alerts + '\n' + source,
+      const result = await invoke('python3', [...pythonSource(extra, alerts, source),
         lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, runnerMarker, pinnedDvt, toolLookup, ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode],
       { ...gate, timeout, leaseHelper: true, operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
       await gateDone;
@@ -1889,7 +1893,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const nextCommand = `res device wda-status ${id} --wda-bundle ${wda.bundle} --by ${context.by} --project ${context.project} --task ${context.task}`;
     let recovery, bindingReadiness, dispatchPid;
     let boundRunnerPid = pids.length === 1 ? pids[0] : undefined;
-    const invokeWda = (mode, request, timeout = 55_000) => invoke('python3', ['-B', '-c', alerts + '\n' + source,
+    const invokeWda = (mode, request, timeout = 55_000) => invoke('python3', [...pythonSource(alerts, source),
       lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, pinnedDvt, runnerMarker, toolLookup,
         ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode], { timeout, leaseHelper: true });
     for (let attempt = 0; attempt < 2; attempt++) {
