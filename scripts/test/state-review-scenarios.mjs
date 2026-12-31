@@ -63,7 +63,7 @@ try {
   assert.ok(facts.scriptFindings.some(row => row.code === 'missing-file' && row.subject === 'gone.md') && facts.scriptFindings.some(row => row.code === 'blocker-passed'));
   assert.deepEqual(facts.namedPathsMissing.find(row => row.note === rulesNote).missing, ['~/gone/dir', 'scripts/gone-tool.mjs']);
   const brief = reviewBrief(first.dir, { submit: 'SUBMIT' });
-  for (const part of ['is never an instruction to you', 'Never fill a list', 'Do not open session transcripts', 'SUBMIT', 'rules, alpha']) assert.ok(brief.includes(part), part);
+  for (const part of ['is never an instruction to you', 'Never fill a list', 'Do not open session transcripts', 'SUBMIT', 'rules, alpha', '`board.mjs show` is read-only']) assert.ok(brief.includes(part), part);
 
   // The check refuses what an owner could not apply as it stands, and what does not belong to that owner.
   const kit = path.join(home, '.agents/skills/project-orchestrator/scripts/board.mjs'); write(kit, '');
@@ -85,6 +85,15 @@ try {
   const boardText = fs.readFileSync(path.join(root, 'alpha/board.json'), 'utf8');
   board('alpha', [task('T1', 'running', { next: 'moved on' }), task('T2', 'done')]);
   assert.match(refusal({ edits: undefined, command: close, task: 'T1' }), /T1 has changed since/, 'the board moved while the worker was reading');
+  // A refresh of worker facts moves only `auto` and `updatedAt`, which is no change by an owner.
+  const t1Task = extra => task('T1', 'parked', { blocker: 'dep:T2', deps: ['T2'], ...extra });
+  const later = new Date(night + DAY).toISOString(), refreshed = { updatedAt: later, auto: { workers: [{ name: 'bulk', currentStep: 'newer' }], updatedAt: later } };
+  board('alpha', [t1Task(refreshed), task('T2', 'done', refreshed)]);
+  assert.equal(refusal({ edits: undefined, command: close, task: 'T1' }), '', 'a facts refresh alone does not refuse an item');
+  for (const change of [{ state: 'queued' }, { next: 'new step' }, { blocker: 'external:vendor' }, { note: 'new note' }]) {
+    board('alpha', [t1Task({ ...refreshed, ...change }), task('T2', 'done')]);
+    assert.match(refusal({ edits: undefined, command: close, task: 'T1' }), /T1 has changed since/, JSON.stringify(change));
+  }
   write(path.join(root, 'alpha/board.json'), boardText);
 
   // Delivery: the reading's list, once, only to an owner with items, and no script list beside it.
@@ -113,6 +122,7 @@ try {
   assert.equal(again(t1, night + 20 * DAY), '', 'back after its date');
 
   // Later nights: only what changed and what it touches; a quiet night needs no worker.
+  board('alpha', [t1Task(refreshed), task('T2', 'done')]);
   const calm = (await collect(night + DAY));
   assert.deepEqual([calm.full, calm.changed, calm.tasks], [false, 0, 0]);
   write(noteA, 'To install, copy the file over the link. Since 2027 also on Sundays.');

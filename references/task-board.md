@@ -123,9 +123,10 @@ Every event written by `codex-worker` requests a bounded, non-blocking refresh c
 start/turn, notes, asks and terminal events. Refresh failure never fails the worker. `show` and
 `status` request latest facts even when refresh requests are coalesced for 500 ms off the setup
 critical path; terminal events and command exit flush pending requests immediately. Rerouted
-workers are inactive; a detached follower is UNKNOWN until new evidence arrives. `show` and
-`status` refresh first, waiting up to five seconds for an overlapping refresh before falling back
-to the latest persisted board. Lifecycle children use non-blocking `refresh --background` and
+workers are inactive; a detached follower is UNKNOWN until new evidence arrives. `show` only
+reads: it computes the facts in memory and writes nothing. `status` refreshes first, waiting up to
+five seconds for an overlapping refresh before falling back to the latest persisted board; use
+`refresh` to persist facts without it. Lifecycle children use non-blocking `refresh --background` and
 request a follow-up instead of waiting; rollout parsing reads at most 128 KiB and skips unchanged mtime/size.
 `currentStep` is a single line of at most 120 characters; password/token/secret/key/credential
 values are masked. Progress is the latest info/progress note. Final results use the worker's

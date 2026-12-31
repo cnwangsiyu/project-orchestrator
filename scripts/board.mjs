@@ -2,7 +2,7 @@
 import { isMain } from './lib/is-main.mjs';
 import { boardTaskId, readBoardAliases } from './lib/board-projects.mjs';
 import { parseOptions, oneLine, iso, maskSecrets } from './lib/task-storage.mjs';
-import { resolveProject, setTask, linkTask, unlinkTask, removeTask, archiveTasks, refreshBoard, visibleBoard, readBoard, boardProjects } from './lib/task-board.mjs';
+import { resolveProject, setTask, linkTask, unlinkTask, removeTask, archiveTasks, refreshBoard, viewBoard, visibleBoard, readBoard, boardProjects } from './lib/task-board.mjs';
 import { BLOCKER_FORMS, invalidBoardBlocker } from './lib/board-blocker.mjs';
 import { reconcileBoard } from './lib/board-reconcile.mjs';
 import { requestBoardRefresh } from './lib/board-refresh.mjs';
@@ -79,8 +79,9 @@ export async function main(argv = process.argv.slice(2)) {
     if (opts['done-older-than'] === undefined || !opts['done-older-than'].trim()) throw Error('archive needs --done-older-than');
     console.log(JSON.stringify(archiveTasks(project, Number(opts['done-older-than'])).map(task => task.id))); return;
   }
-  const board = visibleBoard(await refreshBoard(project, { thread: opts.thread, account: opts.account, nonBlocking: opts.background }));
-  if (cmd === 'refresh') return;
+  const scope = { thread: opts.thread, account: opts.account };
+  if (cmd === 'refresh') { await refreshBoard(project, { ...scope, nonBlocking: opts.background }); return; }
+  const board = visibleBoard(await viewBoard(project, scope));
   const tasks = opts.task ? board.tasks.filter(task => task.id === boardTaskId(project, opts.task)) : board.tasks;
   if (opts.json) console.log(JSON.stringify({ ...board, tasks }, null, 2));
   else {

@@ -357,6 +357,21 @@ try {
   fs.unlinkSync(path.join(shared, 'resources.tsv'));
   console.log('PASS compact status + all five mismatch classes, grace periods, exact-project resource holds, JSON');
 
+  // 2026-12-31: a `show` by the nightly reading rewrote 20 rows, and `submit` then refused a correct item.
+  setTask('readonly', 'R1', { state: 'queued', next: 'owned' });
+  fs.writeFileSync(eventFixture, [event('readonly', 'ro-worker', 'ro-thread', 'running', Date.now() + 1, { task: 'R1' }),
+    event('unwritten', 'new-worker', 'new-thread', 'running', Date.now() + 1, { task: 'N1' })].map(row => JSON.stringify(row)).join('\n') + '\n');
+  const bytes = fs.readFileSync(boardFile('readonly'), 'utf8');
+  const view = JSON.parse(cli('board.mjs', ['show', '--project', 'readonly', '--json'])).tasks[0];
+  assert.deepEqual([view.state, view.next, view.auto.workers.map(row => row.name)], ['running', 'owned', ['ro-worker']], 'show has the fresh worker facts');
+  assert.match(cli('board.mjs', ['show', '--project', 'readonly']), /R1\trunning\t.*\n  ro-worker: running/);
+  assert.equal(fs.readFileSync(boardFile('readonly'), 'utf8'), bytes, 'show leaves the board byte-identical');
+  assert.equal(JSON.parse(cli('board.mjs', ['show', '--project', 'unwritten', '--json'])).tasks[0].id, 'N1');
+  assert.equal(fs.existsSync(path.dirname(boardFile('unwritten'))), false, 'show creates no board');
+  cli('board.mjs', ['refresh', '--project', 'readonly']);
+  assert.equal(taskOf('readonly', 'R1').state, 'running', 'refresh still writes');
+  fs.unlinkSync(eventFixture);
+  console.log('PASS board show computes fresh facts and writes nothing');
   await Promise.all([asyncCli('board.mjs', ['set', 'C1', '--project', 'concurrent', '--next', 'one']),
     asyncCli('board.mjs', ['set', 'C2', '--project', 'concurrent', '--next', 'two'])]);
   assert.deepEqual(new Set(readBoard('concurrent').tasks.map(task => task.id)), new Set(['C1', 'C2']));
