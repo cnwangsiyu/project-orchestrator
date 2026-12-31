@@ -351,7 +351,7 @@ export const workerFacts = async ({ launches = readLaunches(), events = readEven
 // Messages under a run id that no launch, session or lifecycle event stands behind: an inbox notice, not a worker.
 const noticeOnly = (events, launch) => !launch && events.length > 0
   && events.every(event => event.event === 'message' && !event.followerCommand && processWorker(event));
-const refreshOnce = async (project, { thread, account, facts, now = Date.now() } = {}) => {
+const refreshOnce = async (project, { thread, account, facts, now = Date.now(), write = true } = {}) => {
   facts ??= await workerFacts();
   project = resolveProject(project, facts.launches);
   const groups = new Map(), launchMap = new Map(facts.launches.map(launch => [workerKey(launch), launch]));
@@ -480,6 +480,10 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
     const before = JSON.stringify(snapshot);
     const candidate = update(structuredClone(snapshot), archive);
     recordReadyTransitions(candidate, snapshot, now, archive);
+    if (!write) {
+      if (JSON.stringify(candidate) !== before) candidate.updatedAt = iso(now);
+      return candidate;
+    }
     const release = acquireBoardLock(project, file, '', { timeoutMs: 0 });
     if (!release) return readBoard(project);
     try {
@@ -493,6 +497,12 @@ const refreshOnce = async (project, { thread, account, facts, now = Date.now() }
     } finally { release(); }
   }
   return readBoard(project);
+};
+// The board as a refresh would leave it, computed in memory: no lock, import or write.
+export const viewBoard = async (project, options = {}) => {
+  project = resolveProject(project, options.facts?.launches);
+  if (retiredBoardProject(project) || projectRenameInProgress(project)) return readBoard(project);
+  return refreshOnce(project, { ...options, write: false });
 };
 export const refreshBoard = async (project, options = {}) => {
   project = resolveProject(project, options.facts?.launches);
