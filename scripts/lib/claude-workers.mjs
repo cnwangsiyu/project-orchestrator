@@ -81,14 +81,18 @@ export function claudeTaskPath(cwd, roots = claudeTaskRoots()) {
 // Threads attached with `board.mjs link`, as full or 8-character session ids. A thread that belongs to a hub names its account.
 export async function claudeLinks(shared = projectShared()) {
   const root = projectStateRoot(shared), aliases = readBoardAliases(shared), links = new Map();
-  await Promise.all((await fs.readdir(root).catch(() => [])).filter(validProjectSlug).map(async slug => {
-    let board;
-    try { board = JSON.parse(await fs.readFile(path.join(root, slug, 'board.json'), 'utf8')); } catch { return; }
+  const boards = await Promise.all((await fs.readdir(root).catch(() => [])).filter(validProjectSlug).map(async slug => {
+    try { return { slug, board: JSON.parse(await fs.readFile(path.join(root, slug, 'board.json'), 'utf8')) }; } catch { return {}; }
+  }));
+  // An imported board stays on disk. Its old links must not undo a later link or unlink on the board that took it over.
+  const imported = new Set(boards.flatMap(({ board }) => board?.importedBoardSlugs ?? []));
+  for (const { slug, board } of boards) {
+    if (!slug || imported.has(slug)) continue;
     for (const task of board?.tasks ?? []) for (const { thread, account } of task.links ?? []) if (!account || account === 'claude') {
       const found = links.get(thread) ?? [];
       links.set(thread, [...found, { project: aliases.resolve(slug), task: task.aliasOf ?? task.id }]);
     }
-  }));
+  }
   return links;
 }
 
@@ -157,6 +161,16 @@ async function listAgents(signal) {
   return stdout;
 }
 
+// The working directory of each listed session that a link to `thread` attaches, as its task directory or null.
+export async function claudeSessionPlaces(thread, { shared = projectShared(), home = os.homedir(), list = listAgents,
+  roots = claudeTaskRoots({ shared, home }) } = {}) {
+  try {
+    const sessions = JSON.parse(await list());
+    return sessions.filter(session => typeof session?.cwd === 'string' && [session.sessionId, session.sessionId?.slice(0, 8), session.id].includes(thread))
+      .map(session => claudeTaskPath(session.cwd, roots));
+  } catch { return null; }
+}
+
 // A failed or unreadable listing is `unknown`; callers must not read it as zero workers.
 export async function claudeWorkers({ shared = projectShared(), home = os.homedir(), now = Date.now(), signal, list = listAgents, links,
   roots = claudeTaskRoots({ shared, home }), projects = path.join(claudeConfig(home), 'projects'), jobs = path.join(claudeConfig(home), 'jobs') } = {}) {
@@ -171,10 +185,14 @@ export async function claudeWorkers({ shared = projectShared(), home = os.homedi
   }
   const [roster, linked] = await Promise.all([orchestratorRoster(shared), links ?? claudeLinks(shared)]), known = new Map();
   // An explicit link names the task, wherever the session runs. Its own project wins if two boards link it.
-  const attachedTo = session => [session.sessionId, session.sessionId?.slice(0, 8), session.id].map(id => linked.get(id)).find(Boolean);
+  const linkId = session => [session.sessionId, session.sessionId?.slice(0, 8), session.id].find(id => linked.has(id));
+  const attachedTo = session => linked.get(linkId(session));
   const placeOf = session => {
     const located = claudeTaskPath(session.cwd, roots), attached = attachedTo(session);
-    return attached ? { ...located, ...(attached.find(row => row.project === canonicalProject(located?.project, shared)) ?? attached[0]) } : located;
+    if (!attached) return located;
+    const own = canonicalProject(located?.project, shared), link = attached.find(row => row.project === own) ?? attached[0];
+    // Only such a link gives the session to another project, so a published row must not outlive it.
+    return { ...located, ...link, ...(link.project !== own && { placedByLink: linkId(session) }) };
   };
   // The launch record places a worker that runs outside every task directory.
   const launchPlace = async job => {
@@ -210,6 +228,7 @@ export async function claudeWorkers({ shared = projectShared(), home = os.homedi
     const approvalSince = state === 'needs-attention' ? claudeApprovalSince(job) : null;
     return { account: 'claude', thread, turn: null, owner: null, model: activity?.model ?? null, effort: activity?.effort ?? null,
       project: canonicalProject(place.project, shared), task: place.task, name: session.name ?? place.task, runId: null, followerCommand: 'claude',
+      ...(place.placedByLink && { placedByLink: place.placedByLink }),
       pid: session.pid ?? null, startedAt, lastActivityAt, taskDir: place.taskDir ?? null, sessionShortId: session.id ?? null, outFile: null, basis: CLAUDE_SOURCE, state, assigned,
       ...(state === 'needs-attention' && { attention: approvalSince ? 'permission prompt' : claudeAttention(session), approvalSince }) };
   }))).filter(Boolean).sort((a, b) => a.startedAt - b.startedAt);
@@ -289,6 +308,8 @@ export function publishedClaudeFinishes(snapshot, { tasks, project }, aliases, n
     && other.basis === CLAUDE_SOURCE && aliases.same(other.project, project) && claudeTaskIds(other, aliases).some(id => ids.includes(id)));
   return census.flatMap(row => {
     if (row.basis !== CLAUDE_SOURCE || !row.assigned || !aliases.same(row.project, project)) return [];
+    // `board.mjs unlink` can be newer than the snapshot.
+    if (row.placedByLink && !tasks.some(task => task.links?.some(link => link.thread === row.placedByLink))) return [];
     const at = Date.parse(row.lastActivityAt), age = now - at;
     const ended = row.state === 'needs-attention' ? 'waiting' : row.state === 'finished' ? 'finished'
       : row.state === 'interrupted' && age > EXIT_GRACE_MS ? 'exited' : row.state === 'idle' && age >= CLAUDE_IDLE_NOTICE_MS ? 'idle' : null;

@@ -18,7 +18,7 @@ boards are isolated in its `projects/` child; when it ends in `_shared`, boards 
 Tests must set scratch paths and never use real hubs or live orchestrator data.
 
 Board writes use a directory lock plus a same-directory temporary file, fsync and rename.
-Orchestrator mutations (`set`, `link`, `remove`) wait at most 1.8 seconds for the board lock,
+Orchestrator mutations (`set`, `link`, `unlink`, `remove`) wait at most 1.8 seconds for the board lock,
 then fail with `lock busy` rather than hanging. Refresh discovers workers and parses rollout/result
 files outside that lock, then attempts a non-blocking compare-and-swap. Concurrent mutations
 are preserved by recomputing from the latest board; a busy board defers facts to the next refresh.
@@ -80,6 +80,24 @@ on later refreshes. An emptied, purely automatic source row is deleted; an autho
 is retained as a hidden alias. Rows with other attached workers/links remain ordinary tasks.
 Relinking flattens aliases to the new target. A best-effort asynchronous refresh fills facts for
 a previously unseen thread without delaying `link`.
+Task numbers repeat between projects, so `link` first looks up the session's working directory in
+`claude agents --json --all`, the listing the board reads for Claude workers. If it is in the
+`tasks/<X>` directory of another project, `link` refuses and names that project and task. Project
+aliases count as one project, and `_shared/tasks` belongs to `orchestrator` and `rules`.
+`--force --reason "TEXT"` links anyway and records the reason on the link (`forced`). If the
+directory is unknown (not listed, listing failed, or `--account` names a hub) or is no task
+directory, `link` proceeds and says that the project was not checked.
+
+```sh
+node scripts/board.mjs unlink T1 --project example --thread thread-id
+```
+
+`unlink` removes that one link from the task, with the worker facts that only the link held on it.
+The id is full or short, as in `link`; `--account` narrows it. Other links, the task state and its
+authored fields stay. An unknown link is an error and changes nothing. A worker whose launch record
+or events name the task itself is still found by refresh. A row that `link` created stays; use
+`remove` if it should not exist.
+
 `remove <task>` deletes an orchestrator-owned row created by mistake and records the complete row
 with `action: "remove"` in `board-archive.jsonl`. Purely automatic rows must first be adopted with
 `set`. A live attached worker requires `--force`; force removes the board row, not the worker.

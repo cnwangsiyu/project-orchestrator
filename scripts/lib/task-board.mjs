@@ -140,7 +140,7 @@ export const setTask = (project, id, fields, now = Date.now()) => {
     return task;
   }, { timeoutMs: 1800, retryMs: 20, now });
 };
-export const linkTask = (project, id, thread, account) => {
+export const linkTask = (project, id, thread, account, forced) => {
   id = boardTaskId(project, publicId(id, 'task')); publicId(thread, 'thread'); if (account) publicId(account, 'account');
   return mutateBoard(project, board => {
     const task = canonicalTask(board, id) ?? ensureTask(board, id);
@@ -164,9 +164,34 @@ export const linkTask = (project, id, thread, account) => {
     for (const row of board.tasks) if (moved.some(source => source.id === row.aliasOf)) row.aliasOf = task.id;
     task.auto.workers = [...new Map(task.auto.workers.map(worker => [workerKey(worker), worker])).values()];
     task.auto.updatedAt = task.auto.workers.length ? iso(Math.max(...task.auto.workers.map(worker => timeOf(worker.updatedAt)))) : null;
-    task.links.push({ thread, ...(account ? { account } : {}) });
+    task.links.push({ thread, ...(account ? { account } : {}), ...(forced && { forced }) });
     task.orchestratorUpdatedAt = task.updatedAt = iso(Date.now());
     return task;
+  });
+};
+// A Claude session can be linked by its full id or by the first 8 characters of it.
+const sameThread = (first, second, account) => first === second || (!account || account === 'claude')
+  && [[first, second], [second, first]].some(([short, full]) => /^[0-9a-f]{8}$/i.test(short) && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(full) && full.startsWith(short));
+// Removes one link and the worker facts that only it held on the task. The task state stays as it is.
+export const unlinkTask = (project, id, thread, account) => {
+  id = boardTaskId(project, publicId(id, 'task')); publicId(thread, 'thread'); if (account) publicId(account, 'account');
+  const find = board => {
+    const task = canonicalTask(board, id);
+    const links = (task?.links ?? []).filter(link => (!account || !link.account || link.account === account) && sameThread(link.thread, thread, link.account));
+    if (!links.length) throw Error(`no link from ${id} to ${thread}${account ? ` (${account})` : ''} in ${project}; nothing changed`);
+    if (new Set(links.map(link => link.thread).filter(value => value.length > 8)).size > 1) throw Error(`${thread} matches more than one link on ${id}; pass the full id`);
+    return { task, links };
+  };
+  find(readBoard(project)); // An unknown link must not write anything, not even a new board.
+  return mutateBoard(project, board => {
+    const { task, links } = find(board);
+    const holds = (link, worker) => Boolean(worker.thread) && (!link.account || !worker.account || link.account === worker.account)
+      && (link.thread === worker.thread || worker.account === 'claude' && sameThread(link.thread, worker.thread));
+    task.links = task.links.filter(link => !links.includes(link));
+    task.auto.workers = task.auto.workers.filter(worker => !links.some(link => holds(link, worker)) || task.links.some(link => holds(link, worker)));
+    task.auto.updatedAt = task.auto.workers.length ? iso(Math.max(...task.auto.workers.map(worker => timeOf(worker.updatedAt)))) : null;
+    task.orchestratorUpdatedAt = task.updatedAt = iso(Date.now());
+    return { task: task.id, links };
   });
 };
 // Called before writing the disposition receipt. A missing link must never create a board task.

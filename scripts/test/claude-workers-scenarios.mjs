@@ -533,5 +533,101 @@ AbortSignal.timeout = ms => abortTimeout(ms === 40 ? 1000 : ms);`);
   assert.equal(firstStop.status, 2, firstStop.stderr);
   assert.match(firstStop.stderr, /T522 — Claude worker another-name \(session abcdef12\) finished; its result needs handling/);
   assert.doesNotMatch(secondStop.stderr, /Claude worker another-name/);
+
+  // Task numbers repeat between projects: `link` checks the session's directory, and `unlink` undoes a wrong link.
+  {
+    const webview = 'webview-followup', lynxDir = `${dataRoot}/lynx-view/tasks/T527`;
+    await fs.writeFile(path.join(shared, 'project-aliases.json'), JSON.stringify({ 'vesdk-mainline': webview }));
+    const lynxWorker = session(lynxDir, { id: '444fc9d7', status: 'idle', state: 'done' });
+    lynxWorker.sessionId = `444fc9d7${lynxWorker.sessionId.slice(8)}`;
+    const ownWorker = session(`${dataRoot}/vesdk-mainline/tasks/T600`, { id: 'eeee0600' });
+    const outside = session(`${home}/code/repo`, { id: 'eeee0601' });
+    const listed = [lynxWorker, ownWorker, outside];
+    const listing = path.join(scratch, 'link-agents.json');
+    await fs.writeFile(listing, JSON.stringify(listed));
+    const board = async (args, body = `cat '${listing}'`) => {
+      await fs.writeFile(path.join(bin, 'claude'), `#!/bin/sh\n[ "$*" = "agents --json --all" ] || exit 1\n${body}\n`, { mode: 0o755 });
+      return spawnSync(process.execPath, [fileURLToPath(new URL('../board.mjs', import.meta.url)), ...args, '--project', webview],
+        { encoding: 'utf8', timeout: 20_000, env: { ...process.env, PATH: `${bin}:/usr/bin:/bin` } });
+    };
+    const linksOf = id => readBoard(webview).tasks.find(row => row.id === id)?.links ?? [];
+    const ok = result => { assert.equal(result.status, 0, result.stderr); return result.stdout; };
+    const snapshotNow = async () => {
+      const value = await addClaudeWorkers({ threads: [], unresolved: [], byAccount: {} }, { shared, home, now, list: async () => JSON.stringify(listed) });
+      return { version: 1, blocks: { claudeWorkers: { stale: false, updatedAt: iso(now), data: parseClaudeWorkers(value, readBoardAliases()) } } };
+    };
+    const notices = (snapshot, project) => publishedClaudeFinishes(snapshot, readBoard(project), readBoardAliases(), now)
+      .filter(row => row.session === '444fc9d7').map(row => [row.kind, row.task]);
+    await transcript(lynxWorker, [said('claude-opus-5-6', now - 10 * minute)]);
+    const cases = {
+      'unlink one of two links': async () => {
+        setTask(webview, 'T527', { state: 'done' }, now - 3600_000);
+        linkTask(webview, 'T527', lynxWorker.sessionId);
+        linkTask(webview, 'T527', 'eeee0602');
+        const wrong = await snapshotNow();
+        assert.deepEqual(notices(wrong, webview), [['open', 'T527']], 'the wrong link asks the wrong owner to stop the worker');
+        assert.match(ok(await board(['unlink', 'T527', '--thread', '444fc9d7'])), new RegExp(`unlinked T527 from ${lynxWorker.sessionId}`));
+        assert.deepEqual(linksOf('T527'), [{ thread: 'eeee0602' }]);
+        assert.equal(readBoard(webview).tasks.find(row => row.id === 'T527').state, 'done');
+        assert.deepEqual(notices(wrong, webview), [], 'a snapshot from before the unlink reminds no more');
+        const fresh = await snapshotNow();
+        assert.deepEqual(notices(fresh, webview), []);
+        assert.deepEqual(fresh.blocks.claudeWorkers.data.filter(row => row.sessionShortId === '444fc9d7').map(row => row.project), ['lynx-view']);
+      },
+      'unknown link': async () => {
+        setTask(webview, 'T610', { state: 'running', next: 'x' }, now);
+        linkTask(webview, 'T610', 'eeee0610');
+        const file = path.join(root, webview, 'board.json'), before = await fs.readFile(file, 'utf8');
+        for (const [task, thread] of [['T610', 'eeee0699'], ['T699', 'eeee0610']]) {
+          const result = await board(['unlink', task, '--thread', thread]);
+          assert.equal(result.status, 1);
+          assert.match(result.stderr, /no link from .*nothing changed/);
+        }
+        assert.equal(await fs.readFile(file, 'utf8'), before);
+      },
+      'wrong project refused': async () => {
+        const result = await board(['link', 'T620', '--thread', '444fc9d7']);
+        assert.equal(result.status, 1, result.stdout);
+        assert.match(result.stderr, /works on task T527 of project lynx-view .*not linked.*--force --reason/);
+        assert.deepEqual(linksOf('T620'), []);
+      },
+      'alias accepted': async () => {
+        const table = path.join(shared, 'project-aliases.json'), aliased = await fs.readFile(table, 'utf8');
+        await fs.writeFile(table, '{}');
+        const unaliased = await board(['link', 'T600', '--thread', ownWorker.sessionId]);
+        await fs.writeFile(table, aliased);
+        assert.match(unaliased.stderr, /works on task T600 of project vesdk-mainline/, 'only the alias makes them one project');
+        assert.equal(ok(await board(['link', 'T600', '--thread', ownWorker.sessionId])), `linked T600 to ${ownWorker.sessionId}\n`);
+      },
+      'force with a reason': async () => {
+        const args = ['link', 'T630', '--thread', lynxWorker.sessionId, '--force'];
+        assert.match((await board(args)).stderr, /needs --reason/);
+        assert.deepEqual(linksOf('T630'), []);
+        assert.match(ok(await board([...args, '--reason', 'shared fix'])), /forced: the session works on task T527 of project lynx-view/);
+        const [{ forced: { at, ...forced } }] = linksOf('T630');
+        assert.deepEqual(forced, { reason: 'shared fix', project: 'lynx-view', task: 'T527' });
+        ok(await board(['unlink', 'T630', '--thread', lynxWorker.sessionId]));
+      },
+      'unknown directory': async () => {
+        assert.match(ok(await board(['link', 'T640', '--thread', 'eeee0640'])), /working directory unknown, project not checked/);
+        assert.match(ok(await board(['link', 'T641', '--thread', 'eeee0601'])), /no task directory, project not checked/);
+        assert.match(ok(await board(['link', 'T642', '--thread', '444fc9d7'], 'exit 3')), /working directory unknown/);
+        assert.equal(linksOf('T642').length, 1);
+        ok(await board(['unlink', 'T642', '--thread', '444fc9d7']));
+      },
+      'an imported board keeps no link alive': async () => {
+        const write = async (slug, value) => {
+          await fs.mkdir(path.join(root, slug), { recursive: true });
+          await fs.writeFile(path.join(root, slug, 'board.json'), JSON.stringify(value));
+        };
+        await write('routing', { tasks: [{ id: 'T1', links: [{ thread: 'eeee0650' }] }] });
+        await write('orchestrator', { tasks: [], importedBoardSlugs: ['routing'] });
+        assert.equal((await claudeLinks(shared)).has('eeee0650'), false);
+      },
+    };
+    const failures = [];
+    for (const [name, run] of Object.entries(cases)) try { await run(); } catch (error) { failures.push(`${name}: ${error.message.split('\n')[0]}`); }
+    assert.deepEqual(failures, []);
+  }
   console.log('PASS claude workers');
 } finally { await fs.rm(scratch, { recursive: true, force: true }); }
