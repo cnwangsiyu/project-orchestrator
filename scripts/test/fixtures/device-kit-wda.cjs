@@ -211,7 +211,9 @@ module.exports = ({ port, bundle, s }) => {
     } else if (state.interactionXml && !scene && route === '/source') value = state.interactionXml;
     else if (state.interactionXml && route === '/actions') {
       if (state.afterSwipeXml) update({ interactionXml: state.afterSwipeXml });
-    } else if (state.interactionXml && route === '/wda/pressButton' && body.name === 'home') update({ wdaForeground: 'com.apple.springboard' });
+    } else if (route === '/wda/homescreen' && request.method === 'POST') {
+      if (!state.wdaHomeIgnored) update({ wdaForeground: 'com.apple.springboard' });
+    } else if (route === '/wda/pressButton') { /* No effect, as on the iPhone 11. */ }
     else if (state.interactionXml && route === '/wda/keys') value = null;
     else if (state.interactionXml && route === '/element/approved-control/click') update({ interactionField: true });
     else if (state.interactionXml && /^\/element\/approved-control\/(value|clear)$/.test(route)) value = null;

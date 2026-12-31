@@ -242,7 +242,7 @@ else if (tool === 'iproxy') {
     for await (const chunk of request) data += chunk;
     const body = data ? JSON.parse(data) : {};
     if (request.url === '/status') return response.end(JSON.stringify({ value: { build: { productBundleIdentifier: s.wdaBundle } }, sessionId: 'FWDA' }));
-    const route = request.url.split('/FWDA')[1];
+    const route = request.url === '/wda/homescreen' ? request.url : request.url.split('/FWDA')[1];
     let value = {};
     if (route === '/window/size') value = { width: 414, height: 896 };
     else if (route === '/appium/settings') value = {
@@ -255,6 +255,8 @@ else if (tool === 'iproxy') {
       value = source();
     }
     else if (route === '/wda/activeAppInfo') value = { bundleId: s.controlCenter ? 'com.apple.springboard' : front };
+    else if (route === '/wda/apps/list') value = [{ bundleId: s.controlCenter ? 'com.apple.springboard' : front }];
+    else if (route === '/wda/homescreen') { if (!s.homeIgnored) front = 'com.apple.springboard'; }
     else if (route === '/wda/apps/launch') {
       front = body.bundleId;
       if (s.controlCenter && !s.controlCenterStuck) {

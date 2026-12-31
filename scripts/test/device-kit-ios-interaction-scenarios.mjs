@@ -45,6 +45,10 @@ withDeviceFixture(({ app, bundle, dir, env, update, register, lease, registryPat
   assert.equal(run('clear', '--selector', 'desc:Input').cleared, true);
   assert.ok(calls().some(r => r.args[1] === '/element/approved-control/value' && r.body?.value.join('') === '你好'));
   blocked('USAGE', 'press', id, ...base, '--key', 'back');
+  // Home must be proven: refuse when it had no effect, or when the active app could not change.
+  update({ wdaHomeIgnored: true });
+  blocked('KEYEVENT_UNVERIFIED', 'press', id, ...base, '--key', 'home');
+  update({ wdaHomeIgnored: false });
   for (const key of ['enter', 'home']) assert.equal(run('press', '--key', key).foreground, key !== 'home');
   update({ wdaForeground: bundle });
   const failed = JSON.parse(blocked('WAIT_TIMEOUT', 'wait-for', id, ...base, '--selector', 'text:Missing:1').stdout);

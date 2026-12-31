@@ -111,6 +111,7 @@
   "device-kit-ios-location-alert-scenarios.mjs": 239.7,
   "device-kit-ios-observation-scenarios.mjs": 187.4,
   "device-kit-ios-proof-reclaim-scenarios.mjs": 72.7,
+  "device-kit-ios-radio-scenarios.mjs": 148.3,
   "device-kit-ios-scenarios.mjs": 312.7,
   "device-kit-ios-springboard-lag-scenarios.mjs": 55.6,
   "device-kit-ios-tap-scenarios.mjs": 324.5,

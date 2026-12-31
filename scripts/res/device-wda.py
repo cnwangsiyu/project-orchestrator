@@ -159,6 +159,25 @@ class BoundWda:
         finally:
             conn.close()
 
+    def go_home(self):
+        """Reach the Home Screen, proven by the active app; return whether it did.
+
+        The home button, HID and swipe routes did nothing on an iPhone 11 (iOS
+        18.5). SpringBoard is also the active app under Control Centre, so it
+        only proves Home when another app was in front just before.
+        """
+        def active():
+            return [app.get('bundleId') for app in self.call('/wda/apps/list')]
+
+        if active() in ([], ['com.apple.springboard']):
+            return False
+        self.request('/wda/homescreen', {})  # WDA serves this route without a session.
+        for _ in range(10):
+            if active() == ['com.apple.springboard']:
+                return True
+            time.sleep(0.2)
+        return False
+
     def verify_runner(self, bundle, marker=None, *, timeout=4):
         try:
             status = self.request('/status', envelope=True, timeout=timeout)
@@ -229,12 +248,16 @@ class Settings(BoundWda):
             time.sleep(0.4)
 
     def leave(self):
-        """Close Control Centre from any state. Settings stays in front."""
+        """Close Control Centre from any state, then hide Settings' network list."""
         try:
             self.close_control_center()
         except (ReadbackError, OSError, http.client.HTTPException):
-            return 'UNVERIFIED'
-        return 'closed'
+            return dict(controlCenter='UNVERIFIED', leftOn='UNVERIFIED')
+        try:
+            home = self.go_home()
+        except (ReadbackError, OSError, http.client.HTTPException):
+            home = False
+        return dict(controlCenter='closed', leftOn='home' if home else 'UNVERIFIED')
 
     def swipe(self, x0, y0, x1, y1):
         self.call('/wda/dragfromtoforduration', dict(fromX=x0, fromY=y0, toX=x1, toY=y1, duration=0.5))
@@ -536,8 +559,8 @@ def run(target, session, request, width, height):
             reason = str(exc) if isinstance(exc, ReadbackError) else 'radio readback failed'
             result = dict(fields={}, before={}, changed=[], issue=reason, failed=True)
         finally:
-            control_center = client.leave()
-        print(json.dumps(dict(result, controlCenter=control_center)))
+            left = client.leave()
+        print(json.dumps(dict(result, **left)))
 
 
 def read_and_set_radios(client, desired, started):

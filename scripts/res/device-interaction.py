@@ -80,11 +80,8 @@ def wda_interaction(target, session, request, width, height):
                 client.call(base + ('/clear' if op == 'clear' else '/value'), {} if op == 'clear' else {'value': list(request['value'])})
             elif op == 'press':
                 if request['key'] == 'home':
-                    client.call('/wda/pressButton', {'name': 'home'})
-                    for _ in range(10):
-                        if [a.get('bundleId') for a in client.call('/wda/apps/list')] == ['com.apple.springboard']:
-                            return dict(status='PASS', foreground=False)
-                        time.sleep(0.2)
+                    if client.go_home():
+                        return dict(status='PASS', foreground=False)
                     raise TapRefused('KEYEVENT_UNVERIFIED')
                 client.call('/wda/keys', {'value': ['\n']})
             else:

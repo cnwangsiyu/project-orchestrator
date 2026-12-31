@@ -4021,7 +4021,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       wdaReadback = undefined;
       backend ??= await iosWda(opts, 'com.apple.Preferences');
       const result = await backend('radio', { desired });
-      wdaReadback = { controlCenter: result.controlCenter ?? UNKNOWN, ...(result.wifiSource && { wifi: result.wifiSource }) };
+      wdaReadback = { controlCenter: result.controlCenter ?? UNKNOWN, leftOn: result.leftOn ?? UNKNOWN, ...(result.wifiSource && { wifi: result.wifiSource }) };
       if (wdaReadback.controlCenter !== 'closed') console.error(`res device: ${id}: Control Centre could not be verified closed after the radio readback`);
       if (result.failed) fail('WDA_UNAVAILABLE', result.issue);
       return result;

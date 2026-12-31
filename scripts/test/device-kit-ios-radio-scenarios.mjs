@@ -36,7 +36,7 @@ withDeviceFixture(({ res, dir, env, context, project, task, read: phone, update,
   };
   const closed = result => {
     assert.equal(result.controlCenterLeftOpen, false);
-    assert.equal(result.wdaReadback.controlCenter, 'closed');
+    assert.deepEqual([result.wdaReadback.controlCenter, result.wdaReadback.leftOn], ['closed', phone().homeIgnored ? 'UNVERIFIED' : 'home']);
     return result;
   };
 
@@ -46,8 +46,8 @@ withDeviceFixture(({ res, dir, env, context, project, task, read: phone, update,
     assert.deepEqual([result.fields.airplane, result.fields.wifi, result.fields.bluetooth, result.fields.volume], [false, true, true, 0], settingsPage);
     assert.equal(result.wdaReadback.wifi, 'settings-switch');
   }
-  assert.equal(closed(read({ wifi: false })).fields.wifi, false);
-  update({ wifi: true });
+  assert.equal(closed(read({ wifi: false, homeIgnored: true })).fields.wifi, false);
+  update({ wifi: true, homeIgnored: false });
 
   // Control Centre is closed after a slow tree, a failed tree, and reported when it stays open.
   assert.equal(closed(read({ controlCenterTreeMs: 4500 })).fields.volume, 0);
