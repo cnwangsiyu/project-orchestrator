@@ -204,17 +204,33 @@ else if (tool === 'iproxy') {
     }
     return require(process.env.FIXTURE_WDA_HELPER)({ port, bundle, s });
   }
-  let page = 'root';
-  const node = (type, name, x, y, width, height, value, label) =>
+  // As on the iPhone 11: launching an app closes Control Centre, Home does nothing, and a
+  // drag over an open one edits its layout. Settings reopens where it was left.
+  let page = s.settingsPage ?? 'root', sliding = false, front = 'com.apple.springboard';
+  const node = (type, name, x, y, width, height, value, label, visible = true) =>
     '<x type="' + type + '" name="' + name + '" x="' + x + '" y="' + y + '" width="' + width +
-    '" height="' + height + '" value="' + (value ?? '') + '" label="' + (label ?? '') + '" visible="true"/>';
+    '" height="' + height + '" value="' + (value ?? '') + '" label="' + (label ?? '') + '" visible="' + visible + '"/>';
+  // Other fixture tools write the state while this server runs: update only these fields.
+  const saveControlCenter = () => {
+    Object.assign(s, { ...JSON.parse(fs.readFileSync(f)), controlCenter: s.controlCenter, controlCenterEdited: s.controlCenterEdited });
+    save();
+  };
   const wrap = rows => '<screen>' + rows.join('') + '</screen>';
   const source = () => {
-    if (page === 'volume') return wrap([node('XCUIElementTypeOther', 'Volume', 150, 90, 20, 20, '0%')]);
+    if (s.controlCenter) return wrap([node('XCUIElementTypeOther', 'Volume', 150, 90, 20, 20, '0%'),
+      ...(s.wifiBars ? [node('XCUIElementTypeOther', s.wifiBars, 154, 109, 18, 14, 'Fixture Saved Network, ' + s.wifiBars, '', !s.wifiBarsHidden)] : [])]);
+    const settled = !sliding;
+    if (!s.settingsNeverSettles) sliding = false;
+    if (page === 'deep') return wrap([node('XCUIElementTypeNavigationBar', 'Fixture Detail', 0, 48, 414, 44),
+      node('XCUIElementTypeButton', 'Fixture Parent', 0, 48, 98, 44, '', 'Fixture Parent'),
+      node('XCUIElementTypeButton', 'Edit', 364, 48, 38, 44, '', 'Edit')]);
+    if (page === 'scrolled') return wrap([node('XCUIElementTypeNavigationBar', 'Settings', 0, 48, 414, 44),
+      node('XCUIElementTypeButton', 'com.apple.settings.general', 20, 300, 374, 44, '', 'General')]);
     if (page !== 'root') {
       const label = page === 'wifi' ? 'Wi-Fi' : 'Bluetooth';
       return wrap([node('XCUIElementTypeNavigationBar', label, 1, 1, 400, 44),
-        node('XCUIElementTypeSwitch', label, 320, 130, 50, 30, Number(s[page]))]);
+        node('XCUIElementTypeButton', 'Settings', 1, 1, 98, 44, '', 'Settings'),
+        node('XCUIElementTypeSwitch', label, 320, 130, 50, 30, Number(s[page]), '', settled)]);
     }
     return wrap([node('XCUIElementTypeCell', 'com.apple.settings.airplaneMode', 20, 100, 374, 50, Number(s.airplane)),
       node('XCUIElementTypeSwitch', 'Airplane Mode', 320, 110, 50, 30, Number(s.airplane)),
@@ -232,12 +248,32 @@ else if (tool === 'iproxy') {
     else if (route === '/appium/settings') value = {
       defaultActiveApplication: 'auto', autoClickAlertSelector: '', defaultAlertAction: '',
     };
-    else if (route === '/source') value = source();
-    else if (route === '/wda/apps/launch') page = 'root';
-    else if (route === '/wda/dragfromtoforduration') page = 'volume';
-    else if (route === '/wda/pressButton') page = 'root';
+    else if (route === '/source') {
+      if (s.controlCenter && s.controlCenterTreeFails) response.statusCode = 500;
+      else if (s.controlCenter && s.controlCenterTreeMs) await new Promise(resolve => setTimeout(resolve, s.controlCenterTreeMs));
+      else if (page === 'scrolled' && s.settingsTreeMs) await new Promise(resolve => setTimeout(resolve, s.settingsTreeMs));
+      value = source();
+    }
+    else if (route === '/wda/activeAppInfo') value = { bundleId: s.controlCenter ? 'com.apple.springboard' : front };
+    else if (route === '/wda/apps/launch') {
+      front = body.bundleId;
+      if (s.controlCenter && !s.controlCenterStuck) {
+        s.controlCenter = false;
+        saveControlCenter();
+      }
+    }
+    else if (route === '/wda/dragfromtoforduration') {
+      if (body.fromY < 10) {
+        if (s.controlCenter) s.controlCenterEdited = true;
+        s.controlCenter = true;
+        saveControlCenter();
+      } else if (page === 'scrolled') page = 'root';
+    }
+    else if (route === '/wda/pressButton') { /* No effect, as observed. */ }
     else if (route === '/wda/tap') {
-      if (page === 'wifi' || page === 'bluetooth') s[page] = !s[page];
+      sliding = !!s.settingsSlide;
+      if (page === 'deep' || page !== 'root' && body.x < 100) page = 'root';
+      else if (page === 'wifi' || page === 'bluetooth') { s[page] = !s[page]; sliding = false; }
       else if (body.y < 150) s.airplane = !s.airplane;
       else page = body.y < 220 ? 'wifi' : 'bluetooth';
       save();

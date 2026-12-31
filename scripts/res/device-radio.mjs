@@ -35,6 +35,22 @@ export function radioUnverified(fields) {
     message: `no readback for ${fields.map(field => label[field]).join(', ')}; use safe-state --observe, or --manual-readback on profiles without an observation backend` };
 }
 
+// One open restore entry per setting of a device, project and task. The oldest
+// plan holds the true original: a later one may have seen our own change.
+export function mergeRestore(pending, row) {
+  const plannedRestore = { ...row.plannedRestore };
+  let since = row.at, replaced = 0;
+  for (const older of [...pending]) {
+    if (older.project !== row.project || older.task !== row.task) continue;
+    const shared = Object.keys(older.plannedRestore).filter(field => Object.hasOwn(row.plannedRestore, field));
+    if (!shared.length) continue;
+    for (const field of shared) plannedRestore[field] = older.plannedRestore[field];
+    since = [since, older.since ?? older.at].filter(Boolean).sort((a, b) => Date.parse(a) - Date.parse(b))[0];
+    replaced += 1 + (older.replaced ?? 0);
+  }
+  return { ...row, plannedRestore, ...(replaced && { since, replaced }) };
+}
+
 // Include the directory's creation time so a same-second re-take is a new lease.
 export const radioLeaseInstance = hold => `${hold.ino}:${hold.birthtimeNs}`;
 export const radioAgeSeconds = at => Math.max(0, Math.floor((Date.now() - Date.parse(at)) / 1000));
@@ -103,7 +119,16 @@ export function radioJournal(root, device, actor = {}) {
     for (const row of rows) {
       if (row.event === 'radio-change-intent' && typeof row.change === 'string' && row.plannedRestore
           && Object.keys(row.plannedRestore).length) {
-        pending.set(row.change, row);
+        const merged = mergeRestore(pending.values(), row);
+        for (const [change, older] of pending) {
+          if (older.project !== row.project || older.task !== row.task) continue;
+          const rest = Object.entries(older.plannedRestore).filter(([field]) => !Object.hasOwn(row.plannedRestore, field));
+          if (!rest.length) pending.delete(change);
+          else if (rest.length < Object.keys(older.plannedRestore).length) {
+            pending.set(change, { ...older, plannedRestore: Object.fromEntries(rest) });
+          }
+        }
+        pending.set(row.change, merged);
         for (const field of Object.keys(row.plannedRestore)) intentTargets.delete(field);
         for (const [field, value] of Object.entries(booleans(radioFields, row.target))) intentTargets.set(field, { row, value });
         validAfter = Math.max(validAfter, Date.parse(row.at));
@@ -260,7 +285,7 @@ function cli() {
       }
       for (const change of pending) {
         const restore = Object.entries(change.plannedRestore).map(([field, value]) => `${label[field]}=${switchValue(value)}`).join(', ');
-        console.error(`res: ${device}: radio restore pending since ${change.at} (${change.owner}, ${change.project}/${change.task}): ${change.reason}; restore ${restore}`);
+        console.error(`res: ${device}: radio restore pending since ${change.since ?? change.at} (${change.owner}, ${change.project}/${change.task}): ${change.reason}; restore ${restore}`);
       }
     } catch {
       console.error(`res: ${device}: RADIO_JOURNAL_UNVERIFIED: radio baseline journal unavailable`);

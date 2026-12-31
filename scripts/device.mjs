@@ -19,7 +19,7 @@ import { maskDeviceTestLog } from './res/device-test-log.mjs';
 import { androidRuntimeGrants } from './res/device-runtime-grants.mjs';
 import { interactionActions, interactionOptions, interactionCheck, runChecks } from './res/device-interaction.mjs';
 import { ownedUrlScheme } from './res/device-url.mjs';
-import { radioAgeSeconds, radioBaseline, radioEvidence, radioFields, radioJournal, radioLeaseInstance, radioMismatch, radioUnverified, radioView, trustNetworkBlock } from './res/device-radio.mjs';
+import { mergeRestore, radioAgeSeconds, radioBaseline, radioEvidence, radioFields, radioJournal, radioLeaseInstance, radioMismatch, radioUnverified, radioView, trustNetworkBlock } from './res/device-radio.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
 import { canonicalPath } from './lib/launch-paths.mjs';
 import { profiles, leaseProfiles, cableProbe, cableCommand } from './res/device-host.mjs';
@@ -562,6 +562,10 @@ const seconds = (value = '8', max = 60) => {
   if (!/^[1-9][0-9]{0,3}$/.test(value) || Number(value) > max) fail('USAGE', `--seconds must be 1–${max}`);
   return Number(value) * 1000;
 };
+// Linux limits one argument to 128 KiB, and the joined WDA helper exceeds it.
+// Pass each file as its own argument; the helper sees its usual sys.argv.
+const pythonSource = (...parts) => ['-B', '-c',
+  `import sys\nexec(compile('\\n'.join(sys.argv.pop(1) for _ in range(${parts.length})), 'device-wda', 'exec'))`, ...parts];
 function outputAvailable(file) {
   if (!file) fail('USAGE', 'an exact new --out path is required');
   if (fs.lstatSync(file, { throwIfNoEntry: false }) || !fs.statSync(path.dirname(path.resolve(file))).isDirectory()) {
@@ -1724,7 +1728,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
           })();
         },
       };
-      const result = await invoke('python3', ['-B', '-c', extra + '\n' + alerts + '\n' + source,
+      const result = await invoke('python3', [...pythonSource(extra, alerts, source),
         lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, runnerMarker, pinnedDvt, toolLookup, ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode],
       { ...gate, timeout, leaseHelper: true, operation: mode === 'interaction' && !['tree', 'focus'].includes(request.op) || mode === 'radio' && !!Object.keys(request.desired).length || mode === 'tap' && !request.readOnly && !request.checkBinding || mode === 'alert' && !!request.proof });
       await gateDone;
@@ -1889,7 +1893,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     const nextCommand = `res device wda-status ${id} --wda-bundle ${wda.bundle} --by ${context.by} --project ${context.project} --task ${context.task}`;
     let recovery, bindingReadiness, dispatchPid;
     let boundRunnerPid = pids.length === 1 ? pids[0] : undefined;
-    const invokeWda = (mode, request, timeout = 55_000) => invoke('python3', ['-B', '-c', alerts + '\n' + source,
+    const invokeWda = (mode, request, timeout = 55_000) => invoke('python3', [...pythonSource(alerts, source),
       lease.target, session, JSON.stringify({ ...request, runnerBundle: wda.bundle, pinnedDvt, runnerMarker, toolLookup,
         ocrHelper: path.join(here, 'res/device-ocr.swift') }), ...profile.wda.viewport.map(String), mode], { timeout, leaseHelper: true });
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -4012,10 +4016,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       target = profile.presets[opts.preset];
     }
     const wda = useWda && !opts.observe && profile.wda?.settings !== false && (wdaOptions.some(name => opts[name]) || profile.wda && registeredRunners().length);
-    let readWda, backend;
+    let readWda, backend, wdaReadback;
     if (wda) readWda = async (desired = {}) => {
+      wdaReadback = undefined;
       backend ??= await iosWda(opts, 'com.apple.Preferences');
-      return backend('radio', { desired });
+      const result = await backend('radio', { desired });
+      wdaReadback = { controlCenter: result.controlCenter ?? UNKNOWN, ...(result.wifiSource && { wifi: result.wifiSource }) };
+      if (wdaReadback.controlCenter !== 'closed') console.error(`res device: ${id}: Control Centre could not be verified closed after the radio readback`);
+      if (result.failed) fail('WDA_UNAVAILABLE', result.issue);
+      return result;
     };
     const source = manual ? 'manual' : wda ? 'approved-wda' : observation.source ?? (ios ? 'no calibrated radio readback' : 'adb-settings');
     let raw, issue;
@@ -4038,14 +4047,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const reason = opts.reason ?? (opts.restore ? 'restore declared baseline' : undefined);
       if (!reason) fail('USAGE', 'radio changes require --reason (1–500 characters)');
       checkLease();
-      radios.state(); // Fail before dispatch if the existing journal cannot be read.
+      const { pending: open } = radios.state(); // Fail before dispatch if the existing journal cannot be read.
       if (Object.keys(radioEvidence(raw)).length) radios.observe(raw, source, new Date().toISOString());
       change = randomUUID();
       // An airplane-mode change can also affect Wi-Fi, Bluetooth or cellular.
-      const plannedRestore = Object.fromEntries(radioFields.filter(field => changes.includes(field)
+      const planned = Object.fromEntries(radioFields.filter(field => changes.includes(field)
         || changes.includes('airplane') && (typeof original[field] === 'boolean' || Object.hasOwn(expectedRadios, field)))
         .map(field => [field, expectedRadios[field]
           ?? (opts.restore && typeof target[field] === 'boolean' ? target[field] : original[field])]));
+      // Carry an open entry's original in the new row: the older row can leave the journal's read window.
+      const { plannedRestore } = mergeRestore(open, { project: context.project, task: context.task, plannedRestore: planned });
       radios.append({ event: 'radio-change-intent', change, reason: masked(reason), plannedRestore,
         before: Object.fromEntries(Object.keys(plannedRestore).map(field => [field, original[field]])),
         target: Object.fromEntries(changes.map(field => [field, target[field]])) });
@@ -4122,7 +4133,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     const receipt = { device: id, host: profile.host, project: context.project, task: context.task, ...timestamp(),
       leaseStart: lease.start, leaseGeneration: lease.generation, observedAt, lease: 'held', fields: final, changed, comparison, netroute,
-      ...(manual && { source }), ...(warnings.length && { warnings }), ...(opts.restore && {
+      ...(manual && { source }), ...(wdaReadback && { wdaReadback }), ...(warnings.length && { warnings }), ...(opts.restore && {
         radioRestoreExpected: expectedRadios,
         ...(Object.keys(retainedReadback).length && { radioRestoreReadback: retainedReadback }),
         ...(!warnings.length && Object.entries(expectedRadios).every(([field, value]) => final[field] === value) && { restoredTo: expectedRadios }),
