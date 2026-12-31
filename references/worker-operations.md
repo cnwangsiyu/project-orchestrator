@@ -168,7 +168,12 @@ worktree removal never uses `--force`.
 User rule 2026-12-30: a session that edits together with the user stays in its current worktree. A worker task may
 get its own; reuse a finished task's worktree when it fits. When the task ends, its orchestrator removes the worktree
 if every commit is pushed, no uncommitted or untracked file is needed, and no process uses it; otherwise it stays, with
-the reason on the board. Keep one only for a named next task.
+the reason on the board. Keep one only for a named next task. Before removal also check:
+- ignored files (`git status --porcelain --ignored`): removal deletes them without a warning, so logs and evidence go to the task directory first;
+- commits that only its reflog holds: save them in a verified bundle or pack;
+- other repositories that borrow its objects: no `objects/info/alternates` of a repository that stays, including nested ones and submodules, may point
+  into it. Removing a lender breaks the borrower (seen 2026-12-30).
+Git refuses to remove a worktree with a checked-out submodule; leave it and report it.
 
 Research uses separate small worker topics with short question lists and known official URLs.
 The historical WebSearch budget was 200 calls/session shared with subagents, refilling ~100/hour;
