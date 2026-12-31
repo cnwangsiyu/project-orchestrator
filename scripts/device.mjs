@@ -19,7 +19,7 @@ import { maskDeviceTestLog } from './res/device-test-log.mjs';
 import { androidRuntimeGrants } from './res/device-runtime-grants.mjs';
 import { interactionActions, interactionOptions, interactionCheck, runChecks } from './res/device-interaction.mjs';
 import { ownedUrlScheme } from './res/device-url.mjs';
-import { radioAgeSeconds, radioBaseline, radioEvidence, radioFields, radioJournal, radioLeaseInstance, radioMismatch, radioUnverified, radioView, trustNetworkBlock } from './res/device-radio.mjs';
+import { mergeRestore, radioAgeSeconds, radioBaseline, radioEvidence, radioFields, radioJournal, radioLeaseInstance, radioMismatch, radioUnverified, radioView, trustNetworkBlock } from './res/device-radio.mjs';
 import { maskLogText } from './lib/nightly-audit.mjs';
 import { canonicalPath } from './lib/launch-paths.mjs';
 import { profiles, leaseProfiles, cableProbe, cableCommand } from './res/device-host.mjs';
@@ -4012,10 +4012,15 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       target = profile.presets[opts.preset];
     }
     const wda = useWda && !opts.observe && profile.wda?.settings !== false && (wdaOptions.some(name => opts[name]) || profile.wda && registeredRunners().length);
-    let readWda, backend;
+    let readWda, backend, wdaReadback;
     if (wda) readWda = async (desired = {}) => {
+      wdaReadback = undefined;
       backend ??= await iosWda(opts, 'com.apple.Preferences');
-      return backend('radio', { desired });
+      const result = await backend('radio', { desired });
+      wdaReadback = { controlCenter: result.controlCenter ?? UNKNOWN, ...(result.wifiSource && { wifi: result.wifiSource }) };
+      if (wdaReadback.controlCenter !== 'closed') console.error(`res device: ${id}: Control Centre could not be verified closed after the radio readback`);
+      if (result.failed) fail('WDA_UNAVAILABLE', result.issue);
+      return result;
     };
     const source = manual ? 'manual' : wda ? 'approved-wda' : observation.source ?? (ios ? 'no calibrated radio readback' : 'adb-settings');
     let raw, issue;
@@ -4038,14 +4043,16 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
       const reason = opts.reason ?? (opts.restore ? 'restore declared baseline' : undefined);
       if (!reason) fail('USAGE', 'radio changes require --reason (1–500 characters)');
       checkLease();
-      radios.state(); // Fail before dispatch if the existing journal cannot be read.
+      const { pending: open } = radios.state(); // Fail before dispatch if the existing journal cannot be read.
       if (Object.keys(radioEvidence(raw)).length) radios.observe(raw, source, new Date().toISOString());
       change = randomUUID();
       // An airplane-mode change can also affect Wi-Fi, Bluetooth or cellular.
-      const plannedRestore = Object.fromEntries(radioFields.filter(field => changes.includes(field)
+      const planned = Object.fromEntries(radioFields.filter(field => changes.includes(field)
         || changes.includes('airplane') && (typeof original[field] === 'boolean' || Object.hasOwn(expectedRadios, field)))
         .map(field => [field, expectedRadios[field]
           ?? (opts.restore && typeof target[field] === 'boolean' ? target[field] : original[field])]));
+      // Carry an open entry's original in the new row: the older row can leave the journal's read window.
+      const { plannedRestore } = mergeRestore(open, { project: context.project, task: context.task, plannedRestore: planned });
       radios.append({ event: 'radio-change-intent', change, reason: masked(reason), plannedRestore,
         before: Object.fromEntries(Object.keys(plannedRestore).map(field => [field, original[field]])),
         target: Object.fromEntries(changes.map(field => [field, target[field]])) });
@@ -4122,7 +4129,7 @@ function controller(id, profile, context, lease, checkLease, native, sharedRead 
     }
     const receipt = { device: id, host: profile.host, project: context.project, task: context.task, ...timestamp(),
       leaseStart: lease.start, leaseGeneration: lease.generation, observedAt, lease: 'held', fields: final, changed, comparison, netroute,
-      ...(manual && { source }), ...(warnings.length && { warnings }), ...(opts.restore && {
+      ...(manual && { source }), ...(wdaReadback && { wdaReadback }), ...(warnings.length && { warnings }), ...(opts.restore && {
         radioRestoreExpected: expectedRadios,
         ...(Object.keys(retainedReadback).length && { radioRestoreReadback: retainedReadback }),
         ...(!warnings.length && Object.entries(expectedRadios).every(([field, value]) => final[field] === value) && { restoredTo: expectedRadios }),

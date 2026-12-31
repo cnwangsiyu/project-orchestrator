@@ -61,6 +61,10 @@ class InvalidSession(ReadbackError):
     pass
 
 
+class ControlUnresolved(ReadbackError):
+    pass
+
+
 class TapRefused(ReadbackError):
     def __init__(self, status, **details):
         self.result = dict(status=status, **details)
@@ -89,8 +93,8 @@ class BoundWda:
         self.height = height
         self.readiness = dict(runnerStatusMs=[])
 
-    def call(self, route, data=None, *, no_alert_ok=False):
-        return self.request(self.session + route, data, bound=self.strict_session, no_alert_ok=no_alert_ok)
+    def call(self, route, data=None, *, no_alert_ok=False, timeout=4):
+        return self.request(self.session + route, data, bound=self.strict_session, no_alert_ok=no_alert_ok, timeout=timeout)
 
     def read_source(self):
         # Retry only the read. Never replay taps or other mutations after timeout.
@@ -172,11 +176,70 @@ class BoundWda:
 
 
 class Settings(BoundWda):
-    def source(self):
-        nodes = [e.attrib for e in ET.fromstring(self.call('/source')).iter()]
+    app = 'com.apple.Preferences'
+    # WDA reports SpringBoard as active while Control Centre covers any app.
+    springboard = 'com.apple.springboard'
+
+    def source(self, timeout=4):
+        nodes = [e.attrib for e in ET.fromstring(self.call('/source', timeout=timeout)).iter()]
         if any(n.get('type') == 'XCUIElementTypeAlert' and n.get('visible') == 'true' for n in nodes):
             raise ReadbackError('visible system alert blocks calibrated Settings')
         return nodes
+
+    def settled(self, read, seconds=6):
+        # A page that is still sliding in lists its controls as not visible.
+        # Reread until the wanted one is visible; never accept a hidden one.
+        deadline = time.monotonic() + seconds
+        while True:
+            rows = self.source()
+            try:
+                return read(rows)
+            except ControlUnresolved:
+                if time.monotonic() >= deadline:
+                    raise
+            time.sleep(0.25)
+
+    def active_bundle(self, timeout=4):
+        info = self.call('/wda/activeAppInfo', timeout=timeout)
+        return info.get('bundleId') if isinstance(info, dict) else None
+
+    def close_control_center(self, seconds=9):
+        """Prove Control Centre closed, with Settings in front.
+
+        The Home button leaves Control Centre open on iOS 18; bringing an app
+        forward closes it. A second read outlasts the closing animation.
+        """
+        deadline = time.monotonic() + seconds
+        proofs = 0
+        while True:
+            try:
+                if not proofs:
+                    self.call('/wda/apps/launch', {'bundleId': self.app}, timeout=max(0.5, deadline - time.monotonic()))
+                proofs = proofs + 1 if self.active_bundle(max(0.5, min(4, deadline - time.monotonic()))) == self.app else 0
+                if proofs == 2:
+                    return
+            except InvalidSession:
+                raise
+            except (ReadbackError, OSError, http.client.HTTPException):
+                proofs = 0
+            if self.proxy.poll() is not None or time.monotonic() >= deadline:
+                raise ReadbackError('Control Centre could not be verified closed')
+            time.sleep(0.4)
+
+    def leave(self):
+        """Close Control Centre from any state, then go Home if it responds."""
+        try:
+            self.close_control_center()
+        except (ReadbackError, OSError, http.client.HTTPException):
+            return 'UNVERIFIED'
+        try:
+            for _ in range(2):
+                self.press_home()
+                if self.active_bundle() == self.springboard:
+                    break
+        except (ReadbackError, OSError, http.client.HTTPException):
+            pass  # Settings may stay in front; Control Centre is proven closed.
+        return 'closed'
 
     def swipe(self, x0, y0, x1, y1):
         self.call('/wda/dragfromtoforduration', dict(fromX=x0, fromY=y0, toX=x1, toY=y1, duration=0.5))
@@ -191,16 +254,30 @@ class Settings(BoundWda):
         self.call(coordinate_tap_route, {'x': x + width / 2, 'y': y + height / 2})
 
     def root(self):
-        self.call('/wda/apps/launch', {'bundleId': 'com.apple.Preferences'})
-        for _ in range(5):
+        # Settings reopens on its last page, at its last scroll position.
+        self.call('/wda/apps/launch', {'bundleId': self.app})
+        for _ in range(8):
             rows = self.source()
-            if any(r.get('name') == 'com.apple.settings.airplaneMode' for r in rows):
+            if any(r.get('name') == 'com.apple.settings.airplaneMode' and r.get('visible') == 'true' for r in rows):
                 return rows
-            candidates = [r for r in rows if r.get('type') == 'XCUIElementTypeButton'
-                          and r.get('visible') == 'true' and r.get('label') in ('Settings', 'General', 'Back')
-                          and float(r.get('x', self.width)) < self.width / 2]
-            self.tap(unique(candidates))
+            bars = [r for r in rows if r.get('type') == 'XCUIElementTypeNavigationBar' and r.get('visible') == 'true']
+            back = [r for r in rows if len(bars) == 1 and self.is_back(r, bars[0])]
+            if len(back) == 1:
+                self.tap(back[0])
+            elif len(bars) == 1 and not back and bars[0].get('name') == 'Settings':
+                self.swipe(self.width / 2, self.height * 0.35, self.width / 2, self.height * 0.85)
+            else:
+                time.sleep(0.25)
         raise ReadbackError('Settings root unavailable')
+
+    @staticmethod
+    def is_back(row, bar):
+        if (row.get('type') != 'XCUIElementTypeButton' or row.get('visible') != 'true'
+                or row.get('label') in ('Cancel', 'Close', 'Done', 'Edit')):
+            return False
+        x, y, height = (float(row.get(field, -1)) for field in ('x', 'y', 'height'))
+        top = float(bar['y'])
+        return 0 <= x <= 24 and top <= y and y + height <= top + float(bar['height'])
 
     def read_radios(self):
         rows = self.root()
@@ -219,16 +296,23 @@ class Settings(BoundWda):
                 radios[field] = None
         return radios
 
-    def read_volume(self):
-        self.press_home()
-        try:
-            self.swipe(self.width - 16, 3, self.width - 16, 450)
-            rows = self.source()
-            volume = unique([r for r in rows if r.get('type') == 'XCUIElementTypeOther' and r.get('name') == 'Volume'])
-            value = volume.get('value', '').removesuffix('%')
-            return int(value) if value.isdecimal() and 0 <= int(value) <= 100 else None
-        finally:
-            self.press_home()
+    def read_control_center(self):
+        """Read volume, plus the status bar's Wi-Fi bars as positive evidence."""
+        # Dragging over an open Control Centre would start editing its layout.
+        self.close_control_center(4)
+        self.swipe(self.width - 16, 3, self.width - 16, 450)
+        if self.active_bundle() != self.springboard:
+            raise ReadbackError('Control Centre did not open')
+        # Its tree takes five seconds or more on an iPhone 11.
+        rows = self.source(timeout=9)
+        others = [r for r in rows if r.get('type') == 'XCUIElementTypeOther']
+        # The name depends on the page that the drag stopped at.
+        levels = {r.get('value', '').removesuffix('%') for r in others if r.get('name') in ('Volume', 'cc-volume-slider')}
+        value = levels.pop() if len(levels) == 1 else ''
+        volume = int(value) if value.isdecimal() and 0 <= int(value) <= 100 else None
+        # Bars mean a joined network, so the radio is on. Their absence proves nothing.
+        joined = any(r.get('visible') == 'true' and re.fullmatch(r'[1-3] of 3 Wi-Fi bars', r.get('name', '')) for r in others)
+        return volume, joined
 
     @staticmethod
     def switch(rows, relevant=lambda row: True):
@@ -245,11 +329,14 @@ class Settings(BoundWda):
 
     def detail_switch(self, rows, field):
         self.tap(setting(rows, field))
-        rows = self.source()
         label = {'wifi': 'Wi-Fi', 'bluetooth': 'Bluetooth'}[field]
-        unique([r for r in rows if r.get('type') == 'XCUIElementTypeNavigationBar' and label in
-                (r.get('name'), r.get('label'))])
-        return self.switch(rows)
+
+        def read(page):
+            unique([r for r in page if r.get('type') == 'XCUIElementTypeNavigationBar' and label in
+                    (r.get('name'), r.get('label'))])
+            return self.switch(page)
+
+        return self.settled(read)
 
     def set_radio(self, field, target):
         rows = self.root()
@@ -274,7 +361,7 @@ class Settings(BoundWda):
 
 def unique(rows):
     if len(rows) != 1:
-        raise ReadbackError('calibrated UI control missing or ambiguous')
+        raise ControlUnresolved('calibrated UI control missing or ambiguous')
     return rows[0]
 
 
@@ -448,32 +535,52 @@ def usb_wda(client_type, target, session, width, height, *, calibrate=True, runn
 
 
 def run(target, session, request, width, height):
-    desired = request['desired']
+    started = time.monotonic()
     with usb_wda(Settings, target, session, width, height, runner=request['runnerBundle'],
                      runner_marker=request.get('runnerMarker'), tool_lookup=request.get('toolLookup')) as client:
-        before = client.read_radios()
-        final = dict(before)
-        changed = []
-        issue = None
-        for field in ('airplane', 'wifi', 'bluetooth'):
-            target_value = desired.get(field)
-            if isinstance(target_value, bool) and final[field] is not target_value:
-                try:
-                    client.set_radio(field, target_value)
-                    changed.append(field)
-                    final = client.read_radios()
-                except (ReadbackError, OSError, ValueError, KeyError) as exc:
-                    issue = str(exc) if isinstance(exc, ReadbackError) else 'radio operation or readback failed'
-                    try:
-                        final = client.read_radios()
-                    except (ReadbackError, OSError, ValueError, KeyError):
-                        final = {name: None for name in final}
-                    break
         try:
-            final['volume'] = client.read_volume()
-        except (ReadbackError, OSError, ValueError, KeyError):
-            final['volume'] = None
-        print(json.dumps(dict(fields=final, before=before, changed=changed, issue=issue)))
+            result = read_and_set_radios(client, request['desired'], started)
+        except (ReadbackError, OSError, ValueError, KeyError, http.client.HTTPException) as exc:
+            # Still report how the phone was left.
+            reason = str(exc) if isinstance(exc, ReadbackError) else 'radio readback failed'
+            result = dict(fields={}, before={}, changed=[], issue=reason, failed=True)
+        finally:
+            control_center = client.leave()
+        print(json.dumps(dict(result, controlCenter=control_center)))
+
+
+def read_and_set_radios(client, desired, started):
+    before = client.read_radios()
+    final = dict(before)
+    changed = []
+    issue = None
+    for field in ('airplane', 'wifi', 'bluetooth'):
+        target_value = desired.get(field)
+        if isinstance(target_value, bool) and final[field] is not target_value:
+            try:
+                client.set_radio(field, target_value)
+                changed.append(field)
+                final = client.read_radios()
+            except (ReadbackError, OSError, ValueError, KeyError) as exc:
+                issue = str(exc) if isinstance(exc, ReadbackError) else 'radio operation or readback failed'
+                try:
+                    final = client.read_radios()
+                except (ReadbackError, OSError, ValueError, KeyError):
+                    final = {name: None for name in final}
+                break
+    volume, joined = None, False
+    # The caller stops this helper after 55 seconds. Only open Control Centre
+    # while there is time left to read it and close it again.
+    if time.monotonic() - started < 26:
+        try:
+            volume, joined = client.read_control_center()
+        except (ReadbackError, OSError, ValueError, KeyError, http.client.HTTPException):
+            pass
+    wifi_source = 'settings-switch' if final['wifi'] is not None else None
+    if wifi_source is None and joined and not changed and not issue:
+        final['wifi'], wifi_source = True, 'status-bar'
+    final['volume'] = volume
+    return dict(fields=final, before=before, changed=changed, issue=issue, wifiSource=wifi_source)
 
 
 def literal(value):
