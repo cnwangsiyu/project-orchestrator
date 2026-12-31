@@ -180,7 +180,8 @@ class Settings(BoundWda):
     # WDA reports SpringBoard as active while Control Centre covers any app.
     springboard = 'com.apple.springboard'
 
-    def source(self, timeout=4):
+    def source(self, timeout=9):
+        # Long Settings lists and Control Centre can take over four seconds.
         nodes = [e.attrib for e in ET.fromstring(self.call('/source', timeout=timeout)).iter()]
         if any(n.get('type') == 'XCUIElementTypeAlert' and n.get('visible') == 'true' for n in nodes):
             raise ReadbackError('visible system alert blocks calibrated Settings')
@@ -206,8 +207,9 @@ class Settings(BoundWda):
     def close_control_center(self, seconds=9):
         """Prove Control Centre closed, with Settings in front.
 
-        The Home button leaves Control Centre open on iOS 18; bringing an app
-        forward closes it. A second read outlasts the closing animation.
+        WDA's Home press had no effect on the iPhone 11 (iOS 18.5), so do not rely
+        on it; bringing an app forward closes Control Centre. A second read
+        outlasts the closing animation.
         """
         deadline = time.monotonic() + seconds
         proofs = 0
@@ -227,25 +229,15 @@ class Settings(BoundWda):
             time.sleep(0.4)
 
     def leave(self):
-        """Close Control Centre from any state, then go Home if it responds."""
+        """Close Control Centre from any state. Settings stays in front."""
         try:
             self.close_control_center()
         except (ReadbackError, OSError, http.client.HTTPException):
             return 'UNVERIFIED'
-        try:
-            for _ in range(2):
-                self.press_home()
-                if self.active_bundle() == self.springboard:
-                    break
-        except (ReadbackError, OSError, http.client.HTTPException):
-            pass  # Settings may stay in front; Control Centre is proven closed.
         return 'closed'
 
     def swipe(self, x0, y0, x1, y1):
         self.call('/wda/dragfromtoforduration', dict(fromX=x0, fromY=y0, toX=x1, toY=y1, duration=0.5))
-
-    def press_home(self):
-        self.call('/wda/pressButton', {'name': 'home'})
 
     def tap(self, row):
         x, y, width, height = (float(row[field]) for field in ('x', 'y', 'width', 'height'))
@@ -303,8 +295,7 @@ class Settings(BoundWda):
         self.swipe(self.width - 16, 3, self.width - 16, 450)
         if self.active_bundle() != self.springboard:
             raise ReadbackError('Control Centre did not open')
-        # Its tree takes five seconds or more on an iPhone 11.
-        rows = self.source(timeout=9)
+        rows = self.source()
         others = [r for r in rows if r.get('type') == 'XCUIElementTypeOther']
         # The name depends on the page that the drag stopped at.
         levels = {r.get('value', '').removesuffix('%') for r in others if r.get('name') in ('Volume', 'cc-volume-slider')}

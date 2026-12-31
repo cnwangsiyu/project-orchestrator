@@ -21,7 +21,7 @@ withDeviceFixture(({ res, dir, env, context, project, task, read: phone, update,
   apps.devices.iphone11[runner] = { project: 'other', task, name: 'Fixture WDA', version: '1.0/1', at: 1 };
   fs.writeFileSync(registry, JSON.stringify(apps));
   update({ wdaBundle: runner, wdaRunnerPid: 201, awake: true, locked: false,
-    connectedWifiLabel: 'Fixture Saved Network', settingsSlide: true });
+    connectedWifiLabel: 'Fixture Saved Network', settingsSlide: true, settingsTreeMs: 4500 });
   const wda = ['--wda-bundle', runner, '--wda-name', 'Fixture WDA', '--wda-session', 'FWDA'];
   let count = 0;
   const read = changes => {

@@ -204,7 +204,7 @@ else if (tool === 'iproxy') {
     }
     return require(process.env.FIXTURE_WDA_HELPER)({ port, bundle, s });
   }
-  // As on iOS 18: launching an app closes Control Centre, Home does not, and a
+  // As on the iPhone 11: launching an app closes Control Centre, Home does nothing, and a
   // drag over an open one edits its layout. Settings reopens where it was left.
   let page = s.settingsPage ?? 'root', sliding = false, front = 'com.apple.springboard';
   const node = (type, name, x, y, width, height, value, label, visible = true) =>
@@ -251,6 +251,7 @@ else if (tool === 'iproxy') {
     else if (route === '/source') {
       if (s.controlCenter && s.controlCenterTreeFails) response.statusCode = 500;
       else if (s.controlCenter && s.controlCenterTreeMs) await new Promise(resolve => setTimeout(resolve, s.controlCenterTreeMs));
+      else if (page === 'scrolled' && s.settingsTreeMs) await new Promise(resolve => setTimeout(resolve, s.settingsTreeMs));
       value = source();
     }
     else if (route === '/wda/activeAppInfo') value = { bundleId: s.controlCenter ? 'com.apple.springboard' : front };
@@ -268,7 +269,7 @@ else if (tool === 'iproxy') {
         saveControlCenter();
       } else if (page === 'scrolled') page = 'root';
     }
-    else if (route === '/wda/pressButton') { if (!s.controlCenter) front = 'com.apple.springboard'; }
+    else if (route === '/wda/pressButton') { /* No effect, as observed. */ }
     else if (route === '/wda/tap') {
       sliding = !!s.settingsSlide;
       if (page === 'deep' || page !== 'root' && body.x < 100) page = 'root';
